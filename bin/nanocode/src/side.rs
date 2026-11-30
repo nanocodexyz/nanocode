@@ -43,9 +43,9 @@ const EARLIER: &str = "Earlier questions and answers in this side conversation, 
 
 pub const SIDE_AGENT: &str = "btw:";
 
-const SIDE_COMMANDS: [&str; 15] = [
-    "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "mouse", "help", "keys",
-    "quit", "exit", "reload", "restart",
+const SIDE_COMMANDS: [&str; 16] = [
+    "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "quiet", "mouse", "help",
+    "keys", "quit", "exit", "reload", "restart",
 ];
 
 pub fn prompt_display(text: &str) -> &str {
