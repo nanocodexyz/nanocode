@@ -30,6 +30,8 @@ mod patch;
 mod prepare;
 mod python;
 mod rewind;
+mod rex;
+mod rex_mentions;
 mod sessions;
 mod setup;
 mod side;
