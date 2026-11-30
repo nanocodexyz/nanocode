@@ -125,6 +125,11 @@ pub enum AppEvent {
     AgentReady(Box<Ready>),
     AgentFailed(String),
     Sessions(std::result::Result<Vec<SessionSummary>, String>),
+    RexResume {
+        generation: u64,
+        session_id: String,
+        result: std::result::Result<Option<String>, crate::rex::Error>,
+    },
     Btw {
         id: u64,
         update: BtwUpdate,
@@ -178,6 +183,7 @@ impl AppEvent {
             Self::AgentReady(_) => "agent_ready",
             Self::AgentFailed(_) => "agent_failed",
             Self::Sessions(_) => "sessions",
+            Self::RexResume { .. } => "rex_resume",
             Self::Btw { .. } => "btw",
             Self::Side { .. } => "side",
             Self::Subagent(_) => "subagent",
@@ -1232,6 +1238,11 @@ impl App {
                 );
                 Redraw::Immediate
             }
+            AppEvent::RexResume {
+                generation,
+                session_id,
+                result,
+            } => self.rex_resume(generation, session_id, result),
             AppEvent::Sessions(result) => {
                 match result {
                     Ok(sessions) if sessions.is_empty() => {
@@ -1334,6 +1345,30 @@ impl App {
                 Redraw::Immediate
             }
         }
+    }
+
+    fn rex_resume(
+        &mut self,
+        generation: u64,
+        session_id: String,
+        result: std::result::Result<Option<String>, crate::rex::Error>,
+    ) -> Redraw {
+        if generation != self.generation {
+            return Redraw::None;
+        }
+        self.starting = false;
+        match result {
+            Ok(Some(window)) => {
+                self.notice(NoticeLevel::Info, format!("focused Rex tab {window:?}"));
+                self.after_turn();
+            }
+            Ok(None) => self.resume_here(session_id),
+            Err(error) => {
+                self.notice(NoticeLevel::Error, error.to_string());
+                self.after_turn();
+            }
+        }
+        Redraw::Immediate
     }
 
     fn ready(&mut self, ready: Ready) {
