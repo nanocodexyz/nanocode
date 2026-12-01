@@ -1116,12 +1116,8 @@ impl Fold {
             return Vec::new();
         }
         self.cold_interiors(
-            self.owners
-                .iter()
-                .filter(
-                    |(_, state)| matches!(state, Owner::Warm { delta, .. } if !delta.is_empty()),
-                )
-                .map(|(owner, _)| owner.as_str())
+            self.writes()
+                .into_iter()
                 .chain(self.unindexed().map(String::as_str)),
         )
     }
@@ -1964,10 +1960,8 @@ impl Fold {
             return Vec::new();
         }
         let mut pages = BTreeMap::new();
-        for (owner, state) in &self.owners {
-            if matches!(state, Owner::Warm { delta, .. } if !delta.is_empty())
-                && let Some((first, Page::Cold(section))) = self.page_of(owner)
-            {
+        for owner in self.writes() {
+            if let Some((first, Page::Cold(section))) = self.page_of(owner) {
                 pages.insert(first.clone(), *section);
             }
         }
