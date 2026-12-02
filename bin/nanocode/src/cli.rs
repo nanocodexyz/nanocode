@@ -20,6 +20,7 @@ pub enum Command {
     Hand(HandArgs),
     Sessions(SessionsArgs),
     Exec(SessionArgs),
+    Backend(SessionArgs),
     Models,
     Resume {
         id: Option<String>,
@@ -850,6 +851,11 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
                 "Run one prompt without the terminal interface, streaming the reply to stdout and reasoning summaries and tool calls to stderr",
             )
             .groups(&[SESSION, ATTEMPTS, ESCALATION, EXEC_OUTPUT, GATEWAY, GOOGLE, REMOTE]),
+        arguments::Command::new("backend")
+            .about(
+                "Run one long-lived session for another front end: JSON commands on stdin, agent events and session frames as JSON lines on stdout",
+            )
+            .groups(&[SESSION, GATEWAY, GOOGLE, REMOTE]),
         arguments::Command::new("models").about("List models per harness with thinking levels and speed tiers"),
         arguments::Command::new("resume")
             .about("Resume a saved session by id or name; without one, pick one interactively")
@@ -902,6 +908,7 @@ impl Command {
             "hand" => Self::Hand(HandArgs::from_matches(matches)),
             "sessions" => Self::Sessions(SessionsArgs::from_matches(matches)),
             "exec" => Self::Exec(SessionArgs::from_matches(matches)),
+            "backend" => Self::Backend(SessionArgs::from_matches(matches)),
             "models" => Self::Models,
             "resume" => Self::Resume {
                 id: matches.text("id"),

@@ -5,6 +5,7 @@ mod app;
 #[cfg(target_os = "linux")]
 mod arguments;
 mod attempts;
+mod backend;
 mod cells;
 mod cli;
 mod commands;
@@ -87,14 +88,16 @@ fn session_gateway(cli: &Cli) -> Option<GatewayArgs> {
         None | Some(Command::Models | Command::Resume { .. } | Command::Default { .. }) => {
             Some(cli.session.gateway.clone())
         }
-        Some(Command::Exec(args)) => Some(args.clone().or(cli.session.clone()).gateway),
+        Some(Command::Exec(args) | Command::Backend(args)) => {
+            Some(args.clone().or(cli.session.clone()).gateway)
+        }
         _ => None,
     }
 }
 
 fn cli_home(cli: &Cli) -> Result<PathBuf> {
     let explicit_home = match &cli.command {
-        Some(Command::Exec(args)) => args.home.as_deref(),
+        Some(Command::Exec(args) | Command::Backend(args)) => args.home.as_deref(),
         Some(Command::Sessions(args)) => args.home.as_deref(),
         _ => None,
     }
@@ -130,6 +133,7 @@ fn telemetry(
         cli.command,
         Some(
             Command::Exec(_)
+                | Command::Backend(_)
                 | Command::Hand(_)
                 | Command::Sessions(_)
                 | Command::Models
@@ -237,7 +241,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     let shell = nanocode_psh::shell();
     #[cfg(target_os = "linux")]
     if (cli.session.prompt.is_some()
-        || matches!(&cli.command, Some(cli::Command::Exec(args)) if args.prompt.is_some()))
+        || matches!(&cli.command, Some(cli::Command::Exec(args) | cli::Command::Backend(args)) if args.prompt.is_some()))
         && let Err(error) = arguments::hide()
     {
         eprintln!("nanocode: the prompt stays visible in this process's arguments: {error}");
@@ -265,7 +269,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         Some(gateway) => match tempo::apply(
             clients,
             &gateway,
-            matches!(cli.command, Some(Command::Exec(_))),
+            matches!(cli.command, Some(Command::Exec(_) | Command::Backend(_))),
         ) {
             Ok(applied) => applied,
             Err(error) => {
@@ -333,7 +337,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     drop(startup);
     let warming = matches!(
         cli.command,
-        None | Some(Command::Exec(_) | Command::Resume { .. })
+        None | Some(Command::Exec(_) | Command::Backend(_) | Command::Resume { .. })
     )
     .then(|| clients.warming())
     .flatten();
@@ -377,6 +381,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 on_worker(exec(Box::new(args.or(cli.session)), clients)).await
             }
             _ if EXEC => Err("this executable runs only nanocode exec".into()),
+            Some(Command::Backend(args)) => {
+                on_worker(backend::backend(Box::new(args.or(cli.session)), clients)).await
+            }
             Some(Command::Hand(args)) => hand(args).await,
             #[cfg(unix)]
             Some(Command::Cua(args)) => cua::cua(args).await,
@@ -536,6 +543,57 @@ async fn latest_session(host: &Host) -> Result<String> {
         .next()
         .map(|session| session.session_id)
         .ok_or_else(|| "no saved session for this workspace".into())
+}
+
+async fn start_or_resume(
+    host: &Host,
+    args: &SessionArgs,
+    model: ModelSelection,
+    route: host::Route,
+    thinking: Thinking,
+    tier: ServiceTier,
+) -> Result<app::Ready> {
+    let id = match (&args.resume, args.continue_last) {
+        (Some(wanted), _) if !wanted.is_empty() => resumed_session(host, wanted).boxed().await?,
+        (_, true) => latest_session(host).boxed().await?,
+        _ => {
+            let (agent, events) = host.start(&model, thinking, route).boxed().await?;
+            app::apply_tier(&agent, &model, tier).await?;
+            return Ok(app::Ready {
+                agent,
+                events,
+                model,
+                route,
+                thinking,
+                tier,
+                history: None,
+                notice: String::new(),
+                reset_transcript: false,
+                pending: Vec::new(),
+                prompts: Vec::new(),
+            });
+        }
+    };
+    let ready = app::open_session(
+        host,
+        &id,
+        args.thinking
+            .as_deref()
+            .map(host::parse_thinking)
+            .transpose()?,
+        args.tier.as_deref().map(host::parse_tier).transpose()?,
+    )
+    .boxed()
+    .await?;
+    let (asked, runs) = (route.label(&model), ready.route.label(&ready.model));
+    if args.model.is_some() && asked != runs {
+        drop(ready.agent.shutdown().await);
+        return Err(format!(
+            "session {id} runs {runs}, and a session keeps its model; resume it without --model {asked}, or start a new session"
+        )
+        .into());
+    }
+    Ok(ready)
 }
 
 async fn resumed_session(host: &Host, wanted: &str) -> Result<String> {

@@ -51,48 +51,18 @@ pub(super) fn exec(
             )),
             _ => None,
         };
-        let resume = match (&args.resume, args.continue_last) {
-            (Some(wanted), _) if !wanted.is_empty() => {
-                Some(resumed_session(&host, wanted).boxed().await?)
-            }
-            (_, true) => Some(latest_session(&host).boxed().await?),
-            _ => None,
-        };
-        let (mut agent, events, pending) = match resume.clone() {
-            Some(id) => {
-                let ready = app::open_session(
-                    &host,
-                    &id,
-                    args.thinking
-                        .as_deref()
-                        .map(host::parse_thinking)
-                        .transpose()?,
-                    args.tier.as_deref().map(host::parse_tier).transpose()?,
-                )
-                .boxed()
-                .await?;
-                let (asked, runs) = (
-                    prepared.route.label(&prepared.model),
-                    ready.route.label(&ready.model),
-                );
-                if args.model.is_some() && asked != runs {
-                    drop(ready.agent.shutdown().await);
-                    return Err(format!(
-                        "session {id} runs {runs}, and a session keeps its model; resume it without --model {asked}, or start a new session"
-                    )
-                    .into());
-                }
-                (ready.agent, ready.events, ready.pending)
-            }
-            None => {
-                let (agent, events) = host
-                    .start(&prepared.model, prepared.thinking, prepared.route)
-                    .boxed()
-                    .await?;
-                app::apply_tier(&agent, &prepared.model, prepared.tier).await?;
-                (agent, events, Vec::new())
-            }
-        };
+        let ready = start_or_resume(
+            &host,
+            &args,
+            prepared.model,
+            prepared.route,
+            prepared.thinking,
+            prepared.tier,
+        )
+        .boxed()
+        .await?;
+        let resumed = ready.history.is_some();
+        let (mut agent, events, pending) = (ready.agent, ready.events, ready.pending);
         if let Some(reason) = host.runtime.computer_use_unavailable() {
             eprintln!("nanocode: computer use unavailable, continuing without it: {reason}");
         }
@@ -181,9 +151,8 @@ pub(super) fn exec(
             }
         }
         let flushed = agent.flush().await;
-        let unanswered = outcome.is_err()
-            && resume.is_none()
-            && unanswered(&host, agent.session_id()).boxed().await;
+        let unanswered =
+            outcome.is_err() && !resumed && unanswered(&host, agent.session_id()).boxed().await;
         if unanswered {
             drop(writeln!(
                 stderr,
