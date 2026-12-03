@@ -20,7 +20,6 @@ pub mod sim;
 mod stamps;
 mod wake;
 mod wake_index;
-mod writer;
 
 pub use codec::{extensible, standalone, standalone_plain, standalone_row};
 pub use effect::{EffectClass, Effects};
@@ -53,4 +52,3 @@ pub const FIRST_ROW: u64 = 1;
 pub const LEGACY_OPEN_RETRIES: u32 = 8;
 pub const SNAPSHOT_RATIO: usize = 2;
 pub use reader::{Row, rows};
-pub use writer::{CacheRead, FactBlobs, FactsRead, Follower, Point, Stats, TurnLog, Writing};
