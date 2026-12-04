@@ -1,4 +1,3 @@
-pub mod adopt;
 mod bound;
 mod codec;
 mod effect;
@@ -10,7 +9,6 @@ mod hold;
 mod host;
 mod image;
 mod layouts;
-pub mod legacy;
 pub mod legacy_read;
 pub mod parted;
 mod patch;

@@ -441,26 +441,6 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
     }
 }
 
-pub async fn open(
-    host: std::sync::Arc<dyn crate::LogHost>,
-    scope: impl Into<std::sync::Arc<str>>,
-) -> Result<crate::TurnLog, nanocode_durability_core::StoreError> {
-    crate::TurnLog::open(host, scope).await
-}
-
-pub async fn follow(
-    host: std::sync::Arc<dyn crate::LogHost>,
-    scope: impl Into<std::sync::Arc<str>>,
-) -> Result<crate::Follower, nanocode_durability_core::StoreError> {
-    crate::TurnLog::follow(host, scope).await
-}
-
-pub async fn claim(
-    follower: crate::Follower,
-) -> Result<crate::TurnLog, nanocode_durability_core::StoreError> {
-    follower.claim().await
-}
-
 pub struct Placement {
     pub restart: bool,
     pub lines: Vec<Vec<u8>>,
