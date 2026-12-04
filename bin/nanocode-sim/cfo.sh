@@ -79,6 +79,7 @@ default_table='
 1 canary_log_query_skip_exclusion canary --scenario log_query --mutation skip_exclusion
 1 canary_log_query_drop_event canary --scenario log_query --mutation drop_event
 1 canary_log_query_allow_write canary --scenario log_query --mutation allow_write
+1 canary_log_query_stale_fold canary --scenario log_query --mutation stale_fold
 2 sync_twice pass --scenario sync --twice
 8 streams pass --scenario streams
 2 streams_twice pass --scenario streams --twice
@@ -426,6 +427,9 @@ default_table='
 1 canary_antigravity_cost_dropped canary:8 --scenario antigravity_durable --mutation antigravity_cost_dropped
 1 canary_antigravity_tool_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_tool_steer_waits
 1 canary_antigravity_model_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_model_steer_waits
+1 canary_antigravity_retry_event_missing canary:8 --scenario antigravity_durable --mutation antigravity_retry_event_missing
+1 canary_antigravity_retry_attempt_lost canary:8 --scenario antigravity_durable --mutation antigravity_retry_attempt_lost
+1 canary_antigravity_timing_dropped canary:8 --scenario antigravity_durable --mutation antigravity_timing_dropped
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress

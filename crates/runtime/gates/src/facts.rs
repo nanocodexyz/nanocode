@@ -724,6 +724,30 @@ impl GateSession {
         Ok((visited, self.log.last))
     }
 
+    pub(crate) async fn visited_sequenced<R>(
+        &mut self,
+        reader: &Frontier,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+        visit: impl FnOnce(&mut dyn Iterator<Item = (u64, &StoredFact)>) -> R,
+    ) -> Result<(R, u64), GatesError> {
+        if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
+            self.reopened(extract, tools, keys).await?;
+        }
+        let visited = visit(
+            &mut self
+                .log
+                .prefix
+                .iter()
+                .chain(&self.log.tail)
+                .map(|(seq, fact)| (*seq, fact)),
+        );
+        self.log.read_by(reader);
+        reader.store(self.log.last, Ordering::Release);
+        Ok((visited, self.log.last))
+    }
+
     pub(crate) async fn appended(
         &mut self,
         reader: &Frontier,
@@ -1130,6 +1154,25 @@ impl GateFactLog {
         self.visited(false, visit).await
     }
 
+    pub async fn visit_sequenced<R: Send + 'static>(
+        &self,
+        visit: impl FnOnce(&mut dyn Iterator<Item = (u64, &StoredFact)>) -> R + Send + 'static,
+    ) -> Result<R, StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        let (visited, last) = task
+            .visit_sequenced(
+                Arc::clone(&self.frontier),
+                self.extract(),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+                visit,
+            )
+            .await
+            .map_err(stored)?;
+        self.last.store(last, Ordering::Release);
+        Ok(visited)
+    }
+
     pub async fn visit_turns<R: Send + 'static>(
         &self,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
@@ -1367,6 +1410,11 @@ impl GateFacts {
 
     pub async fn holds(&self, state: &str) -> Result<bool, StoreError> {
         Ok(self.config.store.tip(&Session::new(state)).await?.is_some())
+    }
+
+    #[must_use]
+    pub fn bound(&self, state: &str) -> Option<Arc<dyn Extract>> {
+        self.logs.get(state)?.bound.get().cloned()
     }
 
     #[must_use]
