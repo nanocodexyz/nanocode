@@ -7,6 +7,7 @@ mod environment;
 mod notices;
 mod output;
 mod placement;
+mod prefix;
 mod retry;
 mod steers;
 mod workspace;
@@ -29,7 +30,9 @@ use nanocode::{
     durability::SessionStore,
 };
 use nanocode_agent_types::sim::Mutation as Types;
-use nanocode_backend_antigravity::{AntigravityExtract, AntigravityFold, sim::Mutation as Production};
+use nanocode_backend_antigravity::{
+    AntigravityExtract, AntigravityFold, sim::Mutation as Production,
+};
 use nanocode_backend_antigravity_tools::sim::Mutation as ToolsMutation;
 use nanocode_durability_core::{Digest, Fact, FoldError, Folded, KeyValueStore};
 use nanocode_gatelog::{Codec, Key, MemoryGates};
@@ -111,11 +114,13 @@ pub enum AntigravityMutation {
     RetryEventMissing,
     RetryAttemptLost,
     TimingDropped,
+    SessionPrefixUnique,
+    SessionPathsBeforeInstructions,
     ClearingSkipped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 49] = [
+    const ALL: [Self; 51] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -164,6 +169,8 @@ impl AntigravityMutation {
         Self::RetryEventMissing,
         Self::RetryAttemptLost,
         Self::TimingDropped,
+        Self::SessionPrefixUnique,
+        Self::SessionPathsBeforeInstructions,
         Self::ClearingSkipped,
     ];
 
@@ -223,6 +230,8 @@ impl AntigravityMutation {
             Self::RetryEventMissing => "antigravity_retry_event_missing",
             Self::RetryAttemptLost => "antigravity_retry_attempt_lost",
             Self::TimingDropped => "antigravity_timing_dropped",
+            Self::SessionPrefixUnique => "antigravity_session_prefix_unique",
+            Self::SessionPathsBeforeInstructions => "antigravity_session_paths_before_instructions",
             Self::ClearingSkipped => "antigravity_clearing_skipped",
         }
     }
@@ -263,6 +272,8 @@ impl AntigravityMutation {
             Self::RetryEventMissing => Production::RetryEventMissing,
             Self::RetryAttemptLost => Production::RetryAttemptLost,
             Self::TimingDropped => Production::TimingDropped,
+            Self::SessionPrefixUnique => Production::SessionPrefixUnique,
+            Self::SessionPathsBeforeInstructions => Production::SessionPathsBeforeInstructions,
             Self::ClearingSkipped => Production::ClearingSkipped,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
@@ -339,6 +350,8 @@ impl AntigravityMutation {
             | Self::RetryEventMissing
             | Self::RetryAttemptLost
             | Self::TimingDropped
+            | Self::SessionPrefixUnique
+            | Self::SessionPathsBeforeInstructions
             | Self::ClearingSkipped => Types::None,
         }
     }
@@ -953,10 +966,7 @@ struct Media {
 }
 
 impl Media {
-    async fn open(
-        &self,
-        store: Store,
-    ) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
+    async fn open(&self, store: Store) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
         self.open_with(store, Arc::new(NoEffects)).await
     }
 
@@ -972,18 +982,21 @@ impl Media {
                 Ok((store, None))
             }
             Store::GateLog => {
-                let facts = Arc::new(GateFacts::new(GateConfig {
-                    store: Arc::clone(&self.gates) as SharedGates,
-                    policy: nanocode_gates::Policy {
-                        codec: Codec::Plain,
-                        at_risk: Default::default(),
-                        seen: Window::Turns(8),
-                        thinking: nanocode_gatelog::ThinkingRetention::Session,
-                    },
-                    extract: Arc::new(AntigravityExtract::new(Vec::new())),
-                    tools,
-                    workspace: None,
-                }).pin_model_boundaries());
+                let facts = Arc::new(
+                    GateFacts::new(GateConfig {
+                        store: Arc::clone(&self.gates) as SharedGates,
+                        policy: nanocode_gates::Policy {
+                            codec: Codec::Plain,
+                            at_risk: Default::default(),
+                            seen: Window::Turns(8),
+                            thinking: nanocode_gatelog::ThinkingRetention::Session,
+                        },
+                        extract: Arc::new(AntigravityExtract::new(Vec::new())),
+                        tools,
+                        workspace: None,
+                    })
+                    .pin_model_boundaries(),
+                );
                 let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
                     .map_err(|error| format!("session store: {error}"))?;
                 Ok((store, Some(facts)))
@@ -1418,6 +1431,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = retry::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = prefix::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;

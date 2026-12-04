@@ -65,6 +65,8 @@ pub enum Mutation {
     RetryEventMissing,
     RetryAttemptLost,
     TimingDropped,
+    SessionPrefixUnique,
+    SessionPathsBeforeInstructions,
     ClearingSkipped,
 }
 
