@@ -106,7 +106,7 @@ impl nanocode::http::Sender for Wire {
                 });
             });
             nanocode_platform::sleep(self.0.latency(child, at)).await;
-            let part = if answered(&contents) {
+            let part = if answered(&contents) || self.0.silent(child) {
                 json!({"text": LIVE_DONE})
             } else {
                 json!({"functionCall": {"name": nanocode_subagents::facts::SUBMIT, "args": {"output": format!("child {child} at {at}")}}})

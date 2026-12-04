@@ -957,7 +957,14 @@ pub(crate) async fn reopened_facts(
         }
         if settled {
             registry
-                .facts_settled(root_session_id, child.of.agent_id, child.output.clone())
+                .facts_settled(
+                    root_session_id,
+                    child.of.agent_id,
+                    child.output.clone().or_else(|| {
+                        crate::sim::mutated(crate::sim::Mutation::FactsUnsubmittedCompleted)
+                            .then_some(serde_json::Value::Null)
+                    }),
+                )
                 .await;
         }
     }

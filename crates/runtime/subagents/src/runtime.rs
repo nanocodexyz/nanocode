@@ -3815,7 +3815,7 @@ impl Registry {
         &self,
         root_session_id: &str,
         id: AgentId,
-        output: serde_json::Value,
+        output: Option<serde_json::Value>,
     ) {
         let root = root_session_id.to_owned();
         self.state
@@ -3826,7 +3826,7 @@ impl Registry {
                     .and_then(|scope| scope.sessions.get_mut(&id))
                     .filter(|session| matches!(session.status, AgentStatus::Pending))
                 {
-                    session.status = AgentStatus::Completed { output };
+                    session.status = complete_session(session, output);
                 }
             })
             .await;

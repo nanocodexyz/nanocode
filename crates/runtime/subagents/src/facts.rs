@@ -112,7 +112,7 @@ pub struct Child {
     pub turns: u64,
     pub finished: u64,
     pub open: Option<(String, Vec<u8>)>,
-    pub output: serde_json::Value,
+    pub output: Option<serde_json::Value>,
     pub nested: Option<String>,
 }
 
@@ -424,7 +424,7 @@ struct Session {
     inputs: Vec<(String, Vec<u8>)>,
     closed: BTreeSet<String>,
     submits: Vec<(String, Vec<u8>)>,
-    output: serde_json::Value,
+    output: Option<serde_json::Value>,
 }
 
 fn read(
@@ -466,7 +466,7 @@ impl Session {
         inputs: Vec::new(),
         closed: BTreeSet::new(),
         submits: Vec::new(),
-        output: serde_json::Value::Null,
+        output: None,
         }
     }
 }
@@ -574,11 +574,11 @@ fn read_fact<'a>(
             {
                 let submitted = serde_json::from_slice::<Submitted>(input)
                     .map_err(|error| invalid("holds a submit_result it cannot read", error))?;
-                session.output = match (receipt.decoded_json_text, submitted.output) {
+                session.output = Some(match (receipt.decoded_json_text, submitted.output) {
                     (true, serde_json::Value::String(text)) => serde_json::from_str(&text)
                         .map_err(|error| invalid("holds a decoded result it cannot read", error))?,
                     (_, output) => output,
-                };
+                });
             }
         }
         Fact::Marker(Marker::Status {

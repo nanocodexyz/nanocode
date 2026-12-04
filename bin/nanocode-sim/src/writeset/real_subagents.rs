@@ -66,9 +66,10 @@ pub enum Mutation {
     GeminiForkIdMinted,
     GeminiResultFormatted,
     ListingResumes,
+    UnsubmittedCompleted,
 }
 
-pub const ALL: [Mutation; 22] = [
+pub const ALL: [Mutation; 23] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -91,6 +92,7 @@ pub const ALL: [Mutation; 22] = [
     Mutation::GeminiForkIdMinted,
     Mutation::GeminiResultFormatted,
     Mutation::ListingResumes,
+    Mutation::UnsubmittedCompleted,
 ];
 
 impl Mutation {
@@ -118,6 +120,7 @@ impl Mutation {
             Self::GeminiForkIdMinted => "subagents_gemini_fork_id_minted",
             Self::GeminiResultFormatted => "subagents_gemini_result_formatted",
             Self::ListingResumes => "subagents_listing_resumes",
+            Self::UnsubmittedCompleted => "subagents_unsubmitted_completed",
         }
     }
 
@@ -132,7 +135,7 @@ impl Mutation {
             Self::ReopenForgetsSends => Invariant::D2,
             Self::ProbeSkipped => Invariant::D6,
             Self::ChildInMemory | Self::CodexChildInMemory => Invariant::D1,
-            Self::SettledUnsubmitted => Invariant::D1,
+            Self::SettledUnsubmitted | Self::UnsubmittedCompleted => Invariant::D1,
             Self::BatchSpawnUnlogged
             | Self::ForkSpawnUnlogged
             | Self::BatchIdsRandom
@@ -165,6 +168,7 @@ impl Mutation {
             Self::BatchIdsRandom => Crate::FactsSpawnIdsRandom,
             Self::SpawnsUnread => Crate::FactsSpawnsUnread,
             Self::ListingResumes => Crate::FactsListingResumes,
+            Self::UnsubmittedCompleted => Crate::FactsUnsubmittedCompleted,
             Self::ChildInMemory
             | Self::CodexChildInMemory
             | Self::ModelUnrestored
@@ -226,6 +230,7 @@ pub const COVERAGE: &[&str] = &[
     "subagents_message_folded",
     "subagents_crash_child_absent",
     "subagents_live_settled_output",
+    "subagents_live_settled_failed",
     "subagents_live_request_identical",
     "subagents_live_resumed_history_identical",
     "subagents_live_codex",
@@ -267,6 +272,7 @@ const CHILD_CRASH_PPM: u64 = 750_000;
 const START_CRASH_PPM: u64 = 750_000;
 const ABSENT_PPM: u64 = 500_000;
 const AFTER_PPM: u64 = 500_000;
+const SILENT_PPM: u64 = 250_000;
 const SEEN_TURNS: u64 = 8;
 const EPOCH_LIMIT: Duration = Duration::from_secs(600);
 
@@ -1674,6 +1680,7 @@ const LIVE_MODEL_MOVED: &str = "claude-sonnet-5-5";
 const LIVE_DONE: &str = "done";
 const LIVE_TASK: &str = "live task ";
 const LIVE_TASK_END: char = '.';
+const LIVE_SILENT: &str = "write-set-subagents-silent";
 const LIVE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const LIVE_POLL: Duration = Duration::from_millis(1);
 const LIVE_POLLS: u64 = 60_000;
@@ -1952,6 +1959,10 @@ impl Answers {
         })
     }
 
+    fn silent(&self, child: u64) -> bool {
+        Rng::derive(self.seed ^ child, LIVE_SILENT).chance(SILENT_PPM)
+    }
+
     fn latency(&self, child: u64, at: usize) -> Duration {
         let mut rng = Rng::derive(self.seed ^ (child << u32::BITS) ^ at as u64, SCOPE);
         Duration::from_millis(rng.range(LIVE_MODEL_MS.0, LIVE_MODEL_MS.1))
@@ -2028,7 +2039,7 @@ impl HttpTransport for AnswerWire {
             });
             nanocode_platform::sleep(self.0.latency(child, at)).await;
             let id = format!("{child}_{at}");
-            let sse = if answered(&messages) {
+            let sse = if answered(&messages) || self.0.silent(child) {
                 crate::server::events(
                     LIVE_MODEL,
                     &id,
@@ -2145,7 +2156,7 @@ impl nanocode::http::Layer for CodexWire {
             });
             nanocode_platform::sleep(self.0.latency(child, at)).await;
             let id = format!("{child}_{at}");
-            let item = if answered {
+            let item = if answered || self.0.silent(child) {
                 json!({"type": "message", "id": format!("msg_{id}"), "role": "assistant", "content": [{"type": "output_text", "text": LIVE_DONE}]})
             } else {
                 json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": format!("call_{id}"), "name": facts::SUBMIT, "arguments": json!({"output": format!("child {child} at {at}")}).to_string()})
@@ -3014,7 +3025,7 @@ struct Reopened {
     fork_failed: bool,
     ids: AgentIds,
     rerun: Vec<String>,
-    settled: Vec<(String, serde_json::Value)>,
+    settled: Vec<(String, nanocode_subagents::AgentStatus)>,
     converged: bool,
 }
 
@@ -3044,8 +3055,9 @@ async fn live_reopened(
                 .iter()
                 .find(|entry| entry.agent_id == child.of.agent_id)?;
             match &entry.status {
-                nanocode_subagents::AgentStatus::Completed { output } => {
-                    Some((child.state.clone(), output.clone()))
+                nanocode_subagents::AgentStatus::Completed { .. }
+                | nanocode_subagents::AgentStatus::Failed { .. } => {
+                    Some((child.state.clone(), entry.status.clone()))
                 }
                 _ => None,
             }
@@ -3263,7 +3275,7 @@ fn judge_spoken(
     plan: &Plan,
     spoken: &[Spoken],
     crashed: &[Spoken],
-    settled: &[(String, serde_json::Value)],
+    settled: &[(String, nanocode_subagents::AgentStatus)],
 ) {
     for (at, &index) in plan.roots.iter().enumerate() {
         let agent = &plan.agents[index];
@@ -3278,7 +3290,7 @@ fn judge_spoken(
             );
         }
     }
-    for (state, output) in settled {
+    for (state, status) in settled {
         let Some(at) = plan
             .roots
             .iter()
@@ -3286,8 +3298,24 @@ fn judge_spoken(
         else {
             continue;
         };
-        run.cover("subagents_live_settled_output");
         run.checked(Invariant::D1);
+        let output = match status {
+            nanocode_subagents::AgentStatus::Completed { output } => output,
+            _ => {
+                run.cover("subagents_live_settled_failed");
+                if let Some(submitted) = &crashed[at].submitted {
+                    run.fail(
+                        Invariant::D1,
+                        format!(
+                            "subagents live: child {} reopened as {status:?}, yet its gate log's last submitted result is {submitted}",
+                            plan.agents[plan.roots[at]].call
+                        ),
+                    );
+                }
+                continue;
+            }
+        };
+        run.cover("subagents_live_settled_output");
         if crashed[at].submitted.as_ref() != Some(output) {
             run.fail(
                 Invariant::D1,

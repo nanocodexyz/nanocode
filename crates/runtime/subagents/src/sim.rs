@@ -43,10 +43,11 @@ pub enum Mutation {
     FactsSpawnIdsRandom,
     FactsSpawnsUnread,
     FactsListingResumes,
+    FactsUnsubmittedCompleted,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -87,6 +88,7 @@ impl Mutation {
         Self::FactsSpawnIdsRandom,
         Self::FactsSpawnsUnread,
         Self::FactsListingResumes,
+        Self::FactsUnsubmittedCompleted,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -131,6 +133,7 @@ impl Mutation {
             Self::FactsSpawnIdsRandom => "subagents_facts_spawn_ids_random",
             Self::FactsSpawnsUnread => "subagents_facts_spawns_unread",
             Self::FactsListingResumes => "subagents_facts_listing_resumes",
+            Self::FactsUnsubmittedCompleted => "subagents_facts_unsubmitted_completed",
         }
     }
 }
