@@ -686,9 +686,14 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         body: &[u8],
     ) -> Result<(), StoreError> {
         let key = snapshot_key(session);
+        let sql = statements(self.sqlite_rows());
+        let bound = sql.per_byte * (key.len() + body.len()) as u64;
+        if self.host.row_bytes_max().is_some_and(|limit| bound > limit) {
+            return Ok(());
+        }
         let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
         let statements = [SqlQuery {
-            sql: statements(self.sqlite_rows()).put_record,
+            sql: sql.put_record,
             params: vec![SqlParam::Bytes(&key), SqlParam::Bytes(body)],
         }];
         self.batch(SqlAccess::Write, "mws_put_snapshot", &statements, &mut sink)
