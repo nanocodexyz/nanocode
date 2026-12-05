@@ -47,6 +47,20 @@ pub(crate) async fn read_snapshot(
     Ok(assembled)
 }
 
+pub(crate) async fn read_snapshot_and_tip(
+    store: &dyn GateStore,
+    session: &Session,
+) -> Result<Option<(Assembled, Tip)>, StoreError> {
+    let mut assembler = Assembler::new(session.key());
+    let tip = store.snapshot_rows_and_tip(session, &mut assembler).await?;
+    let opened = assembler.opened();
+    let assembled = assembler.finish();
+    if opened && assembled.is_none() {
+        crate::sim::refused_sections();
+    }
+    Ok(assembled.zip(tip))
+}
+
 pub(crate) struct Kept {
     pub(crate) last: u64,
     pub(crate) root: u64,
@@ -356,8 +370,12 @@ impl Kept {
             return None;
         }
         let state = reader.read_vec(live_len).ok()?;
-        let cold = opened.unpacked(sections::GATELOG_COLD, session_key).ok()??;
-        let index = opened.unpacked(sections::GATELOG_INDEX, session_key).ok()??;
+        let cold = opened
+            .unpacked(sections::GATELOG_COLD, session_key)
+            .ok()??;
+        let index = opened
+            .unpacked(sections::GATELOG_INDEX, session_key)
+            .ok()??;
         let live_head = match restored {
             Some(_) => tip.head,
             None => GateHead {

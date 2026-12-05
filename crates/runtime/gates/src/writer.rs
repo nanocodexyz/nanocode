@@ -269,8 +269,9 @@ impl GateSession {
         Vec<(ChunkKey, Vec<u8>)>,
         nanocode_gatelog::sections::Chunks,
     )> {
-        let assembled = crate::kept::read_snapshot(store, session).await.ok()??;
-        let tip = store.tip(session).await.ok()??;
+        let (assembled, tip) = crate::kept::read_snapshot_and_tip(store, session)
+            .await
+            .ok()??;
         let unvalidated = crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
         let (kept, snap_seq, snap_root, live) = crate::kept::Kept::decode_live(
             session.key(),
