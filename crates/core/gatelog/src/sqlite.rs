@@ -19,15 +19,24 @@ use crate::wire::{
     CHECK_BYTES, Encoded, Hash, Kind, open_template, pack_chunks, seal_template, unpack_chunks,
 };
 
-const CHUNK_LENGTH_TEXT: &str =
-    "SELECT CAST(length(body) AS TEXT) FROM mws_template WHERE digest = unhex(?1)";
-const CHUNK_LENGTH_RAW: &str =
-    "SELECT CAST(length(body) AS TEXT) FROM mws_template WHERE digest = ?1";
+const CHUNK_LENGTHS_TEXT: &str = "SELECT hex(digest), CAST(length(body) AS TEXT) FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2) ORDER BY digest";
+const CHUNK_LENGTHS_RAW: &str = "SELECT digest, CAST(length(body) AS TEXT) FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest";
 
 struct SqliteChunks {
     host: Arc<dyn BlockingSql>,
     rows: Rows,
     key: Vec<u8>,
+}
+
+fn follows(previous: &[u8], next: &[u8]) -> bool {
+    let Some(split) = previous.len().checked_sub(4) else {
+        return false;
+    };
+    if next.len() != previous.len() || previous[..split] != next[..split] {
+        return false;
+    }
+    let seq = |key: &[u8]| key[split..].try_into().ok().map(u32::from_be_bytes);
+    matches!((seq(previous), seq(next)), (Some(a), Some(b)) if a.checked_add(1) == Some(b))
 }
 
 impl SqliteChunks {
@@ -37,19 +46,39 @@ impl SqliteChunks {
         suffixes: &[Vec<u8>],
         mut row: impl FnMut(usize, &[Option<&[u8]>]) -> Result<(), StoreError> + Send,
     ) -> Result<(), StoreError> {
-        let keys: Vec<Vec<u8>> = suffixes
+        let mut index: BTreeMap<Vec<u8>, Vec<usize>> = BTreeMap::new();
+        for (at, suffix) in suffixes.iter().enumerate() {
+            index
+                .entry([self.key.as_slice(), suffix].concat())
+                .or_default()
+                .push(at);
+        }
+        let keys: Vec<&[u8]> = index.keys().map(Vec::as_slice).collect();
+        let mut runs: Vec<(&[u8], Vec<u8>)> = Vec::new();
+        let mut start = 0;
+        for at in 1..=keys.len() {
+            if at == keys.len() || !follows(keys[at - 1], keys[at]) {
+                runs.push((keys[start], [keys[at - 1], &[0]].concat()));
+                start = at;
+            }
+        }
+        let statements: Vec<SqlQuery<'_>> = runs
             .iter()
-            .map(|suffix| [self.key.as_slice(), suffix].concat())
-            .collect();
-        let statements: Vec<SqlQuery<'_>> = keys
-            .iter()
-            .map(|key| SqlQuery {
+            .map(|(first, end)| SqlQuery {
                 sql,
-                params: vec![SqlParam::Bytes(key)],
+                params: vec![SqlParam::Bytes(first), SqlParam::Bytes(end)],
             })
             .collect();
+        let rows = self.rows;
+        let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+            let digest = blob(rows, columns, 0)?;
+            for &at in index.get(digest.as_ref()).into_iter().flatten() {
+                row(at, columns)?;
+            }
+            Ok(())
+        };
         self.host
-            .query("mws_snapshot_chunks", &statements, &mut row)
+            .query("mws_snapshot_chunks", &statements, &mut each)
     }
 }
 
@@ -57,8 +86,8 @@ impl ChunkRead for SqliteChunks {
     fn read(&self, suffixes: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         let rows = self.rows;
         let mut out = vec![None; suffixes.len()];
-        self.each(statements(rows).template, suffixes, |at, columns| {
-            out[at] = Some(blob(rows, columns, 0)?.into_owned());
+        self.each(statements(rows).records, suffixes, |at, columns| {
+            out[at] = Some(blob(rows, columns, 1)?.into_owned());
             Ok(())
         })?;
         Ok(out)
@@ -66,12 +95,12 @@ impl ChunkRead for SqliteChunks {
 
     fn lengths(&self, suffixes: &[Vec<u8>]) -> Result<Vec<Option<u64>>, StoreError> {
         let sql = match self.rows {
-            Rows::Text => CHUNK_LENGTH_TEXT,
-            Rows::Binary => CHUNK_LENGTH_RAW,
+            Rows::Text => CHUNK_LENGTHS_TEXT,
+            Rows::Binary => CHUNK_LENGTHS_RAW,
         };
         let mut out = vec![None; suffixes.len()];
         self.each(sql, suffixes, |at, columns| {
-            let text = present(columns, 0)?;
+            let text = present(columns, 1)?;
             let len = std::str::from_utf8(text)
                 .ok()
                 .and_then(|text| text.parse().ok())

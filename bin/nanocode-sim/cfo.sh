@@ -1214,7 +1214,9 @@ default_table='
 1 canary_backend_facts_snapshot_head_misread canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation snapshot_head_misread
 1 canary_backend_facts_snapshot_tails_unplaced canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation snapshot_tails_unplaced
 1 canary_backend_facts_wire_body_unkept canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation wire_body_unkept
-1 canary_backend_facts_snapshot_lazy_unchecked canary:32 --scenario backend_facts --sections --snapshot-write 8 --mutation snapshot_lazy_unchecked
+1 canary_backend_facts_snapshot_lazy_unchecked canary:32 --scenario backend_facts --sections --snapshot-write 8 --fold-cold-v3 --mutation snapshot_lazy_unchecked
+1 canary_backend_facts_fold_index_frames_misread canary:32 --scenario backend_facts --sections --snapshot-write 8 --mutation fold_index_frames_misread
+2 backend_facts_snapshot_v8_fold_cold_v3 pass --scenario backend_facts --snapshot-write 8 --sections --fold-cold-v3
 2 backend_facts_snapshot_v8 pass --scenario backend_facts --snapshot-write 8 --sections
 2 backend_facts_snapshot_v8_unread pass --scenario backend_facts --snapshot-write 8 --sections --snapshot-unread 8
 1 canary_backend_facts_result_without_intent canary:20 --scenario backend_facts --mutation result_without_intent
