@@ -1024,7 +1024,7 @@ enum Assembling {
 pub struct Assembler {
     session_key: u64,
     state: Assembling,
-    lazy: &'static [(u8, u32)],
+    lazy: &'static [(u8, u32, u8)],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1062,7 +1062,7 @@ impl Assembler {
     }
 
     #[must_use]
-    pub const fn lazy(session_key: u64, lazy: &'static [(u8, u32)]) -> Self {
+    pub const fn lazy(session_key: u64, lazy: &'static [(u8, u32, u8)]) -> Self {
         Self {
             session_key,
             state: Assembling::Empty,
@@ -1195,7 +1195,17 @@ impl SnapshotSink for Assembler {
 
 type Opened = (Vec<u8>, Vec<Place>, Chunks, Vec<Hole>);
 
-fn open_chunked(session_key: u64, head: &[u8], lazy: &[(u8, u32)]) -> Result<Opened, WireError> {
+fn deferred(lazy: &[(u8, u32, u8)], kind: u8, region: u32, front: &[u8]) -> bool {
+    lazy.iter().any(|&(held, at, version)| {
+        held == kind && at == region && front.first().is_some_and(|&first| first >= version)
+    })
+}
+
+fn open_chunked(
+    session_key: u64,
+    head: &[u8],
+    lazy: &[(u8, u32, u8)],
+) -> Result<Opened, WireError> {
     if !crate::formats::snapshot_reads(crate::formats::CHUNKED_SNAPSHOT) {
         return Err(WireError::Version(crate::formats::CHUNKED_SNAPSHOT));
     }
@@ -1325,16 +1335,16 @@ fn open_chunked(session_key: u64, head: &[u8], lazy: &[(u8, u32)]) -> Result<Ope
         .iter()
         .try_fold(directory + CHECK_BYTES, |sum, part| sum.checked_add(part.6))
         .ok_or(WireError::Truncated)?;
-    let deferred: u64 = parts
+    let held_back: u64 = parts
         .iter()
         .flat_map(|part| {
             part.5
                 .iter()
-                .filter(|chunk| chunk.seq != TAIL_SEQ && lazy.contains(&(part.0, chunk.region)))
+                .filter(|chunk| chunk.seq != TAIL_SEQ && deferred(lazy, part.0, chunk.region, part.4))
                 .map(|chunk| chunk.len)
         })
         .sum();
-    let mut body = Vec::with_capacity(total.saturating_sub(deferred as usize));
+    let mut body = Vec::with_capacity(total.saturating_sub(held_back as usize));
     body.push(crate::formats::SECTIONED_SNAPSHOT);
     body.push(u8::try_from(count).expect("a snapshot's section count fits u8"));
     body.resize(directory + CHECK_BYTES, 0);
@@ -1354,7 +1364,7 @@ fn open_chunked(session_key: u64, head: &[u8], lazy: &[(u8, u32)]) -> Result<Ope
         body.extend_from_slice(front);
         let mut hole: Option<Hole> = None;
         for chunk in chunks {
-            if chunk.seq != TAIL_SEQ && lazy.contains(&(kind, chunk.region)) {
+            if chunk.seq != TAIL_SEQ && deferred(lazy, kind, chunk.region, front) {
                 let len = usize::try_from(chunk.len).map_err(|_| WireError::Truncated)?;
                 let open = hole.get_or_insert_with(|| Hole {
                     kind,

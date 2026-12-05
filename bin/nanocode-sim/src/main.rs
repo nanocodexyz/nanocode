@@ -673,6 +673,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                 nanocode_gates::sim::strict_snapshots(nanocode_gates::sim::Strict::OldVersions);
             }
             "--sections" => nanocode::claude::sim::release_sections(true),
+            "--fold-cold-v3" => nanocode::claude::sim::write_fold_cold_words(true),
             "--delta-gates" => nanocode_gatelog::sim::release_gate_deltas(true),
             "--seed-lines" => seed_lines = true,
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,

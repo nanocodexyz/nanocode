@@ -206,6 +206,9 @@ fn restored_history(
             crate::durability::RestoredMessage::Cold { block, slot, index } => words
                 .and_then(|words| {
                     let Some(index) = index.as_deref().or_else(|| block.index(slot)) else {
+                        if block.recorded_index(slot) {
+                            crate::sim::fell_back_from_index();
+                        }
                         let json = block.json_at(slot);
                         let parsed: Message = serde_json::from_str(&json).ok()?;
                         return match crate::agent::packed_index(&json, &parsed) {

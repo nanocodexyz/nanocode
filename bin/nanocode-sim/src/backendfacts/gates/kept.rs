@@ -383,7 +383,7 @@ fn next_turn(
     ))
 }
 
-const LAZY: &[(u8, u32)] = &[(nanocode_gatelog::sections::FOLD_COLD, 3)];
+const LAZY: &[(u8, u32, u8)] = &[(nanocode_gatelog::sections::FOLD_COLD, 3, 3)];
 
 fn missing_lazy_row(
     seed: u64,
@@ -493,6 +493,7 @@ fn resumed_reuses_wire(
         return Ok(());
     }
     let copy = Arc::new(gates.copied());
+    let fallbacks = nanocode::claude::sim::index_fallbacks();
     let before = nanocode::claude::sim::restored_without_wire_body();
     finished(
         seed,
@@ -502,6 +503,12 @@ fn resumed_reuses_wire(
         "the turn after a resume",
     )?;
     let missing = nanocode::claude::sim::restored_without_wire_body() - before;
+    let fell_back = nanocode::claude::sim::index_fallbacks() - fallbacks;
+    if fell_back > 0 {
+        return Err(format!(
+            "claude_gates_resume_index_fallback: a session resumed from its fold snapshot ({shape}) parsed {fell_back} cold messages whose section records a packed index"
+        ));
+    }
     if missing > 0 {
         return Err(format!(
             "claude_gates_resume_rerenders: a session resumed from its fold snapshot ({shape}) found no retained request body, so its first request renders the cold history again"

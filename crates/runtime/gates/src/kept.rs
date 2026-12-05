@@ -60,7 +60,7 @@ pub(crate) async fn read_snapshot(
     Ok(assembled)
 }
 
-pub(crate) const LAZY: &[(u8, u32)] = &[(sections::FOLD_COLD, 3)];
+pub(crate) const LAZY: &[(u8, u32, u8)] = &[(sections::FOLD_COLD, 3, 3)];
 
 pub(crate) type Holes = Vec<(u8, usize, Arc<LazyHole>)>;
 

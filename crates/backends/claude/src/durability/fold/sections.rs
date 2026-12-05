@@ -96,6 +96,12 @@ impl FoldIndex {
         self.words.as_ref()?.get(message as usize).copied()
     }
 
+    pub(crate) fn recorded(&self, message: u32) -> bool {
+        self.records
+            .get(message as usize)
+            .is_some_and(|(flags, len)| flags & KNOWN != 0 && *len > 0)
+    }
+
     pub(crate) fn unit(&self, message: u32) -> Option<u32> {
         self.units.as_ref()?.get(message as usize).copied()
     }
@@ -171,7 +177,7 @@ fn index_frames(area: &[u8], version: u8) -> Option<Vec<(usize, usize)>> {
     if area.is_empty() {
         return Some(Vec::new());
     }
-    if version < GROUPED {
+    if version < GROUPED || crate::sim::mutated(crate::sim::Mutation::FoldIndexFramesMisread) {
         return Some(vec![(0, area.len())]);
     }
     let count_at = area.len().checked_sub(4)?;

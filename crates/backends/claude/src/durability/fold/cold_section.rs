@@ -33,14 +33,21 @@ struct Records {
     bytes: Vec<u8>,
     count: usize,
     at: usize,
+    words: bool,
 }
 
 impl Records {
-    fn with_count(count: usize) -> Self {
+    fn with_count(count: usize, words: bool) -> Self {
+        let width = if words {
+            v7::FOLD_COLD_RECORD_WORDS
+        } else {
+            v7::FOLD_COLD_RECORD
+        };
         Self {
-            bytes: vec![0; count * v7::FOLD_COLD_RECORD_WORDS],
+            bytes: vec![0; count * width],
             count,
             at: 0,
+            words,
         }
     }
 
@@ -63,9 +70,16 @@ impl Records {
         bytes[2 * count + 2 * at..2 * count + 2 * at + 2].copy_from_slice(&slot.to_le_bytes());
         bytes[4 * count + 4 * at..4 * count + 4 * at + 4].copy_from_slice(&block.to_le_bytes());
         bytes[8 * count + 4 * at..8 * count + 4 * at + 4].copy_from_slice(&len.to_le_bytes());
-        bytes[12 * count + 4 * at..12 * count + 4 * at + 4].copy_from_slice(&words.to_le_bytes());
-        bytes[16 * count + 4 * at..16 * count + 4 * at + 4].copy_from_slice(&json.to_le_bytes());
-        bytes[20 * count + 4 * at..20 * count + 4 * at + 4].copy_from_slice(&units.to_le_bytes());
+        if self.words {
+            bytes[12 * count + 4 * at..12 * count + 4 * at + 4]
+                .copy_from_slice(&words.to_le_bytes());
+            bytes[16 * count + 4 * at..16 * count + 4 * at + 4]
+                .copy_from_slice(&json.to_le_bytes());
+            bytes[20 * count + 4 * at..20 * count + 4 * at + 4]
+                .copy_from_slice(&units.to_le_bytes());
+        } else {
+            bytes[count + at] &= !v7::RECORD_OUTPUT_CONFIG;
+        }
         self.at += 1;
     }
 
@@ -233,8 +247,9 @@ impl FoldCold {
             messages.len(),
             "a fold cold section reads its fold's own measure"
         );
+        let words = crate::sim::fold_cold_words_written();
         let mut writing = Writing {
-            records: Records::with_count(messages.len()),
+            records: Records::with_count(messages.len(), words),
             index: Vec::with_capacity(packing.indexes.len()),
             ..Writing::default()
         };
@@ -288,7 +303,11 @@ impl FoldCold {
             frames_len += body_len;
         }
         let mut head = [0_u8; v7::FOLD_COLD_HEAD];
-        head[0] = v7::FOLD_COLD_VERSION;
+        head[0] = if words {
+            v7::FOLD_COLD_VERSION
+        } else {
+            v7::FOLD_COLD_GROUPED
+        };
         head[4..8].copy_from_slice(&len32(blocks.len())?.to_le_bytes());
         head[8..12].copy_from_slice(&len32(messages.len())?.to_le_bytes());
         head[12..16].copy_from_slice(&len32(records.len())?.to_le_bytes());

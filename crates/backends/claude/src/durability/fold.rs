@@ -670,6 +670,12 @@ impl ColdBlock {
         self.words[usize::from(slot)]
     }
 
+    pub(crate) fn recorded_index(&self, slot: u16) -> bool {
+        self.shared
+            .as_ref()
+            .is_some_and(|(index, messages)| index.recorded(messages[usize::from(slot)]))
+    }
+
     pub(crate) fn unit(&self, slot: u16) -> u32 {
         if self.columns.get().is_none()
             && let Some((index, messages)) = &self.shared

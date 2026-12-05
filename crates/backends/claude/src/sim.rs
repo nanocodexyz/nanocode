@@ -97,6 +97,7 @@ pub enum Mutation {
     FloorEditRebuildsWire,
     FloorLoadScansHistory,
     WireBodyUnkept,
+    FoldIndexFramesMisread,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -332,6 +333,27 @@ pub(crate) fn record_sections(parts: [u64; 8]) {
 #[must_use]
 pub fn sections_written() -> [u64; 8] {
     SECTIONS.each_ref().map(|held| held.load(Ordering::Relaxed))
+}
+
+static FOLD_COLD_WORDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn write_fold_cold_words(written: bool) {
+    FOLD_COLD_WORDS.store(written, Ordering::Release);
+}
+
+pub(crate) fn fold_cold_words_written() -> bool {
+    FOLD_COLD_WORDS.load(Ordering::Acquire)
+}
+
+static INDEX_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn index_fallbacks() -> u64 {
+    INDEX_FALLBACKS.load(Ordering::Acquire)
+}
+
+pub(crate) fn fell_back_from_index() {
+    INDEX_FALLBACKS.fetch_add(1, Ordering::AcqRel);
 }
 
 static RESTORED_WITHOUT_WIRE: AtomicU64 = AtomicU64::new(0);
