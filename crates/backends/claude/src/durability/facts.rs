@@ -18,15 +18,95 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 
 #[doc(hidden)]
 pub struct ClaudeFacts {
-    jobs: mpsc::UnboundedSender<Job>,
+    initial: nanocode_sync::Slot<Owner>,
+    jobs: std::sync::OnceLock<mpsc::UnboundedSender<Job>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
     facts_only: bool,
     reconciles: bool,
+}
+
+const SYNCED_PAGE_LEN: usize = 4096;
+
+#[derive(Default)]
+struct SyncedLog {
+    pages: Vec<Arc<nanocode_sync::ExternalBlob>>,
+    tail: Vec<u64>,
+}
+
+impl SyncedLog {
+    fn len(&self) -> usize {
+        self.pages.len() * SYNCED_PAGE_LEN + self.tail.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pages.is_empty() && self.tail.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.tail.clear();
+    }
+
+    fn flush_pages(&mut self) {
+        if nanocode_sync::external_store().is_none() || self.tail.len() < SYNCED_PAGE_LEN {
+            return;
+        }
+        let mut cursor = 0;
+        let mut raw = Vec::with_capacity(SYNCED_PAGE_LEN * 8);
+        while self.tail.len() - cursor >= SYNCED_PAGE_LEN {
+            raw.clear();
+            for &word in &self.tail[cursor..cursor + SYNCED_PAGE_LEN] {
+                raw.extend_from_slice(&word.to_le_bytes());
+            }
+            let Some(blob) = nanocode_sync::external_put(&raw) else {
+                break;
+            };
+            self.pages.push(blob);
+            cursor += SYNCED_PAGE_LEN;
+        }
+        if cursor > 0 {
+            self.tail.drain(..cursor);
+            if self.tail.capacity() > SYNCED_PAGE_LEN * 2 {
+                self.tail.shrink_to(SYNCED_PAGE_LEN);
+            }
+        }
+    }
+
+    fn extend(&mut self, added: Vec<u64>) {
+        self.tail.extend(added);
+        self.flush_pages();
+    }
+
+    fn replace(&mut self, synced: Vec<u64>) {
+        self.pages.clear();
+        self.tail = synced;
+        self.flush_pages();
+    }
+
+    fn take(&mut self) -> Vec<u64> {
+        let pages = std::mem::take(&mut self.pages);
+        let tail = std::mem::take(&mut self.tail);
+        if pages.is_empty() {
+            return tail;
+        }
+        let mut out = Vec::with_capacity(pages.len() * SYNCED_PAGE_LEN + tail.len());
+        for page in pages {
+            let raw = page.read().expect("an external synced page is readable");
+            for chunk in raw.chunks_exact(8) {
+                out.push(u64::from_le_bytes(chunk.try_into().expect("eight bytes")));
+            }
+        }
+        out.extend(tail);
+        out
+    }
 }
 
 struct Owner {
     log: Arc<dyn FactLog>,
     folded: Option<Folded<ClaudeFold>>,
-    synced: Vec<u64>,
+    empty: bool,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    synced: SyncedLog,
     index_live: bool,
     inline_outputs: bool,
     synced_stamp: Option<crate::WireStamp>,
@@ -206,11 +286,20 @@ impl Owner {
         if let Some(folded) = self.folded.take() {
             return Ok(folded);
         }
+        if self.empty {
+            self.empty = false;
+            let mut folded =
+                Folded::<ClaudeFold>::over(nanocode_durability::facts::Values::default());
+            self.index_idle(&mut folded);
+            return Ok(folded);
+        }
         if crate::sim::mutated(crate::sim::Mutation::AbandonedCommitPoisons) {
             return Err(NanocodeError::InvalidRequest(
                 "the Claude fact log could not be refolded after an abandoned commit".into(),
             ));
         }
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.synced.clear();
         self.synced_stamp = None;
         let mut folded = fold_facts::<ClaudeFold>(&*self.log)
@@ -254,6 +343,8 @@ impl Owner {
             }
             Err(error) => error,
         };
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.synced.clear();
         self.synced_stamp = None;
         if !matches!(refused, nanocode_durability::StoreError::NotCommitted(_))
@@ -323,6 +414,9 @@ impl Owner {
     }
 
     async fn refresh(&mut self) -> Result<()> {
+        self.empty = false;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
@@ -333,22 +427,9 @@ impl Owner {
         Ok(())
     }
 
-    async fn index_live(&mut self, refers: bool) -> Result<()> {
-        if self.log.persists() || self.log.remembers() {
-            return Ok(());
-        }
-        self.index_live = true;
-        self.inline_outputs = !refers;
-        if let Some(mut folded) = self.folded.take() {
-            self.index_idle(&mut folded);
-            self.folded = Some(folded);
-        }
-        Ok(())
-    }
-
     fn index_idle(&self, folded: &mut Folded<ClaudeFold>) {
-        let idle = folded.state().idle()
-            || crate::sim::mutated(crate::sim::Mutation::FoldIndexedMidTurn);
+        let idle =
+            folded.state().idle() || crate::sim::mutated(crate::sim::Mutation::FoldIndexedMidTurn);
         if self.index_live && idle && !folded.state().indexed() {
             if !folded.state().idle() {
                 crate::sim::indexed_open_turn();
@@ -365,22 +446,78 @@ impl ClaudeFacts {
     }
 
     pub(crate) fn opened(log: Arc<dyn FactLog>, facts_only: bool) -> Result<Self> {
+        Self::opened_with(log, facts_only, false, false, None, false)
+    }
+
+    pub(crate) fn opened_folded(
+        log: Arc<dyn FactLog>,
+        facts_only: bool,
+        refers: bool,
+        folded: Option<Folded<ClaudeFold>>,
+        empty: bool,
+    ) -> Result<Self> {
+        let live = !log.persists() && !log.remembers();
+        Self::opened_with(log, facts_only, live, live && !refers, folded, empty)
+    }
+
+    fn opened_with(
+        log: Arc<dyn FactLog>,
+        facts_only: bool,
+        index_live: bool,
+        inline_outputs: bool,
+        mut folded: Option<Folded<ClaudeFold>>,
+        empty: bool,
+    ) -> Result<Self> {
+        #[cfg(not(target_family = "wasm"))]
+        nanocode_platform::Handle::try_current()
+            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         let reconciles = log.reconciles();
-        let jobs = spawn(Owner {
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        if let Some(folded) = folded.as_mut()
+            && index_live
+            && !folded.state().indexed()
+            && (folded.state().idle()
+                || crate::sim::mutated(crate::sim::Mutation::FoldIndexedMidTurn))
+        {
+            if !folded.state().idle() {
+                crate::sim::indexed_open_turn();
+            }
+            folded.state_mut().index();
+        }
+        let owner = Owner {
             log,
-            folded: None,
-            synced: Vec::new(),
-            index_live: false,
-            inline_outputs: false,
+            folded,
+            empty,
+            generation: Arc::clone(&generation),
+            synced: SyncedLog::default(),
+            index_live,
+            inline_outputs,
             synced_stamp: None,
             wire_seed: None,
             wire_body: None,
-        })?;
+        };
         Ok(Self {
-            jobs,
+            initial: nanocode_sync::Slot::new(Some(owner)),
+            jobs: std::sync::OnceLock::new(),
+            generation,
             facts_only,
             reconciles,
         })
+    }
+
+    fn channel(&self) -> Result<&mpsc::UnboundedSender<Job>> {
+        if let Some(jobs) = self.jobs.get() {
+            return Ok(jobs);
+        }
+        if let Some(owner) = self.initial.take() {
+            let jobs = spawn(owner)?;
+            let _ = self.jobs.set(jobs);
+        }
+        self.jobs.get().ok_or_else(stopped)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) const fn facts_only(&self) -> bool {
@@ -389,10 +526,6 @@ impl ClaudeFacts {
 
     pub(crate) const fn reconciles(&self) -> bool {
         self.reconciles
-    }
-
-    pub(crate) async fn index_live(&self, refers: bool) -> Result<()> {
-        self.run(move |owner| Box::pin(owner.index_live(refers))).await?
     }
 
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
@@ -440,7 +573,7 @@ impl ClaudeFacts {
                 }
             })
         });
-        self.jobs.send(job).map_err(|_| stopped())?;
+        self.channel()?.send(job).map_err(|_| stopped())?;
         replied.await.map_err(|_| stopped())
     }
 
@@ -498,13 +631,16 @@ impl ClaudeFacts {
     }
 
     pub(crate) async fn close(&self) -> Result<()> {
+        if self.jobs.get().is_none() {
+            return Ok(());
+        }
         self.run(|owner| Box::pin(owner.close())).await?
     }
 
     pub(crate) async fn take_synced(&self) -> Result<Vec<u64>> {
         self.run(|owner| {
             Box::pin(async move {
-                let synced = std::mem::take(&mut owner.synced);
+                let synced = owner.synced.take();
                 owner.synced_stamp = None;
                 if owner.folded.is_some() {
                     synced
@@ -554,15 +690,20 @@ impl ClaudeFacts {
     }
 
     pub(crate) fn keep_wire_body(&self, section: nanocode_backend_claude_client::WireBodySection) {
-        let job: Job =
-            Box::new(move |owner| Box::pin(async move { owner.wire_body = Some(section) }));
-        drop(self.jobs.send(job));
+        if let Ok(jobs) = self.channel() {
+            let job: Job =
+                Box::new(move |owner| Box::pin(async move { owner.wire_body = Some(section) }));
+            drop(jobs.send(job));
+        }
     }
 
     pub(crate) fn seed_wire(&self, seed: Vec<u8>) {
-        let seed: Arc<[u8]> = seed.into();
-        let job: Job = Box::new(move |owner| Box::pin(async move { owner.wire_seed = Some(seed) }));
-        drop(self.jobs.send(job));
+        if let Ok(jobs) = self.channel() {
+            let seed: Arc<[u8]> = seed.into();
+            let job: Job =
+                Box::new(move |owner| Box::pin(async move { owner.wire_seed = Some(seed) }));
+            drop(jobs.send(job));
+        }
     }
 
     pub(crate) async fn put_synced(
@@ -572,7 +713,7 @@ impl ClaudeFacts {
     ) -> Result<()> {
         self.run(move |owner| {
             Box::pin(async move {
-                owner.synced = synced;
+                owner.synced.replace(synced);
                 owner.synced_stamp = stamp;
                 if let Some(folded) = owner.folded.as_mut() {
                     folded.state_mut().settle_digests();
@@ -583,14 +724,38 @@ impl ClaudeFacts {
     }
 
     pub(crate) fn seed_synced(&self, stamp: Option<crate::WireStamp>, synced: Vec<u64>) {
-        let job: Job = Box::new(move |owner| {
+        if stamp.is_none() && synced.is_empty() && self.jobs.get().is_none() {
+            return;
+        }
+        if let Ok(jobs) = self.channel() {
+            let job: Job = Box::new(move |owner| {
+                Box::pin(async move {
+                    if owner.synced.is_empty() {
+                        owner.synced.replace(synced);
+                        owner.synced_stamp = stamp;
+                    }
+                })
+            });
+            drop(jobs.send(job));
+        }
+    }
+
+    pub(crate) async fn sync_probe<R: Send + 'static>(
+        &self,
+        stamp: crate::WireStamp,
+        len: usize,
+        read: impl FnOnce(&ClaudeFold) -> R + Send + 'static,
+    ) -> Result<(R, Option<usize>)> {
+        self.run(move |owner| {
             Box::pin(async move {
-                if owner.synced.is_empty() {
-                    owner.synced = synced;
-                    owner.synced_stamp = stamp;
-                }
+                let folded = owner.taken().await?;
+                let value = read(folded.state());
+                owner.folded = Some(folded);
+                let known = (owner.synced_stamp == Some(stamp) && owner.synced.len() <= len)
+                    .then_some(owner.synced.len());
+                Ok((value, known))
             })
-        });
-        drop(self.jobs.send(job));
+        })
+        .await?
     }
 }

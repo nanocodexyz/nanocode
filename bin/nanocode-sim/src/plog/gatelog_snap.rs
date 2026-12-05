@@ -174,9 +174,27 @@ impl SimLogPg {
         &self,
         operation: &str,
         statement: usize,
+        total: usize,
         params: &[SqlParam<'_>],
     ) -> Result<Vec<Vec<Cell>>, StoreError> {
+        let (operation, statement) = match (operation, total, statement) {
+            ("mws_log_snapshot_tip", 3, 0) => ("mws_log_read_format", 0),
+            ("mws_log_snapshot_tip", 3, 1) | ("mws_log_snapshot_tip", 2, 0) => {
+                ("mws_log_snapshot_rows", 0)
+            }
+            ("mws_log_snapshot_tip", 3, 2) | ("mws_log_snapshot_tip", 2, 1) => ("mws_log_tip", 0),
+            _ => (operation, statement),
+        };
         self.tables.modify(|tables| match (operation, statement) {
+            ("mws_log_read_format", 0) => {
+                let family = p_text(params, 0)?;
+                Ok(tables
+                    .formats
+                    .get(family)
+                    .map(|version| vec![Cell::Int(*version)])
+                    .into_iter()
+                    .collect())
+            }
             ("mws_log_claim" | "mws_log_open", 0) => {
                 let session = p_int(params, 0)?;
                 let id = p_text(params, 1)?;
@@ -419,6 +437,47 @@ impl SimLogPg {
                     .into_iter()
                     .collect())
             }
+            ("mws_log_snapshot_rows", 0) => {
+                let start = p_bytes(params, 0)?;
+                let end = p_bytes(params, 1)?;
+                self.meter.snapshot_reads.fetch_add(1, Ordering::SeqCst);
+                if self.skip_snapshots.load(Ordering::SeqCst)
+                    || self.defect == SnapDefect::SnapshotSkipped
+                {
+                    return Ok(Vec::new());
+                }
+                Ok(tables
+                    .templates
+                    .range(start..end)
+                    .map(|(digest, body)| {
+                        vec![Cell::Bytes(digest.clone()), Cell::Bytes(body.clone())]
+                    })
+                    .collect())
+            }
+            ("mws_log_put_snapshot_rows", 0) => {
+                let names = p_array(params, 0)?;
+                let bodies = p_array(params, 1)?;
+                let cleared = p_int(params, 2)? == 1;
+                let start = p_bytes(params, 3)?;
+                let end = p_bytes(params, 4)?;
+                let drops = p_array(params, 5)?;
+                self.meter.snapshot_writes.fetch_add(1, Ordering::SeqCst);
+                let held: Vec<Vec<u8>> = tables
+                    .templates
+                    .keys()
+                    .filter(|digest| {
+                        (cleared && **digest >= start && **digest < end) || drops.contains(digest)
+                    })
+                    .cloned()
+                    .collect();
+                for digest in held {
+                    tables.templates.remove(&digest);
+                }
+                for (digest, body) in names.into_iter().zip(bodies) {
+                    tables.templates.insert(digest, body);
+                }
+                Ok(Vec::new())
+            }
             ("mws_log_put_template", 0) => {
                 let digest = p_bytes(params, 0)?;
                 let body = p_bytes(params, 1)?;
@@ -530,7 +589,7 @@ impl Sql for SimLogPg {
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             for (at, statement) in statements.iter().enumerate() {
-                for row in self.answer(operation, at, &statement.params)? {
+                for row in self.answer(operation, at, statements.len(), &statement.params)? {
                     let encoded: Vec<Option<Vec<u8>>> =
                         row.iter().map(|cell| cell.encode(self.binary)).collect();
                     let columns: Vec<Option<&[u8]>> =
@@ -999,7 +1058,12 @@ async fn run_async(seed: u64, defect: SnapDefect) -> Result<String, String> {
     let full_bytes_read = host.meter.gate_bytes_read.load(Ordering::SeqCst);
 
     assert_parity("partial_tip_crash", &partial_resumed, &partial_full).await?;
-    if partial_gates_read != tail_delta {
+    let slack = if nanocode_gatelog::formats::gate_deltas_written() {
+        nanocode_gatelog::KEYFRAME_EVERY
+    } else {
+        0
+    };
+    if partial_gates_read < tail_delta || partial_gates_read > tail_delta + slack {
         return Err(format!(
             "partial-tip resume read {partial_gates_read} gates (expected {tail_delta}, full={full_gates_read})"
         ));
@@ -1030,9 +1094,11 @@ async fn run_async(seed: u64, defect: SnapDefect) -> Result<String, String> {
     host.tables.update(|t| {
         t.templates.insert(snap_key.clone(), corrupt.clone());
     });
-    let corrupt_resumed = GateSession::open(Arc::clone(&store), session.clone(), policy(codec))
-        .await
-        .map_err(|e| e.to_string())?;
+    let strict = nanocode_gates::sim::strict_snapshots(nanocode_gates::sim::Strict::Off);
+    let corrupt_resumed =
+        GateSession::open(Arc::clone(&store), session.clone(), policy(codec)).await;
+    nanocode_gates::sim::strict_snapshots(strict);
+    let corrupt_resumed = corrupt_resumed.map_err(|e| e.to_string())?;
     assert_parity("corrupt_snapshot_fallback", &corrupt_resumed, &partial_full).await?;
 
     let compact_session = Session::new(format!("pg-compact-{seed}"));
@@ -1160,7 +1226,12 @@ async fn run_async(seed: u64, defect: SnapDefect) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     assert_parity("post_compaction_partial_tip", &post_resumed, &post_full).await?;
-    if post_gates != 1 {
+    let slack = if nanocode_gatelog::formats::gate_deltas_written() {
+        nanocode_gatelog::KEYFRAME_EVERY
+    } else {
+        0
+    };
+    if post_gates < 1 || post_gates > 1 + slack {
         return Err(format!(
             "post-compaction partial-tip resume read {post_gates} gates (expected 1)"
         ));

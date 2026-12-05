@@ -37,9 +37,13 @@ pub enum Mutation {
     FactsChildUnrecorded,
     FactsCacheKeyUnrestored,
     FactsContextUnreinjected,
+    SharedPrefixCacheKey,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+
+#[doc(hidden)]
+pub use crate::model::run::responses::prefix_key_for_sim;
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);

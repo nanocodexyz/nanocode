@@ -312,9 +312,10 @@ impl SimPg {
                         params.bytes_array(6),
                     )
                 };
-                let compaction = body
-                    .get(1)
-                    .is_some_and(|b| b & 0b11 == gatelog::Kind::Compaction.byte());
+                let compaction = body.first() != Some(&0x44)
+                    && body
+                        .get(1)
+                        .is_some_and(|b| b & 0b11 == gatelog::Kind::Compaction.byte());
                 let gate = Gate {
                     epoch: params.int(1),
                     seq: params.int(2),
@@ -554,8 +555,10 @@ struct RealSql {
 impl RealSql {
     fn open(seed: u64, mutation: super::WriteSetMutation) -> Self {
         let host = Arc::new(SimPg::default());
-        host.store
-            .put(PgStore::new(Disk::new(seed, mutation), mutation));
+        host.store.put(
+            PgStore::new(Disk::new(seed, mutation), mutation)
+                .keyed(gatelog::Session::new(SESSION).key()),
+        );
         let binary = Rng::derive(seed, "write_set_sql_rows").below(BINARY_ODDS) == 0;
         let sql: Arc<dyn Sql> = if binary {
             Arc::new(BinaryPg(Arc::clone(&host)))

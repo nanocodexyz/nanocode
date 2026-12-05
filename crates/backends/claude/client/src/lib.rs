@@ -49,7 +49,7 @@ pub use thread::{
     CreateReason, MESSAGE_THREADS_BETA, MessageThread, THREAD_IDLE_EXPIRY, ThreadErrorCode,
     ThreadMode, ThreadParam, ThreadRecovery, ThreadTurn,
 };
-pub use wire_cache::{WireBodySection, WireCache, WireStamp};
+pub use wire_cache::{ExternalChunk, WireBodySection, WireCache, WireChunkStore, WireStamp};
 pub use wire_plan::{Hold, PlannedMessage, RecordBatch, RecordSource, Splice, spliced};
 
 pub const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -1155,7 +1155,7 @@ const CACHE_INVALID_INELIGIBLE: u8 = 1 << CACHE_INVALID_SHIFT;
 const CACHE_INVALID_CONTROL: u8 = 2 << CACHE_INVALID_SHIFT;
 const CACHE_TOOL_CHANGES: u8 = 1 << 7;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct CacheLayout {
     breakpoints: u16,
     bits: u8,
@@ -1296,7 +1296,7 @@ impl CacheLayout {
 pub const LAYOUT_BYTES: usize = 6;
 
 #[doc(hidden)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct MessageLayout {
     cache: CacheLayout,
 }
@@ -1518,6 +1518,14 @@ pub trait WireMessage {
     }
 
     fn adopt_wire(&self, _slice: nanocode_sync::SharedStr) {}
+
+    fn adopt_wire_external(
+        &self,
+        _chunk: Arc<ExternalChunk>,
+        _range: std::ops::Range<usize>,
+        _json: &str,
+    ) {
+    }
 }
 
 #[doc(hidden)]
@@ -1611,6 +1619,23 @@ impl<T: WireMessage + ?Sized> WireMessage for &T {
 
     fn compacted(&self) -> bool {
         (**self).compacted()
+    }
+
+    fn shared_wire(&self) -> Option<nanocode_sync::SharedStr> {
+        (**self).shared_wire()
+    }
+
+    fn adopt_wire(&self, slice: nanocode_sync::SharedStr) {
+        (**self).adopt_wire(slice);
+    }
+
+    fn adopt_wire_external(
+        &self,
+        chunk: Arc<ExternalChunk>,
+        range: std::ops::Range<usize>,
+        json: &str,
+    ) {
+        (**self).adopt_wire_external(chunk, range, json);
     }
 }
 
@@ -1725,31 +1750,58 @@ impl MessagesRequest {
     }
 
     pub fn apply_cache_ttl(&mut self) {
-        let Some(ttl) = self.cache_control.as_ref().and_then(|control| control.ttl) else {
-            return;
-        };
-        let Some(Value::Array(blocks)) = self.system.as_deref() else {
-            return;
-        };
-        if blocks
-            .iter()
-            .filter_map(|block| block.get("cache_control"))
-            .filter_map(Value::as_object)
-            .all(|control| control.contains_key("ttl"))
-        {
-            return;
+        let ttl = self.cache_control.as_ref().and_then(|control| control.ttl);
+        let ttl_value = ttl.map(|ttl| serde_json::to_value(ttl).expect("cache TTL serializes"));
+        if let Some(Value::Array(blocks)) = self.system.as_deref() {
+            let stale = blocks
+                .iter()
+                .filter_map(|block| block.get("cache_control"))
+                .filter_map(Value::as_object)
+                .any(|control| control.get("ttl") != ttl_value.as_ref());
+            if stale
+                && let Some(Value::Array(blocks)) =
+                    self.system.as_mut().map(std::sync::Arc::make_mut)
+            {
+                for control in blocks
+                    .iter_mut()
+                    .filter_map(|block| block.get_mut("cache_control"))
+                    .filter_map(Value::as_object_mut)
+                {
+                    match &ttl_value {
+                        Some(value) => {
+                            control.insert("ttl".to_owned(), value.clone());
+                        }
+                        None => {
+                            control.remove("ttl");
+                        }
+                    }
+                }
+            }
         }
-        let Some(Value::Array(blocks)) = self.system.as_mut().map(std::sync::Arc::make_mut) else {
-            return;
-        };
-        for control in blocks
-            .iter_mut()
-            .filter_map(|block| block.get_mut("cache_control"))
-            .filter_map(Value::as_object_mut)
-        {
-            control
-                .entry("ttl")
-                .or_insert_with(|| serde_json::to_value(ttl).expect("cache TTL serializes"));
+        for tool in &mut self.tools {
+            match tool {
+                ClaudeToolSpec::Client(tool) => {
+                    if let Some(control) = tool.cache_control.as_mut() {
+                        control.ttl = ttl;
+                    }
+                }
+                ClaudeToolSpec::Server(tool) => {
+                    if let Some(control) = tool
+                        .options
+                        .get_mut("cache_control")
+                        .and_then(Value::as_object_mut)
+                    {
+                        match &ttl_value {
+                            Some(value) => {
+                                control.insert("ttl".to_owned(), value.clone());
+                            }
+                            None => {
+                                control.remove("ttl");
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2513,6 +2565,17 @@ impl std::fmt::Debug for FrozenWireProfile {
 }
 
 impl FrozenWireProfile {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_sim(enabled: bool, session: String) -> Self {
+        Self {
+            enabled,
+            identity: SubscriptionIdentity::default(),
+            session,
+            cache_tail: true,
+        }
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn view(&self) -> WireProfile<'_> {
@@ -3389,6 +3452,13 @@ impl ClaudeClient {
                 .is_ok_and(|endpoint| endpoint.host_str() == Some(FIRST_PARTY_HOST))
     }
 
+    pub fn can_preconnect(&self) -> bool {
+        matches!(
+            (&self.http, &self.http_layer),
+            (HttpConnection::Client(_), None)
+        )
+    }
+
     pub async fn preconnect(&self) -> Result<(), ClaudeError> {
         match (&self.http, &self.http_layer) {
             (HttpConnection::Client(client), None) => transport::preconnect(client, &self.endpoint)
@@ -3809,7 +3879,7 @@ enum WireBytes {
 #[derive(Debug)]
 struct Joined {
     head: String,
-    sealed: Arc<[(u64, Arc<str>)]>,
+    sealed: Arc<[wire_cache::SealedChunk]>,
     messages_tail: Arc<String>,
     messages_len: usize,
     tail: String,
@@ -3824,11 +3894,16 @@ impl Joined {
     fn concat(&self) -> String {
         let mut out = String::with_capacity(self.len());
         out.push_str(&self.head);
-        for (index, (_, chunk)) in self.sealed.iter().enumerate() {
+        for (index, chunk) in self.sealed.iter().enumerate() {
             if index > 0 {
                 out.push(',');
             }
-            out.push_str(chunk);
+            match chunk {
+                wire_cache::SealedChunk::Plain(_, text) => out.push_str(text),
+                wire_cache::SealedChunk::External(ext) => {
+                    out.push_str(&ext.read().expect("an external wire chunk is readable"));
+                }
+            }
         }
         if !self.messages_tail.is_empty() {
             if !self.sealed.is_empty() {
@@ -3846,11 +3921,25 @@ impl Joined {
     }
 
     fn push_message_pieces<'a>(&'a self, pieces: &mut Vec<(&'a str, wire_plan::Kind)>) {
-        for (index, (_, chunk)) in self.sealed.iter().enumerate() {
+        if self
+            .sealed
+            .iter()
+            .any(|chunk| matches!(chunk, wire_cache::SealedChunk::External(_)))
+        {
+            let messages = self.head.len();
+            pieces.push((
+                &WireBytes::joined_whole(self)[messages..messages + self.messages_len],
+                wire_plan::Kind::Message,
+            ));
+            return;
+        }
+        for (index, chunk) in self.sealed.iter().enumerate() {
             if index > 0 {
                 pieces.push((",", wire_plan::Kind::Message));
             }
-            pieces.push((chunk, wire_plan::Kind::Message));
+            if let wire_cache::SealedChunk::Plain(_, text) = chunk {
+                pieces.push((text, wire_plan::Kind::Message));
+            }
         }
         if !self.messages_tail.is_empty() {
             if !self.sealed.is_empty() {
@@ -3920,12 +4009,18 @@ impl transport::layer::BodySource for JoinedSource {
                 Arc::clone(&self.0),
             ))));
         }
-        for (index, (_, chunk)) in self.0.sealed.iter().enumerate() {
+        for (index, chunk) in self.0.sealed.iter().enumerate() {
             if index > 0 {
                 parts.push(Ok(nanocode_bytes::Bytes::from_static(b",")));
             }
+            let text = match chunk {
+                wire_cache::SealedChunk::Plain(_, text) => Arc::clone(text),
+                wire_cache::SealedChunk::External(ext) => {
+                    ext.read().expect("an external wire chunk is readable")
+                }
+            };
             parts.push(Ok(nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(
-                Arc::clone(chunk),
+                text,
             ))));
         }
         if !self.0.messages_tail.is_empty() {
@@ -3952,17 +4047,29 @@ impl transport::layer::BodySource for JoinedSource {
                 cache_id: None,
             }));
         }
-        for (index, (id, chunk)) in self.0.sealed.iter().enumerate() {
+        for (index, chunk) in self.0.sealed.iter().enumerate() {
             if index > 0 {
                 parts.push(Ok(transport::layer::BodyPart {
                     bytes: nanocode_bytes::Bytes::from_static(b","),
                     cache_id: None,
                 }));
             }
-            parts.push(Ok(transport::layer::BodyPart {
-                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(Arc::clone(chunk))),
-                cache_id: Some(*id),
-            }));
+            match chunk {
+                wire_cache::SealedChunk::Plain(id, text) => {
+                    parts.push(Ok(transport::layer::BodyPart {
+                        bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(Arc::clone(
+                            text,
+                        ))),
+                        cache_id: Some(*id),
+                    }));
+                }
+                wire_cache::SealedChunk::External(ext) => {
+                    parts.push(Ok(transport::layer::BodyPart {
+                        bytes: nanocode_bytes::Bytes::new(),
+                        cache_id: Some(ext.id()),
+                    }));
+                }
+            }
         }
         if !self.0.messages_tail.is_empty() {
             if !self.0.sealed.is_empty() {
@@ -4559,6 +4666,7 @@ fn api_body<M: WireMessage>(
                 .or_else(|| cache.planted_body_for_seed(messages))
         })
         .unwrap_or_default();
+    let chunk_store = cache.and_then(WireCache::chunk_store);
     let body_known = cached.known_stamped(messages, stamp);
     let mut at = cached.truncate(body_known);
     while at < messages.len() {
@@ -4567,14 +4675,14 @@ fn api_body<M: WireMessage>(
             at += adopted;
             continue;
         }
-        let cold = cached.try_adopt_cold_run(messages, at);
+        let cold = cached.try_adopt_cold_run(messages, at, cache.and_then(WireCache::chunk_store));
         if cold > 0 {
             at += cold;
             continue;
         }
         let message = &messages[at];
         let json = message.encoded(false, &encode)?;
-        cached.append(&json, message.wire_id(), messages);
+        cached.append(&json, message.wire_id(), messages, chunk_store);
         at += 1;
     }
     let previous = match cache {

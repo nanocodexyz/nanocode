@@ -269,9 +269,13 @@ impl GateSession {
         Vec<(ChunkKey, Vec<u8>)>,
         nanocode_gatelog::sections::Chunks,
     )> {
-        let (assembled, tip) = crate::kept::read_snapshot_and_tip(store, session)
-            .await
-            .ok()??;
+        let (assembled, tip) = match crate::kept::read_snapshot_and_tip(store, session).await {
+            Ok(pair) => pair?,
+            Err(error) => {
+                crate::sim::snapshot_read_failed(&error);
+                return None;
+            }
+        };
         let unvalidated = crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
         let (kept, snap_seq, snap_root, live) = crate::kept::Kept::decode_live(
             session.key(),
@@ -941,6 +945,24 @@ impl TailResume {
     }
 }
 
+impl TailResume {
+    fn tail(&mut self, decoded: nanocode_gatelog::Decoded) -> Result<(), StoreError> {
+        if let Some(indexed) = self.live.indexed()
+            && (decoded.header.kind == Kind::Compaction
+                || decoded.entries.iter().any(
+                    |entry| matches!(entry, Entry::Tools(logged) if logged.as_slice() != indexed),
+                ))
+        {
+            return Err(StoreError::Backend(
+                "tail gates change the indexed tool table".to_owned(),
+            ));
+        }
+        self.live
+            .apply(decoded)
+            .map_err(|error| StoreError::Backend(error.to_string()))
+    }
+}
+
 impl LiveSink for TailResume {
     fn head(&mut self, head: Head) -> Result<(), StoreError> {
         if head.root != self.expected_root || head.last < self.after {
@@ -957,19 +979,21 @@ impl LiveSink for TailResume {
         }
         let decoded = decode(self.session_key, record)
             .map_err(|error| StoreError::Backend(error.to_string()))?;
-        if let Some(indexed) = self.live.indexed()
-            && (decoded.header.kind == Kind::Compaction
-                || decoded.entries.iter().any(
-                    |entry| matches!(entry, Entry::Tools(logged) if logged.as_slice() != indexed),
-                ))
-        {
-            return Err(StoreError::Backend(
-                "tail gates change the indexed tool table".to_owned(),
-            ));
+        self.tail(decoded)
+    }
+
+    fn gate_plain(
+        &mut self,
+        seq: u64,
+        gate: &nanocode_gatelog::PlainGate,
+    ) -> Result<(), StoreError> {
+        if seq <= self.after {
+            return Ok(());
         }
-        self.live
-            .apply(decoded)
-            .map_err(|error| StoreError::Backend(error.to_string()))
+        let decoded = gate
+            .decoded()
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        self.tail(decoded)
     }
 
     fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {

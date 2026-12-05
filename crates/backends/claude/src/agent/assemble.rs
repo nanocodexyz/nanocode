@@ -590,6 +590,9 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         steer_preempts_model: builder.steer_preempts_model,
         wire_cache: {
             let cache = crate::WireCache::default();
+            if let Some(store) = &builder.wire_chunk_store {
+                cache.set_chunk_store(Arc::clone(store));
+            }
             if let Some(seed) = builder.folded_wire_seed.clone() {
                 cache.plant_seed(
                     seed,
@@ -600,12 +603,12 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
                 }
             }
             match (&builder.policy, &memory_budget) {
-                (Some(policy), Some(budget)) if policy.pages_messages() => cache.plan_bodies(Some(
-                    Arc::new(super::durable::StoredRecords::new(
+                (Some(policy), Some(budget)) if policy.pages_messages() => {
+                    cache.plan_bodies(Some(Arc::new(super::durable::StoredRecords::new(
                         Arc::clone(policy),
                         budget.clone(),
-                    )),
-                )),
+                    ))))
+                }
                 _ if builder.plan_request_bodies => cache.plan_bodies(None),
                 _ => {}
             }
@@ -692,6 +695,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         persistence_ready: Notify::new(),
         paging: Slot::default(),
         words: Slot::default(),
+        facts_head: Slot::default(),
         facts_held: std::sync::atomic::AtomicUsize::new(
             if builder
                 .policy
@@ -782,8 +786,10 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             matches!(accepted, Ok(Some(Ok(()))))
         })
     });
-    let client = state.client.clone();
-    spawn_task(Box::pin(async move { drop(client.preconnect().await) }));
+    if state.client.can_preconnect() {
+        let client = state.client.clone();
+        spawn_task(Box::pin(async move { drop(client.preconnect().await) }));
+    }
     let driver = Driver { state, handle };
     let agent = runtime.bind(driver);
     for bound in &agent_bound {

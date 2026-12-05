@@ -29,9 +29,12 @@ pub enum Mutation {
     RootWrittenEveryGate,
     AtRiskRoundsIgnored,
     AtRiskCancelDropsCost,
+    DeltaCheckSkipped,
+    DeltaKeyframeSkipped,
+    DeltaCompactionChained,
 }
 
-pub const ALL: [Mutation; 11] = [
+pub const ALL: [Mutation; 14] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
@@ -43,6 +46,9 @@ pub const ALL: [Mutation; 11] = [
     Mutation::RootWrittenEveryGate,
     Mutation::AtRiskRoundsIgnored,
     Mutation::AtRiskCancelDropsCost,
+    Mutation::DeltaCheckSkipped,
+    Mutation::DeltaKeyframeSkipped,
+    Mutation::DeltaCompactionChained,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -95,7 +101,10 @@ impl Mutation {
             | Self::TemplateMarkIgnored
             | Self::SnapshotBeforeRelease
             | Self::AtRiskRoundsIgnored
-            | Self::AtRiskCancelDropsCost => Invariant::D1,
+            | Self::AtRiskCancelDropsCost
+            | Self::DeltaCheckSkipped
+            | Self::DeltaKeyframeSkipped
+            | Self::DeltaCompactionChained => Invariant::D1,
             Self::FenceUnchecked | Self::ClaimUnchecked => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
             Self::RootWrittenEveryGate => Invariant::D6,
@@ -112,6 +121,9 @@ impl Mutation {
             Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
             Self::AtRiskRoundsIgnored => gatelog::sim::Mutation::AtRiskRoundsIgnored,
             Self::AtRiskCancelDropsCost => gatelog::sim::Mutation::AtRiskCancelDropsCost,
+            Self::DeltaCheckSkipped => gatelog::sim::Mutation::DeltaCheckSkipped,
+            Self::DeltaKeyframeSkipped => gatelog::sim::Mutation::DeltaKeyframeSkipped,
+            Self::DeltaCompactionChained => gatelog::sim::Mutation::DeltaCompactionChained,
             Self::LiveErrorMasked | Self::ClaimUnchecked | Self::RootWrittenEveryGate => {
                 gatelog::sim::Mutation::None
             }
@@ -133,6 +145,8 @@ const CHECK_TAIL: i64 = -(gatelog::CHECK_BYTES as i64);
 const SEEN_TURNS: u64 = 4;
 const TURNS_MIN: u64 = 8;
 const TURNS_MAX: u64 = 20;
+const DELTA_TURNS_MIN: u64 = 40;
+const DELTA_TURNS_MAX: u64 = 90;
 const WRITERS: usize = 2;
 const LAYOUT_ODDS: u64 = 2;
 const BINARY_ODDS: u64 = 2;
@@ -341,6 +355,10 @@ enum Statement {
     Chunked,
     Spilled,
     Live,
+    LiveAfter,
+    LiveRange,
+    GatesAfter,
+    LiveTip,
     Template,
     PutTemplate,
 }
@@ -375,6 +393,18 @@ impl Statement {
             Self::Spilled
         } else if sql.contains("json_each") && sql.contains("g.chunks") {
             Self::Chunked
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.contains("DESC LIMIT 1") {
+            Self::LiveTip
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot")
+            && sql.contains("max(m.root, CAST(?3")
+        {
+            if sql.contains("?4") {
+                Self::LiveRange
+            } else {
+                Self::LiveAfter
+            }
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.contains("?4") {
+            Self::GatesAfter
         } else if sql.starts_with("SELECT CAST(g.id - m.slot") {
             Self::Live
         } else if sql.contains("FROM mws_template WHERE digest") {
@@ -398,6 +428,10 @@ impl Statement {
                 | Self::Chunked
                 | Self::Spilled
                 | Self::Live
+                | Self::LiveAfter
+                | Self::LiveRange
+                | Self::GatesAfter
+                | Self::LiveTip
                 | Self::Template
                 | Self::PutTemplate
         )
@@ -578,17 +612,32 @@ impl Tables {
                     Cell::Int(root.slot),
                 ]])
             }
-            Statement::Live => {
+            Statement::Live
+            | Statement::LiveAfter
+            | Statement::LiveRange
+            | Statement::GatesAfter
+            | Statement::LiveTip => {
                 span(1);
                 let Some(root) = self.roots.get(&params.int(0)) else {
                     return Ok(Vec::new());
                 };
                 let base = root.slot * SPAN;
-                Ok(self
+                let floor = root.root.max(1);
+                let (from, until) = match kind {
+                    Statement::LiveAfter => (floor.max(params.int(2) + 1), SPAN - 1),
+                    Statement::LiveRange => (floor.max(params.int(2) + 1), params.int(3)),
+                    Statement::GatesAfter => (params.int(2) + 1, params.int(3)),
+                    _ => (floor, SPAN - 1),
+                };
+                let rows = self
                     .gates
-                    .range(base + root.root.max(1)..base + SPAN)
-                    .map(|(id, gate)| vec![Cell::Int(id - base), Cell::Blob(gate.body.clone())])
-                    .collect())
+                    .range(base + from..=base + until.min(SPAN - 1))
+                    .map(|(id, gate)| vec![Cell::Int(id - base), Cell::Blob(gate.body.clone())]);
+                Ok(if kind == Statement::LiveTip {
+                    rows.last().into_iter().collect()
+                } else {
+                    rows.collect()
+                })
             }
             Statement::Chunked => {
                 span(1);
@@ -664,6 +713,7 @@ impl State {
         let mut body = None;
         let mut inline = Vec::new();
         let mut pieces = Vec::new();
+        let mut sole = None;
         for (sql, params) in statements {
             match Statement::of(sql) {
                 Statement::Gate => {
@@ -671,6 +721,7 @@ impl State {
                     inline = params.blob(4);
                 }
                 Statement::SoleGate => {
+                    sole = Some(params.int(0));
                     body = Some(params.blob(1));
                     inline = params.blob(2);
                 }
@@ -679,7 +730,23 @@ impl State {
                 _ => {}
             }
         }
-        let body = body.expect("a gate batch inserts its gate");
+        let mut body = body.expect("a gate batch inserts its gate");
+        if let Some(id) = sole
+            && gatelog::decode(self.key, &body).is_err()
+        {
+            let base = id - id.rem_euclid(SPAN);
+            let seq = |at: i64| u64::try_from(at - base).expect("a positive seq");
+            let held: Vec<(u64, &[u8])> = self
+                .tables
+                .gates
+                .range(base..id)
+                .map(|(at, gate)| (seq(*at), &*gate.body))
+                .chain(std::iter::once((seq(id), body.as_slice())))
+                .collect();
+            if let Some(Ok(rebuilt)) = gatelog::rebuild_gate_rows(self.key, &held).pop() {
+                body = rebuilt;
+            }
+        }
         pieces.sort_by_key(|(piece, _)| *piece);
         let packed = if inline.is_empty() {
             pieces.into_iter().flat_map(|(_, piece)| piece).collect()
@@ -1152,7 +1219,7 @@ impl Sim<'_> {
                 return Vec::new();
             };
             let base = root.slot * SPAN;
-            state
+            let raw: Vec<(u64, GateRow)> = state
                 .tables
                 .gates
                 .range(base..base + SPAN)
@@ -1160,6 +1227,22 @@ impl Sim<'_> {
                     (
                         u64::try_from(id - base).expect("a positive seq"),
                         gate.clone(),
+                    )
+                })
+                .collect();
+            let bodies: Vec<(u64, &[u8])> =
+                raw.iter().map(|(seq, gate)| (*seq, &*gate.body)).collect();
+            let rebuilt = gatelog::rebuild_gate_rows(self.session.key(), &bodies);
+            raw.iter()
+                .zip(rebuilt)
+                .map(|((seq, gate), rebuilt)| {
+                    let body = rebuilt.map_or_else(|_| Arc::clone(&gate.body), Arc::from);
+                    (
+                        *seq,
+                        GateRow {
+                            body,
+                            chunks: gate.chunks.clone(),
+                        },
                     )
                 })
                 .collect()
@@ -1269,6 +1352,33 @@ impl Sim<'_> {
                 ),
             );
             return;
+        }
+        if gatelog::formats::gate_deltas_written() && tip > 0 {
+            let after = self.rng.below(tip);
+            let limit = 1 + self.rng.below(2 * gatelog::KEYFRAME_EVERY);
+            let mut history = Collect(Vec::new(), None);
+            let mut later = Collect(Vec::new(), None);
+            let read = block_on(store.gates_after(&session, after, limit, &mut history))
+                .and_then(|_| block_on(store.live_after(&session, after, &mut later)));
+            let same = |got: &[(u64, Vec<u8>)]| {
+                got.iter().all(|(seq, bytes)| {
+                    *seq > after
+                        && rows
+                            .get(usize::try_from(*seq).expect("a seq fits") - 1)
+                            .is_some_and(|(_, gate)| *gate.body == bytes[..])
+                })
+            };
+            if read.is_err() || history.0.is_empty() || !same(&history.0) || !same(&later.0) {
+                self.run.fail(
+                    Invariant::D1,
+                    format!(
+                        "the gates after {after} read {} history and {} live gates over {tip} stored: {read:?}",
+                        history.0.len(),
+                        later.0.len()
+                    ),
+                );
+                return;
+            }
         }
         if head.root > 0 {
             let root = rows
@@ -1577,7 +1687,11 @@ impl Sim<'_> {
                 return;
             }
         }
-        let turns = self.rng.range(TURNS_MIN, TURNS_MAX);
+        let turns = if gatelog::formats::gate_deltas_written() {
+            self.rng.range(DELTA_TURNS_MIN, DELTA_TURNS_MAX)
+        } else {
+            self.rng.range(TURNS_MIN, TURNS_MAX)
+        };
         let mut w = 0;
         for turn in 0..turns {
             let plan = Plan::new(&mut self.rng, turn);
@@ -1746,7 +1860,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         Mutation::gates_mutation,
     );
     let mut rng = Rng::derive(run.seed, "write_set_sqlite");
-    let layout = if rng.below(LAYOUT_ODDS) == 0 {
+    let layout = if rng.below(LAYOUT_ODDS) == 0 && !gatelog::formats::gate_deltas_written() {
         Layout::Fenced
     } else {
         Layout::Sole
@@ -1915,7 +2029,7 @@ impl nanocode_durability::Sql for BusyGateSql {
 }
 
 struct GateCountingSink {
-    gates: Vec<(u64, gatelog::Kind)>,
+    gates: Vec<(u64, gatelog::Kind, usize)>,
     key: u64,
 }
 
@@ -1925,9 +2039,10 @@ impl gatelog::LiveSink for GateCountingSink {
     }
 
     fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), nanocode_durability::StoreError> {
-        if let Ok(decoded) = gatelog::decode(self.key, record) {
-            self.gates.push((seq, decoded.header.kind));
-        }
+        let decoded = gatelog::decode(self.key, record).map_err(|err| {
+            nanocode_durability::StoreError::Backend(format!("decode gate seq {seq}: {err}"))
+        })?;
+        self.gates.push((seq, decoded.header.kind, decoded.entries.len()));
         Ok(())
     }
 
@@ -2033,14 +2148,18 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
                 {
                     Ok(head) => {
                         head_rounds = head;
-                        let _ = writer.committed(head);
+                        writer
+                            .committed(head)
+                            .map_err(|e| format!("commit at_risk head: {e:?}"))?;
                         seq_before_crash = head.last;
                         committed = true;
                         break;
                     }
                     Err(_) => {
                         run.cover("sqlite_at_risk_busy");
-                        let _ = writer.cancel_sending();
+                        writer
+                            .cancel_sending()
+                            .map_err(|e| format!("cancel_sending after SQLITE_BUSY: {e:?}"))?;
                     }
                 }
             }
@@ -2062,6 +2181,19 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
                     seq_before_crash
                 ));
             }
+            let Some(&(last_seq, last_kind, last_entries)) = reader.gates.last() else {
+                return Err("concurrent reader saw no gates after at_risk commit".to_owned());
+            };
+            if last_seq != seq_before_crash || last_kind != gatelog::Kind::AtRisk {
+                return Err(format!(
+                    "expected Kind::AtRisk at seq {seq_before_crash}, got seq={last_seq} kind={last_kind:?}"
+                ));
+            }
+            if last_entries < 2 {
+                return Err(format!(
+                    "at_risk gate seq {seq_before_crash} lost entries: got {last_entries}"
+                ));
+            }
         }
     }
 
@@ -2079,14 +2211,40 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
     let final_head = gatelog::GateStore::append(&gates, &session_rounds, head_rounds, reply)
         .await
         .map_err(|e| format!("append reply: {e:?}"))?;
-    let _ = writer.committed(final_head);
-    let _ = writer.published();
+    writer
+        .committed(final_head)
+        .map_err(|e| format!("commit final reply: {e:?}"))?;
+    writer
+        .published()
+        .map_err(|e| format!("publish final reply: {e:?}"))?;
 
     let expected_flushes = total_rounds / gatelog::DEFAULT_AT_RISK_ROUNDS;
     if at_risk_flushes != expected_flushes || final_head.last != expected_flushes + 1 {
         return Err(format!(
             "at_risk flush count mismatch: flushes={at_risk_flushes} expected={expected_flushes} last={}",
             final_head.last
+        ));
+    }
+    let mut full_reader = GateCountingSink {
+        gates: Vec::new(),
+        key: session_rounds.key(),
+    };
+    gatelog::GateStore::gates_after(&gates, &session_rounds, 0, 64, &mut full_reader)
+        .await
+        .map_err(|e| format!("post-reply gates_after failed: {e}"))?;
+    let recovered_at_risk = full_reader
+        .gates
+        .iter()
+        .filter(|(_, kind, _)| *kind == gatelog::Kind::AtRisk)
+        .count() as u64;
+    let recovered_reply = full_reader
+        .gates
+        .iter()
+        .filter(|(_, kind, _)| *kind == gatelog::Kind::Reply)
+        .count() as u64;
+    if recovered_at_risk != expected_flushes || recovered_reply != 1 {
+        return Err(format!(
+            "recovered gate kind mismatch: at_risk={recovered_at_risk} (expected {expected_flushes}), reply={recovered_reply} (expected 1)"
         ));
     }
     run.cover("sqlite_at_risk_rounds");
@@ -2126,7 +2284,9 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
     {
         return Err("expected injected SQLITE_BUSY on cost checkpoint".to_owned());
     }
-    let _ = cost_writer.cancel_sending();
+    cost_writer
+        .cancel_sending()
+        .map_err(|e| format!("cancel_sending cost checkpoint: {e:?}"))?;
     let still_exceeded = cost_writer
         .output(
             1,
@@ -2137,6 +2297,28 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
         .map_err(|e| format!("output followup: {e:?}"))?;
     if !still_exceeded {
         return Err("cancel_sending lost pending token cost for at_risk checkpoint".to_owned());
+    }
+    let cost_encoded = cost_writer
+        .at_risk()
+        .map_err(|e| format!("encode retried cost at_risk: {e:?}"))?;
+    let cost_committed_head = gatelog::GateStore::append(&gates, &session_cost, head_cost, cost_encoded)
+        .await
+        .map_err(|e| format!("append retried cost at_risk: {e:?}"))?;
+    cost_writer
+        .committed(cost_committed_head)
+        .map_err(|e| format!("commit retried cost at_risk: {e:?}"))?;
+    let mut cost_reader = GateCountingSink {
+        gates: Vec::new(),
+        key: session_cost.key(),
+    };
+    gatelog::GateStore::gates_after(&gates, &session_cost, 0, 16, &mut cost_reader)
+        .await
+        .map_err(|e| format!("read back cost at_risk: {e}"))?;
+    if cost_reader.gates.len() != 1 || cost_reader.gates[0].1 != gatelog::Kind::AtRisk {
+        return Err(format!(
+            "expected 1 Kind::AtRisk gate for cost session, got {:?}",
+            cost_reader.gates
+        ));
     }
 
     let sess_disabled = format!("sqlite-at-risk-disabled-{seed}");

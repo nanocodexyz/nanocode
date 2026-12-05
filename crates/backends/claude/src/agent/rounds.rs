@@ -431,11 +431,6 @@ pub(super) fn run_rounds<'a>(
                             previous_message_id.as_deref(),
                         ),
                         &pending,
-                    )
-                    .await?;
-                state
-                    .sync_standing(
-                        cursor.operation.as_deref().unwrap_or_default(),
                         conversation,
                     )
                     .await?;
@@ -820,10 +815,10 @@ pub(super) fn run_rounds<'a>(
                         }
                         .into(),
                     );
-                    pending.push(Message::text(Role::User, REFUSAL_RECOVERY).into());
+                    push_user_continuation(&mut pending, REFUSAL_RECOVERY);
                 }
                 if continuing {
-                    pending.push(Message::text(Role::User, REFUSAL_CONTINUATION).into());
+                    push_user_continuation(&mut pending, REFUSAL_CONTINUATION);
                 }
                 conversation.messages.clone_from(&pending);
                 cursor.index = index + 1;
@@ -1851,7 +1846,7 @@ fn round_effort(state: &State, pending: &mut history::History, template: &Messag
     };
     let in_effect = state
         .output_config_in_effect(pending)
-        .or(template.output_config.as_ref())
+        .or_else(|| template.output_config.clone())
         .and_then(|config| config.effort);
     if in_effect != Some(wanted) {
         pending.push(Message::effort(wanted).into());

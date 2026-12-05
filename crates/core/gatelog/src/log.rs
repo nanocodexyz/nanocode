@@ -6,12 +6,12 @@ use nanocode_durability_core::{
 
 use std::sync::atomic::Ordering;
 
+use crate::delta::{DELTA_MARK, Undelta, Undone, keyframe_floor, keyframed};
 use crate::formats::{LOG_FAMILY, LOG_VERSION};
 use crate::sql::{Rows, SqlGates, invalid, signed, unsigned};
-use crate::sqlite::{SnapshotKeys, SnapshotSql};
 use crate::store::{
     ChunkKey, ChunkSink, GateError, Head, LiveSink, Opened, Resolution, Session, SnapshotRows,
-    SnapshotSink, Tip, check, resolve, snapshot_key, snapshot_rows_range,
+    SnapshotSink, Tip, check, resolve, snapshot_chunks_range, snapshot_key, snapshot_rows_range,
 };
 use crate::wire::{CHECK_BYTES, Encoded, HASH_BYTES, Hash, Kind};
 
@@ -68,10 +68,7 @@ const TEMPLATE: &str = "SELECT body FROM mws_log_template WHERE digest = $1::byt
 
 const PUT_TEMPLATE: &str = "INSERT INTO mws_log_template (digest, body) VALUES ($1::bytea, $2::bytea) ON CONFLICT (digest) DO NOTHING";
 
-const DROP_SNAPSHOT_ROW: &str = "DELETE FROM mws_log_template WHERE digest = $1::bytea";
-
-const DROP_SNAPSHOT_ROWS: &str =
-    "DELETE FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea";
+const PUT_SNAPSHOT_ROWS: &str = "WITH d AS (DELETE FROM mws_log_template WHERE ($3::bigint = 1 AND digest >= $4::bytea AND digest < $5::bytea) OR digest = ANY($6::bytea[]) RETURNING 1), p AS (INSERT INTO mws_log_template (digest, body) SELECT u.digest, u.body FROM unnest($1::bytea[], $2::bytea[]) AS u (digest, body) ON CONFLICT (digest) DO UPDATE SET body = excluded.body RETURNING 1) SELECT (SELECT count(*) FROM d), (SELECT count(*) FROM p)";
 
 const SNAPSHOT_ROWS: &str = "SELECT digest, body FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea ORDER BY digest";
 
@@ -317,6 +314,25 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             signed(head.deferred_base)
         };
         let rows = self.log_rows().map_err(GateError::Backend)?;
+        let delta = crate::formats::gate_deltas_written().then(|| {
+            let whole = (keyframed(seq)
+                && !crate::sim::mutated(crate::sim::Mutation::DeltaKeyframeSkipped))
+                || (gate.header.kind == Kind::Compaction
+                    && !crate::sim::mutated(crate::sim::Mutation::DeltaCompactionChained));
+            let previous = self
+                .deltas
+                .get(&session.key())
+                .filter(|(at, _)| !whole && at.checked_add(1) == Some(seq));
+            crate::delta::encode(
+                session.key(),
+                &gate.bytes,
+                previous.as_ref().map(|(_, plain)| &**plain),
+            )
+        });
+        let stored: &[u8] = delta
+            .as_ref()
+            .and_then(|delta| delta.row.as_deref())
+            .unwrap_or(&gate.bytes);
         let mut answer = None;
         let simple =
             gate.chunks.is_empty() && templates.is_empty() && uploads.is_empty() && deferred == 0;
@@ -325,7 +341,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 SqlParam::Int(signed(session.key())),
                 SqlParam::Int(signed(head.epoch)),
                 SqlParam::Int(signed(seq)),
-                SqlParam::Bytes(&gate.bytes),
+                SqlParam::Bytes(stored),
             ];
             let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
                 answer = Some([unsigned(rows.int(columns, 0)?), 0, 0]);
@@ -354,7 +370,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 SqlParam::Int(signed(head.epoch)),
                 SqlParam::Int(signed(seq)),
                 SqlParam::Int(deferred),
-                SqlParam::Bytes(&gate.bytes),
+                SqlParam::Bytes(stored),
                 SqlParam::BytesArray(&hashes),
                 SqlParam::BytesArray(&bodies),
                 SqlParam::BytesArray(&named),
@@ -379,6 +395,22 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             )
             .await
         };
+        match (&ran, answer.map(|[gates, _, _]| gates), delta) {
+            (
+                Ok(()),
+                Some(1),
+                Some(crate::delta::Delta {
+                    plain: Some(plain), ..
+                }),
+            ) => {
+                self.deltas
+                    .insert(session.key(), (seq, std::sync::Arc::from(plain)));
+            }
+            (_, _, None) => {}
+            _ => {
+                self.deltas.remove_if(&session.key(), |_| true);
+            }
+        }
         match ran {
             Ok(()) => {}
             Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {
@@ -455,7 +487,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
-        let mut live = LiveRows::new(self.log_rows()?, sink);
+        let mut live = LiveRows::new(session.key(), self.log_rows()?, sink);
         let mut gates = |_: usize, columns: &[Option<&[u8]>]| live.row(columns);
         self.log_query(
             SqlAccess::Read,
@@ -494,21 +526,35 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         after: u64,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
-        let mut live = LiveRows::new_after(self.log_rows()?, after, sink);
-        let mut gates = |_: usize, columns: &[Option<&[u8]>]| live.row(columns);
-        self.log_query(
-            SqlAccess::Read,
-            Settle::Durable,
-            "mws_log_live_after",
-            LIVE_AFTER,
-            vec![
-                SqlParam::Int(signed(session.key())),
-                SqlParam::Int(signed(after)),
-            ],
-            &mut gates,
-        )
-        .await?;
-        live.finish()
+        let rows = self.log_rows()?;
+        for floored in [false, true] {
+            let mut live = LiveRows::new_after(session.key(), rows, after, &mut *sink);
+            if floored {
+                live = live.floored();
+            }
+            let from = live.from();
+            let ran = {
+                let mut gates = |_: usize, columns: &[Option<&[u8]>]| live.row(columns);
+                self.log_query(
+                    SqlAccess::Read,
+                    Settle::Durable,
+                    "mws_log_live_after",
+                    LIVE_AFTER,
+                    vec![
+                        SqlParam::Int(signed(session.key())),
+                        SqlParam::Int(signed(from)),
+                    ],
+                    &mut gates,
+                )
+                .await
+            };
+            if ran.is_err() && !floored && live.orphaned() {
+                continue;
+            }
+            ran?;
+            return live.finish();
+        }
+        Err(invalid("a delta gate read found no keyframe"))
     }
 
     pub(crate) async fn gates_after_log(
@@ -519,22 +565,36 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
         let until = after.saturating_add(limit).min(SEQ_MAX);
-        let mut live = LiveRows::new_history(self.log_rows()?, after, until, sink);
-        let mut gates = |_: usize, columns: &[Option<&[u8]>]| live.row(columns);
-        self.log_query(
-            SqlAccess::Read,
-            Settle::Durable,
-            "mws_log_gates_after",
-            GATES_AFTER,
-            vec![
-                SqlParam::Int(signed(session.key())),
-                SqlParam::Int(signed(after)),
-                SqlParam::Int(signed(until)),
-            ],
-            &mut gates,
-        )
-        .await?;
-        live.finish()
+        let rows = self.log_rows()?;
+        for floored in [false, true] {
+            let mut live = LiveRows::new_history(session.key(), rows, after, until, &mut *sink);
+            if floored {
+                live = live.floored();
+            }
+            let from = live.from();
+            let ran = {
+                let mut gates = |_: usize, columns: &[Option<&[u8]>]| live.row(columns);
+                self.log_query(
+                    SqlAccess::Read,
+                    Settle::Durable,
+                    "mws_log_gates_after",
+                    GATES_AFTER,
+                    vec![
+                        SqlParam::Int(signed(session.key())),
+                        SqlParam::Int(signed(from)),
+                        SqlParam::Int(signed(until)),
+                    ],
+                    &mut gates,
+                )
+                .await
+            };
+            if ran.is_err() && !floored && live.orphaned() {
+                continue;
+            }
+            ran?;
+            return live.finish();
+        }
+        Err(invalid("a delta gate read found no keyframe"))
     }
 
     pub(crate) async fn session_tips_log(&self) -> Result<Vec<(String, u64)>, StoreError> {
@@ -589,22 +649,36 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
         let until = until.min(SEQ_MAX);
-        let mut live = LiveRows::new_range(self.log_rows()?, after, until, sink);
-        let mut gates = |_: usize, columns: &[Option<&[u8]>]| live.row(columns);
-        self.log_query(
-            SqlAccess::Read,
-            Settle::Durable,
-            "mws_log_live_range",
-            LIVE_RANGE,
-            vec![
-                SqlParam::Int(signed(session.key())),
-                SqlParam::Int(signed(after)),
-                SqlParam::Int(signed(until)),
-            ],
-            &mut gates,
-        )
-        .await?;
-        live.finish()
+        let rows = self.log_rows()?;
+        for floored in [false, true] {
+            let mut live = LiveRows::new_range(session.key(), rows, after, until, &mut *sink);
+            if floored {
+                live = live.floored();
+            }
+            let from = live.from();
+            let ran = {
+                let mut gates = |_: usize, columns: &[Option<&[u8]>]| live.row(columns);
+                self.log_query(
+                    SqlAccess::Read,
+                    Settle::Durable,
+                    "mws_log_live_range",
+                    LIVE_RANGE,
+                    vec![
+                        SqlParam::Int(signed(session.key())),
+                        SqlParam::Int(signed(from)),
+                        SqlParam::Int(signed(until)),
+                    ],
+                    &mut gates,
+                )
+                .await
+            };
+            if ran.is_err() && !floored && live.orphaned() {
+                continue;
+            }
+            ran?;
+            return live.finish();
+        }
+        Err(invalid("a delta gate read found no keyframe"))
     }
 
     pub(crate) async fn open_log(
@@ -636,7 +710,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     ) -> Result<Opened, StoreError> {
         let rows = self.log_rows()?;
         let mut claimed: Option<Head> = None;
-        let mut live = LiveRows::new(rows, sink);
+        let mut live = LiveRows::new(session.key(), rows, sink);
         let mut answer = |statement: usize, columns: &[Option<&[u8]>]| {
             if statement == 0 {
                 if claimed.is_some() {
@@ -793,27 +867,46 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         write: SnapshotRows<'_>,
     ) -> Result<bool, StoreError> {
-        let keys = SnapshotKeys::new(session, &write);
-        if !write.fits(keys.key(), 1, self.host.row_bytes_max()) {
+        let key = snapshot_key(session);
+        if !write.fits(&key, 1, self.host.row_bytes_max()) {
             return Ok(false);
         }
-        self.ensure_log().await?;
-        let sql = SnapshotSql {
-            put: PUT_SNAPSHOT,
-            drop_one: DROP_SNAPSHOT_ROW,
-            drop_range: DROP_SNAPSHOT_ROWS,
-        };
-        let queries = keys.queries(write, &sql);
-        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
-        self.host
-            .stream(
-                SqlAccess::Write,
-                Settle::Ordered,
-                "mws_log_put_snapshot",
-                &queries,
-                &mut sink,
+        let (start, end) = snapshot_chunks_range(session);
+        let named: Vec<Vec<u8>> = std::iter::once(key.clone())
+            .chain(
+                write
+                    .rows
+                    .iter()
+                    .map(|(suffix, _)| [key.as_slice(), suffix].concat()),
             )
-            .await?;
+            .collect();
+        let dropped: Vec<Vec<u8>> = write
+            .dropped
+            .iter()
+            .map(|suffix| [key.as_slice(), suffix].concat())
+            .collect();
+        let names: Vec<&[u8]> = named.iter().map(Vec::as_slice).collect();
+        let bodies: Vec<&[u8]> = std::iter::once(write.head)
+            .chain(write.rows.iter().map(|(_, body)| body.as_slice()))
+            .collect();
+        let drops: Vec<&[u8]> = dropped.iter().map(Vec::as_slice).collect();
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        self.log_query(
+            SqlAccess::Write,
+            Settle::Ordered,
+            "mws_log_put_snapshot_rows",
+            PUT_SNAPSHOT_ROWS,
+            vec![
+                SqlParam::BytesArray(&names),
+                SqlParam::BytesArray(&bodies),
+                SqlParam::Int(i64::from(write.cleared)),
+                SqlParam::Bytes(&start),
+                SqlParam::Bytes(&end),
+                SqlParam::BytesArray(&drops),
+            ],
+            &mut sink,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -835,7 +928,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         self.log_query(
             SqlAccess::Read,
             Settle::Durable,
-            "mws_log_template",
+            "mws_log_snapshot_rows",
             SNAPSHOT_ROWS,
             vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
             &mut each,
@@ -1376,6 +1469,9 @@ impl<H: Sql + ?Sized> SqlGates<H> {
 struct LiveRows<'s> {
     rows: Rows,
     sink: &'s mut dyn LiveSink,
+    undelta: Undelta,
+    skip: u64,
+    replay: bool,
     after: u64,
     until: u64,
     start: u64,
@@ -1385,18 +1481,35 @@ struct LiveRows<'s> {
 }
 
 impl<'s> LiveRows<'s> {
-    fn new(rows: Rows, sink: &'s mut dyn LiveSink) -> Self {
-        Self::new_after(rows, 0, sink)
+    fn new(key: u64, rows: Rows, sink: &'s mut dyn LiveSink) -> Self {
+        Self::new_after(key, rows, 0, sink)
     }
 
-    fn new_after(rows: Rows, after: u64, sink: &'s mut dyn LiveSink) -> Self {
-        Self::new_range(rows, after, u64::MAX, sink)
+    fn new_after(key: u64, rows: Rows, after: u64, sink: &'s mut dyn LiveSink) -> Self {
+        Self::new_range(key, rows, after, u64::MAX, sink)
     }
 
-    fn new_range(rows: Rows, after: u64, until: u64, sink: &'s mut dyn LiveSink) -> Self {
+    const fn from(&self) -> u64 {
+        self.after
+    }
+
+    const fn floored(mut self) -> Self {
+        self.after = keyframe_floor(self.skip.saturating_add(1)).saturating_sub(1);
+        self.replay = true;
+        self
+    }
+
+    const fn orphaned(&self) -> bool {
+        self.undelta.orphaned() && self.after == self.skip
+    }
+
+    fn new_range(key: u64, rows: Rows, after: u64, until: u64, sink: &'s mut dyn LiveSink) -> Self {
         Self {
             rows,
             sink,
+            undelta: Undelta::new(key),
+            skip: after,
+            replay: false,
             after,
             until,
             start: 0,
@@ -1406,10 +1519,19 @@ impl<'s> LiveRows<'s> {
         }
     }
 
-    fn new_history(rows: Rows, after: u64, until: u64, sink: &'s mut dyn LiveSink) -> Self {
+    fn new_history(
+        key: u64,
+        rows: Rows,
+        after: u64,
+        until: u64,
+        sink: &'s mut dyn LiveSink,
+    ) -> Self {
         Self {
             rows,
             sink,
+            undelta: Undelta::new(key),
+            skip: after,
+            replay: false,
             after,
             until,
             start: 0,
@@ -1430,7 +1552,9 @@ impl<'s> LiveRows<'s> {
                 return Err(invalid("the live read answered two heads"));
             }
             let head = self.rows.head(columns)?;
-            self.sink.head(head)?;
+            if !self.replay {
+                self.sink.head(head)?;
+            }
             let start = if self.include_history {
                 self.after.saturating_add(1)
             } else {
@@ -1446,6 +1570,9 @@ impl<'s> LiveRows<'s> {
         match part {
             PART_GATE => {}
             PART_TEMPLATE => {
+                if self.replay {
+                    return Ok(());
+                }
                 let digest = self.hash(columns)?;
                 return self.sink.template(digest, &self.rows.bytes(columns, 4)?);
             }
@@ -1456,6 +1583,9 @@ impl<'s> LiveRows<'s> {
                         .map_err(|_| invalid("a chunk ordinal is past u32"))?,
                     hash: self.hash(columns)?,
                 };
+                if key.seq <= self.skip || self.replay {
+                    return Ok(());
+                }
                 return self.sink.chunk(key, &self.rows.bytes(columns, 4)?);
             }
             other => return Err(invalid(format!("the live read answered part {other}"))),
@@ -1470,13 +1600,20 @@ impl<'s> LiveRows<'s> {
             )));
         }
         let body = self.rows.bytes(columns, 4)?;
-        if body
-            .get(1)
-            .is_some_and(|&b| Kind::from_byte(b & 0b11) == Some(Kind::Compaction))
+        if body.first() != Some(&DELTA_MARK)
+            && body
+                .get(1)
+                .is_some_and(|&b| Kind::from_byte(b & 0b11) == Some(Kind::Compaction))
         {
             self.last_compaction = seq;
         }
-        self.sink.gate(seq, &body)?;
+        let undone = self.undelta.gate(seq, &body)?;
+        if seq > self.skip {
+            match undone {
+                Undone::Record(record) => self.sink.gate(seq, record)?,
+                Undone::Plain(gate) => self.sink.gate_plain(seq, gate)?,
+            }
+        }
         *expected += 1;
         Ok(())
     }

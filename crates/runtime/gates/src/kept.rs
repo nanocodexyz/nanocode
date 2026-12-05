@@ -5,12 +5,13 @@ use nanocode_durability_core::{
 };
 use nanocode_gatelog::sections::{self, Assembled, Assembler, Chunks, Section, Sections};
 use nanocode_gatelog::{
-    Codec, GateStore, Hash, Head as GateHead, LiveContext, LiveSections, Session, SnapshotReader,
-    SnapshotWriter, Tip, WireError, seal_snapshot_with,
+    Codec, GateStore, Hash, Head as GateHead, LiveContext, LiveError, LiveSections, Session,
+    SnapshotReader, SnapshotSink, SnapshotWriter, Tip, WireError, seal_snapshot_with,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::sim::Refusal;
 use crate::turns::SnapshotTurns;
 
 const LENGTH_BYTES: usize = std::mem::size_of::<u64>();
@@ -38,11 +39,21 @@ pub(crate) async fn read_snapshot(
     session: &Session,
 ) -> Result<Option<Assembled>, StoreError> {
     let mut assembler = Assembler::new(session.key());
-    store.snapshot_rows(session, &mut assembler).await?;
+    if crate::sim::mutated(crate::sim::Mutation::SnapshotHeadMisread) {
+        let mut misread = Misread(&mut assembler);
+        store.snapshot_rows(session, &mut misread).await?;
+    } else {
+        store.snapshot_rows(session, &mut assembler).await?;
+    }
     let opened = assembler.opened();
+    let refusal = if assembler.unread() {
+        Refusal::Version
+    } else {
+        Refusal::Broken
+    };
     let assembled = assembler.finish();
     if opened && assembled.is_none() {
-        crate::sim::refused_sections();
+        crate::sim::refused_sections(refusal);
     }
     Ok(assembled)
 }
@@ -52,13 +63,39 @@ pub(crate) async fn read_snapshot_and_tip(
     session: &Session,
 ) -> Result<Option<(Assembled, Tip)>, StoreError> {
     let mut assembler = Assembler::new(session.key());
-    let tip = store.snapshot_rows_and_tip(session, &mut assembler).await?;
+    let tip = if crate::sim::mutated(crate::sim::Mutation::SnapshotHeadMisread) {
+        let mut misread = Misread(&mut assembler);
+        store.snapshot_rows_and_tip(session, &mut misread).await?
+    } else {
+        store.snapshot_rows_and_tip(session, &mut assembler).await?
+    };
     let opened = assembler.opened();
+    let refusal = if assembler.unread() {
+        Refusal::Version
+    } else {
+        Refusal::Broken
+    };
     let assembled = assembler.finish();
     if opened && assembled.is_none() {
-        crate::sim::refused_sections();
+        crate::sim::refused_sections(refusal);
     }
     Ok(assembled.zip(tip))
+}
+
+type LiveDecoded = (Option<Kept>, u64, u64, LiveContext);
+
+struct Misread<'a>(&'a mut Assembler);
+
+impl SnapshotSink for Misread<'_> {
+    fn row(&mut self, key: &[u8], body: &[u8]) -> Result<(), StoreError> {
+        let mut body = body.to_vec();
+        if key.is_empty()
+            && let Some(byte) = body.get_mut(1)
+        {
+            *byte ^= 0x40;
+        }
+        self.0.row(key, &body)
+    }
 }
 
 pub(crate) struct Kept {
@@ -289,11 +326,13 @@ impl Kept {
     ) -> Option<(Option<Self>, u64, u64, LiveContext)> {
         let verify = !verified && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
         if sections::sectioned(body) {
-            let decoded = Self::decode_sectioned_live(session_key, body, tip, unvalidated, verify);
-            if decoded.is_none() {
-                crate::sim::refused_sections();
-            }
-            return decoded;
+            return match Self::decode_sectioned_live(session_key, body, tip, unvalidated, verify) {
+                Ok(decoded) => decoded,
+                Err(refusal) => {
+                    crate::sim::refused_sections(refusal);
+                    None
+                }
+            };
         }
         let mut reader = SnapshotReader::open(session_key, body, verify).ok()?;
         let (head, kind, state_len) = read_head(&mut reader)?;
@@ -338,10 +377,14 @@ impl Kept {
         tip: Tip,
         unvalidated: bool,
         verify: bool,
-    ) -> Option<(Option<Self>, u64, u64, LiveContext)> {
-        let opened = Sections::open(session_key, body, verify).ok()?;
-        let mut reader = opened.reader(sections::HEAD).ok()??;
-        let (head, kind, state_len) = read_head(&mut reader)?;
+    ) -> Result<Option<LiveDecoded>, Refusal> {
+        let broken = Refusal::Broken;
+        let opened = Sections::open(session_key, body, verify).map_err(|_| broken)?;
+        let mut reader = opened
+            .reader(sections::HEAD)
+            .map_err(|_| broken)?
+            .ok_or(broken)?;
+        let (head, kind, state_len) = read_head(&mut reader).ok_or(broken)?;
         let exact =
             tip.head.last == head.last && tip.head.root == head.root && tip.check == head.check;
         let partial = !(head.last == 0
@@ -349,33 +392,41 @@ impl Kept {
             || tip.head.last < head.last
             || tip.head.root != head.root);
         if !(exact || unvalidated || partial) {
-            return None;
+            return Ok(None);
         }
         let restored = if exact || unvalidated {
-            Some(read_sectioned_state(
-                &mut reader,
-                &opened,
-                session_key,
-                body,
-                kind,
-                state_len,
-                true,
-            )?)
+            Some(
+                read_sectioned_state(
+                    &mut reader,
+                    &opened,
+                    session_key,
+                    body,
+                    kind,
+                    state_len,
+                    true,
+                )
+                .ok_or(broken)?,
+            )
         } else {
-            reader.skip(state_len).ok()?;
+            reader.skip(state_len).map_err(|_| broken)?;
             None
         };
-        let live_len = reader.read_u64().ok()?;
-        if live_len == 0 || live_len != reader.remaining() {
-            return None;
+        let live_len = reader.read_u64().map_err(|_| broken)?;
+        if live_len == 0 {
+            return Ok(None);
         }
-        let state = reader.read_vec(live_len).ok()?;
+        if live_len != reader.remaining() {
+            return Err(broken);
+        }
+        let state = reader.read_vec(live_len).map_err(|_| broken)?;
         let cold = opened
             .unpacked(sections::GATELOG_COLD, session_key)
-            .ok()??;
+            .map_err(|_| broken)?
+            .ok_or(broken)?;
         let index = opened
             .unpacked(sections::GATELOG_INDEX, session_key)
-            .ok()??;
+            .map_err(|_| broken)?
+            .ok_or(broken)?;
         let live_head = match restored {
             Some(_) => tip.head,
             None => GateHead {
@@ -385,7 +436,13 @@ impl Kept {
                 deferred_base: 0,
             },
         };
-        let live = LiveContext::from_sections(live_head, &state, &cold, &index).ok()?;
+        let live =
+            LiveContext::from_sections(live_head, &state, &cold, &index).map_err(|error| {
+                match error {
+                    LiveError::Version { .. } => Refusal::Version,
+                    _ => broken,
+                }
+            })?;
         for kind in [
             sections::GATELOG_COLD,
             sections::GATELOG_INDEX,
@@ -397,7 +454,7 @@ impl Kept {
         }
         let (snap_seq, snap_root) = (head.last, head.root);
         let kept = restored.map(|(state, packed)| Self::of(head, state, packed));
-        Some((kept, snap_seq, snap_root, live))
+        Ok(Some((kept, snap_seq, snap_root, live)))
     }
 
     fn of(head: Head, state: Box<RawValue>, packed: Option<Packed>) -> Self {
@@ -447,6 +504,7 @@ fn seal_sectioned(
     let live = live.unwrap_or_default();
     let chunked = chunked_written();
     let cold_regions = live.cold_regions();
+    let index_regions = live.index_regions();
     let pack = |kind: u8, plain: Vec<u8>| {
         if context.stays_raw(kind, plain.len()) {
             return Ok(Section::raw(kind, plain));
@@ -466,6 +524,10 @@ fn seal_sectioned(
     .map_err(|error: WireError| error.to_string())?;
     let cold_raw = (chunked && !context.stays_raw(sections::GATELOG_COLD, live.cold.len()))
         .then(|| live.cold.clone());
+    let index_raw = (chunked
+        && !index_regions.is_empty()
+        && !context.stays_raw(sections::GATELOG_INDEX, live.index.len()))
+    .then(|| live.index.clone());
     let mut all = vec![
         first,
         pack(sections::GATELOG_COLD, live.cold)?,
@@ -508,7 +570,7 @@ fn seal_sectioned(
     }
     let total: usize = all.iter().map(Section::len).sum();
     if chunked && sections::chunks_pay(total) {
-        let mut cold_raw = cold_raw;
+        let (mut cold_raw, mut index_raw) = (cold_raw, index_raw);
         for section in &mut all {
             let flags = section.flags;
             if section.kind == sections::GATELOG_COLD {
@@ -516,6 +578,12 @@ fn seal_sectioned(
                     .take()
                     .unwrap_or_else(|| std::mem::take(&mut section.bytes));
                 *section = Section::raw(sections::GATELOG_COLD, raw).regions(cold_regions.clone());
+            } else if section.kind == sections::GATELOG_INDEX && !index_regions.is_empty() {
+                let raw = index_raw
+                    .take()
+                    .unwrap_or_else(|| std::mem::take(&mut section.bytes));
+                *section =
+                    Section::raw(sections::GATELOG_INDEX, raw).regions(index_regions.clone());
             } else if let Some((_, source)) = sources.iter().find(|(kind, _)| *kind == section.kind)
                 && let Some(start) = source
                     .appended_from()

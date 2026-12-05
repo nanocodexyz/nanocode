@@ -47,6 +47,8 @@ const CLAUDE_PPM: u64 = 500_000;
 const CRASH_PPM: u64 = 60_000;
 const UNCOMMITTED_PPM: u64 = 250_000;
 const BLOB_PPM: u64 = 100_000;
+const WIDE_EVERY: u64 = 4;
+const WIDE_BYTES: usize = nanocode_gatelog::WHOLE_MAX + 2 * nanocode_gatelog::CHUNK_MIN;
 const MEDIA_PPM: u64 = 250_000;
 const CACHE_PPM: u64 = 100_000;
 const TOOL_RESULT_TOKENS: u64 = 12_000;
@@ -115,10 +117,12 @@ pub enum BackendFactsMutation {
     SnapshotChunkUnchecked,
     SnapshotChunkGeneration,
     SnapshotChunkMissing,
+    SnapshotChunkKeysUnindexed,
+    SnapshotHeadMisread,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 59] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -176,6 +180,8 @@ impl BackendFactsMutation {
         Self::SnapshotChunkUnchecked,
         Self::SnapshotChunkGeneration,
         Self::SnapshotChunkMissing,
+        Self::SnapshotChunkKeysUnindexed,
+        Self::SnapshotHeadMisread,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -238,6 +244,8 @@ impl BackendFactsMutation {
             Self::SnapshotChunkUnchecked => "snapshot_chunk_unchecked",
             Self::SnapshotChunkGeneration => "snapshot_chunk_generation",
             Self::SnapshotChunkMissing => "snapshot_chunk_missing",
+            Self::SnapshotChunkKeysUnindexed => "snapshot_chunk_keys_unindexed",
+            Self::SnapshotHeadMisread => "snapshot_head_misread",
         }
     }
 
@@ -933,7 +941,12 @@ impl<F: Family> World<F> {
             text.push_str(&format!(" {:x}", self.rng.draw()));
         }
         if self.rng.chance(BLOB_PPM) {
-            text.push_str(&"x".repeat(VALUE_INLINE_BYTES));
+            let bytes = if self.turns % WIDE_EVERY == 1 {
+                WIDE_BYTES
+            } else {
+                VALUE_INLINE_BYTES
+            };
+            text.push_str(&"x".repeat(bytes));
         }
         text
     }
@@ -1273,6 +1286,9 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         BackendFactsMutation::SnapshotChunkMissing => {
             nanocode_gatelog::sim::Mutation::SnapshotChunkMissing
         }
+        BackendFactsMutation::SnapshotChunkKeysUnindexed => {
+            nanocode_gatelog::sim::Mutation::SnapshotChunkKeysUnindexed
+        }
         _ => nanocode_gatelog::sim::Mutation::None,
     });
     nanocode_gates::sim::mutate(match mutation {
@@ -1281,6 +1297,9 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         }
         BackendFactsMutation::SnapshotUnvalidated => {
             nanocode_gates::sim::Mutation::SnapshotUnvalidated
+        }
+        BackendFactsMutation::SnapshotHeadMisread => {
+            nanocode_gates::sim::Mutation::SnapshotHeadMisread
         }
         BackendFactsMutation::SnapshotUnchecked => nanocode_gates::sim::Mutation::SnapshotUnchecked,
         BackendFactsMutation::SnapshotUnpriced => nanocode_gates::sim::Mutation::SnapshotUnpriced,

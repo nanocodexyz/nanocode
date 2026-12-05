@@ -8,6 +8,7 @@ use crate::wire::{ChunkRef, ChunkRow, Content, Hash};
 const KIB: usize = 1 << 10;
 pub const INLINE_MAX: usize = KIB;
 pub const WHOLE_MAX: usize = 16 * KIB;
+const WHOLE_CACHE_MAX: usize = 2048;
 pub const CHUNK_MIN: usize = 4 * KIB;
 pub const CHUNK_AVG: usize = 16 * KIB;
 pub const CHUNK_MAX: usize = 64 * KIB;
@@ -119,7 +120,9 @@ impl ContentIndex {
                     rows: Vec::new(),
                 };
             }
-            self.whole.insert(digest, at);
+            if self.whole.len() < WHOLE_CACHE_MAX {
+                self.whole.insert(digest, at);
+            }
             return Placed {
                 content: Content::Inline(bytes.to_vec()),
                 rows: Vec::new(),
@@ -167,8 +170,13 @@ impl ContentIndex {
         whole
     }
 
-    pub(crate) fn chunks_sorted(&self) -> Vec<Hash> {
-        let mut chunks: Vec<Hash> = self.chunks.iter().copied().collect();
+    pub(crate) fn chunks_sorted(&self, keep: impl Fn(&Hash) -> bool) -> Vec<Hash> {
+        let mut chunks: Vec<Hash> = self
+            .chunks
+            .iter()
+            .filter(|hash| keep(hash))
+            .copied()
+            .collect();
         chunks.sort_unstable_by_key(hash_order);
         chunks
     }

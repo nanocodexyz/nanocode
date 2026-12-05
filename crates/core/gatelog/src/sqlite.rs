@@ -1,8 +1,10 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use nanocode_durability_core::{Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSink, StoreError};
 
+use crate::delta::{DELTA_MARK, Undelta, Undone, keyframe_floor, keyframed};
 use crate::dictionary::Level;
 use crate::formats::template_writable;
 use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
@@ -489,12 +491,31 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             _ => Vec::new(),
         };
         let inline: &[u8] = if spilled { &[] } else { &packed };
+        let delta = (sole.is_some() && crate::formats::gate_deltas_written()).then(|| {
+            let whole = (keyframed(seq)
+                && !crate::sim::mutated(crate::sim::Mutation::DeltaKeyframeSkipped))
+                || (gate.header.kind == Kind::Compaction
+                    && !crate::sim::mutated(crate::sim::Mutation::DeltaCompactionChained));
+            let previous = self
+                .deltas
+                .get(&session.key())
+                .filter(|(at, _)| !whole && at.checked_add(1) == Some(seq));
+            crate::delta::encode(
+                session.key(),
+                &gate.bytes,
+                previous.as_ref().map(|(_, plain)| &**plain),
+            )
+        });
+        let stored: &[u8] = delta
+            .as_ref()
+            .and_then(|delta| delta.row.as_deref())
+            .unwrap_or(&gate.bytes);
         let gate_query = match sole {
             Some(id) => SqlQuery {
                 sql: sql.sole_gate,
                 params: vec![
                     SqlParam::Int(id),
-                    SqlParam::Bytes(&gate.bytes),
+                    SqlParam::Bytes(stored),
                     SqlParam::Bytes(inline),
                 ],
             },
@@ -577,6 +598,20 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             self.batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
                 .await
         };
+        match (&outcome, delta) {
+            (
+                Ok(()),
+                Some(crate::delta::Delta {
+                    plain: Some(plain), ..
+                }),
+            ) => {
+                self.deltas.insert(session.key(), (seq, Arc::from(plain)));
+            }
+            (Ok(()), None) => {}
+            _ => {
+                self.deltas.remove_if(&session.key(), |_| true);
+            }
+        }
         match outcome {
             Ok(()) => {}
             Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {
@@ -649,6 +684,28 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         limit: u64,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
+        match self
+            .gates_after_from(session, after, limit, after, sink)
+            .await
+        {
+            (_, true) => {
+                let from = keyframe_floor(after.saturating_add(1)).saturating_sub(1);
+                self.gates_after_from(session, after, limit, from, sink)
+                    .await
+                    .0
+            }
+            (read, false) => read,
+        }
+    }
+
+    async fn gates_after_from(
+        &self,
+        session: &Session,
+        after: u64,
+        limit: u64,
+        from: u64,
+        sink: &mut dyn LiveSink,
+    ) -> (Result<Head, StoreError>, bool) {
         let key = signed(session.key());
         let until = after.saturating_add(limit).min(SEQ_MAX);
         let rows = self.sqlite_rows();
@@ -657,19 +714,22 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             params: vec![
                 SqlParam::Int(key),
                 SqlParam::Int(SPAN),
-                SqlParam::Int(signed(after)),
+                SqlParam::Int(signed(from)),
                 SqlParam::Int(signed(until)),
             ],
         };
         let statements = [self.head_query(session), query];
         let mut read: Option<(Head, u64)> = None;
         let mut failed = None;
+        let mut undelta = Undelta::new(session.key());
         let mut on_row = |statement: usize, columns: &[Option<&[u8]>]| {
             if statement == 0 {
                 let row = Self::owned(session, Row::read(rows, columns)?)?;
                 let head = row.head();
-                sink.head(head)?;
-                read = Some((head, after.saturating_add(1)));
+                if from == after {
+                    sink.head(head)?;
+                }
+                read = Some((head, from.saturating_add(1)));
                 return Ok(());
             }
             let Some((_, expected)) = read.as_mut() else {
@@ -682,28 +742,45 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     "the history gates skip from {expected} to {seq}"
                 )));
             }
-            sink.gate(seq, &blob(rows, columns, 1)?)?;
+            let body = blob(rows, columns, 1)?;
+            let undone = undelta.gate(seq, &body)?;
+            if seq > after {
+                match undone {
+                    Undone::Record(record) => sink.gate(seq, record)?,
+                    Undone::Plain(gate) => sink.gate_plain(seq, gate)?,
+                }
+            }
             *expected += 1;
             Ok(())
         };
-        self.batch(SqlAccess::Read, "mws_gates_after", &statements, &mut on_row)
-            .await?;
+        let ran = self
+            .batch(SqlAccess::Read, "mws_gates_after", &statements, &mut on_row)
+            .await;
+        if let Err(error) = ran {
+            return (Err(error), undelta.orphaned() && from == after);
+        }
         if let Some(error) = failed {
-            return Err(error);
+            return (Err(error), false);
         }
         let Some((head, expected)) = read else {
-            return Err(StoreError::NotCommitted(
-                "the session was never claimed".to_owned(),
-            ));
+            return (
+                Err(StoreError::NotCommitted(
+                    "the session was never claimed".to_owned(),
+                )),
+                false,
+            );
         };
         let end = until.min(head.last);
         if head.last > 0 && expected <= end {
-            return Err(invalid(format!(
-                "the history gates end at {} below {end}",
-                expected - 1
-            )));
+            return (
+                Err(invalid(format!(
+                    "the history gates end at {} below {end}",
+                    expected - 1
+                ))),
+                false,
+            );
         }
-        Ok(head)
+        (Ok(head), false)
     }
 
     pub(crate) async fn session_tips_sqlite(&self) -> Result<Vec<(String, u64)>, StoreError> {
@@ -741,6 +818,28 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         until: Option<u64>,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
+        match self
+            .live_range_from(session, after, until, after, sink)
+            .await
+        {
+            (_, true) => {
+                let from = keyframe_floor(after.saturating_add(1)).saturating_sub(1);
+                self.live_range_from(session, after, until, from, sink)
+                    .await
+                    .0
+            }
+            (read, false) => read,
+        }
+    }
+
+    async fn live_range_from(
+        &self,
+        session: &Session,
+        after: u64,
+        until: Option<u64>,
+        from: u64,
+        sink: &mut dyn LiveSink,
+    ) -> (Result<Head, StoreError>, bool) {
         let key = signed(session.key());
         let rows = self.sqlite_rows();
         let query = match until {
@@ -749,7 +848,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 params: vec![
                     SqlParam::Int(key),
                     SqlParam::Int(SPAN),
-                    SqlParam::Int(signed(after)),
+                    SqlParam::Int(signed(from)),
                     SqlParam::Int(signed(until.min(SEQ_MAX))),
                 ],
             },
@@ -762,19 +861,22 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 params: vec![
                     SqlParam::Int(key),
                     SqlParam::Int(SPAN),
-                    SqlParam::Int(signed(after)),
+                    SqlParam::Int(signed(from)),
                 ],
             },
         };
         let statements = [self.head_query(session), query];
         let mut read: Option<(Head, u64)> = None;
         let mut failed = None;
+        let mut undelta = Undelta::new(session.key());
         let mut rows = |statement: usize, columns: &[Option<&[u8]>]| {
             if statement == 0 {
                 let row = Self::owned(session, Row::read(rows, columns)?)?;
                 let head = row.head();
-                sink.head(head)?;
-                read = Some((head, head.first().max(after.saturating_add(1))));
+                if from == after {
+                    sink.head(head)?;
+                }
+                read = Some((head, head.first().max(from.saturating_add(1))));
                 return Ok(());
             }
             let Some((_, expected)) = read.as_mut() else {
@@ -787,28 +889,45 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     "the live gates skip from {expected} to {seq}"
                 )));
             }
-            sink.gate(seq, &blob(rows, columns, 1)?)?;
+            let body = blob(rows, columns, 1)?;
+            let undone = undelta.gate(seq, &body)?;
+            if seq > after {
+                match undone {
+                    Undone::Record(record) => sink.gate(seq, record)?,
+                    Undone::Plain(gate) => sink.gate_plain(seq, gate)?,
+                }
+            }
             *expected += 1;
             Ok(())
         };
-        self.batch(SqlAccess::Read, "mws_live", &statements, &mut rows)
-            .await?;
+        let ran = self
+            .batch(SqlAccess::Read, "mws_live", &statements, &mut rows)
+            .await;
+        if let Err(error) = ran {
+            return (Err(error), undelta.orphaned() && from == after);
+        }
         if let Some(error) = failed {
-            return Err(error);
+            return (Err(error), false);
         }
         let Some((head, expected)) = read else {
-            return Err(StoreError::NotCommitted(
-                "the session was never claimed".to_owned(),
-            ));
+            return (
+                Err(StoreError::NotCommitted(
+                    "the session was never claimed".to_owned(),
+                )),
+                false,
+            );
         };
         let end = until.map_or(head.last, |until| until.min(head.last));
         if head.last > 0 && expected <= end {
-            return Err(invalid(format!(
-                "the live gates end at {} below {end}",
-                expected - 1
-            )));
+            return (
+                Err(invalid(format!(
+                    "the live gates end at {} below {end}",
+                    expected - 1
+                ))),
+                false,
+            );
         }
-        Ok(head)
+        (Ok(head), false)
     }
 
     pub(crate) async fn live_tip_sqlite(
@@ -826,6 +945,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             },
         ];
         let mut read: Option<Head> = None;
+        let mut chained = None;
         let mut rows = |statement: usize, columns: &[Option<&[u8]>]| {
             if statement == 0 {
                 let row = Self::owned(session, Row::read(rows, columns)?)?;
@@ -841,7 +961,12 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 return Err(invalid("the tip gate arrived before the head"));
             }
             let seq = unsigned(int(columns, 0)?);
-            sink.gate(seq, &blob(rows, columns, 1)?)?;
+            let body = blob(rows, columns, 1)?;
+            if body.first() == Some(&DELTA_MARK) {
+                chained = Some(seq);
+                return Ok(());
+            }
+            sink.gate(seq, &body)?;
             Ok(())
         };
         self.batch(SqlAccess::Read, "mws_live_tip", &statements, &mut rows)
@@ -851,7 +976,53 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 "the session was never claimed".to_owned(),
             ));
         };
+        if let Some(seq) = chained {
+            self.chained_sqlite(session, seq, sink).await?;
+        }
         Ok(head)
+    }
+
+    async fn chained_sqlite(
+        &self,
+        session: &Session,
+        seq: u64,
+        sink: &mut dyn LiveSink,
+    ) -> Result<(), StoreError> {
+        let rows = self.sqlite_rows();
+        let from = keyframe_floor(seq).saturating_sub(1);
+        let statements = [SqlQuery {
+            sql: self::statements(rows).gates_after,
+            params: vec![
+                SqlParam::Int(signed(session.key())),
+                SqlParam::Int(SPAN),
+                SqlParam::Int(signed(from)),
+                SqlParam::Int(signed(seq)),
+            ],
+        }];
+        let mut undelta = Undelta::new(session.key());
+        let mut delivered = false;
+        let mut on_row = |_: usize, columns: &[Option<&[u8]>]| {
+            let at = unsigned(int(columns, 0)?);
+            let body = blob(rows, columns, 1)?;
+            let undone = undelta.gate(at, &body)?;
+            if at == seq {
+                delivered = true;
+                match undone {
+                    Undone::Record(record) => sink.gate(seq, record)?,
+                    Undone::Plain(gate) => sink.gate_plain(seq, gate)?,
+                }
+            }
+            Ok(())
+        };
+        self.batch(SqlAccess::Read, "mws_gate_chain", &statements, &mut on_row)
+            .await?;
+        if delivered {
+            Ok(())
+        } else {
+            Err(invalid(format!(
+                "delta gate {seq} has no chain to its keyframe"
+            )))
+        }
     }
 
     pub(crate) async fn chunks_sqlite(

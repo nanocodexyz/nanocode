@@ -3,6 +3,7 @@ use nanocode_platform::{MaybeSend, MaybeSync};
 use nanocode_sync::Atom;
 use std::collections::BTreeSet;
 
+pub use crate::delta::PlainGate;
 use crate::wire::{CHECK_BYTES, Encoded, Hash, Kind, session_key};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -175,6 +176,10 @@ pub trait LiveSink: MaybeSend {
 
     fn chunk(&mut self, _key: ChunkKey, _body: &[u8]) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    fn gate_plain(&mut self, seq: u64, gate: &PlainGate) -> Result<(), StoreError> {
+        self.gate(seq, &gate.record()?)
     }
 }
 
@@ -447,6 +452,13 @@ pub trait GateStore: MaybeSend + MaybeSync {
                     Ok(())
                 }
 
+                fn gate_plain(&mut self, seq: u64, gate: &PlainGate) -> Result<(), StoreError> {
+                    if seq > self.after {
+                        self.sink.gate_plain(seq, gate)?;
+                    }
+                    Ok(())
+                }
+
                 fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {
                     self.sink.template(digest, body)
                 }
@@ -545,6 +557,14 @@ impl LiveSink for Until<'_> {
             return Err(StoreError::Backend(PAST_RANGE.to_owned()));
         }
         self.sink.gate(seq, record)
+    }
+
+    fn gate_plain(&mut self, seq: u64, gate: &PlainGate) -> Result<(), StoreError> {
+        if seq > self.until {
+            self.past = true;
+            return Err(StoreError::Backend(PAST_RANGE.to_owned()));
+        }
+        self.sink.gate_plain(seq, gate)
     }
 
     fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {

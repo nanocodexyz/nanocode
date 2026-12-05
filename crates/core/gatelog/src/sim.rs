@@ -35,10 +35,14 @@ pub enum Mutation {
     SnapshotChunkMissing,
     AtRiskRoundsIgnored,
     AtRiskCancelDropsCost,
+    SnapshotChunkKeysUnindexed,
+    DeltaCheckSkipped,
+    DeltaKeyframeSkipped,
+    DeltaCompactionChained,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 35] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -70,6 +74,10 @@ impl Mutation {
         Self::SnapshotChunkMissing,
         Self::AtRiskRoundsIgnored,
         Self::AtRiskCancelDropsCost,
+        Self::SnapshotChunkKeysUnindexed,
+        Self::DeltaCheckSkipped,
+        Self::DeltaKeyframeSkipped,
+        Self::DeltaCompactionChained,
     ];
 
     #[must_use]
@@ -107,6 +115,10 @@ impl Mutation {
             Self::SnapshotChunkMissing => "snapshot_chunk_missing",
             Self::AtRiskRoundsIgnored => "at_risk_rounds_ignored",
             Self::AtRiskCancelDropsCost => "at_risk_cancel_drops_cost",
+            Self::SnapshotChunkKeysUnindexed => "snapshot_chunk_keys_unindexed",
+            Self::DeltaCheckSkipped => "delta_check_skipped",
+            Self::DeltaKeyframeSkipped => "delta_keyframe_skipped",
+            Self::DeltaCompactionChained => "delta_compaction_chained",
         }
     }
 
@@ -213,4 +225,17 @@ pub(crate) fn snapshot_unread(version: u8) -> bool {
 /// replays its gates instead of folding from the snapshot.
 pub fn written_snapshot_unread() -> bool {
     snapshot_written().is_some_and(snapshot_unread)
+}
+
+static GATE_DELTAS_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Lets sole SQLite stores in this process write delta gate rows before their default flips, for
+/// simulators and benchmarks; production processes never call it.
+pub fn release_gate_deltas(released: bool) {
+    GATE_DELTAS_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn gate_deltas_released() -> bool {
+    GATE_DELTAS_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
 }
