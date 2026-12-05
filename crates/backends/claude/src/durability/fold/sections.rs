@@ -18,6 +18,7 @@ const COLD_SLOT: u8 = v7::RECORD_COLD;
 const INDEXED: u8 = v7::RECORD_INDEXED;
 const KNOWN: u8 = v7::RECORD_INDEX_KNOWN;
 const CLEARABLE: u8 = v7::RECORD_CLEARABLE;
+const OUTPUT_CONFIG: u8 = v7::RECORD_OUTPUT_CONFIG;
 const BASH: u16 = v7::BLOCK_BASH;
 const UNNAMED: u32 = u32::MAX;
 
@@ -80,6 +81,8 @@ pub(crate) struct FoldIndex {
     dictionary: &'static [u8],
     records: Box<[(u8, u32)]>,
     words: Option<Box<[u32]>>,
+    lens: Option<Box<[u32]>>,
+    units: Option<Box<[u32]>>,
     decoded: OnceLock<Option<Decoded>>,
 }
 
@@ -91,6 +94,20 @@ struct Decoded {
 impl FoldIndex {
     pub(crate) fn word(&self, message: u32) -> Option<u32> {
         self.words.as_ref()?.get(message as usize).copied()
+    }
+
+    pub(crate) fn unit(&self, message: u32) -> Option<u32> {
+        self.units.as_ref()?.get(message as usize).copied()
+    }
+
+    pub(crate) fn json_len(&self, message: u32) -> Option<usize> {
+        self.lens.as_ref()?.get(message as usize).map(|len| *len as usize)
+    }
+
+    pub(crate) fn output_config(&self, message: u32) -> Option<bool> {
+        self.words.as_ref()?;
+        let (flags, _) = self.records.get(message as usize)?;
+        Some(flags & OUTPUT_CONFIG != 0)
     }
 
     pub(crate) fn clearable(&self, message: u32) -> Option<bool> {
@@ -154,7 +171,7 @@ fn index_frames(area: &[u8], version: u8) -> Option<Vec<(usize, usize)>> {
     if area.is_empty() {
         return Some(Vec::new());
     }
-    if version != GROUPED {
+    if version < GROUPED {
         return Some(vec![(0, area.len())]);
     }
     let count_at = area.len().checked_sub(4)?;
@@ -329,7 +346,11 @@ pub(super) fn restore(
             INDEXED if flags == 0 && slot == 0 && block == 0 && len == 0 => {
                 kept.push(Kept::Indexed(None));
             }
-            COLD_SLOT if flags & !(KNOWN | CLEARABLE) == 0 && (flags & KNOWN != 0 || len == 0) => {
+            COLD_SLOT
+                if flags & !(KNOWN | CLEARABLE | OUTPUT_CONFIG) == 0
+                    && (version >= WORDS || flags & OUTPUT_CONFIG == 0)
+                    && (flags & KNOWN != 0 || len == 0) =>
+            {
                 if slots_checked {
                     let named = names
                         .get_mut(block)
@@ -360,6 +381,16 @@ pub(super) fn restore(
         words: (version >= WORDS).then(|| {
             (0..n)
                 .map(|record| u32::from_le_bytes(word(column(12, 4, record), 0)))
+                .collect()
+        }),
+        lens: (version >= WORDS).then(|| {
+            (0..n)
+                .map(|record| u32::from_le_bytes(word(column(16, 4, record), 0)))
+                .collect()
+        }),
+        units: (version >= WORDS).then(|| {
+            (0..n)
+                .map(|record| u32::from_le_bytes(word(column(20, 4, record), 0)))
                 .collect()
         }),
         decoded: OnceLock::new(),

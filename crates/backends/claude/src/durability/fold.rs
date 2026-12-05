@@ -670,6 +670,26 @@ impl ColdBlock {
         self.words[usize::from(slot)]
     }
 
+    pub(crate) fn unit(&self, slot: u16) -> u32 {
+        if self.columns.get().is_none()
+            && let Some((index, messages)) = &self.shared
+            && let Some(unit) = index.unit(messages[usize::from(slot)])
+        {
+            return unit;
+        }
+        self.units[usize::from(slot)]
+    }
+
+    pub(crate) fn has_output_config(&self, slot: u16) -> bool {
+        if self.columns.get().is_none()
+            && let Some((index, messages)) = &self.shared
+            && let Some(held) = index.output_config(messages[usize::from(slot)])
+        {
+            return held;
+        }
+        self.output_configs[usize::from(slot)]
+    }
+
     pub(crate) fn clearable(&self, slot: u16) -> bool {
         if self.columns.get().is_none()
             && let Some((index, messages)) = &self.shared
@@ -829,6 +849,12 @@ impl ColdBlock {
     }
 
     pub(crate) fn len_at(&self, slot: u16) -> usize {
+        if self.columns.get().is_none()
+            && let Some((index, messages)) = &self.shared
+            && let Some(len) = index.json_len(messages[usize::from(slot)])
+        {
+            return len;
+        }
         let idx = usize::from(slot);
         let start = idx
             .checked_sub(1)
@@ -1032,7 +1058,7 @@ impl ColdRaw<'_> {
     }
 
     fn has_output_config(&self) -> bool {
-        self.block.output_configs[usize::from(self.slot)]
+        self.block.has_output_config(self.slot)
     }
 
     fn results(&self) -> &Results {
@@ -1582,7 +1608,7 @@ impl Kept {
         let (message, memo) = match self {
             Self::Message(boxed) => (&boxed.0, &boxed.1),
             Self::Raw(raw) => return Some(units(raw.json.as_bytes())),
-            Self::Cold(block, slot) => return Some(u64::from(block.units[usize::from(*slot)])),
+            Self::Cold(block, slot) => return Some(u64::from(block.unit(*slot))),
             Self::Indexed(_) => return None,
         };
         Some(*memo.units.get_or_init(|| {

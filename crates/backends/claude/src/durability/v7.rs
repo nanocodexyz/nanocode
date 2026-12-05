@@ -5,7 +5,7 @@ pub(crate) const SNAPSHOT_SECTIONS: u8 = 7;
 pub(crate) const FOLD_COLD_VERSION: u8 = 3;
 pub(crate) const FOLD_COLD_GROUPED: u8 = 2;
 pub(crate) const FOLD_COLD_WORDS: u8 = 3;
-pub(crate) const FOLD_COLD_RECORD_WORDS: usize = 16;
+pub(crate) const FOLD_COLD_RECORD_WORDS: usize = 24;
 pub(crate) const FOLD_COLD_INDEX_GROUP: usize = 256;
 pub(crate) const FOLD_COLD_HEAD: usize = 32;
 pub(crate) const FOLD_COLD_BLOCK: usize = 24;
@@ -18,6 +18,7 @@ pub(crate) const RECORD_INDEXED: u8 = 1;
 
 pub(crate) const RECORD_INDEX_KNOWN: u8 = 1 << 0;
 pub(crate) const RECORD_CLEARABLE: u8 = 1 << 1;
+pub(crate) const RECORD_OUTPUT_CONFIG: u8 = 1 << 2;
 
 pub(crate) const BLOCK_BASH: u16 = 1 << 0;
 

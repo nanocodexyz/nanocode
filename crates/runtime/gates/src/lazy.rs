@@ -76,7 +76,9 @@ impl LazyBytes for LazyHole {
         if end as u64 > self.len {
             return None;
         }
-        if let Some(whole) = self.whole.get() {
+        if self.materialize()
+            && let Some(whole) = self.whole.get()
+        {
             return Some(whole[start..end].to_vec());
         }
         let mut out = Vec::with_capacity(end - start);

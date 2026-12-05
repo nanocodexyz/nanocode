@@ -44,7 +44,14 @@ impl Records {
         }
     }
 
-    fn push(&mut self, kind: u8, flags: u8, slot: u16, block: u32, (len, words): (u32, u32)) {
+    fn push(
+        &mut self,
+        kind: u8,
+        flags: u8,
+        slot: u16,
+        block: u32,
+        (len, words, json, units): (u32, u32, u32, u32),
+    ) {
         let (count, at) = (self.count, self.at);
         assert!(
             at < count,
@@ -57,6 +64,8 @@ impl Records {
         bytes[4 * count + 4 * at..4 * count + 4 * at + 4].copy_from_slice(&block.to_le_bytes());
         bytes[8 * count + 4 * at..8 * count + 4 * at + 4].copy_from_slice(&len.to_le_bytes());
         bytes[12 * count + 4 * at..12 * count + 4 * at + 4].copy_from_slice(&words.to_le_bytes());
+        bytes[16 * count + 4 * at..16 * count + 4 * at + 4].copy_from_slice(&json.to_le_bytes());
+        bytes[20 * count + 4 * at..20 * count + 4 * at + 4].copy_from_slice(&units.to_le_bytes());
         self.at += 1;
     }
 
@@ -76,10 +85,16 @@ impl Writing {
         flags: u8,
         slot: u16,
         block: u32,
-        (entry, words): (&[u8], u32),
+        (entry, words, json, units): (&[u8], u32, usize, u64),
     ) -> Result<(), FoldError> {
-        self.records
-            .push(kind, flags, slot, block, (len32(entry.len())?, words));
+        let units = u32::try_from(units).map_err(|_| encode("a message's units fit u32"))?;
+        self.records.push(
+            kind,
+            flags,
+            slot,
+            block,
+            (len32(entry.len())?, words, len32(json)?, units),
+        );
         self.index.extend_from_slice(entry);
         if self.records.at % v7::FOLD_COLD_INDEX_GROUP == 0 {
             self.marks.push(self.index.len());
@@ -101,10 +116,10 @@ impl Writing {
         let clearable = block.clearable(slot);
         self.record(
             v7::RECORD_COLD,
-            flags(clearable),
+            flags(clearable, block.has_output_config(slot)),
             slot,
             ordinal,
-            (entry, block.word(slot)),
+            (entry, block.word(slot), block.len_at(slot), u64::from(block.unit(slot))),
         )
     }
 
@@ -127,10 +142,10 @@ impl Writing {
         let clearable = !matches!(raw.results, Results::None);
         self.record(
             v7::RECORD_COLD,
-            flags(clearable),
+            flags(clearable, raw.has_output_config),
             slot,
             block,
-            (&entry, raw.words),
+            (&entry, raw.words, raw.json.len(), super::units(raw.json.as_bytes())),
         )?;
         self.loose_bytes += raw.json.len();
         self.loose.push(raw);
@@ -233,7 +248,7 @@ impl FoldCold {
             };
             start = end;
             match &kept {
-                Kept::Indexed(_) => writing.record(v7::RECORD_INDEXED, 0, 0, 0, (&[], 0))?,
+                Kept::Indexed(_) => writing.record(v7::RECORD_INDEXED, 0, 0, 0, (&[], 0, 0, 0))?,
                 Kept::Cold(block, slot) => writing.cold(block, *slot, entry)?,
                 Kept::Raw(raw) => writing.loose((**raw).clone(), entry)?,
                 Kept::Message(boxed) => writing.loose(Raw::of(&boxed.0), entry)?,
@@ -322,8 +337,14 @@ impl FoldCold {
     }
 }
 
-const fn flags(clearable: bool) -> u8 {
-    v7::RECORD_INDEX_KNOWN | if clearable { v7::RECORD_CLEARABLE } else { 0 }
+const fn flags(clearable: bool, output_config: bool) -> u8 {
+    v7::RECORD_INDEX_KNOWN
+        | if clearable { v7::RECORD_CLEARABLE } else { 0 }
+        | if output_config {
+            v7::RECORD_OUTPUT_CONFIG
+        } else {
+            0
+        }
 }
 
 const BODIES_REGION: usize = 3;
