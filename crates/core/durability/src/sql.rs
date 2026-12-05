@@ -119,6 +119,15 @@ impl SqlDialect {
     }
 }
 
+pub trait BlockingSql: MaybeSend + MaybeSync {
+    fn query(
+        &self,
+        operation: &'static str,
+        statements: &[SqlQuery<'_>],
+        sink: &mut dyn SqlSink,
+    ) -> Result<(), StoreError>;
+}
+
 pub trait Sql: MaybeSend + MaybeSync {
     fn transaction<'a>(
         &'a self,
@@ -161,6 +170,10 @@ pub trait Sql: MaybeSend + MaybeSync {
     }
 
     fn concurrent(self: Arc<Self>) -> Option<Arc<dyn Sql>> {
+        None
+    }
+
+    fn blocking(&self) -> Option<Arc<dyn BlockingSql>> {
         None
     }
 

@@ -2,7 +2,7 @@ use std::{cell::RefCell, sync::Arc};
 
 use nanocode_agent::{GateLog, TurnLog};
 use nanocode_gatelog::{
-    CHECK_BYTES, GateStore, MemoryGates, Session, open_snapshot, seal_snapshot,
+    CHECK_BYTES, GateStore, MemoryGates, Session, SnapshotSink, open_snapshot, seal_snapshot,
 };
 use nanocode_gates::GateFacts;
 use serde_json::Value;
@@ -350,6 +350,131 @@ fn unpaid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
     }
 }
 
+struct Eager(bool);
+
+impl Eager {
+    fn new() -> Self {
+        Self(nanocode_gates::sim::read_snapshots_eagerly(true))
+    }
+}
+
+impl Drop for Eager {
+    fn drop(&mut self) {
+        nanocode_gates::sim::read_snapshots_eagerly(self.0);
+    }
+}
+
+fn next_turn(
+    seed: u64,
+    clock: &Arc<Clock>,
+    (gates, draws): (&MemoryGates, Draws),
+    eager: bool,
+) -> Result<(Vec<String>, Option<Vec<u8>>, String), String> {
+    let _eager = eager.then(Eager::new);
+    let copy = Arc::new(gates.copied());
+    let shared = closed(draws, 1);
+    finished(seed, clock, &copy, &shared, "the turn after a resume")?;
+    let tip = run_in(seed, clock, copy.tip(&Session::new(SESSION)))?
+        .map_err(|error| error.to_string())?;
+    Ok((
+        shared.bodies.read(Clone::clone),
+        stored(seed, clock, &copy)?,
+        format!("{tip:?}"),
+    ))
+}
+
+const LAZY: &[(u8, u32)] = &[(nanocode_gatelog::sections::FOLD_COLD, 3)];
+
+fn missing_lazy_row(
+    seed: u64,
+    clock: &Arc<Clock>,
+    gates: &MemoryGates,
+    (first, eager): (&Arc<Shared>, &Read),
+    shape: &str,
+) -> Result<(), String> {
+    let session = Session::new(SESSION);
+    let Some(head) = run_in(seed, clock, gates.snapshot(&session))?
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let mut assembler = nanocode_gatelog::sections::Assembler::lazy(session.key(), LAZY);
+    assembler
+        .row(&[], &head)
+        .map_err(|error| error.to_string())?;
+    let Some(row) = assembler
+        .holes()
+        .first()
+        .and_then(|hole| hole.rows.last())
+        .map(|row| row.key.clone())
+    else {
+        return Ok(());
+    };
+    let copy = gates.copied();
+    run_in(seed, clock, async {
+        copy.put_snapshot_rows(
+            &session,
+            nanocode_gatelog::SnapshotRows {
+                head: &head,
+                rows: &[],
+                dropped: std::slice::from_ref(&row),
+                cleared: false,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())
+    })??;
+    let refused = nanocode_gates::sim::sections_refused();
+    let read = {
+        let _lenient = Lenient::new();
+        run_in(seed, clock, read(&copy, Arc::clone(first)))??
+    };
+    if nanocode_gates::sim::sections_refused() == refused {
+        return Err(format!(
+            "claude_gates_snapshot_lazy_missing: a session resumed lazily from a fold snapshot missing a cold chunk row ({shape}) opened it instead of folding its gate log"
+        ));
+    }
+    if read.request != eager.request || read.history != eager.history {
+        return Err(format!(
+            "claude_gates_snapshot_lazy_missing: a session that refused a fold snapshot missing a cold chunk row ({shape}) renders other content than the full snapshot"
+        ));
+    }
+    Ok(())
+}
+
+fn lazy_matches_eager(
+    seed: u64,
+    clock: &Arc<Clock>,
+    (gates, draws): (&MemoryGates, Draws),
+    first: &Arc<Shared>,
+    shape: &str,
+) -> Result<(), String> {
+    let lazy = run_in(seed, clock, read(gates, Arc::clone(first)))??;
+    let eager = {
+        let _eager = Eager::new();
+        run_in(seed, clock, read(gates, Arc::clone(first)))??
+    };
+    if lazy.request != eager.request || lazy.turns != eager.turns || lazy.history != eager.history {
+        return Err(format!(
+            "claude_gates_snapshot_lazy: a session that read its fold snapshot's cold chunk rows lazily ({shape}) renders or lists other content than one that read them at open"
+        ));
+    }
+    missing_lazy_row(seed, clock, gates, (first, &eager), shape)?;
+    let (lazy_wire, lazy_snapshot, lazy_tip) = next_turn(seed, clock, (gates, draws), false)?;
+    let (eager_wire, eager_snapshot, eager_tip) = next_turn(seed, clock, (gates, draws), true)?;
+    if lazy_wire != eager_wire {
+        return Err(format!(
+            "claude_gates_snapshot_lazy: the turn after a lazy resume ({shape}) sent other requests than the turn after an eager one"
+        ));
+    }
+    if lazy_tip != eager_tip || lazy_snapshot != eager_snapshot {
+        return Err(format!(
+            "claude_gates_snapshot_lazy: the turn after a lazy resume ({shape}) wrote other gates or another fold snapshot than the turn after an eager one"
+        ));
+    }
+    Ok(())
+}
+
 struct Forced;
 
 impl Drop for Forced {
@@ -419,6 +544,7 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         &format!("{shape}, closed"),
     )?;
     resumed_reuses_wire(seed, clock, (&gates, draws), &shape)?;
+    lazy_matches_eager(seed, clock, (&gates, draws), &first, &shape)?;
     let _lenient = Lenient::new();
     for (what, damaged) in sectioned::damaged(&body, Session::new(SESSION).key(), codec(draws.bulk))
     {

@@ -16,38 +16,39 @@ pub use blob::{BlobKey, BlobStore, BlobUrl, SharedBlobStore, base64_data_url, ge
 pub use fact::{
     AgentMessageInput, Base, BlobRef, BlockRef, ContentRef, DIGEST_BYTES, Decision, Digest,
     Divergence, DurableFold, EffectResult, Fact, FactSink, FoldError, Folded, Input, InputKind,
-    Intent, IntentTarget, MARKER_FORMATS, Marker, MarkerFormat, ModelOut, Outcome, OwnedFact,
-    PackRead, PackSource, Packed, SectionSource, Seen, Snapshot, Split, Start, StoredFact,
-    TurnStatus,
-    VALUE_INLINE_BYTES, Value, Values, referenced,
+    Intent, IntentTarget, LazyBytes, MARKER_FORMATS, Marker, MarkerFormat, ModelOut, Outcome,
+    OwnedFact, PackRead, PackSource, Packed, SectionSource, Seen, Snapshot, Split, Start,
+    StoredFact, TurnStatus, VALUE_INLINE_BYTES, Value, Values, referenced,
 };
 pub use fact_log::{
     Append, FactLog, FactLogs, Opening, Replay, commit_fact, commit_fact_with, fold_facts,
 };
 pub use kv::{KeyValue, KeyValueStore, Versioned};
-pub use payload::EncodedPayload;
-pub use text::Text;
-pub use row::{Examined, PageCodec, RowStore};
 pub use migrated::Migrated;
+pub use payload::EncodedPayload;
+pub use row::{Examined, PageCodec, RowStore};
 pub use sql::{
-    Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Sql, SqlAccess, SqlDialect, SqlParam,
-    Schema, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore, Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format,
+    BlockingSql, Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Schema, Sql,
+    SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore,
+    Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format,
     migrate_format_then,
 };
 pub use staged::{StagedStore, StagedWrites};
 pub use state::{
-    CoveredPage, DurableCheckpoint, FirstReceipt, IdentifiedSteerReceipt, JournalState, OperationState,
-    OperationStatus, Operations, RetainedCheckpoint, SteerScan, SteerState, StepState, StepStatus,
-    Transition,
+    CoveredPage, DurableCheckpoint, FirstReceipt, IdentifiedSteerReceipt, JournalState,
+    OperationState, OperationStatus, Operations, RetainedCheckpoint, SteerScan, SteerState,
+    StepState, StepStatus, Transition,
 };
 pub use store::{
-    BriefFilter, BriefState, ChildPlace, preview_text, prompt_preview, prompt_text, ChildScopes, Colocation, Committed, EventCursor, EventHit, EventHits, EventOrder,
-    EventPage, EventQuery, EventRange, IndexedState, KnownSummary, Lease, ListedState,
-    ListedSummary, Loading, MemoryBudgeted, OwnedCommit, OwnedState, OwnerId, OwnerToken, Settle, StateCommit, StateCursor,
-    StatePage, StateQuery, StateReader, StateStore, StateSummary, StoreError, StoreEvent,
-    StoreFuture, StoreHandles, StoreRecord, StoreReplacement, StoreUpdate, StoredEvent,
-    StoredState, SummaryFilter, SummaryUpdate,
+    BriefFilter, BriefState, ChildPlace, ChildScopes, Colocation, Committed, EventCursor, EventHit,
+    EventHits, EventOrder, EventPage, EventQuery, EventRange, IndexedState, KnownSummary, Lease,
+    ListedState, ListedSummary, Loading, MemoryBudgeted, OwnedCommit, OwnedState, OwnerId,
+    OwnerToken, Settle, StateCommit, StateCursor, StatePage, StateQuery, StateReader, StateStore,
+    StateSummary, StoreError, StoreEvent, StoreFuture, StoreHandles, StoreRecord, StoreReplacement,
+    StoreUpdate, StoredEvent, StoredState, SummaryFilter, SummaryUpdate, preview_text,
+    prompt_preview, prompt_text,
 };
+pub use text::Text;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -249,7 +250,10 @@ impl std::fmt::Display for Error {
                 write!(formatter, "durability payload is invalid JSON: {value}")
             }
             Self::MissingPayload { part, key, of } => {
-                write!(formatter, "invalid durability state: missing payload {part} {key}")?;
+                write!(
+                    formatter,
+                    "invalid durability state: missing payload {part} {key}"
+                )?;
                 match of {
                     Some(of) => write!(formatter, " of {of}"),
                     None => Ok(()),

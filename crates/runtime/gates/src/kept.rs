@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
 use nanocode_durability_core::{
-    DIGEST_BYTES, Digest, FoldError, PackRead, PackSource, Packed, SectionSource, Snapshot, Split,
-    StoreError, Values,
+    DIGEST_BYTES, Digest, FoldError, LazyBytes, PackRead, PackSource, Packed, SectionSource,
+    Snapshot, Split, StoreError, Values,
 };
 use nanocode_gatelog::sections::{self, Assembled, Assembler, Chunks, Section, Sections};
 use nanocode_gatelog::{
-    Codec, GateStore, Hash, Head as GateHead, LiveContext, LiveError, LiveSections, Session,
-    SnapshotReader, SnapshotSink, SnapshotWriter, Tip, WireError, seal_snapshot_with,
+    ChunkRead, Codec, GateStore, Hash, Head as GateHead, LiveContext, LiveError, LiveSections,
+    Session, SnapshotReader, SnapshotSink, SnapshotWriter, Tip, WireError, seal_snapshot_with,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::lazy::{LazyHole, LazySection};
 use crate::sim::Refusal;
 use crate::turns::SnapshotTurns;
 
@@ -59,7 +60,76 @@ pub(crate) async fn read_snapshot(
     Ok(assembled)
 }
 
+pub(crate) const LAZY: &[(u8, u32)] = &[(sections::FOLD_COLD, 3)];
+
+pub(crate) type Holes = Vec<(u8, usize, Arc<LazyHole>)>;
+
 pub(crate) async fn read_snapshot_and_tip(
+    store: &dyn GateStore,
+    session: &Session,
+) -> Result<Option<(Assembled, Tip, Holes)>, StoreError> {
+    if !crate::sim::snapshots_eager()
+        && let Some(reader) = store.chunk_reader(session)
+    {
+        return read_lazily(store, session, &reader).await;
+    }
+    Ok(read_eagerly(store, session)
+        .await?
+        .map(|(assembled, tip)| (assembled, tip, Vec::new())))
+}
+
+async fn read_lazily(
+    store: &dyn GateStore,
+    session: &Session,
+    reader: &Arc<dyn ChunkRead>,
+) -> Result<Option<(Assembled, Tip, Holes)>, StoreError> {
+    let Some(mut head) = store.snapshot(session).await? else {
+        return Ok(None);
+    };
+    if crate::sim::mutated(crate::sim::Mutation::SnapshotHeadMisread)
+        && let Some(byte) = head.get_mut(1)
+    {
+        *byte ^= 0x40;
+    }
+    let tip = store.tip(session).await?;
+    let mut assembler = Assembler::lazy(session.key(), LAZY);
+    assembler.row(&[], &head)?;
+    let wanted = assembler.wanted();
+    if !wanted.is_empty() {
+        for (key, body) in wanted.iter().zip(reader.read(&wanted)?) {
+            if let Some(body) = body {
+                assembler.row(key, &body)?;
+            }
+        }
+    }
+    let refusal = if assembler.unread() {
+        Refusal::Version
+    } else {
+        Refusal::Broken
+    };
+    let Some(mut assembled) = assembler.finish() else {
+        crate::sim::refused_sections(refusal);
+        return Ok(None);
+    };
+    let holes: Holes = std::mem::take(&mut assembled.holes)
+        .into_iter()
+        .map(|hole| {
+            let (kind, at) = (hole.kind, hole.at);
+            (
+                kind,
+                at,
+                Arc::new(LazyHole::of(reader, session.key(), hole)),
+            )
+        })
+        .collect();
+    if !holes.iter().all(|(_, _, hole)| hole.lengths_hold()) {
+        crate::sim::refused_sections(Refusal::Broken);
+        return Ok(None);
+    }
+    Ok(tip.map(|tip| (assembled, tip, holes)))
+}
+
+async fn read_eagerly(
     store: &dyn GateStore,
     session: &Session,
 ) -> Result<Option<(Assembled, Tip)>, StoreError> {
@@ -312,7 +382,7 @@ impl Kept {
             sectioned_values(&mut head, &opened)?;
             let (state, packed) = read_sectioned_state(
                 &mut reader,
-                &opened,
+                (&opened, &Vec::new()),
                 session_key,
                 body,
                 kind,
@@ -329,14 +399,20 @@ impl Kept {
 
     pub(crate) fn decode_live(
         session_key: u64,
-        body: &[u8],
+        (body, holes): (&[u8], &Holes),
         tip: Tip,
         unvalidated: bool,
         verified: bool,
     ) -> Option<(Option<Self>, u64, u64, LiveContext)> {
         let verify = !verified && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
         if sections::sectioned(body) {
-            return match Self::decode_sectioned_live(session_key, body, tip, unvalidated, verify) {
+            return match Self::decode_sectioned_live(
+                session_key,
+                (body, holes),
+                tip,
+                unvalidated,
+                verify,
+            ) {
                 Ok(decoded) => decoded,
                 Err(refusal) => {
                     crate::sim::refused_sections(refusal);
@@ -383,7 +459,7 @@ impl Kept {
 
     fn decode_sectioned_live(
         session_key: u64,
-        body: &[u8],
+        (body, holes): (&[u8], &Holes),
         tip: Tip,
         unvalidated: bool,
         verify: bool,
@@ -409,7 +485,7 @@ impl Kept {
             Some(
                 read_sectioned_state(
                     &mut reader,
-                    &opened,
+                    (&opened, holes),
                     session_key,
                     body,
                     kind,
@@ -460,7 +536,15 @@ impl Kept {
             sections::FOLD_COLD,
         ] {
             if let Some(entry) = opened.entry(kind) {
-                live.stored_section(kind, (entry.codec == sections::RAW).then_some(entry.len));
+                let deferred: usize = holes
+                    .iter()
+                    .filter(|(held, _, _)| *held == kind)
+                    .map(|(_, _, hole)| usize::try_from(hole.len()).unwrap_or(usize::MAX))
+                    .sum();
+                live.stored_section(
+                    kind,
+                    (entry.codec == sections::RAW).then_some(entry.len + deferred),
+                );
             }
         }
         let (snap_seq, snap_root) = (head.last, head.root);
@@ -566,6 +650,7 @@ fn seal_sectioned(
         }
         sources.push((kind, Arc::clone(&source)));
         let mut section = if kind == sections::FOLD_COLD
+            && source.known_prefix().is_none()
             && !context.stays_raw(
                 kind,
                 usize::try_from(source.section_len()).unwrap_or(usize::MAX),
@@ -596,6 +681,11 @@ fn seal_sectioned(
         all.push(Section::raw(sections::VALUES, values));
     }
     let total: usize = all.iter().map(Section::len).sum();
+    if !(chunked && sections::chunks_pay(total)) {
+        for (_, source) in &sources {
+            source.hold().map_err(|error| error.to_string())?;
+        }
+    }
     if chunked && sections::chunks_pay(total) {
         let (mut cold_raw, mut index_raw) = (cold_raw, index_raw);
         for section in &mut all {
@@ -644,7 +734,7 @@ fn seal_sectioned(
 
 fn read_sectioned_state(
     reader: &mut SnapshotReader<'_>,
-    opened: &Sections<'_>,
+    (opened, holes): (&Sections<'_>, &Holes),
     session_key: u64,
     body: &[u8],
     kind: u8,
@@ -675,6 +765,7 @@ fn read_sectioned_state(
                 at,
                 len: state_len,
                 sections: Some(kept),
+                holes: holes.clone(),
             };
             Some((
                 RawValue::NULL.to_owned(),
@@ -739,6 +830,7 @@ fn read_state(
                 at,
                 len: state_len,
                 sections: None,
+                holes: Vec::new(),
             };
             Some((
                 RawValue::NULL.to_owned(),
@@ -756,6 +848,7 @@ struct SealedState {
     at: u64,
     len: u64,
     sections: Option<Vec<(u8, Arc<[u8]>)>>,
+    holes: Holes,
 }
 
 impl SealedState {
@@ -809,12 +902,14 @@ impl PackSource for SealedState {
             return Ok(Box::new(SliceRead {
                 bytes: state,
                 sections: self.sections.as_deref().unwrap_or_default(),
+                holes: &self.holes,
             }));
         }
         Ok(Box::new(SealedRead {
             reader: self.opened()?,
             left: self.len,
             sections: self.sections.as_deref().unwrap_or_default(),
+            holes: &self.holes,
         }))
     }
 
@@ -831,7 +926,18 @@ impl PackSource for SealedState {
             head,
             sections: kept
                 .iter()
-                .map(|(kind, bytes)| (*kind, Arc::new(Arc::clone(bytes)) as Arc<dyn SectionSource>))
+                .map(|(kind, bytes)| {
+                    let source: Arc<dyn SectionSource> =
+                        match self.holes.iter().find(|(held, _, _)| held == kind) {
+                            Some((_, at, hole)) => Arc::new(LazySection {
+                                bytes: Arc::clone(bytes),
+                                at: *at,
+                                hole: Arc::clone(hole),
+                            }),
+                            None => Arc::new(Arc::clone(bytes)),
+                        };
+                    (*kind, source)
+                })
                 .collect(),
         }))
     }
@@ -840,6 +946,14 @@ impl PackSource for SealedState {
 struct SliceRead<'a> {
     bytes: &'a [u8],
     sections: &'a [(u8, Arc<[u8]>)],
+    holes: &'a Holes,
+}
+
+fn lazy_of(holes: &Holes, kind: u8) -> Option<(usize, Arc<dyn LazyBytes>)> {
+    holes
+        .iter()
+        .find(|(held, _, _)| *held == kind)
+        .map(|(_, at, hole)| (*at, Arc::clone(hole) as Arc<dyn LazyBytes>))
 }
 
 impl PackRead for SliceRead<'_> {
@@ -862,12 +976,17 @@ impl PackRead for SliceRead<'_> {
             .find(|(kept, _)| *kept == kind)
             .map(|(_, bytes)| Arc::clone(bytes))
     }
+
+    fn lazy(&self, kind: u8) -> Option<(usize, Arc<dyn LazyBytes>)> {
+        lazy_of(self.holes, kind)
+    }
 }
 
 struct SealedRead<'a> {
     reader: SnapshotReader<'a>,
     left: u64,
     sections: &'a [(u8, Arc<[u8]>)],
+    holes: &'a Holes,
 }
 
 impl PackRead for SealedRead<'_> {
@@ -880,6 +999,10 @@ impl PackRead for SealedRead<'_> {
             .iter()
             .find(|(held, _)| *held == kind)
             .map(|(_, bytes)| Arc::clone(bytes))
+    }
+
+    fn lazy(&self, kind: u8) -> Option<(usize, Arc<dyn LazyBytes>)> {
+        lazy_of(self.holes, kind)
     }
 
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError> {

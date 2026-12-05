@@ -187,6 +187,12 @@ pub trait ChunkSink: MaybeSend {
     fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError>;
 }
 
+pub trait ChunkRead: MaybeSend + MaybeSync {
+    fn read(&self, suffixes: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, StoreError>;
+
+    fn lengths(&self, suffixes: &[Vec<u8>]) -> Result<Vec<Option<u64>>, StoreError>;
+}
+
 pub trait SnapshotSink: MaybeSend {
     fn row(&mut self, key: &[u8], body: &[u8]) -> Result<(), StoreError>;
 }
@@ -351,6 +357,10 @@ pub trait GateStore: MaybeSend + MaybeSync {
             self.snapshot_rows(session, sink).await?;
             self.tip(session).await
         })
+    }
+
+    fn chunk_reader(&self, _session: &Session) -> Option<std::sync::Arc<dyn ChunkRead>> {
+        None
     }
 
     fn keeps_cells(&self) -> bool {
@@ -691,6 +701,10 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
         sink: &'a mut dyn SnapshotSink,
     ) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
         self.inner.snapshot_rows_and_tip(session, sink)
+    }
+
+    fn chunk_reader(&self, session: &Session) -> Option<std::sync::Arc<dyn ChunkRead>> {
+        self.inner.chunk_reader(session)
     }
 
     fn keeps_cells(&self) -> bool {

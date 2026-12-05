@@ -11,6 +11,8 @@ const GROUPED: u8 = v7::FOLD_COLD_GROUPED;
 const HEAD: usize = v7::FOLD_COLD_HEAD;
 const BLOCK: usize = v7::FOLD_COLD_BLOCK;
 const RECORD: usize = v7::FOLD_COLD_RECORD;
+const RECORD_WORDS: usize = v7::FOLD_COLD_RECORD_WORDS;
+const WORDS: u8 = v7::FOLD_COLD_WORDS;
 const DICTIONARY_AT: usize = v7::FOLD_COLD_DICTIONARY_AT;
 const COLD_SLOT: u8 = v7::RECORD_COLD;
 const INDEXED: u8 = v7::RECORD_INDEXED;
@@ -77,6 +79,7 @@ pub(crate) struct FoldIndex {
     plain: usize,
     dictionary: &'static [u8],
     records: Box<[(u8, u32)]>,
+    words: Option<Box<[u32]>>,
     decoded: OnceLock<Option<Decoded>>,
 }
 
@@ -86,6 +89,16 @@ struct Decoded {
 }
 
 impl FoldIndex {
+    pub(crate) fn word(&self, message: u32) -> Option<u32> {
+        self.words.as_ref()?.get(message as usize).copied()
+    }
+
+    pub(crate) fn clearable(&self, message: u32) -> Option<bool> {
+        self.words.as_ref()?;
+        let (flags, _) = self.records.get(message as usize)?;
+        Some(flags & CLEARABLE != 0)
+    }
+
     pub(crate) fn is_known_empty(&self, message: u32) -> bool {
         if message == UNNAMED {
             return false;
@@ -165,8 +178,19 @@ struct Entry {
     bash: bool,
 }
 
-pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec<Kept>, FoldError> {
+pub(super) fn restore(
+    seq: u64,
+    section: &Arc<[u8]>,
+    count: usize,
+    lazy: Option<(usize, Arc<dyn nanocode_durability_core::LazyBytes>)>,
+) -> Result<Vec<Kept>, FoldError> {
     let bytes: &[u8] = section;
+    let hole_len = match &lazy {
+        Some((_, hole)) => {
+            usize::try_from(hole.len()).map_err(|_| malformed(seq, "lazy area length"))?
+        }
+        None => 0,
+    };
     if bytes.len() < HEAD {
         return Err(malformed(seq, "head"));
     }
@@ -205,8 +229,14 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
     let frames_at = index_at
         .checked_add(index_len)
         .ok_or_else(|| malformed(seq, "index area"))?;
-    if frames_at.checked_add(frames_len) != Some(bytes.len()) {
+    if frames_at.checked_add(frames_len) != bytes.len().checked_add(hole_len) {
         return Err(malformed(seq, "length its head gives"));
+    }
+    if lazy
+        .as_ref()
+        .is_some_and(|(at, _)| *at != frames_at || hole_len > frames_len)
+    {
+        return Err(malformed(seq, "lazy area at the start of its block bodies"));
     }
     if message_count != count {
         return Err(malformed(seq, "record for each message"));
@@ -250,13 +280,14 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
         return Err(malformed(seq, "blocks filling the frames area"));
     }
     let columns_checked = !crate::sim::mutated(crate::sim::Mutation::SnapshotColumnsUnchecked);
+    let record_width = if version >= WORDS { RECORD_WORDS } else { RECORD };
     let records = match records_len {
         0 if message_count == 0 => Vec::new(),
         0 => return Err(malformed(seq, "records")),
         len => inflate_upto(
             &bytes[records_at..records_at + len],
             dictionary,
-            message_count * RECORD,
+            message_count * record_width,
             columns_checked,
         )
         .ok_or_else(|| malformed(seq, "records frame of a full column per field"))?,
@@ -326,6 +357,11 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
         plain: index_plain,
         dictionary,
         records: lens.into_boxed_slice(),
+        words: (version >= WORDS).then(|| {
+            (0..n)
+                .map(|record| u32::from_le_bytes(word(column(12, 4, record), 0)))
+                .collect()
+        }),
         decoded: OnceLock::new(),
     });
     let blocks: Vec<Arc<ColdBlock>> = table
@@ -333,12 +369,26 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
         .zip(names)
         .map(|(entry, named)| {
             let start = frames_at + entry.frame_at;
+            let end = start + entry.frame_len;
+            let source = match &lazy {
+                Some((hole_at, hole)) if end > *hole_at => {
+                    if start >= hole_at + hole_len {
+                        KeptSource::Section(Arc::clone(section), start - hole_len..end - hole_len)
+                    } else {
+                        KeptSource::Lazy(super::LazyBody {
+                            hole: Arc::clone(hole),
+                            section: Arc::clone(section),
+                            hole_at: *hole_at,
+                            at: start..end,
+                            frame_at: entry.frame_at,
+                        })
+                    }
+                }
+                _ => KeptSource::Section(Arc::clone(section), start..end),
+            };
             Arc::new(ColdBlock::kept(
                 KeptBody {
-                    source: KeptSource::Section(
-                        Arc::clone(section),
-                        start..start + entry.frame_len,
-                    ),
+                    source,
                     slots: entry.slots,
                     plain_len: entry.plain_len,
                     bash: entry.bash,

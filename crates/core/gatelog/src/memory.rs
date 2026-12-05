@@ -56,9 +56,44 @@ struct Memory {
     meter: Meter,
 }
 
+struct MemoryChunks {
+    memory: Arc<Atom<Memory>>,
+    id: String,
+}
+
+impl crate::store::ChunkRead for MemoryChunks {
+    fn read(&self, suffixes: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        Ok(self.memory.read(|memory| {
+            suffixes
+                .iter()
+                .map(|suffix| {
+                    memory
+                        .snapshot_rows
+                        .get(&(self.id.clone(), suffix.clone()))
+                        .map(|body| body.to_vec())
+                })
+                .collect()
+        }))
+    }
+
+    fn lengths(&self, suffixes: &[Vec<u8>]) -> Result<Vec<Option<u64>>, StoreError> {
+        Ok(self.memory.read(|memory| {
+            suffixes
+                .iter()
+                .map(|suffix| {
+                    memory
+                        .snapshot_rows
+                        .get(&(self.id.clone(), suffix.clone()))
+                        .map(|body| body.len() as u64)
+                })
+                .collect()
+        }))
+    }
+}
+
 #[derive(Default)]
 pub struct MemoryGates {
-    memory: Atom<Memory>,
+    memory: Arc<Atom<Memory>>,
     fault: AtomicU8,
     read_gates: AtomicU64,
     read_gate_bytes: AtomicU64,
@@ -103,7 +138,7 @@ impl MemoryGates {
     #[must_use]
     pub fn copied(&self) -> Self {
         Self {
-            memory: Atom::new(self.memory.read(Clone::clone)),
+            memory: Arc::new(Atom::new(self.memory.read(Clone::clone))),
             unkept: self.unkept,
             ..Self::default()
         }
@@ -397,6 +432,13 @@ impl GateStore for MemoryGates {
             }
             Ok(())
         })
+    }
+
+    fn chunk_reader(&self, session: &Session) -> Option<Arc<dyn crate::store::ChunkRead>> {
+        Some(Arc::new(MemoryChunks {
+            memory: Arc::clone(&self.memory),
+            id: session.id().to_owned(),
+        }))
     }
 
     fn keeps_cells(&self) -> bool {

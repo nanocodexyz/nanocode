@@ -5,6 +5,7 @@ mod extract;
 mod facts;
 mod input;
 mod kept;
+mod lazy;
 #[cfg(not(nanocode_gates_only))]
 pub mod migrate;
 mod open;

@@ -12,6 +12,7 @@ pub(crate) struct FoldCold {
     index_cut: usize,
     blocks: Vec<Arc<ColdBlock>>,
     frames_len: u64,
+    known: Option<u64>,
 }
 
 #[derive(Default)]
@@ -37,13 +38,13 @@ struct Records {
 impl Records {
     fn with_count(count: usize) -> Self {
         Self {
-            bytes: vec![0; count * v7::FOLD_COLD_RECORD],
+            bytes: vec![0; count * v7::FOLD_COLD_RECORD_WORDS],
             count,
             at: 0,
         }
     }
 
-    fn push(&mut self, kind: u8, flags: u8, slot: u16, block: u32, len: u32) {
+    fn push(&mut self, kind: u8, flags: u8, slot: u16, block: u32, (len, words): (u32, u32)) {
         let (count, at) = (self.count, self.at);
         assert!(
             at < count,
@@ -55,6 +56,7 @@ impl Records {
         bytes[2 * count + 2 * at..2 * count + 2 * at + 2].copy_from_slice(&slot.to_le_bytes());
         bytes[4 * count + 4 * at..4 * count + 4 * at + 4].copy_from_slice(&block.to_le_bytes());
         bytes[8 * count + 4 * at..8 * count + 4 * at + 4].copy_from_slice(&len.to_le_bytes());
+        bytes[12 * count + 4 * at..12 * count + 4 * at + 4].copy_from_slice(&words.to_le_bytes());
         self.at += 1;
     }
 
@@ -74,10 +76,10 @@ impl Writing {
         flags: u8,
         slot: u16,
         block: u32,
-        entry: &[u8],
+        (entry, words): (&[u8], u32),
     ) -> Result<(), FoldError> {
         self.records
-            .push(kind, flags, slot, block, len32(entry.len())?);
+            .push(kind, flags, slot, block, (len32(entry.len())?, words));
         self.index.extend_from_slice(entry);
         if self.records.at % v7::FOLD_COLD_INDEX_GROUP == 0 {
             self.marks.push(self.index.len());
@@ -96,8 +98,14 @@ impl Writing {
         if ordinal == fresh {
             self.blocks.push(Some(Arc::clone(block)));
         }
-        let clearable = !matches!(block.results[usize::from(slot)], Results::None);
-        self.record(v7::RECORD_COLD, flags(clearable), slot, ordinal, entry)
+        let clearable = block.clearable(slot);
+        self.record(
+            v7::RECORD_COLD,
+            flags(clearable),
+            slot,
+            ordinal,
+            (entry, block.word(slot)),
+        )
     }
 
     fn loose(&mut self, mut raw: Raw, entry: &[u8]) -> Result<(), FoldError> {
@@ -117,7 +125,13 @@ impl Writing {
         };
         let slot = u16::try_from(self.loose.len()).expect("a writer block's slots fit u16");
         let clearable = !matches!(raw.results, Results::None);
-        self.record(v7::RECORD_COLD, flags(clearable), slot, block, &entry)?;
+        self.record(
+            v7::RECORD_COLD,
+            flags(clearable),
+            slot,
+            block,
+            (&entry, raw.words),
+        )?;
         self.loose_bytes += raw.json.len();
         self.loose.push(raw);
         if self.loose_bytes >= FOLD_COLD_BYTES || self.loose.len() >= usize::from(u16::MAX) {
@@ -138,6 +152,43 @@ impl Writing {
 impl nanocode_durability_core::SectionSource for FoldCold {
     fn section_len(&self) -> u64 {
         self.len()
+    }
+
+    fn known_prefix(&self) -> Option<(usize, u64)> {
+        self.known.map(|len| (BODIES_REGION, len))
+    }
+
+    fn hold(&self) -> Result<(), FoldError> {
+        for block in &self.blocks {
+            if let Some((origin, _)) = block.lazy_origin()
+                && !origin.materialize()
+            {
+                return Err(encode("a lazily read cold section lost a chunk row"));
+            }
+        }
+        Ok(())
+    }
+
+    fn write_known(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        let known = usize::try_from(self.known.unwrap_or(0))
+            .map_err(|_| encode("a known prefix fits usize"))?;
+        write(&self.head)?;
+        write(&self.table)?;
+        write(&self.records)?;
+        write(&self.index)?;
+        let mut at = 0_usize;
+        for block in &self.blocks {
+            let len = usize::try_from(block.body_len())
+                .map_err(|_| encode("a cold block body fits usize"))?;
+            if at + len > known {
+                write(&block.body_from(known.saturating_sub(at)))?;
+            }
+            at += len;
+        }
+        Ok(())
     }
 
     fn regions(&self) -> Vec<(u64, Option<u64>)> {
@@ -182,7 +233,7 @@ impl FoldCold {
             };
             start = end;
             match &kept {
-                Kept::Indexed(_) => writing.record(v7::RECORD_INDEXED, 0, 0, 0, &[])?,
+                Kept::Indexed(_) => writing.record(v7::RECORD_INDEXED, 0, 0, 0, (&[], 0))?,
                 Kept::Cold(block, slot) => writing.cold(block, *slot, entry)?,
                 Kept::Raw(raw) => writing.loose((**raw).clone(), entry)?,
                 Kept::Message(boxed) => writing.loose(Raw::of(&boxed.0), entry)?,
@@ -236,6 +287,7 @@ impl FoldCold {
             records,
             index,
             index_cut,
+            known: known_prefix(&blocks)?,
             blocks,
             frames_len,
         })
@@ -272,6 +324,37 @@ impl FoldCold {
 
 const fn flags(clearable: bool) -> u8 {
     v7::RECORD_INDEX_KNOWN | if clearable { v7::RECORD_CLEARABLE } else { 0 }
+}
+
+const BODIES_REGION: usize = 3;
+
+fn known_prefix(blocks: &[Arc<ColdBlock>]) -> Result<Option<u64>, FoldError> {
+    let mut hole: Option<&Arc<dyn nanocode_durability_core::LazyBytes>> = None;
+    let mut at = 0_usize;
+    for block in blocks {
+        let Some((origin, frame_at)) = block.lazy_origin() else {
+            break;
+        };
+        if frame_at != at
+            || hole.is_some_and(|held| !std::ptr::addr_eq(Arc::as_ptr(held), Arc::as_ptr(origin)))
+        {
+            break;
+        }
+        let held = hole.get_or_insert(origin);
+        at += usize::try_from(block.body_len())
+            .map_err(|_| encode("a cold block body fits usize"))?;
+        if at as u64 >= held.len() {
+            return Ok(Some(held.len()));
+        }
+    }
+    for block in blocks {
+        if let Some((origin, _)) = block.lazy_origin()
+            && !origin.materialize()
+        {
+            return Err(encode("a lazily read cold section lost a chunk row"));
+        }
+    }
+    Ok(None)
 }
 
 fn grouped(index: &[u8], marks: &[usize]) -> Result<(Vec<u8>, usize), FoldError> {

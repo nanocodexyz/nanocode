@@ -363,6 +363,13 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         })
     }
 
+    fn chunk_reader(&self, session: &Session) -> Option<Arc<dyn crate::store::ChunkRead>> {
+        match self.layout {
+            Layout::Sole(_) | Layout::Sqlite(_) => self.sqlite_chunk_reader(session),
+            Layout::Log(_) => None,
+        }
+    }
+
     fn keeps_cells(&self) -> bool {
         matches!(self.layout, Layout::Sole(_))
     }

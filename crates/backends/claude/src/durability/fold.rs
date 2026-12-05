@@ -244,6 +244,41 @@ pub(crate) struct Columns {
 enum KeptSource {
     Section(Arc<[u8]>, std::ops::Range<usize>),
     External(Arc<nanocode_sync::ExternalBlob>),
+    Lazy(LazyBody),
+}
+
+pub(crate) struct LazyBody {
+    pub(crate) hole: Arc<dyn nanocode_durability_core::LazyBytes>,
+    pub(crate) section: Arc<[u8]>,
+    pub(crate) hole_at: usize,
+    pub(crate) at: std::ops::Range<usize>,
+    pub(crate) frame_at: usize,
+}
+
+impl LazyBody {
+    fn read_from(&self, skip: usize) -> Vec<u8> {
+        let (start, end) = (self.at.start + skip, self.at.end);
+        let hole_len = usize::try_from(self.hole.len()).expect("a lazy hole fits usize");
+        let hole_end = self.hole_at + hole_len;
+        let mut out = Vec::with_capacity(end.saturating_sub(start));
+        if start < self.hole_at {
+            out.extend_from_slice(&self.section[start..end.min(self.hole_at)]);
+        }
+        if start < hole_end && end > self.hole_at {
+            let from = start.max(self.hole_at);
+            let to = end.min(hole_end);
+            let bytes = self
+                .hole
+                .read((from - self.hole_at) as u64, (to - from) as u64)
+                .expect("a lazily read cold block body is readable");
+            out.extend_from_slice(&bytes);
+        }
+        if end > hole_end {
+            let from = start.max(hole_end) - hole_len;
+            out.extend_from_slice(&self.section[from..end - hole_len]);
+        }
+        out
+    }
 }
 
 impl KeptSource {
@@ -251,15 +286,22 @@ impl KeptSource {
         match self {
             Self::Section(_, at) => at.len(),
             Self::External(blob) => blob.len(),
+            Self::Lazy(lazy) => lazy.at.len(),
         }
     }
 
     fn read(&self) -> Vec<u8> {
+        self.read_from(0)
+    }
+
+    fn read_from(&self, skip: usize) -> Vec<u8> {
         match self {
-            Self::Section(section, at) => section[at.clone()].to_vec(),
+            Self::Section(section, at) => section[at.start + skip..at.end].to_vec(),
             Self::External(blob) => blob
                 .read()
-                .expect("an external cold block body is readable"),
+                .expect("an external cold block body is readable")[skip..]
+                .to_vec(),
+            Self::Lazy(lazy) => lazy.read_from(skip),
         }
     }
 }
@@ -406,10 +448,8 @@ impl ColdBlock {
         let owned;
         let mut bytes: &[u8] = match &body.source {
             KeptSource::Section(section, at) => &section[at.clone()],
-            KeptSource::External(blob) => {
-                owned = blob
-                    .read()
-                    .expect("an external cold block body is readable");
+            source => {
+                owned = source.read();
                 &owned
             }
         };
@@ -421,7 +461,7 @@ impl ColdBlock {
         };
         let section = match &body.source {
             KeptSource::Section(section, at) => Some((section, at.start)),
-            KeptSource::External(_) => None,
+            KeptSource::External(_) | KeptSource::Lazy(_) => None,
         };
         let columns = reader.cold_columns(section).unwrap_or_else(|error| {
             panic!("a kept cold block body reads as it was written: {error}")
@@ -618,6 +658,42 @@ impl ColdBlock {
         let entries = self.ends.len();
         let results: usize = self.results.iter().map(Results::packed_len).sum();
         (4 + 4 + 8 + self.compressed.len() + entries * (4 + 4 + 1 + 4) + results) as u64
+    }
+
+    pub(crate) fn word(&self, slot: u16) -> u32 {
+        if self.columns.get().is_none()
+            && let Some((index, messages)) = &self.shared
+            && let Some(word) = index.word(messages[usize::from(slot)])
+        {
+            return word;
+        }
+        self.words[usize::from(slot)]
+    }
+
+    pub(crate) fn clearable(&self, slot: u16) -> bool {
+        if self.columns.get().is_none()
+            && let Some((index, messages)) = &self.shared
+            && let Some(clearable) = index.clearable(messages[usize::from(slot)])
+        {
+            return clearable;
+        }
+        !matches!(self.results[usize::from(slot)], Results::None)
+    }
+
+    pub(crate) fn lazy_origin(
+        &self,
+    ) -> Option<(&Arc<dyn nanocode_durability_core::LazyBytes>, usize)> {
+        match &self.body.as_ref()?.source {
+            KeptSource::Lazy(lazy) => Some((&lazy.hole, lazy.frame_at)),
+            _ => None,
+        }
+    }
+
+    fn body_from(&self, skip: usize) -> Vec<u8> {
+        match &self.body {
+            Some(kept) => kept.source.read_from(skip),
+            None => self.body()[skip..].to_vec(),
+        }
     }
 
     fn body(&self) -> Vec<u8> {
@@ -952,7 +1028,7 @@ impl ColdRaw<'_> {
     }
 
     fn words(&self) -> u32 {
-        self.block.words[usize::from(self.slot)]
+        self.block.word(self.slot)
     }
 
     fn has_output_config(&self) -> bool {
@@ -2278,7 +2354,8 @@ impl DurableFold for ClaudeFold {
                 .reader
                 .section(sections::KIND)
                 .ok_or_else(|| reader.malformed("cold section"))?;
-            fold.messages = FoldMessages::from_vec(sections::restore(seq, &section, count)?);
+            let lazy = reader.reader.lazy(sections::KIND);
+            fold.messages = FoldMessages::from_vec(sections::restore(seq, &section, count, lazy)?);
             return reader.finish(fold, count);
         }
         if count as u64 > reader.remaining() {

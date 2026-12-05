@@ -269,7 +269,8 @@ impl GateSession {
         Vec<(ChunkKey, Vec<u8>)>,
         nanocode_gatelog::sections::Chunks,
     )> {
-        let (assembled, tip) = match crate::kept::read_snapshot_and_tip(store, session).await {
+        let (assembled, tip, holes) = match crate::kept::read_snapshot_and_tip(store, session).await
+        {
             Ok(pair) => pair?,
             Err(error) => {
                 crate::sim::snapshot_read_failed(&error);
@@ -279,7 +280,7 @@ impl GateSession {
         let unvalidated = crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
         let (kept, snap_seq, snap_root, live) = crate::kept::Kept::decode_live(
             session.key(),
-            &assembled.body,
+            (&assembled.body, &holes),
             tip,
             unvalidated,
             assembled.verified,

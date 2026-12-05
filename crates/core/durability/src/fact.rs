@@ -651,6 +651,14 @@ pub trait PackSource: Send + Sync {
     }
 }
 
+pub trait LazyBytes: Send + Sync {
+    fn len(&self) -> u64;
+
+    fn read(&self, at: u64, len: u64) -> Option<Vec<u8>>;
+
+    fn materialize(&self) -> bool;
+}
+
 pub trait SectionSource: Send + Sync {
     fn section_len(&self) -> u64;
 
@@ -662,6 +670,21 @@ pub trait SectionSource: Send + Sync {
         self.appended_from()
             .map(|start| vec![(start, None)])
             .unwrap_or_default()
+    }
+
+    fn known_prefix(&self) -> Option<(usize, u64)> {
+        None
+    }
+
+    fn hold(&self) -> Result<(), FoldError> {
+        Ok(())
+    }
+
+    fn write_known(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        self.write_section(write)
     }
 
     fn write_section(
@@ -708,6 +731,10 @@ pub trait PackRead {
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError>;
 
     fn section(&self, _kind: u8) -> Option<std::sync::Arc<[u8]>> {
+        None
+    }
+
+    fn lazy(&self, _kind: u8) -> Option<(usize, std::sync::Arc<dyn LazyBytes>)> {
         None
     }
 

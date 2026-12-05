@@ -261,22 +261,7 @@ impl Sqlite {
         settle: Settle,
         statements: Statements,
     ) -> Result<Receiver, StoreError> {
-        let (reply, receiver) = if access == SqlAccess::Read {
-            let (tx, rx) = unbounded::channel();
-            (Reply::Stream(tx), Receiver::Stream(rx))
-        } else {
-            let (tx, rx) = oneshot::channel();
-            (Reply::Once(tx), Receiver::Once(rx))
-        };
-        self.jobs
-            .send(Request::Run(Job {
-                access,
-                settle,
-                statements,
-                reply,
-            }))
-            .map_err(|_| stopped())?;
-        Ok(receiver)
+        submit(&self.jobs, access, settle, statements)
     }
 
     fn text<'a>(
@@ -382,6 +367,51 @@ fn configure_connection(
     }
     connection.wal_hook(Some(wal_frames));
     Ok(current)
+}
+
+fn submit(
+    jobs: &unbounded::Sender<Request>,
+    access: SqlAccess,
+    settle: Settle,
+    statements: Statements,
+) -> Result<Receiver, StoreError> {
+    let (reply, receiver) = if access == SqlAccess::Read {
+        let (tx, rx) = unbounded::channel();
+        (Reply::Stream(tx), Receiver::Stream(rx))
+    } else {
+        let (tx, rx) = oneshot::channel();
+        (Reply::Once(tx), Receiver::Once(rx))
+    };
+    jobs.send(Request::Run(Job {
+        access,
+        settle,
+        statements,
+        reply,
+    }))
+    .map_err(|_| stopped())?;
+    Ok(receiver)
+}
+
+struct Blocking {
+    jobs: unbounded::Sender<Request>,
+}
+
+impl nanocode_durability_core::BlockingSql for Blocking {
+    fn query(
+        &self,
+        _operation: &'static str,
+        statements: &[SqlQuery<'_>],
+        sink: &mut dyn SqlSink,
+    ) -> Result<(), StoreError> {
+        let owned = statements
+            .iter()
+            .map(|statement| (statement.sql, statement.params.iter().map(bound).collect()))
+            .collect();
+        let answers = submit(&self.jobs, SqlAccess::Read, Settle::Durable, owned)?;
+        block_on(drain(answers, |statement, columns| {
+            sink.row(statement, columns)
+        }))
+    }
 }
 
 async fn drain(
@@ -832,6 +862,12 @@ impl Sql for Sqlite {
 
     fn binary_rows(&self) -> bool {
         true
+    }
+
+    fn blocking(&self) -> Option<Arc<dyn nanocode_durability_core::BlockingSql>> {
+        Some(Arc::new(Blocking {
+            jobs: self.jobs.clone(),
+        }))
     }
 
     fn stream<'a>(

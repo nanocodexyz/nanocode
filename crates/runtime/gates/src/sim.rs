@@ -58,10 +58,11 @@ pub enum Mutation {
     TurnIndexStale,
     SnapshotHeadMisread,
     StaleClaimed,
+    SnapshotLazyUnchecked,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -113,6 +114,7 @@ impl Mutation {
         Self::TurnIndexStale,
         Self::SnapshotHeadMisread,
         Self::StaleClaimed,
+        Self::SnapshotLazyUnchecked,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -168,6 +170,7 @@ impl Mutation {
             Self::TurnIndexStale => "gates_turn_index_stale",
             Self::SnapshotHeadMisread => "gates_snapshot_head_misread",
             Self::StaleClaimed => "gates_stale_claimed",
+            Self::SnapshotLazyUnchecked => "gates_snapshot_lazy_unchecked",
         }
     }
 }
@@ -209,6 +212,24 @@ pub(crate) fn turn_index_used() {
 static WAYPOINT_CAP: AtomicU64 = AtomicU64::new(WAYPOINTS);
 static RELEASED_WALKS: AtomicU64 = AtomicU64::new(0);
 static SECTIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
+static LAZY_ROWS_READ: AtomicU64 = AtomicU64::new(0);
+static EAGER_SNAPSHOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn read_snapshots_eagerly(eager: bool) -> bool {
+    EAGER_SNAPSHOTS.swap(eager, Ordering::SeqCst)
+}
+
+pub(crate) fn snapshots_eager() -> bool {
+    EAGER_SNAPSHOTS.load(Ordering::SeqCst)
+}
+
+pub fn lazy_rows_read() -> u64 {
+    LAZY_ROWS_READ.load(Ordering::Acquire)
+}
+
+pub(crate) fn read_lazy_rows(rows: u64) {
+    LAZY_ROWS_READ.fetch_add(rows, Ordering::AcqRel);
+}
 static VERSIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
 static READS_FAILED: AtomicU64 = AtomicU64::new(0);
 static STRICT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Strict::Off as u8);
