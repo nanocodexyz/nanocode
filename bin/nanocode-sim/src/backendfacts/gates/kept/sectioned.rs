@@ -6,6 +6,7 @@ const TEXT: &[u8] = b"\"text\":\"";
 const S3_HEAD: usize = 32;
 const S3_BLOCK: usize = 24;
 const RECORD: usize = 12;
+const RECORD_V3: usize = 24;
 const S1_HEAD: usize = 24;
 const S1_RECORD: usize = 24;
 const ENTRY: usize = 24;
@@ -225,7 +226,8 @@ struct Columns {
 impl Columns {
     fn of(cold: &Cold) -> Option<Self> {
         let plain = cold.plain_records()?;
-        let count = plain.len() / RECORD;
+        let width = if cold.head[0] >= 3 { RECORD_V3 } else { RECORD };
+        let count = plain.len() / width;
         Some(Self { plain, count })
     }
 
