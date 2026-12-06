@@ -48,6 +48,7 @@ mod handauto;
 mod handover;
 mod handrouter;
 mod hands;
+mod harness_bisect;
 mod heldawait;
 mod holds;
 mod host;
@@ -95,8 +96,8 @@ mod shellstop;
 mod slog;
 mod socket;
 mod spawnburst;
-mod stall;
 mod sqlstore;
+mod stall;
 mod steercarry;
 mod steerorder;
 mod steerpreempt;
@@ -134,7 +135,6 @@ mod turns;
 mod wakes;
 mod websocket;
 mod whole;
-mod harness_bisect;
 mod wire_parity;
 mod wiring;
 mod workspacecrash;
@@ -173,6 +173,7 @@ use crate::{
     handauto::{HandAutoMutation, HandAutoStats},
     handrouter::{HandRouterMutation, HandRouterStats},
     hands::{HandsMutation, HandsStats},
+    harness_bisect::{HarnessBisectMutation, HarnessBisectStats},
     heldawait::{HeldAwaitMutation, HeldAwaitStats},
     holds::{HoldsMutation, HoldsStats},
     hostinterrupt::{HostInterruptMutation, HostInterruptStats},
@@ -212,7 +213,6 @@ use crate::{
     wakes::{WakesMutation, WakesStats},
     websocket::{WebSocketMutation, WebSocketStats},
     whole::{ChildMode, JournalMutation, StoreKind, WholeOptions, WholeStats, WireKind},
-    harness_bisect::{HarnessBisectMutation, HarnessBisectStats},
     wire_parity::{WireParityMutation, WireParityStats},
     workspacecrash::{WorkspaceCrashMutation, WorkspaceCrashStats},
     workspacefs::{WorkspaceFsMutation, WorkspaceFsStats},

@@ -194,7 +194,10 @@ fn check_thinking_propagation(
         request
             .cache_prefix_with(MessageLayout::default(), false)
             .map_err(|error| format!("claude cache_prefix_with failed: {error}"))?;
-        let messages = vec![Message::text(Role::User, format!("phase={phase} seed={seed}"))];
+        let messages = vec![Message::text(
+            Role::User,
+            format!("phase={phase} seed={seed}"),
+        )];
         let wire = profile
             .view()
             .prepare_cached_wire(&request, &messages, true, Some(&cache))
@@ -365,7 +368,9 @@ fn check_append_only_cache_prefix(
             if let Some(earlier) = messages.get_mut(2) {
                 earlier.content = vec![ContentBlock::ToolResult {
                     tool_use_id: format!("toolu_cache_{seed}_0"),
-                    content: ToolResultContent::Text("[Old tool result content cleared]".to_owned()),
+                    content: ToolResultContent::Text(
+                        "[Old tool result content cleared]".to_owned(),
+                    ),
                     is_error: None,
                     extra: Default::default(),
                 }];
@@ -425,7 +430,9 @@ fn check_code_mode_image_forwarding(
         context_management: None,
         compaction: None,
         diagnostics: None,
-        system: Some(Arc::new(json!([{"type": "text", "text": "Inspect layout PNG"}]))),
+        system: Some(Arc::new(
+            json!([{"type": "text", "text": "Inspect layout PNG"}]),
+        )),
         messages: Vec::new(),
         container: None,
         tools: claude_tools(),
@@ -465,7 +472,10 @@ Output:
     };
 
     let messages = vec![
-        Message::text(Role::User, format!("Recreate target-layout.png seed={seed}")),
+        Message::text(
+            Role::User,
+            format!("Recreate target-layout.png seed={seed}"),
+        ),
         Message {
             role: Role::Assistant,
             content: vec![ContentBlock::ToolUse {
@@ -521,7 +531,8 @@ Output:
                                         .get("text")
                                         .and_then(Value::as_str)
                                         .unwrap_or_default();
-                                    if text.contains("data:image/") || text.contains(r#""input_image""#)
+                                    if text.contains("data:image/")
+                                        || text.contains(r#""input_image""#)
                                     {
                                         stringified_text_images += 1;
                                     }
@@ -652,7 +663,9 @@ fn run_seed_inner(seed: u64, mutation: HarnessBisectMutation) -> Outcome {
     let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
 
     let wrong = check_thinking_propagation(seed, mutation, &mut stats, &mut digest)
-        .and_then(|()| check_append_only_cache_prefix(seed, &mut rng, mutation, &mut stats, &mut digest))
+        .and_then(|()| {
+            check_append_only_cache_prefix(seed, &mut rng, mutation, &mut stats, &mut digest)
+        })
         .and_then(|()| check_code_mode_image_forwarding(seed, mutation, &mut stats, &mut digest))
         .and_then(|()| check_codex_refusal_surface(seed, mutation, &mut stats, &mut digest))
         .and_then(|()| check_early_stop_guard(seed, mutation, &mut stats, &mut digest))
