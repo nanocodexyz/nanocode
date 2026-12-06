@@ -22,6 +22,7 @@ mod claudefacts;
 mod codexfacts;
 mod controlplane;
 mod cost;
+mod credential_pool;
 mod disk;
 mod dispatcher;
 mod dlog;
@@ -161,6 +162,7 @@ use crate::{
     children::ChildMutation,
     controlplane::{ControlplaneMutation, ControlplaneStats},
     cost::{CostMutation, CostStats},
+    credential_pool::{CredentialPoolMutation, CredentialPoolStats},
     dispatcher::{DispatcherMutation, DispatcherStats},
     dlog::{LiveSeqs, Protections},
     durable::{DurableMutation, DurableStats},
@@ -286,6 +288,7 @@ enum Scenario {
     NestedMeta,
     GcUnwind,
     InterpDrop,
+    CredentialPool,
     HeldAwait,
     Holds,
     Slog,
@@ -373,6 +376,7 @@ struct Args {
     nested_meta: NestedMetaMutation,
     gc_unwind: GcUnwindMutation,
     interp_drop: InterpDropMutation,
+    credential_pool: CredentialPoolMutation,
     held_await: HeldAwaitMutation,
     holds: HoldsMutation,
     slog: SlogMutation,
@@ -403,7 +407,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|wire_parity] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|wire_parity] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -448,6 +452,7 @@ fn usage() -> ExitCode {
        nested_meta: [--mutation {}]
        gc_unwind: [--mutation {}]
        interp_drop: [--mutation {}]
+       credential_pool: [--mutation {}]
        held_await: [--mutation {}]
        holds: [--mutation {}]
        slog: [--mutation {}]
@@ -510,6 +515,7 @@ fn usage() -> ExitCode {
         NestedMetaMutation::names(),
         GcUnwindMutation::names(),
         InterpDropMutation::names(),
+        CredentialPoolMutation::names(),
         HeldAwaitMutation::names(),
         HoldsMutation::names(),
         SlogMutation::names(),
@@ -625,6 +631,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut nested_meta = NestedMetaMutation::None;
     let mut gc_unwind = GcUnwindMutation::None;
     let mut interp_drop = InterpDropMutation::None;
+    let mut credential_pool = CredentialPoolMutation::None;
     let mut held_await = HeldAwaitMutation::None;
     let mut holds = HoldsMutation::None;
     let mut slog = SlogMutation::None;
@@ -670,11 +677,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
             }
             "--delta-gates" => nanocode_gatelog::sim::release_gate_deltas(true),
             "--codex-turns" => nanocode_gatelog::sim::release_codex_turns(true),
-            "--templates" => nanocode_gatelog::sim::release_templates(true),
-            "--lazy-spill" => nanocode_gatelog::sim::release_lazy_spill(true),
-            "--turn-costs" => nanocode_gatelog::sim::release_turn_costs(true),
-            "--template-dict" => nanocode_gatelog::sim::release_template_dict(true),
-            "--keyed-formats" => nanocode_durability_core::sim::release_keyed_formats(true),
             "--seed-lines" => seed_lines = true,
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,
             "--trace-dir" => live::trace_to(rest.next()?),
@@ -795,6 +797,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "nested_meta" => Scenario::NestedMeta,
                     "gc_unwind" => Scenario::GcUnwind,
                     "interp_drop" => Scenario::InterpDrop,
+                    "credential_pool" => Scenario::CredentialPool,
                     "held_await" => Scenario::HeldAwait,
                     "holds" => Scenario::Holds,
                     "pg_pool" => Scenario::PgPool,
@@ -905,6 +908,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::NestedMeta, Some(name)) => nested_meta = NestedMetaMutation::parse(name)?,
         (Scenario::GcUnwind, Some(name)) => gc_unwind = GcUnwindMutation::parse(name)?,
         (Scenario::InterpDrop, Some(name)) => interp_drop = InterpDropMutation::parse(name)?,
+        (Scenario::CredentialPool, Some(name)) => {
+            credential_pool = CredentialPoolMutation::parse(name)?;
+        }
         (Scenario::HeldAwait, Some(name)) => held_await = HeldAwaitMutation::parse(name)?,
         (Scenario::Holds, Some(name)) => holds = HoldsMutation::parse(name)?,
         (Scenario::Migrated, Some(name)) => migrated = MigratedMutation::parse(name)?,
@@ -1014,6 +1020,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         nested_meta,
         gc_unwind,
         interp_drop,
+        credential_pool,
         held_await,
         holds,
         slog,
@@ -1194,6 +1201,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::InterpDrop {
         return interpdrop::replay(seed, args.interp_drop);
+    }
+    if args.scenario == Scenario::CredentialPool {
+        return credential_pool::replay(seed, args.credential_pool);
     }
     if args.scenario == Scenario::HeldAwait {
         return heldawait::replay(seed, args.held_await);
@@ -1610,6 +1620,7 @@ fn mutations() -> ExitCode {
     add("nested_meta", NestedMetaMutation::names());
     add("gc_unwind", GcUnwindMutation::names());
     add("interp_drop", InterpDropMutation::names());
+    add("credential_pool", CredentialPoolMutation::names());
     add("held_await", HeldAwaitMutation::names());
     add("holds", HoldsMutation::names());
     add("slog", SlogMutation::names());
@@ -1712,6 +1723,7 @@ struct Totals {
     nested_meta_totals: NestedMetaStats,
     gc_unwind_totals: GcUnwindStats,
     interp_drop_totals: InterpDropStats,
+    credential_pool_totals: CredentialPoolStats,
     held_await_totals: HeldAwaitStats,
     holds_totals: HoldsStats,
     slog_totals: SlogStats,
@@ -1793,6 +1805,8 @@ impl Totals {
         self.nested_meta_totals.add(&other.nested_meta_totals);
         self.gc_unwind_totals.add(&other.gc_unwind_totals);
         self.interp_drop_totals.add(&other.interp_drop_totals);
+        self.credential_pool_totals
+            .add(&other.credential_pool_totals);
         self.held_await_totals.add(&other.held_await_totals);
         self.holds_totals.add(&other.holds_totals);
         self.slog_totals.add(&other.slog_totals);
@@ -2203,6 +2217,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.interp_drop_totals,
         ),
+        Scenario::CredentialPool => credential_pool::judge(
+            seed,
+            args.credential_pool,
+            args.twice,
+            args.options.verbose,
+            &mut totals.credential_pool_totals,
+        ),
         Scenario::HeldAwait => heldawait::judge(
             seed,
             args.held_await,
@@ -2434,7 +2455,6 @@ fn main() -> ExitCode {
         .iter()
         .any(|arg| arg == "formats" || arg == "--formats-corpus")
     {
-        nanocode_gatelog::sim::release_snapshot_turns(true);
         nanocode_gates::sim::verify_turn_index(true);
     }
     if args.first().map(String::as_str) == Some("--repo-cache-disk") {
@@ -2543,6 +2563,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::NestedMeta && args.nested_meta != NestedMetaMutation::None)
         || (args.scenario == Scenario::GcUnwind && args.gc_unwind != GcUnwindMutation::None)
         || (args.scenario == Scenario::InterpDrop && args.interp_drop != InterpDropMutation::None)
+        || (args.scenario == Scenario::CredentialPool
+            && args.credential_pool != CredentialPoolMutation::None)
         || (args.scenario == Scenario::HeldAwait && args.held_await != HeldAwaitMutation::None)
         || (args.scenario == Scenario::Holds && args.holds != HoldsMutation::None)
         || (args.scenario == Scenario::Migrated && args.migrated != MigratedMutation::None)
@@ -2660,6 +2682,7 @@ fn main() -> ExitCode {
         nested_meta_totals,
         gc_unwind_totals,
         interp_drop_totals,
+        credential_pool_totals,
         held_await_totals,
         holds_totals,
         slog_totals,
@@ -3165,6 +3188,16 @@ fn main() -> ExitCode {
             args.twice,
             args.interp_drop,
             &interp_drop_totals,
+        );
+    }
+    if args.scenario == Scenario::CredentialPool {
+        return credential_pool::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.credential_pool,
+            &credential_pool_totals,
         );
     }
     if args.scenario == Scenario::HeldAwait {

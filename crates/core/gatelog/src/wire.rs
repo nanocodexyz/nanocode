@@ -1007,7 +1007,8 @@ impl SnapshotWriter {
                     tight.get(),
                     SNAPSHOT_WINDOW_LOG,
                 )
-                .map_err(|error| WireError::Codec(error.to_string()))?;
+                .map_err(|error| WireError::Codec(error.to_string()))?
+                .tables(SNAPSHOT_TABLE_LOG);
                 SnapshotSink::Zstd {
                     encoder,
                     dictionary,
@@ -1036,6 +1037,8 @@ impl SnapshotWriter {
 }
 
 const SNAPSHOT_WINDOW_LOG: u32 = 20;
+
+const SNAPSHOT_TABLE_LOG: u32 = 15;
 
 fn single_stream_version() -> u8 {
     crate::formats::snapshot_writable().min(crate::formats::SECTIONED_SNAPSHOT - 1)
@@ -1356,10 +1359,7 @@ impl<'a> SnapshotReader<'a> {
 }
 
 pub fn seal_template(body: &[u8], level: Level) -> Result<Option<Vec<u8>>, WireError> {
-    let dictionary = match crate::formats::template_dict_written() {
-        true => Dictionary::TEMPLATE_V1,
-        false => Dictionary::NONE,
-    };
+    let dictionary = Dictionary::TEMPLATE_V1;
     let mut sealed = vec![TEMPLATE_MARK, crate::formats::TEMPLATE_VERSION];
     put_var(&mut sealed, dictionary.id());
     let frame = nanocode_zstd::compress_with_dictionary(body, dictionary.bytes(), level.get())
