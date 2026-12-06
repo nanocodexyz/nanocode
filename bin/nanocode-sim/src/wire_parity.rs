@@ -48,7 +48,6 @@ pub enum WireParityMutation {
     CollidePrefixKey,
     CompactionForgetsState,
     DeclineSplicedReplay,
-    UnexpectedToolClearing,
     IgnoreExplicitFiveMinuteTtl,
     MissingGitStatusContext,
     MissingMidConvSystemBeta,
@@ -85,7 +84,6 @@ impl WireParityMutation {
         Self::CollidePrefixKey,
         Self::CompactionForgetsState,
         Self::DeclineSplicedReplay,
-        Self::UnexpectedToolClearing,
         Self::IgnoreExplicitFiveMinuteTtl,
         Self::MissingGitStatusContext,
         Self::MissingMidConvSystemBeta,
@@ -123,7 +121,6 @@ impl WireParityMutation {
             "collide_prefix_key" => Some(Self::CollidePrefixKey),
             "compaction_forgets_state" => Some(Self::CompactionForgetsState),
             "decline_spliced_replay" => Some(Self::DeclineSplicedReplay),
-            "unexpected_tool_clearing" => Some(Self::UnexpectedToolClearing),
             "ignore_explicit_5m_ttl" => Some(Self::IgnoreExplicitFiveMinuteTtl),
             "missing_git_status_context" => Some(Self::MissingGitStatusContext),
             "missing_mid_conv_system_beta" => Some(Self::MissingMidConvSystemBeta),
@@ -163,7 +160,6 @@ impl WireParityMutation {
             Self::CollidePrefixKey => "collide_prefix_key",
             Self::CompactionForgetsState => "compaction_forgets_state",
             Self::DeclineSplicedReplay => "decline_spliced_replay",
-            Self::UnexpectedToolClearing => "unexpected_tool_clearing",
             Self::IgnoreExplicitFiveMinuteTtl => "ignore_explicit_5m_ttl",
             Self::MissingGitStatusContext => "missing_git_status_context",
             Self::MissingMidConvSystemBeta => "missing_mid_conv_system_beta",
@@ -973,26 +969,9 @@ fn check_extended_parity(
         return Err("spliced wire_body dropped literal text".to_owned());
     }
     let _ = rng;
-    let result_count = 16 + (seed as usize % 8);
-    let (cleared, placed_floors) =
-        nanocode::claude::durability::check_spliced_clearing_floors(result_count, 8_000, 4, 1_000)?;
-    if cleared == 0 || placed_floors == 0 {
-        return Err(format!(
-            "spliced clearing floors did not activate (cleared={cleared}, placed={placed_floors})"
-        ));
-    }
-    *digest = fnv(*digest, &(cleared as u64).to_le_bytes());
-
     let elapsed_secs = 360 + (seed % 600);
-    let (default_clears, explicit_5m_outlived, cold_resume_outlived) =
-        nanocode::claude::check_default_clearing_and_ttl(elapsed_secs)?;
-    let default_clears = default_clears || mutation == WireParityMutation::UnexpectedToolClearing;
-    if default_clears {
-        return Err(
-            "default Claude session enabled destructive client-side tool-result clearing"
-                .to_owned(),
-        );
-    }
+    let (explicit_5m_outlived, cold_resume_outlived) =
+        nanocode::claude::check_cache_ttl(elapsed_secs)?;
     let explicit_5m_outlived =
         explicit_5m_outlived || mutation == WireParityMutation::IgnoreExplicitFiveMinuteTtl;
     if explicit_5m_outlived {

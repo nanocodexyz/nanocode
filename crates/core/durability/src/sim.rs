@@ -26,7 +26,6 @@ pub enum Mutation {
     RowsCopyStateUnnamed,
     ContentRefDropped,
     RowsEvictsWritten,
-    ChunksCopied,
     StateFormatForgotten,
     MigrationReordered,
     ReadServesAhead,
@@ -42,10 +41,6 @@ pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
 
-pub(crate) fn chunks_copied() -> bool {
-    mutated(Mutation::ChunksCopied)
-}
-
 std::thread_local! {
     static RECORD_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -57,15 +52,4 @@ pub fn record_reads() -> u64 {
 
 pub(crate) fn record_read() {
     RECORD_READS.set(RECORD_READS.get() + 1);
-}
-
-static KEYED_FORMATS_RELEASED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn release_keyed_formats(released: bool) {
-    KEYED_FORMATS_RELEASED.store(released, Ordering::SeqCst);
-}
-
-pub(crate) fn keyed_formats_released() -> bool {
-    KEYED_FORMATS_RELEASED.load(Ordering::Relaxed)
 }

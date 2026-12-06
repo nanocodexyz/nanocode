@@ -100,9 +100,7 @@ impl Messages {
 
 impl History {
     fn bump_edits(&mut self) {
-        if !crate::sim::mutated(crate::sim::Mutation::WireStampStale) {
-            self.stamp.edits += 1;
-        }
+        self.stamp.edits += 1;
     }
 
     pub(super) const fn wire_stamp(&self) -> WireStamp {
@@ -235,15 +233,6 @@ impl History {
         self.bump_edits();
         self.mirrors = None;
         self.messages.vec()
-    }
-
-    pub(super) fn clear_wire_at(&mut self, index: usize) -> bool {
-        if self[index].has_cleared_bit() {
-            return false;
-        }
-        self.messages.as_mut_slice()[index].clear_wire();
-        self.record_edit_at(index);
-        true
     }
 
     pub(super) fn replace_at(&mut self, index: usize, message: HistoryMessage) {
@@ -1651,10 +1640,6 @@ impl HistoryMessage {
         Self(Arc::clone(&self.0), self.1 | CLEARED_WIRE)
     }
 
-    pub(super) const fn clear_wire(&mut self) {
-        self.1 |= CLEARED_WIRE;
-    }
-
     fn cleared_form(&self) -> Option<Arc<ClearedForm>> {
         if !self.is_cleared() {
             return None;
@@ -1842,59 +1827,6 @@ impl HistoryMessage {
             self.0.record_images_meta(known);
         }
         images
-    }
-
-    pub(super) fn push_result_tokens(
-        &self,
-        message: usize,
-        measure: impl Fn(&crate::ContentBlock) -> Option<u64>,
-        out: &mut Vec<(usize, usize, u64)>,
-    ) {
-        let f = self.0.flags.load(Ordering::Acquire);
-        if f & RESULTS_MASK == RESULTS_TAG_EMPTY {
-            return;
-        }
-        if let Some(hot) = self.0.hot() {
-            let res = hot.results.get_or_init(|| {
-                if hot.typed.load().is_none()
-                    && let Some(content) = hot.content.load_full()
-                    && let Some(json) = content.json()
-                {
-                    if !json.contains("\"tool_result\"") {
-                        return Box::from([]);
-                    }
-                    if let Some(fast) = fast_result_tokens(json) {
-                        return fast;
-                    }
-                }
-                self.0
-                    .typed()
-                    .content
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(block, content)| measure(content).map(|tokens| (block, tokens)))
-                    .collect()
-            });
-            self.0.record_results_meta(res);
-            out.extend(res.iter().map(|&(block, tokens)| (message, block, tokens)));
-            return;
-        }
-        if let Some(json) = self.0.external_json() {
-            if !json.contains("\"tool_result\"") {
-                self.0.record_results_meta(&[]);
-                return;
-            }
-            if let Some(fast) = fast_result_tokens(&json) {
-                self.0.record_results_meta(&fast);
-                out.extend(fast.iter().map(|&(block, tokens)| (message, block, tokens)));
-                return;
-            }
-        }
-        for (block, content) in self.0.typed().content.iter().enumerate() {
-            if let Some(tokens) = measure(content) {
-                out.push((message, block, tokens));
-            }
-        }
     }
 
     pub(super) fn has_companions(&self, check: impl FnOnce(&Message) -> bool) -> bool {
@@ -2314,9 +2246,7 @@ impl HistoryMessage {
         record: EncodedPayload,
         indexed: bool,
     ) -> (Self, MessageView<'static>, Vec<ToolInput>) {
-        if crate::sim::mutated(crate::sim::Mutation::ResponseTypedKept)
-            || crate::sim::mutated(crate::sim::Mutation::WireTypedKept)
-        {
+        if crate::sim::mutated(crate::sim::Mutation::WireTypedKept) {
             let recorded = Self::recorded(message, record);
             let view = recorded.view();
             let inputs = tool_inputs(&view);
@@ -2332,7 +2262,6 @@ impl HistoryMessage {
             entry.flags.fetch_or(INDEXED_AT_RECORD, Ordering::AcqRel);
         }
         if indexed
-            && !crate::sim::mutated(crate::sim::Mutation::ResponseIndexParsed)
             && let Some(content) = entry.content()
             && let Content::Full(full) = &*content
             && full.1.is_none()
@@ -2354,11 +2283,7 @@ impl HistoryMessage {
                 }
                 ContentBlock::RedactedThinking { data, .. } => drop(std::mem::take(data)),
                 ContentBlock::ToolUse { input, .. } => inputs.push(ToolInput {
-                    value: if crate::sim::mutated(crate::sim::Mutation::ToolInputKept) {
-                        input.clone()
-                    } else {
-                        std::mem::take(input)
-                    },
+                    value: std::mem::take(input),
                     recorded: recorded.next().flatten(),
                 }),
                 _ => {}
@@ -2404,8 +2329,7 @@ const SHARED_INPUT_RECORD: usize = 64 * 1024;
 /// up their parsed inputs, which [`restore_inputs`] reads back from the record: the encoding, its
 /// owner and a large parsed input are never all held at once. Whether it shed them.
 pub(super) fn shed_inputs(json: &str, message: &mut Message) -> bool {
-    if json.len() < SHARED_INPUT_RECORD || crate::sim::mutated(crate::sim::Mutation::ToolInputKept)
-    {
+    if json.len() < SHARED_INPUT_RECORD {
         return false;
     }
     let mut shed = false;
@@ -2432,11 +2356,7 @@ pub(super) fn restore_inputs(
     });
     for (index, (input, recorded)) in uses.zip(recorded).enumerate() {
         if let Some(recorded) = recorded {
-            *input = if crate::sim::mutated(crate::sim::Mutation::InputRestoredCopied) {
-                crate::RawInput::from_string(recorded.to_string())?
-            } else {
-                crate::RawInput::shared(recorded)?
-            };
+            *input = crate::RawInput::shared(recorded)?;
             continue;
         }
         if whole.is_none() {

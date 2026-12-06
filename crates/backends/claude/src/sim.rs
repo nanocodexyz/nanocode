@@ -18,19 +18,9 @@ pub enum Mutation {
     FirstTurnRehydratesConversation,
     BufferRequestBody,
     IndexHoldsPayload,
-    ModelOutInline,
     CodeOnlyToolsStayStatic,
-    ThreadReadsHistory,
     IdentifiedRefused,
-    RecordReadUnreserved,
-    ResponseTypedKept,
-    RecordReadUncapped,
-    ResponseIndexParsed,
-    EventPayloadCopied,
-    ToolInputKept,
-    InputRestoredCopied,
     HoldSubscribesFirst,
-    RecordsUnkept,
     FoldResumeReadmits,
     CodeCallsDropped,
     KeptToolsStayStatic,
@@ -43,9 +33,7 @@ pub enum Mutation {
     DeferredJournalOnStore,
     ReceiptsBelowWindow,
     CompactionForgetsLasting,
-    RestoredOwnersHeld,
     ResumeEstimatesContext,
-    AdmittedBaseKept,
     AdmittedRunsUnjoined,
     SettledRoundUnreplayed,
     TokensAnchorUnrestored,
@@ -71,7 +59,6 @@ pub enum Mutation {
     MaxTokensKeepsThinking,
     FactsForkInMemory,
     FactsDeferredChildInMemory,
-    KeepTaskOutlivesState,
     FactsAdmittedStale,
     FactsForkOverHistory,
     FactsChildUnrecorded,
@@ -83,7 +70,6 @@ pub enum Mutation {
     SnapshotRecordStale,
     HistoryMirrorStale,
     SnapshotIndexStale,
-    WireStampStale,
     WireTypedKept,
     WireSeedUnverified,
     SnapshotNowUnwritten,
@@ -93,9 +79,6 @@ pub enum Mutation {
     SnapshotSlotsUnchecked,
     SnapshotIndexUnchecked,
     SnapshotColumnsUnchecked,
-    ClearingCacheFloorsDisabled,
-    FloorEditRebuildsWire,
-    FloorLoadScansHistory,
     WireBodyUnkept,
     SnapshotWireUnchecked,
 }
@@ -115,6 +98,9 @@ pub use crate::durability::fold::fold_cold_fixture_for_sim;
 
 #[doc(hidden)]
 pub use crate::durability::fold::fold_cold_reading_for_sim;
+
+#[doc(hidden)]
+pub use crate::durability::fold::packed_reading_for_sim;
 
 pub fn claude_fold_compacted_state_for_sim(
     fold: &crate::durability::ClaudeFold,
@@ -318,11 +304,6 @@ impl Drop for KeepTask {
     }
 }
 
-static SECTIONS_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-static FOLD_COLD_WIRE_RELEASED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 static WIRED_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_wired(blocks: usize) {
@@ -341,26 +322,9 @@ pub fn small_loose_blocks(small: bool) {
     SMALL_LOOSE_BLOCKS.store(small, Ordering::Release);
 }
 
-pub(crate) fn loose_blocks_small() -> bool {
+#[must_use]
+pub fn loose_blocks_small() -> bool {
     SMALL_LOOSE_BLOCKS.load(Ordering::Acquire)
-}
-
-pub fn release_fold_cold_wire(released: bool) {
-    FOLD_COLD_WIRE_RELEASED.store(released, Ordering::Release);
-}
-
-#[must_use]
-pub fn fold_cold_wire_released() -> bool {
-    FOLD_COLD_WIRE_RELEASED.load(Ordering::Acquire)
-}
-
-pub fn release_sections(released: bool) {
-    SECTIONS_RELEASED.store(released, Ordering::Release);
-}
-
-#[must_use]
-pub fn sections_released() -> bool {
-    SECTIONS_RELEASED.load(Ordering::Acquire)
 }
 
 static SECTIONS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
@@ -409,17 +373,4 @@ pub fn zstd_decompressed() -> u64 {
 
 pub(crate) fn record_zstd_decompress() {
     ZSTD_DECOMPRESSED.fetch_add(1, Ordering::AcqRel);
-}
-
-std::thread_local! {
-    static FLOOR_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[must_use]
-pub fn floor_scanned_messages() -> u64 {
-    FLOOR_SCANNED.get()
-}
-
-pub(crate) fn floor_scanned(messages: u64) {
-    FLOOR_SCANNED.set(FLOOR_SCANNED.get() + messages);
 }

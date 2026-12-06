@@ -402,19 +402,6 @@ impl Inner {
     ) -> Result<RequestOutcome> {
         let config = &self.config;
         let profile = self.profile.get();
-        let cached = match &config.cache {
-            Some(cache) => {
-                cache
-                    .resolve(
-                        &config.client,
-                        &profile.model,
-                        &config.prefix.system,
-                        &config.prefix.tools,
-                    )
-                    .await
-            }
-            None => None,
-        };
         let contents = match profile.gemini {
             true => crate::clearing::clear_contents(&state.contents, config.tool_result_clearing),
             false => Arc::clone(&state.contents),
@@ -433,7 +420,6 @@ impl Inner {
             contents: &contents,
             extra,
             prefix: &config.prefix,
-            cached: cached.as_deref(),
             profile: &profile,
             ids: &config.ids,
             step: state.step,

@@ -12,7 +12,7 @@ mod environment;
 #[doc(hidden)]
 pub use agent::images::check_missing_blob_for_sim;
 #[cfg(not(target_family = "wasm"))]
-pub use agent::{ClaudeParityProbe, check_claude_parity, check_default_clearing_and_ttl};
+pub use agent::{ClaudeParityProbe, check_cache_ttl, check_claude_parity};
 pub use environment::{ClaudeEnvironment, format_git_status};
 mod hooks;
 mod instructions;
