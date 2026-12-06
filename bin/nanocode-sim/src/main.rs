@@ -92,11 +92,12 @@ mod server;
 mod shard_pack;
 #[cfg(unix)]
 mod shellstop;
+mod silent_failures;
 mod slog;
 mod socket;
 mod spawnburst;
-mod stall;
 mod sqlstore;
+mod stall;
 mod steercarry;
 mod steerorder;
 mod steerpreempt;

@@ -1144,7 +1144,7 @@ impl Client {
         .map_err(|error| ClientError::Decode(error.to_string()))?;
         let mut reply = Reply::default();
         let mut chunks = Vec::new();
-        absorb(&mut reply, response, &mut chunks);
+        absorb(&mut reply, response, &mut chunks)?;
         reply.parts = merge_parts(chunks);
         Ok(reply)
     }
@@ -1394,7 +1394,7 @@ impl Client {
                     Attempt::Fatal(ClientError::Decode(format!("{error}: {event}")))
                 })?;
                 let start = chunks.len();
-                absorb(&mut reply, response, &mut chunks);
+                absorb(&mut reply, response, &mut chunks).map_err(Attempt::Fatal)?;
                 delivered |= matches!(self.endpoint.route, Route::Antigravity { .. })
                     && reply.finish_reason.is_some();
                 for part in &chunks[start..] {
@@ -1407,11 +1407,15 @@ impl Client {
             }
         }
         reply.parts = merge_parts(chunks);
-        if reply.parts.is_empty() && reply.finish_reason.is_none() {
-            return Err(Attempt::Retry(
-                ClientError::Decode("stream ended without a candidate".to_owned()),
-                "incomplete_stream",
-            ));
+        if reply.finish_reason.is_none() {
+            let error = ClientError::Decode(match delivered {
+                false => "stream ended without a candidate".to_owned(),
+                true => "stream ended before finishReason".to_owned(),
+            });
+            return Err(match delivered {
+                false => Attempt::Retry(error, "incomplete_stream"),
+                true => Attempt::Fatal(error),
+            });
         }
         Ok(reply)
     }
@@ -1496,7 +1500,35 @@ const fn status_class(status: u16) -> &'static str {
     }
 }
 
-fn absorb(reply: &mut Reply, response: GenerateResponse, chunks: &mut Vec<Part>) {
+fn blocked_prompt(feedback: Option<&Value>) -> Option<String> {
+    let feedback = feedback?;
+    let reason = feedback
+        .get("blockReason")
+        .or_else(|| feedback.get("block_reason"))
+        .and_then(Value::as_str)
+        .filter(|reason| {
+            !reason.is_empty() && !reason.eq_ignore_ascii_case("BLOCK_REASON_UNSPECIFIED")
+        })?;
+    let message = feedback
+        .get("blockReasonMessage")
+        .or_else(|| feedback.get("block_reason_message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty());
+    Some(match message {
+        Some(message) => format!("prompt blocked ({reason}): {message}"),
+        None => format!("prompt blocked ({reason})"),
+    })
+}
+
+fn absorb(
+    reply: &mut Reply,
+    response: GenerateResponse,
+    chunks: &mut Vec<Part>,
+) -> Result<(), ClientError> {
+    if let Some(reason) = blocked_prompt(response.prompt_feedback.as_ref()) {
+        return Err(ClientError::Blocked(reason));
+    }
     if let Some(usage) = response.usage_metadata {
         reply.usage = usage;
     }
@@ -1514,6 +1546,7 @@ fn absorb(reply: &mut Reply, response: GenerateResponse, chunks: &mut Vec<Part>)
             reply.grounding = candidate.grounding_metadata;
         }
     }
+    Ok(())
 }
 
 async fn collect(
