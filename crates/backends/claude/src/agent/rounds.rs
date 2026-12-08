@@ -249,7 +249,6 @@ pub(super) fn run_rounds<'a>(
             let first = state.upstream_context && is_first_user;
             if is_first_user && let Some(message) = prompt.last_mut() {
                 if first {
-                    message.content.insert(0, ContentBlock::text(ATTRIBUTION));
                     if let Some(status) = state.git_status().await {
                         message.content.insert(0, ContentBlock::text(status));
                     }
@@ -722,11 +721,6 @@ pub(super) fn run_rounds<'a>(
                 conversation.recovery_notices.push(upgrade.notice);
             }
             let record = response.record;
-            let skip_replayed_usage = cursor.unresolved_usage_counted
-                && cursor.unresolved.as_ref().is_some_and(|(at, _)| *at == index);
-            if skip_replayed_usage {
-                cursor.unresolved_usage_counted = false;
-            }
             let skips = response.replayed
                 && crate::sim::mutated(crate::sim::Mutation::EscalationReplaySkipped);
             let mut response = response.message;
@@ -774,9 +768,7 @@ pub(super) fn run_rounds<'a>(
                     fallback_model = fallback,
                     "Claude's safety classifier stopped the response; sending the request again to the model Claude Code falls back to for its category"
                 );
-                if !skip_replayed_usage {
-                    add_usage(usage, &response.usage);
-                }
+                add_usage(usage, &response.usage);
                 if let Some(refreshed) = state.spent_aside() {
                     add_usage(usage, &refreshed);
                 }
@@ -822,9 +814,7 @@ pub(super) fn run_rounds<'a>(
                     );
                     cursor.refusal_recovered = true;
                 }
-                if !skip_replayed_usage {
-                    add_usage(usage, &response.usage);
-                }
+                add_usage(usage, &response.usage);
                 if let Some(refreshed) = state.spent_aside() {
                     add_usage(usage, &refreshed);
                 }
@@ -883,9 +873,7 @@ pub(super) fn run_rounds<'a>(
             }
             let prior_message_id = previous_message_id.clone();
             previous_message_id = Some(response.id.clone());
-            if !skip_replayed_usage {
-                add_usage(usage, &response.usage);
-            }
+            add_usage(usage, &response.usage);
             if let Some(refreshed) = state.spent_aside() {
                 add_usage(usage, &refreshed);
             }

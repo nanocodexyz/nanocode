@@ -283,7 +283,6 @@ impl DurableAgentExt for ClaudeBuilder {
             deferred: stored,
             pages: true,
             resumes: nanocode_sync::Slot::default(),
-            resumed_usage: nanocode_sync::Slot::default(),
             pending: nanocode_sync::Slot::default(),
             kept: nanocode_sync::AtomMap::default(),
         });
@@ -372,13 +371,6 @@ impl ClaudeBuilder {
             deferred: None,
             pages: false,
             resumes: nanocode_sync::Slot::new(restored.open.clone()),
-            resumed_usage: nanocode_sync::Slot::new(
-                restored
-                    .open
-                    .as_ref()
-                    .filter(|_| !fold::usage_is_zero(&restored.open_usage))
-                    .map(|(turn, _)| (turn.clone(), restored.open_usage.clone())),
-            ),
             pending: nanocode_sync::Slot::new(Some(restored.steers.clone())),
             kept: nanocode_sync::AtomMap::default(),
         });
@@ -651,7 +643,6 @@ struct ClaudeExecution {
     deferred: Option<Value>,
     pages: bool,
     resumes: nanocode_sync::Slot<(String, u32)>,
-    resumed_usage: nanocode_sync::Slot<(String, crate::Usage)>,
     pending: nanocode_sync::Slot<Vec<(String, fold::PendingSteer)>>,
     kept: nanocode_sync::AtomMap<(String, String), KeptStep>,
 }
@@ -852,7 +843,6 @@ impl LazyClaudeExecution {
                         deferred: None,
                         pages: true,
                         resumes: nanocode_sync::Slot::default(),
-                        resumed_usage: nanocode_sync::Slot::default(),
                         pending: nanocode_sync::Slot::default(),
                         kept: nanocode_sync::AtomMap::default(),
                     },
@@ -915,13 +905,6 @@ impl LazyClaudeExecution {
                 deferred: None,
                 pages: false,
                 pending: nanocode_sync::Slot::new(Some(restored.steers)),
-                resumed_usage: nanocode_sync::Slot::new(
-                    restored
-                        .open
-                        .as_ref()
-                        .filter(|_| !fold::usage_is_zero(&restored.open_usage))
-                        .map(|(turn, _)| (turn.clone(), restored.open_usage.clone())),
-                ),
                 resumes: nanocode_sync::Slot::new(restored.open),
                 kept: nanocode_sync::AtomMap::default(),
             },
@@ -2104,15 +2087,6 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             return Some(calls);
         }
         self.resumes.put((turn, calls));
-        None
-    }
-
-    fn resumed_usage(&self, id: &str) -> Option<crate::Usage> {
-        let (turn, usage) = self.resumed_usage.take()?;
-        if turn == id {
-            return Some(usage);
-        }
-        self.resumed_usage.put((turn, usage));
         None
     }
 
