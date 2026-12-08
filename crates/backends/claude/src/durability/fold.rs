@@ -21,7 +21,7 @@ mod wire_text;
 use crate::agent::RenderPolicy;
 use crate::{
     ContentBlock, FrozenWireProfile, Message, MessageResponse, MessagesRequest, Role, StopReason,
-    ToolResultContent,
+    ToolResultContent, Usage,
 };
 pub(crate) use cold_section::FoldCold;
 
@@ -2332,12 +2332,26 @@ pub(crate) enum SteerReceipt<'a> {
     Unplaced(&'a str),
 }
 
+pub(crate) fn usage_is_zero(usage: &Usage) -> bool {
+    usage.input_tokens == 0
+        && usage.cache_read_input_tokens == 0
+        && usage.cache_creation_input_tokens == 0
+        && usage.output_tokens == 0
+        && usage.hedge_input_tokens == 0
+        && usage.cost.is_none()
+        && usage.estimated_cost.is_none()
+        && usage.cache_creation.is_none()
+        && usage.iterations.is_empty()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Open {
     turn: String,
     calls: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     anchor: u64,
+    #[serde(default, skip_serializing_if = "usage_is_zero")]
+    usage: Usage,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -2368,6 +2382,7 @@ pub(crate) struct Restored {
     pub(crate) previous_message_id: Option<String>,
     pub(crate) container: Option<String>,
     pub(crate) open: Option<(String, u32)>,
+    pub(crate) open_usage: Usage,
     pub(crate) steers: Vec<(String, PendingSteer)>,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<crate::Effort>,
@@ -3487,6 +3502,11 @@ impl ClaudeFold {
                 .open
                 .as_ref()
                 .map(|open| (open.turn.clone(), open.calls)),
+            open_usage: self
+                .open
+                .as_ref()
+                .map(|open| open.usage.clone())
+                .unwrap_or_default(),
             steers: self
                 .pending
                 .iter()
@@ -3823,6 +3843,7 @@ impl ClaudeFold {
                     turn: input.turn.clone(),
                     calls: 0,
                     anchor: self.context(),
+                    usage: Usage::default(),
                 });
             }
             return self.backend(seq, &decision);
@@ -3891,7 +3912,7 @@ impl ClaudeFold {
 
     fn model_out(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
         if let Some(content) = &out.content {
-            return self.referred(seq, out.response, content);
+            return self.referred(seq, &out.turn, out.response, content);
         }
         let response: MessageResponse = decode(seq, "response", out.response)?;
         if response.role != Role::Assistant {
@@ -3922,11 +3943,19 @@ impl ClaudeFold {
                     && open.turn == out.turn
                 {
                     open.calls += 1;
+                    crate::agent::add_usage(&mut open.usage, &response.usage);
                 }
                 self.answer(seq, response.content);
                 Ok(())
             }
-            Phase::Compacting { retained } => self.compacted(seq, retained, &response.content),
+            Phase::Compacting { retained } => {
+                if let Some(open) = &mut self.open
+                    && open.turn == out.turn
+                {
+                    crate::agent::add_usage(&mut open.usage, &response.usage);
+                }
+                self.compacted(seq, retained, &response.content)
+            }
             Phase::Replacing {
                 messages,
                 container,
@@ -3941,6 +3970,11 @@ impl ClaudeFold {
                 self.reset_cold();
                 self.container = container;
                 self.last(*lasting);
+                if let Some(open) = &mut self.open
+                    && open.turn == out.turn
+                {
+                    crate::agent::add_usage(&mut open.usage, &response.usage);
+                }
                 Ok(())
             }
             phase @ Phase::Tools { .. } => {
@@ -3956,6 +3990,7 @@ impl ClaudeFold {
     fn referred(
         &mut self,
         seq: u64,
+        turn: &str,
         response: &RawValue,
         content: &ContentRef,
     ) -> Result<(), FoldError> {
@@ -3995,6 +4030,11 @@ impl ClaudeFold {
                         result: None,
                     })
                     .collect();
+                if let Some(open) = &mut self.open
+                    && open.turn == turn
+                {
+                    crate::agent::add_usage(&mut open.usage, &response.usage);
+                }
                 self.answered(seq, calls, Kept::Indexed(Some(Box::new(*digest))));
                 Ok(())
             }
@@ -5110,5 +5150,134 @@ mod fold_messages_iter_tests {
         assert_eq!(it.nth(7).as_ref().map(tag), expected.get(7).copied());
         assert_eq!(it.nth_back(3).as_ref().map(tag), expected.get(15).copied());
         assert_eq!(it.nth(0).as_ref().map(tag), expected.get(8).copied());
+    }
+
+    #[test]
+    fn open_usage_accumulates_across_model_outs_and_snapshot_round_trip() {
+        let mut fold = ClaudeFold::default();
+        let prompt = serde_json::value::to_raw_value(&ClaudeDecision::Message(Message::text(
+            Role::User,
+            "solve",
+        )))
+        .expect("prompt");
+        let empty_meta = serde_json::value::to_raw_value(&serde_json::json!({})).expect("meta");
+        fold.apply(
+            1,
+            Fact::Input(Input {
+                turn: "turn-1".to_owned(),
+                kind: InputKind::Harness,
+                value: prompt.as_ref(),
+                metadata: empty_meta.as_ref(),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            }),
+        )
+        .expect("harness input folds");
+
+        let cost = |usd: &str| -> nanocode_agent_core::EstimatedUsdCost {
+            serde_json::from_value(serde_json::json!({
+                "usd": usd,
+                "input_usd": usd,
+                "cached_input_usd": "0",
+                "cache_write_input_usd": "0",
+                "output_usd": "0",
+                "service_tier": "standard"
+            }))
+            .expect("estimated cost")
+        };
+
+        let resp1 = MessageResponse {
+            id: "msg_1".to_owned(),
+            role: Role::Assistant,
+            model: "claude-opus-5-5".to_owned(),
+            content: vec![ContentBlock::Text {
+                text: "step 1".to_owned(),
+                extra: Default::default(),
+            }],
+            stop_reason: Some(StopReason::EndTurn),
+            stop_details: None,
+            usage: Usage {
+                input_tokens: 1_000,
+                cache_read_input_tokens: 40_000,
+                cache_creation_input_tokens: 5_000,
+                output_tokens: 800,
+                estimated_cost: Some(cost("0.25")),
+                ..Usage::default()
+            },
+            container: None,
+        };
+        let resp2 = MessageResponse {
+            id: "msg_2".to_owned(),
+            role: Role::Assistant,
+            model: "claude-opus-5-5".to_owned(),
+            content: vec![ContentBlock::Text {
+                text: "step 2".to_owned(),
+                extra: Default::default(),
+            }],
+            stop_reason: Some(StopReason::EndTurn),
+            stop_details: None,
+            usage: Usage {
+                input_tokens: 500,
+                cache_read_input_tokens: 45_000,
+                cache_creation_input_tokens: 1_000,
+                output_tokens: 400,
+                estimated_cost: Some(cost("0.15")),
+                ..Usage::default()
+            },
+            container: None,
+        };
+        for (seq, resp) in [(2, &resp1), (3, &resp2)] {
+            let raw = serde_json::value::to_raw_value(resp).expect("resp raw");
+            fold.apply(
+                seq,
+                Fact::ModelOut(ModelOut {
+                    turn: "turn-1".to_owned(),
+                    response: raw.as_ref(),
+                    content: None,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                    replayed: false,
+                }),
+            )
+            .expect("model out folds");
+        }
+
+        let restored = fold.restored();
+        assert_eq!(restored.open, Some(("turn-1".to_owned(), 2)));
+        assert_eq!(restored.open_usage.input_tokens, 1_500);
+        assert_eq!(restored.open_usage.cache_read_input_tokens, 85_000);
+        assert_eq!(restored.open_usage.cache_creation_input_tokens, 6_000);
+        assert_eq!(restored.open_usage.output_tokens, 1_200);
+        assert_eq!(restored.open_usage.estimated_cost, Some(cost("0.40")));
+
+        let snap = serde_json::to_vec(&fold).expect("snapshot encodes");
+        let reloaded: ClaudeFold = serde_json::from_slice(&snap).expect("snapshot reloads");
+        assert_eq!(reloaded.restored().open_usage, restored.open_usage);
+
+        let legacy_open: Open =
+            serde_json::from_str(r#"{"turn":"turn-0","calls":3,"anchor":100}"#)
+                .expect("legacy Open without usage deserializes");
+        assert!(usage_is_zero(&legacy_open.usage));
+
+        let empty_result = serde_json::value::to_raw_value(&serde_json::json!({})).expect("res");
+        fold.apply(
+            4,
+            Fact::Marker(Marker::Status {
+                turn: "turn-1".to_owned(),
+                status: TurnStatus::Finished {
+                    last: 3,
+                    outcome: nanocode_durability_core::Outcome::Completed,
+                    result: empty_result,
+                    cost_usd: None,
+                },
+            }),
+        )
+        .expect("finish clears open");
+        assert_eq!(fold.restored().open, None);
+        assert!(usage_is_zero(&fold.restored().open_usage));
     }
 }

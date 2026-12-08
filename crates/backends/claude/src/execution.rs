@@ -317,6 +317,11 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn resumed_usage(&self, _id: &str) -> Option<crate::Usage> {
+        None
+    }
+
+    #[doc(hidden)]
     fn passed(&self, _id: &str, _round: u32) {}
 
     #[doc(hidden)]

@@ -474,6 +474,8 @@ pub(super) struct Cursor {
     pub(super) pending_base: Option<u32>,
     pub(super) pending: history::History,
     pub(super) usage: Usage,
+    #[serde(default)]
+    pub(super) unresolved_usage_counted: bool,
     pub(super) index: u32,
     #[serde(default)]
     pub(super) steers: u32,
@@ -1301,6 +1303,7 @@ impl State {
             pending_base: None,
             pending: history::History::default(),
             usage: Usage::default(),
+            unresolved_usage_counted: false,
             index: 0,
             steers: 0,
             model_step_offset: 1,
@@ -1322,6 +1325,11 @@ impl State {
         {
             cursor.prepared = true;
             cursor.index = calls;
+            let restored_usage = policy.resumed_usage(operation);
+            if let Some(resumed_usage) = restored_usage {
+                cursor.usage = resumed_usage;
+                cursor.unresolved_usage_counted = conversation.unresolved.is_some();
+            }
             if let Some(round) = conversation.unresolved.take()
                 && let Some(index) = calls.checked_sub(1)
                 && !crate::sim::mutated(crate::sim::Mutation::UnresolvedReadReportedUnknown)

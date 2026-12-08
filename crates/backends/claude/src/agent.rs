@@ -247,7 +247,7 @@ pub(crate) fn bound_tool_result(
     }
 }
 
-fn add_usage(total: &mut Usage, usage: &Usage) {
+pub(crate) fn add_usage(total: &mut Usage, usage: &Usage) {
     let first = total.input_tokens == 0
         && total.cache_read_input_tokens == 0
         && total.cache_creation_input_tokens == 0
@@ -8762,6 +8762,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         previous_message_id: None,
         container: None,
         open: None,
+        open_usage: Usage::default(),
         steers: Vec::new(),
         model: Some("claude-opus-5-5".into()),
         effort: Some(crate::Effort::Max),
