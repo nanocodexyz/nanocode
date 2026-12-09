@@ -25,6 +25,54 @@ use crate::{
 };
 pub(crate) use cold_section::FoldCold;
 
+fn check_wire_message_role(bytes: &[u8], prev_system: &mut bool, has_system: &mut bool) -> bool {
+    if bytes.starts_with(br#"{"role":"system""#) {
+        *has_system = true;
+        *prev_system = true;
+        true
+    } else if bytes.starts_with(br#"{"role":"user""#) {
+        if *prev_system {
+            return false;
+        }
+        *prev_system = false;
+        true
+    } else if bytes.starts_with(br#"{"role":"assistant""#) {
+        *prev_system = false;
+        true
+    } else {
+        false
+    }
+}
+
+fn check_wire_chunk_roles(
+    plain: &[u8],
+    lengths: &[u8],
+    first: usize,
+    messages: usize,
+    prev_system: &mut bool,
+    has_system: &mut bool,
+) -> bool {
+    let mut start = 0usize;
+    for msg in first..first + messages {
+        let at = msg * 4;
+        let Some(slice) = lengths.get(at..at + 4) else {
+            return false;
+        };
+        let len = u32::from_le_bytes(slice.try_into().unwrap()) as usize;
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        let Some(entry) = plain.get(start..end) else {
+            return false;
+        };
+        if !check_wire_message_role(entry, prev_system, has_system) {
+            return false;
+        }
+        start = end.saturating_add(1);
+    }
+    start == plain.len().saturating_add(1)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaudeDecision {
@@ -984,11 +1032,29 @@ impl ColdBlock {
         })
     }
 
+    pub(crate) fn wire_covers_range(&self, start_slot: usize, count: usize, first_msg: u32) -> bool {
+        if self.body.as_ref().and_then(|kept| kept.wire.as_ref()).is_none() {
+            return false;
+        }
+        let Some((_, names)) = &self.shared else {
+            return false;
+        };
+        let Some(slice) = names.get(start_slot..start_slot + count) else {
+            return false;
+        };
+        slice
+            .iter()
+            .enumerate()
+            .all(|(off, &msg)| msg == first_msg + off as u32)
+    }
+
     pub(crate) fn append_slots_bytes(
         &self,
         start_slot: u16,
         count: usize,
         thinking_kept: bool,
+        prev_system: &mut bool,
+        has_system: &mut bool,
         out: &mut Vec<u8>,
     ) -> bool {
         let plain = self.decompress();
@@ -998,21 +1064,28 @@ impl ColdBlock {
             .map_or(0, |idx| self.ends[idx] as usize);
         let end_all = self.ends[first + count - 1] as usize;
         let span = &plain[prev..end_all];
-        if memchr::memmem::find(span, br#""role":"system""#).is_some()
-            || (!thinking_kept
-                && (memchr::memmem::find(span, br#""type":"thinking""#).is_some()
-                    || memchr::memmem::find(span, br#""type":"redacted_thinking""#).is_some()))
+        if !thinking_kept
+            && (memchr::memmem::find(span, br#""type":"thinking""#).is_some()
+                || memchr::memmem::find(span, br#""type":"redacted_thinking""#).is_some())
         {
             return false;
         }
+        let check_roles = *prev_system || memchr::memmem::find(span, br#""role":"system""#).is_some();
         out.reserve(end_all - prev + count);
         for idx in first..first + count {
             let end = self.ends[idx] as usize;
+            let entry = &plain[prev..end];
+            if check_roles && !check_wire_message_role(entry, prev_system, has_system) {
+                return false;
+            }
             if !out.is_empty() {
                 out.push(b',');
             }
-            out.extend_from_slice(&plain[prev..end]);
+            out.extend_from_slice(entry);
             prev = end;
+        }
+        if !check_roles {
+            *prev_system = false;
         }
         true
     }
@@ -2818,6 +2891,18 @@ impl ClaudeFold {
         self.reset_cold();
     }
 
+    pub(crate) fn resumes_total_tokens_reminder(&self) -> bool {
+        let Some(Template {
+            rendering: Some(rendering),
+            ..
+        }) = &self.template
+        else {
+            return false;
+        };
+        rendering.policy.total_tokens_reminder
+            && crate::environment::total_tokens_reminder(&rendering.policy.model, true)
+    }
+
     pub(crate) fn resumed_wire(&self) -> Result<Option<crate::PreparedWire>, FoldError> {
         let Some(Template {
             request,
@@ -3318,7 +3403,78 @@ impl ClaudeFold {
         Ok(seeded)
     }
 
-    pub(crate) fn render_spliced(&self, thinking_kept: bool, out: &mut Vec<u8>) -> bool {
+    pub(crate) fn render_spliced_snapshot(
+        snapshot: &nanocode_durability_core::Snapshot,
+        thinking_kept: bool,
+        out: &mut Vec<u8>,
+    ) -> Option<bool> {
+        #[derive(Deserialize)]
+        struct SplicedSkeleton<'a> {
+            #[serde(default)]
+            indexed: bool,
+            #[serde(default)]
+            continuing: bool,
+            #[serde(default, borrow)]
+            open: Option<&'a RawValue>,
+            #[serde(default, borrow)]
+            inputs: Vec<&'a RawValue>,
+            #[serde(default, borrow)]
+            pending: BTreeMap<&'a str, &'a RawValue>,
+            #[serde(default, borrow)]
+            settled: Vec<&'a RawValue>,
+            #[serde(borrow)]
+            messages: &'a RawValue,
+            #[serde(borrow)]
+            phase: &'a RawValue,
+        }
+        let nanocode_durability_core::Packed::Deferred(source) = snapshot.packed.as_ref()? else {
+            return None;
+        };
+        let mut pack_reader = source.reader().ok()?;
+        let mut reader = Unpacking {
+            seq: snapshot.seq,
+            reader: &mut *pack_reader,
+            buffer: Vec::with_capacity(4096),
+            at: 0,
+        };
+        let skeleton = reader.text("skeleton").ok()?;
+        let parsed: SplicedSkeleton<'_> = serde_json::from_str(&skeleton).ok()?;
+        if parsed.indexed
+            || parsed.continuing
+            || parsed.open.is_some()
+            || !parsed.inputs.is_empty()
+            || !parsed.pending.is_empty()
+            || !parsed.settled.is_empty()
+            || parsed.messages.get() != "[]"
+            || parsed.phase.get() != r#""ready""#
+        {
+            return None;
+        }
+        drop(skeleton);
+        let wire_body = reader.reader.section(crate::durability::v7::WIRE_BODY_KIND);
+        let count = reader.length("message count").ok()?;
+        if count == 0
+            || !reader.buffered(1, "message tag").ok()?
+            || reader.buffer[reader.at] != PACKED_SECTIONED
+        {
+            return None;
+        }
+        let cold_section = reader.reader.section(sections::KIND)?;
+        out.clear();
+        let res = sections::render_spliced_direct(
+            &cold_section,
+            count,
+            wire_body.as_ref(),
+            thinking_kept,
+            out,
+        );
+        if res.is_none() {
+            out.clear();
+        }
+        res
+    }
+
+    pub(crate) fn render_spliced(&self, thinking_kept: bool, out: &mut Vec<u8>) -> Option<bool> {
         if self.indexed
             || self.continuing
             || self.open.is_some()
@@ -3328,23 +3484,49 @@ impl ClaudeFold {
             || self.messages.is_empty()
             || !self.settled.is_empty()
         {
-            return false;
+            return None;
         }
+        let mut prev_system = false;
+        let mut has_system = false;
+        let mut skip = 0usize;
         if let Some(wire_body) = &self.wire_body
-            && Self::append_wire_body_bytes(wire_body, self.messages.len(), thinking_kept, out)
+            && let Some((wire_count, ps, hs)) = self.try_append_wire_body_prefix(
+                wire_body,
+                thinking_kept,
+                out,
+            )
         {
-            return true;
-        }
-        out.clear();
-        for run in &self.messages.cold {
-            if !run
-                .block
-                .append_slots_bytes(0, usize::from(run.len), thinking_kept, out)
-            {
-                return false;
+            prev_system = ps;
+            has_system = hs;
+            skip = wire_count;
+            if skip == self.messages.len() {
+                return (!out.is_empty() && !prev_system).then_some(has_system);
             }
+        } else {
+            out.clear();
         }
-        let mut at = 0usize;
+        let mut seen = 0usize;
+        for run in &self.messages.cold {
+            let run_len = usize::from(run.len);
+            if seen + run_len <= skip {
+                seen += run_len;
+                continue;
+            }
+            let start_slot = skip.saturating_sub(seen);
+            let count = run_len - start_slot;
+            if !run.block.append_slots_bytes(
+                start_slot as u16,
+                count,
+                thinking_kept,
+                &mut prev_system,
+                &mut has_system,
+                out,
+            ) {
+                return None;
+            }
+            seen += run_len;
+        }
+        let mut at = skip.saturating_sub(seen);
         while at < self.messages.tail.len() {
             match &self.messages.tail[at] {
                 Kept::Cold(block, first_slot) => {
@@ -3360,20 +3542,29 @@ impl ClaudeFold {
                         }
                         count += 1;
                     }
-                    if !block.append_slots_bytes(first_slot, count, thinking_kept, out) {
-                        return false;
+                    if !block.append_slots_bytes(
+                        first_slot,
+                        count,
+                        thinking_kept,
+                        &mut prev_system,
+                        &mut has_system,
+                        out,
+                    ) {
+                        return None;
                     }
                     at += count;
                 }
                 Kept::Raw(raw) => {
                     let bytes = raw.json.as_bytes();
-                    if memchr::memmem::find(bytes, br#""role":"system""#).is_some()
-                        || (!thinking_kept
-                            && (memchr::memmem::find(bytes, br#""type":"thinking""#).is_some()
-                                || memchr::memmem::find(bytes, br#""type":"redacted_thinking""#)
-                                    .is_some()))
+                    if !thinking_kept
+                        && (memchr::memmem::find(bytes, br#""type":"thinking""#).is_some()
+                            || memchr::memmem::find(bytes, br#""type":"redacted_thinking""#)
+                                .is_some())
                     {
-                        return false;
+                        return None;
+                    }
+                    if !check_wire_message_role(bytes, &mut prev_system, &mut has_system) {
+                        return None;
                     }
                     if !out.is_empty() {
                         out.push(b',');
@@ -3381,55 +3572,117 @@ impl ClaudeFold {
                     out.extend_from_slice(bytes);
                     at += 1;
                 }
-                Kept::Message(_) | Kept::Indexed(_) => return false,
+                Kept::Message(_) | Kept::Indexed(_) => return None,
             }
         }
-        !out.is_empty()
+        (!out.is_empty() && !prev_system).then_some(has_system)
     }
 
+    fn wire_body_prefix_len(&self, max_count: usize) -> usize {
+        let limit = max_count.min(self.messages.len());
+        let mut idx = 0usize;
+        for run in &self.messages.cold {
+            if idx >= limit {
+                return idx;
+            }
+            let take = usize::from(run.len).min(limit - idx);
+            if !run.block.wire_covers_range(0, take, idx as u32) {
+                return idx;
+            }
+            idx += take;
+        }
+        let mut at = 0usize;
+        while idx < limit {
+            let Some(Kept::Cold(block, slot)) = self.messages.tail.get(at) else {
+                return idx;
+            };
+            if !block.wire_covers_range(usize::from(*slot), 1, idx as u32) {
+                return idx;
+            }
+            idx += 1;
+            at += 1;
+        }
+        idx
+    }
+
+    fn try_append_wire_body_prefix(
+        &self,
+        section: &nanocode_sync::SectionBytes,
+        thinking_kept: bool,
+        out: &mut Vec<u8>,
+    ) -> Option<(usize, bool, bool)> {
+        let head = section.read(0..32.min(section.len()))?;
+        if head.len() < 32 || head[0] != 1 {
+            return None;
+        }
+        let message_count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+        let take_count = self.wire_body_prefix_len(message_count);
+        if take_count == 0 {
+            return None;
+        }
+        let (prev_system, has_system) =
+            Self::append_wire_body_bytes_inner(section, take_count, false, thinking_kept, out)?;
+        Some((take_count, prev_system, has_system))
+    }
+
+    #[cfg(test)]
     fn append_wire_body_bytes(
         section: &nanocode_sync::SectionBytes,
         expected_messages: usize,
         thinking_kept: bool,
         out: &mut Vec<u8>,
-    ) -> bool {
-        let Some(head) = section.read(0..32.min(section.len())) else {
-            return false;
-        };
+    ) -> Option<bool> {
+        let (prev_system, has_system) =
+            Self::append_wire_body_bytes_inner(section, expected_messages, true, thinking_kept, out)?;
+        (!prev_system).then_some(has_system)
+    }
+
+    pub(super) fn append_wire_body_range(
+        section: &nanocode_sync::SectionBytes,
+        range_start: usize,
+        range_end: usize,
+        thinking_kept: bool,
+        prev_system: &mut bool,
+        has_system: &mut bool,
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        if range_start >= range_end {
+            return None;
+        }
+        let head = section.read(0..32.min(section.len()))?;
         if head.len() < 32 || head[0] != 1 {
-            return false;
+            return None;
         }
         let chunk_count = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
         let message_count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
         let ends_len = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
         let seed_len = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
-        let Ok(frames_len) = usize::try_from(u64::from_le_bytes(head[20..28].try_into().unwrap()))
-        else {
-            return false;
-        };
-        if chunk_count == 0 || message_count != expected_messages {
-            return false;
+        let frames_len =
+            usize::try_from(u64::from_le_bytes(head[20..28].try_into().unwrap())).ok()?;
+        if chunk_count == 0 || range_end > message_count {
+            return None;
         }
-        let Some(ends_at) = 32usize.checked_add(chunk_count.checked_mul(24).unwrap_or(usize::MAX))
-        else {
-            return false;
-        };
-        let Some(seed_at) = ends_at.checked_add(ends_len) else {
-            return false;
-        };
-        let Some(frames_at) = seed_at.checked_add(seed_len) else {
-            return false;
-        };
+        let ends_at = 32usize.checked_add(chunk_count.checked_mul(24).unwrap_or(usize::MAX))?;
+        let seed_at = ends_at.checked_add(ends_len)?;
+        let frames_at = seed_at.checked_add(seed_len)?;
         if frames_at.checked_add(frames_len) != Some(section.len()) {
-            return false;
+            return None;
         }
-        let Some(front) = section.read(0..frames_at) else {
-            return false;
-        };
+        let front = section.read(0..frames_at)?;
         let bytes: &[u8] = &front;
         let mut total_plain = 0usize;
         for chunk_idx in 0..chunk_count {
             let base = 32 + chunk_idx * 24;
+            let first =
+                u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()) as usize;
+            let messages =
+                u32::from_le_bytes(bytes[base + 20..base + 24].try_into().unwrap()) as usize;
+            if first >= range_end {
+                break;
+            }
+            if first + messages <= range_start {
+                continue;
+            }
             let plain_len =
                 u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
             total_plain = total_plain.saturating_add(plain_len + 1);
@@ -3437,49 +3690,281 @@ impl ClaudeFold {
         out.reserve(total_plain);
         let mut decoder = nanocode_zstd::StreamingDecoder::default();
         let mut plain = Vec::new();
+        let mut lengths: Option<Vec<u8>> = None;
+        let mut placed = range_start;
         for chunk_idx in 0..chunk_count {
             let base = 32 + chunk_idx * 24;
-            let Ok(frame_at) = usize::try_from(u64::from_le_bytes(
-                bytes[base..base + 8].try_into().unwrap(),
-            )) else {
-                return false;
-            };
+            let first =
+                u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()) as usize;
+            let messages =
+                u32::from_le_bytes(bytes[base + 20..base + 24].try_into().unwrap()) as usize;
+            if first >= range_end {
+                break;
+            }
+            let chunk_end = first.checked_add(messages)?;
+            if chunk_end <= range_start {
+                continue;
+            }
+            let slice_start = placed.max(first);
+            let slice_end = range_end.min(chunk_end);
+            if slice_start != placed || slice_start >= slice_end {
+                return None;
+            }
+            let skip_in_chunk = slice_start - first;
+            let take_in_chunk = slice_end - slice_start;
+            let frame_at =
+                usize::try_from(u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap()))
+                    .ok()?;
             let frame_len =
                 u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as usize;
             let plain_len =
                 u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
-            let Some(frame) = frame_at
+            let frame = frame_at
                 .checked_add(frame_len)
-                .and_then(|end| section.read(frames_at + frame_at..frames_at + end))
-            else {
-                return false;
-            };
+                .and_then(|end| section.read(frames_at + frame_at..frames_at + end))?;
             let options = nanocode_zstd::DecoderOptions {
                 max_output_size: Some(plain_len),
                 single_frame: true,
                 ..nanocode_zstd::DecoderOptions::default()
             };
-            if decoder
+            decoder
                 .decompress_into(&frame, options, None, &mut plain)
-                .is_err()
-            {
-                return false;
+                .ok()?;
+            if plain.len() != plain_len {
+                return None;
             }
-            if plain.len() != plain_len
-                || memchr::memmem::find(&plain, br#""role":"system""#).is_some()
-                || (!thinking_kept
-                    && (memchr::memmem::find(&plain, br#""type":"thinking""#).is_some()
-                        || memchr::memmem::find(&plain, br#""type":"redacted_thinking""#)
-                            .is_some()))
+            let partial = skip_in_chunk > 0 || take_in_chunk < messages;
+            let need_lengths = partial
+                || *prev_system
+                || memchr::memmem::find(&plain, br#""role":"system""#).is_some();
+            let table = if need_lengths {
+                match &lengths {
+                    Some(table) => Some(table.as_slice()),
+                    None => {
+                        let expected_len = message_count.checked_mul(4)?;
+                        let mut buf = Vec::new();
+                        let opts = nanocode_zstd::DecoderOptions {
+                            max_output_size: Some(expected_len),
+                            single_frame: true,
+                            ..nanocode_zstd::DecoderOptions::default()
+                        };
+                        decoder
+                            .decompress_into(&bytes[ends_at..seed_at], opts, None, &mut buf)
+                            .ok()?;
+                        if buf.len() != expected_len {
+                            return None;
+                        }
+                        Some(lengths.insert(buf).as_slice())
+                    }
+                }
+            } else {
+                None
+            };
+            let slice = if partial {
+                let tbl = table?;
+                let mut byte_start = 0usize;
+                if skip_in_chunk > 0 {
+                    for msg in first..first + skip_in_chunk {
+                        let at = msg * 4;
+                        let len =
+                            u32::from_le_bytes(tbl.get(at..at + 4)?.try_into().unwrap()) as usize;
+                        byte_start = byte_start.checked_add(len)?.checked_add(1)?;
+                    }
+                }
+                let mut byte_len = 0usize;
+                for msg in slice_start..slice_end {
+                    let at = msg * 4;
+                    let len =
+                        u32::from_le_bytes(tbl.get(at..at + 4)?.try_into().unwrap()) as usize;
+                    if msg > slice_start {
+                        byte_len = byte_len.checked_add(1)?;
+                    }
+                    byte_len = byte_len.checked_add(len)?;
+                }
+                plain.get(byte_start..byte_start.checked_add(byte_len)?)?
+            } else {
+                plain.as_slice()
+            };
+            if !thinking_kept
+                && (memchr::memmem::find(slice, br#""type":"thinking""#).is_some()
+                    || memchr::memmem::find(slice, br#""type":"redacted_thinking""#).is_some())
             {
-                return false;
+                return None;
+            }
+            if *prev_system || memchr::memmem::find(slice, br#""role":"system""#).is_some() {
+                if !check_wire_chunk_roles(
+                    slice,
+                    table?,
+                    slice_start,
+                    take_in_chunk,
+                    prev_system,
+                    has_system,
+                ) {
+                    return None;
+                }
+            } else {
+                *prev_system = false;
             }
             if !out.is_empty() {
                 out.push(b',');
             }
-            out.extend_from_slice(&plain);
+            out.extend_from_slice(slice);
+            placed += take_in_chunk;
         }
-        !out.is_empty()
+        (placed == range_end).then_some(())
+    }
+
+    fn append_wire_body_bytes_inner(
+        section: &nanocode_sync::SectionBytes,
+        take_messages: usize,
+        exact_messages: bool,
+        thinking_kept: bool,
+        out: &mut Vec<u8>,
+    ) -> Option<(bool, bool)> {
+        let head = section.read(0..32.min(section.len()))?;
+        if head.len() < 32 || head[0] != 1 {
+            return None;
+        }
+        let chunk_count = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+        let message_count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+        let ends_len = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
+        let seed_len = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
+        let frames_len =
+            usize::try_from(u64::from_le_bytes(head[20..28].try_into().unwrap())).ok()?;
+        if chunk_count == 0 || take_messages == 0 {
+            return None;
+        }
+        if exact_messages {
+            if message_count != take_messages {
+                return None;
+            }
+        } else if take_messages > message_count {
+            return None;
+        }
+        let ends_at = 32usize.checked_add(chunk_count.checked_mul(24).unwrap_or(usize::MAX))?;
+        let seed_at = ends_at.checked_add(ends_len)?;
+        let frames_at = seed_at.checked_add(seed_len)?;
+        if frames_at.checked_add(frames_len) != Some(section.len()) {
+            return None;
+        }
+        let front = section.read(0..frames_at)?;
+        let bytes: &[u8] = &front;
+        let mut total_plain = 0usize;
+        for chunk_idx in 0..chunk_count {
+            let base = 32 + chunk_idx * 24;
+            let first =
+                u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()) as usize;
+            if first >= take_messages {
+                break;
+            }
+            let plain_len =
+                u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+            total_plain = total_plain.saturating_add(plain_len + 1);
+        }
+        out.reserve(total_plain);
+        let mut decoder = nanocode_zstd::StreamingDecoder::default();
+        let mut plain = Vec::new();
+        let mut lengths: Option<Vec<u8>> = None;
+        let mut prev_system = false;
+        let mut has_system = false;
+        for chunk_idx in 0..chunk_count {
+            let base = 32 + chunk_idx * 24;
+            let first =
+                u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()) as usize;
+            if first >= take_messages {
+                break;
+            }
+            let messages =
+                u32::from_le_bytes(bytes[base + 20..base + 24].try_into().unwrap()) as usize;
+            let take_in_chunk = messages.min(take_messages - first);
+            let frame_at =
+                usize::try_from(u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap()))
+                    .ok()?;
+            let frame_len =
+                u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as usize;
+            let plain_len =
+                u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+            let frame = frame_at
+                .checked_add(frame_len)
+                .and_then(|end| section.read(frames_at + frame_at..frames_at + end))?;
+            let options = nanocode_zstd::DecoderOptions {
+                max_output_size: Some(plain_len),
+                single_frame: true,
+                ..nanocode_zstd::DecoderOptions::default()
+            };
+            decoder
+                .decompress_into(&frame, options, None, &mut plain)
+                .ok()?;
+            if plain.len() != plain_len {
+                return None;
+            }
+            let need_lengths = take_in_chunk < messages
+                || prev_system
+                || memchr::memmem::find(&plain, br#""role":"system""#).is_some();
+            let table = if need_lengths {
+                match &lengths {
+                    Some(table) => Some(table.as_slice()),
+                    None => {
+                        let expected_len = message_count.checked_mul(4)?;
+                        let mut buf = Vec::new();
+                        let opts = nanocode_zstd::DecoderOptions {
+                            max_output_size: Some(expected_len),
+                            single_frame: true,
+                            ..nanocode_zstd::DecoderOptions::default()
+                        };
+                        decoder
+                            .decompress_into(&bytes[ends_at..seed_at], opts, None, &mut buf)
+                            .ok()?;
+                        if buf.len() != expected_len {
+                            return None;
+                        }
+                        Some(lengths.insert(buf).as_slice())
+                    }
+                }
+            } else {
+                None
+            };
+            let slice = if take_in_chunk < messages {
+                let table = table?;
+                let mut cut = 0usize;
+                for msg in first..first + take_in_chunk {
+                    let at = msg * 4;
+                    let len = u32::from_le_bytes(table.get(at..at + 4)?.try_into().unwrap()) as usize;
+                    if msg > first {
+                        cut = cut.checked_add(1)?;
+                    }
+                    cut = cut.checked_add(len)?;
+                }
+                plain.get(..cut)?
+            } else {
+                plain.as_slice()
+            };
+            if !thinking_kept
+                && (memchr::memmem::find(slice, br#""type":"thinking""#).is_some()
+                    || memchr::memmem::find(slice, br#""type":"redacted_thinking""#).is_some())
+            {
+                return None;
+            }
+            if prev_system || memchr::memmem::find(slice, br#""role":"system""#).is_some() {
+                if !check_wire_chunk_roles(
+                    slice,
+                    table?,
+                    first,
+                    take_in_chunk,
+                    &mut prev_system,
+                    &mut has_system,
+                ) {
+                    return None;
+                }
+            } else {
+                prev_system = false;
+            }
+            if !out.is_empty() {
+                out.push(b',');
+            }
+            out.extend_from_slice(slice);
+        }
+        (!out.is_empty()).then_some((prev_system, has_system))
     }
 
     pub(crate) fn restored(&self) -> Restored {
@@ -4958,7 +5443,7 @@ pub fn check_spliced_wire_body_literal(literal: &str) -> Result<String, String> 
         .map_err(|error| format!("wire_body encode: {error}"))?;
     let mut out = Vec::new();
     let encoded = nanocode_sync::SectionBytes::Whole(Arc::from(encoded));
-    if !ClaudeFold::append_wire_body_bytes(&encoded, messages.len(), true, &mut out) {
+    if ClaudeFold::append_wire_body_bytes(&encoded, messages.len(), true, &mut out).is_none() {
         return Err("append_wire_body_bytes rejected canonical wire_body".to_owned());
     }
     let json = format!("[{}]", String::from_utf8(out).map_err(|e| e.to_string())?);
