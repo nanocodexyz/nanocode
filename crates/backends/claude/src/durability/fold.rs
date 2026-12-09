@@ -3507,33 +3507,31 @@ impl ClaudeFold {
         (!out.is_empty() && !prev_system).then_some(has_system)
     }
 
-    fn wire_body_covers_prefix(&self, count: usize) -> bool {
-        if count == 0 || count > self.messages.len() {
-            return false;
-        }
+    fn wire_body_prefix_len(&self, max_count: usize) -> usize {
+        let limit = max_count.min(self.messages.len());
         let mut idx = 0usize;
         for run in &self.messages.cold {
-            if idx >= count {
-                return true;
+            if idx >= limit {
+                return idx;
             }
-            let take = usize::from(run.len).min(count - idx);
+            let take = usize::from(run.len).min(limit - idx);
             if !run.block.wire_covers_range(0, take, idx as u32) {
-                return false;
+                return idx;
             }
             idx += take;
         }
         let mut at = 0usize;
-        while idx < count {
+        while idx < limit {
             let Some(Kept::Cold(block, slot)) = self.messages.tail.get(at) else {
-                return false;
+                return idx;
             };
             if !block.wire_covers_range(usize::from(*slot), 1, idx as u32) {
-                return false;
+                return idx;
             }
             idx += 1;
             at += 1;
         }
-        true
+        idx
     }
 
     fn try_append_wire_body_prefix(
@@ -3547,12 +3545,13 @@ impl ClaudeFold {
             return None;
         }
         let message_count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
-        if !self.wire_body_covers_prefix(message_count) {
+        let take_count = self.wire_body_prefix_len(message_count);
+        if take_count == 0 {
             return None;
         }
         let (prev_system, has_system) =
-            Self::append_wire_body_bytes_inner(section, message_count, thinking_kept, out)?;
-        Some((message_count, prev_system, has_system))
+            Self::append_wire_body_bytes_inner(section, take_count, false, thinking_kept, out)?;
+        Some((take_count, prev_system, has_system))
     }
 
     #[cfg(test)]
@@ -3563,13 +3562,14 @@ impl ClaudeFold {
         out: &mut Vec<u8>,
     ) -> Option<bool> {
         let (prev_system, has_system) =
-            Self::append_wire_body_bytes_inner(section, expected_messages, thinking_kept, out)?;
+            Self::append_wire_body_bytes_inner(section, expected_messages, true, thinking_kept, out)?;
         (!prev_system).then_some(has_system)
     }
 
     fn append_wire_body_bytes_inner(
         section: &nanocode_sync::SectionBytes,
-        expected_messages: usize,
+        take_messages: usize,
+        exact_messages: bool,
         thinking_kept: bool,
         out: &mut Vec<u8>,
     ) -> Option<(bool, bool)> {
@@ -3583,7 +3583,14 @@ impl ClaudeFold {
         let seed_len = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
         let frames_len =
             usize::try_from(u64::from_le_bytes(head[20..28].try_into().unwrap())).ok()?;
-        if chunk_count == 0 || message_count != expected_messages {
+        if chunk_count == 0 || take_messages == 0 {
+            return None;
+        }
+        if exact_messages {
+            if message_count != take_messages {
+                return None;
+            }
+        } else if take_messages > message_count {
             return None;
         }
         let ends_at = 32usize.checked_add(chunk_count.checked_mul(24).unwrap_or(usize::MAX))?;
@@ -3597,6 +3604,11 @@ impl ClaudeFold {
         let mut total_plain = 0usize;
         for chunk_idx in 0..chunk_count {
             let base = 32 + chunk_idx * 24;
+            let first =
+                u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()) as usize;
+            if first >= take_messages {
+                break;
+            }
             let plain_len =
                 u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
             total_plain = total_plain.saturating_add(plain_len + 1);
@@ -3609,6 +3621,14 @@ impl ClaudeFold {
         let mut has_system = false;
         for chunk_idx in 0..chunk_count {
             let base = 32 + chunk_idx * 24;
+            let first =
+                u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()) as usize;
+            if first >= take_messages {
+                break;
+            }
+            let messages =
+                u32::from_le_bytes(bytes[base + 20..base + 24].try_into().unwrap()) as usize;
+            let take_in_chunk = messages.min(take_messages - first);
             let frame_at =
                 usize::try_from(u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap()))
                     .ok()?;
@@ -3627,21 +3647,15 @@ impl ClaudeFold {
             decoder
                 .decompress_into(&frame, options, None, &mut plain)
                 .ok()?;
-            if plain.len() != plain_len
-                || (!thinking_kept
-                    && (memchr::memmem::find(&plain, br#""type":"thinking""#).is_some()
-                        || memchr::memmem::find(&plain, br#""type":"redacted_thinking""#)
-                            .is_some()))
-            {
+            if plain.len() != plain_len {
                 return None;
             }
-            if prev_system || memchr::memmem::find(&plain, br#""role":"system""#).is_some() {
-                let first =
-                    u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()) as usize;
-                let messages =
-                    u32::from_le_bytes(bytes[base + 20..base + 24].try_into().unwrap()) as usize;
-                let table = match &lengths {
-                    Some(table) => table.as_slice(),
+            let need_lengths = take_in_chunk < messages
+                || prev_system
+                || memchr::memmem::find(&plain, br#""role":"system""#).is_some();
+            let table = if need_lengths {
+                match &lengths {
+                    Some(table) => Some(table.as_slice()),
                     None => {
                         let expected_len = message_count.checked_mul(4)?;
                         let mut buf = Vec::new();
@@ -3656,14 +3670,39 @@ impl ClaudeFold {
                         if buf.len() != expected_len {
                             return None;
                         }
-                        lengths.insert(buf).as_slice()
+                        Some(lengths.insert(buf).as_slice())
                     }
-                };
+                }
+            } else {
+                None
+            };
+            let slice = if take_in_chunk < messages {
+                let table = table?;
+                let mut cut = 0usize;
+                for msg in first..first + take_in_chunk {
+                    let at = msg * 4;
+                    let len = u32::from_le_bytes(table.get(at..at + 4)?.try_into().unwrap()) as usize;
+                    if msg > first {
+                        cut = cut.checked_add(1)?;
+                    }
+                    cut = cut.checked_add(len)?;
+                }
+                plain.get(..cut)?
+            } else {
+                plain.as_slice()
+            };
+            if !thinking_kept
+                && (memchr::memmem::find(slice, br#""type":"thinking""#).is_some()
+                    || memchr::memmem::find(slice, br#""type":"redacted_thinking""#).is_some())
+            {
+                return None;
+            }
+            if prev_system || memchr::memmem::find(slice, br#""role":"system""#).is_some() {
                 if !check_wire_chunk_roles(
-                    &plain,
-                    table,
+                    slice,
+                    table?,
                     first,
-                    messages,
+                    take_in_chunk,
                     &mut prev_system,
                     &mut has_system,
                 ) {
@@ -3675,7 +3714,7 @@ impl ClaudeFold {
             if !out.is_empty() {
                 out.push(b',');
             }
-            out.extend_from_slice(&plain);
+            out.extend_from_slice(slice);
         }
         (!out.is_empty()).then_some((prev_system, has_system))
     }
