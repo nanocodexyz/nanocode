@@ -327,6 +327,8 @@ pub(super) fn run_rounds<'a>(
                 .await?;
         }
         let mut previous_message_id = conversation.previous_message_id.clone();
+        let mut consecutive_pause_turns: u32 = 0;
+        let mut consecutive_empty_pause_turns: u32 = 0;
         for index in cursor.index..u32::MAX {
             let replaying_boundary = cursor.recovered_code_index == Some(index);
             if state
@@ -1384,6 +1386,8 @@ pub(super) fn run_rounds<'a>(
                     response.stop_reason,
                     Some(StopReason::ToolUse | StopReason::MaxTokens)
                 ) {
+                    consecutive_pause_turns = 0;
+                    consecutive_empty_pause_turns = 0;
                     cursor.output_continuations = 0;
                     state
                         .defer_cursor(&mut cursor, conversation, journal)
@@ -1392,6 +1396,17 @@ pub(super) fn run_rounds<'a>(
                 }
             }
             if response.stop_reason == Some(StopReason::PauseTurn) {
+                consecutive_pause_turns = consecutive_pause_turns.saturating_add(1);
+                if response.usage.output_tokens == 0 && assistant_view.content.is_empty() {
+                    consecutive_empty_pause_turns = consecutive_empty_pause_turns.saturating_add(1);
+                } else {
+                    consecutive_empty_pause_turns = 0;
+                }
+                if consecutive_empty_pause_turns >= 3 || consecutive_pause_turns >= 16 {
+                    return Err(provider_error(format!(
+                        "Claude pause_turn loop exceeded limit ({consecutive_pause_turns} total, {consecutive_empty_pause_turns} empty)"
+                    )));
+                }
                 conversation.messages.clone_from(&pending);
                 conversation.previous_message_id = previous_message_id.clone();
                 conversation.summary.clear();
@@ -1413,6 +1428,8 @@ pub(super) fn run_rounds<'a>(
                     .await?;
                 continue;
             }
+            consecutive_pause_turns = 0;
+            consecutive_empty_pause_turns = 0;
             let exhausted = response.stop_reason == Some(StopReason::ModelContextWindowExceeded);
             let output_exhausted = response.stop_reason == Some(StopReason::MaxTokens);
             let thinking_only_cut = output_exhausted
