@@ -88,6 +88,7 @@
 | `nanocode-store-sql` | The Postgres `Sql` host (`PgSql` over `PgPool`, on its own wire client) and the `Zstd` page codec for `RowStore::packed` |
 | `nanocode-s3` | An S3 client for immutable content-addressed blobs: SigV4 signing, put-if-absent, ranged get, head, delete and presigned URLs |
 | `nanocode-kube` | A Kubernetes API client over `nanocode-http`: server-side apply, get, list and watch from a resourceVersion with bookmarks, 410 Gone surfaced for relists, bounded event buffers, a `Transport` trait a fake API server can stand in for, in-cluster ServiceAccount and kubeconfig (token or client certificate) credentials, and typed Deployment, DaemonSet, Service, ConfigMap, Lease and Node |
+| `nanocode-floo-sandbox` | A Floo sandbox client over `nanocode-http`: create sandboxes, run commands and move files through the Floo sandbox wire (one JSON line of call arguments, then the bytes the call carries, per POST to `/v1/sandbox/<call>`), a `Transport` trait a fake API server can stand in for, and `FLOO_KEY` bearer credentials with an optional `FLOO_ORG_ID` |
 | `nanocode-observability` | Tracing and OpenTelemetry setup |
 | `nanocode-telemetry` | GenAI span export, held request traces, and events as log lines and counters, for a server host's own subscriber |
 

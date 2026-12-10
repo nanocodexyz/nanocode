@@ -109,6 +109,7 @@ members = [
     "crates/integrations/mpp",
     "crates/integrations/s3",
     "crates/integrations/kube",
+    "crates/integrations/floo-sandbox",
     "crates/tui",
     "bin/nanocode",
     "bin/cua-driver",
@@ -224,6 +225,7 @@ psh = { path = "crates/patches/psh/crates/psh" }
 psh-classify = { path = "crates/patches/psh/crates/psh-classify" }
 psh-syntax = { path = "crates/patches/psh/crates/psh-syntax" }
 nanocode-mcp-tools = { version = "0.7.0", path = "crates/integrations/mcp-tools" }
+nanocode-floo-sandbox = { version = "0.7.0", path = "crates/integrations/floo-sandbox" }
 nanocode-mpp = { version = "0.7.0", path = "crates/integrations/mpp" }
 nanocode-code-mode-engine = { version = "0.7.0", path = "crates/runtime/code-mode-engine" }
 nanocode-tools-macros = { version = "0.7.0", path = "crates/core/tools-macros" }
