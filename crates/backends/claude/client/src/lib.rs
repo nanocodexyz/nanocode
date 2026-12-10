@@ -78,6 +78,9 @@ const EFFORT_UPDATES_BETA: &str = "per-turn-control-2026-07-01";
 const COMPACTION_BETA: &str = "compact-2026-09-04";
 const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
 const STRUCTURED_OUTPUTS_BETA: &str = "structured-outputs-2025-12-15";
+pub const ASYNC_WAIT_TOOL_TYPE: &str = "wait_20261101";
+pub const ASYNC_WAIT_TOOL_NAME: &str = "wait";
+const TOOL_RESULT_STATUS: &str = "status";
 const FIRST_PARTY_HOST: &str = "api.anthropic.com";
 const GZIP_MIN_BODY_BYTES: usize = 4096;
 const INVALID_JSON_MESSAGES: [&str; 2] = [
@@ -180,9 +183,8 @@ impl ClaudeError {
                 should_retry,
                 ..
             } => should_retry.unwrap_or_else(|| {
-                (retry::retryable_status(*status)
-                    || (*status == 402 && transient_payment(body))
-                    || (*status == 401 && transient_auth(body)))
+                (retry::retryable_status_with_body(*status, body)
+                    || (*status == 402 && transient_payment(body)))
                     && !upstream_rejected(body)
             }),
             Self::Transport(error) => transport::is_transient(error),
@@ -257,29 +259,6 @@ fn transient_payment(body: &str) -> bool {
     })
 }
 
-fn transient_auth(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
-    let wrapped_retryable = [
-        "status=429",
-        "status=502",
-        "status=503",
-        "status=504",
-        "status=529",
-    ]
-    .into_iter()
-    .any(|code| lower.contains(code));
-    let transient_message = [
-        "too many concurrent requests",
-        "service unavailable",
-        "temporarily unavailable",
-        "overloaded",
-        "rate limit",
-    ]
-    .into_iter()
-    .any(|phrase| lower.contains(phrase));
-    wrapped_retryable || transient_message
-}
-
 fn upstream_rejected(body: &str) -> bool {
     serde_json::from_str::<Value>(body).is_ok_and(|value| {
         [&value["detail"], &value["error"]["message"]]
@@ -300,7 +279,9 @@ fn upstream_client_error(detail: &str) -> bool {
 }
 
 fn rejects_gzip(status: u16, from_anthropic: bool, body: &str) -> bool {
-    matches!(status, 400 | 403 | 415) && (!from_anthropic || (status == 400 && invalid_json(body)))
+    matches!(status, 400 | 403 | 415)
+        && !retry::is_cloudflare_waf_html(body)
+        && (!from_anthropic || (status == 400 && invalid_json(body)))
 }
 
 fn invalid_json(body: &str) -> bool {
@@ -946,6 +927,55 @@ impl ContentBlock {
             extra: BTreeMap::new(),
         }
     }
+
+    pub fn tool_result_with_status(
+        id: impl Into<String>,
+        content: ToolResultContent,
+        status: ToolResultStatus,
+    ) -> Self {
+        Self::ToolResult {
+            tool_use_id: id.into(),
+            content,
+            is_error: None,
+            extra: BTreeMap::from([(TOOL_RESULT_STATUS.into(), Value::from(status.as_str()))]),
+        }
+    }
+
+    pub fn tool_result_status(&self) -> Option<ToolResultStatus> {
+        match self {
+            Self::ToolResult { extra, .. } => extra
+                .get(TOOL_RESULT_STATUS)
+                .and_then(Value::as_str)
+                .and_then(ToolResultStatus::parse),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolResultStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+impl ToolResultStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "running" => Some(Self::Running),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1046,6 +1076,16 @@ impl ServerToolDefinition {
             kind: "web_fetch_20260318".into(),
             name: "web_fetch".into(),
             options: BTreeMap::from([("max_uses".into(), Value::from(max_uses))]),
+        }
+    }
+
+    pub fn async_wait(max_wait_seconds: Option<u32>) -> Self {
+        Self {
+            kind: ASYNC_WAIT_TOOL_TYPE.into(),
+            name: ASYNC_WAIT_TOOL_NAME.into(),
+            options: max_wait_seconds
+                .map(|seconds| BTreeMap::from([("max_wait_seconds".into(), Value::from(seconds))]))
+                .unwrap_or_default(),
         }
     }
 
@@ -2289,6 +2329,8 @@ pub struct Usage {
     pub cache_creation_input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "no_tokens")]
+    pub reasoning_output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation: Option<CacheCreation>,
     #[serde(
@@ -2383,6 +2425,8 @@ pub struct UsageDelta {
     pub cache_read_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_output_tokens: Option<u64>,
     #[serde(default, with = "nanocode_agent_types::usage::usd_number")]
     pub cost: Option<UsdAmount>,
     #[serde(default)]
@@ -4061,6 +4105,7 @@ pub fn messages_headers(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SplicedWire {
     pub agent: bool,
+    pub compaction: bool,
     pub context_management: bool,
     pub effort_updates: bool,
     pub mid_conversation_system: bool,
@@ -4802,7 +4847,7 @@ impl PreparedWire {
             thinking_updates: flags.thinking_updates,
             thinking_binding: flags.thinking_binding,
             context_management: flags.context_management,
-            compaction: false,
+            compaction: flags.compaction,
             tool_changes: false,
             mid_conversation_system: flags.mid_conversation_system,
             speed: false,
@@ -6090,6 +6135,9 @@ impl MessageAccumulator {
                 if let Some(output) = usage.output_tokens {
                     self.message.usage.output_tokens = output;
                 }
+                if let Some(reasoning) = usage.reasoning_output_tokens {
+                    self.message.usage.reasoning_output_tokens = reasoning;
+                }
                 if let Some(cost) = usage.cost {
                     self.message.usage.cost = Some(cost);
                 }
@@ -6388,7 +6436,10 @@ mod transient_auth_tests {
         );
         assert!(astra_503.is_transient());
 
-        let wrapped_429 = http_err(401, "authentication failed (status=429): rate limit exceeded");
+        let wrapped_429 = http_err(
+            401,
+            "authentication failed (status=429): rate limit exceeded",
+        );
         assert!(wrapped_429.is_transient());
 
         let real_auth_err = http_err(

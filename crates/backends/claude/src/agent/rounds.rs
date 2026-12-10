@@ -327,6 +327,8 @@ pub(super) fn run_rounds<'a>(
                 .await?;
         }
         let mut previous_message_id = conversation.previous_message_id.clone();
+        let mut consecutive_pause_turns: u32 = 0;
+        let mut consecutive_empty_pause_turns: u32 = 0;
         for index in cursor.index..u32::MAX {
             let replaying_boundary = cursor.recovered_code_index == Some(index);
             if state
@@ -1008,7 +1010,8 @@ pub(super) fn run_rounds<'a>(
                                     "Claude used deferred tool before discovery",
                                 ));
                             }
-                            let handler = if definition.is_none()
+                            let handler = if (definition.is_none()
+                                && !super::async_tools::is_wait(state, name))
                                 || (state.code_only && name != "exec" && name != "wait")
                             {
                                 None
@@ -1255,7 +1258,8 @@ pub(super) fn run_rounds<'a>(
             }
             pending.push(assistant.clone());
             if has_tool_calls {
-                let results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
+                let mut results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
+                super::async_tools::expand(&mut results);
                 if state.escalation.is_some() && !conversation.escalated && !skips {
                     for result in &results {
                         conversation.tool_error_streak = match result {
@@ -1384,6 +1388,8 @@ pub(super) fn run_rounds<'a>(
                     response.stop_reason,
                     Some(StopReason::ToolUse | StopReason::MaxTokens)
                 ) {
+                    consecutive_pause_turns = 0;
+                    consecutive_empty_pause_turns = 0;
                     cursor.output_continuations = 0;
                     state
                         .defer_cursor(&mut cursor, conversation, journal)
@@ -1392,6 +1398,17 @@ pub(super) fn run_rounds<'a>(
                 }
             }
             if response.stop_reason == Some(StopReason::PauseTurn) {
+                consecutive_pause_turns = consecutive_pause_turns.saturating_add(1);
+                if response.usage.output_tokens == 0 && assistant_view.content.is_empty() {
+                    consecutive_empty_pause_turns = consecutive_empty_pause_turns.saturating_add(1);
+                } else {
+                    consecutive_empty_pause_turns = 0;
+                }
+                if consecutive_empty_pause_turns >= 3 || consecutive_pause_turns >= 16 {
+                    return Err(provider_error(format!(
+                        "Claude pause_turn loop exceeded limit ({consecutive_pause_turns} total, {consecutive_empty_pause_turns} empty)"
+                    )));
+                }
                 conversation.messages.clone_from(&pending);
                 conversation.previous_message_id = previous_message_id.clone();
                 conversation.summary.clear();
@@ -1413,6 +1430,8 @@ pub(super) fn run_rounds<'a>(
                     .await?;
                 continue;
             }
+            consecutive_pause_turns = 0;
+            consecutive_empty_pause_turns = 0;
             let exhausted = response.stop_reason == Some(StopReason::ModelContextWindowExceeded);
             let output_exhausted = response.stop_reason == Some(StopReason::MaxTokens);
             let thinking_only_cut = output_exhausted
@@ -1570,6 +1589,47 @@ pub(super) fn run_rounds<'a>(
             }
             if cancel.is_cancelled() {
                 return Err(NanocodeError::TurnCancelled);
+            }
+            let mut resumed = false;
+            while let Some(held) =
+                super::async_tools::hold(state, &cursor, &request.events, cancel).await
+            {
+                if cancel.is_cancelled() {
+                    return Err(NanocodeError::TurnCancelled);
+                }
+                if let super::async_tools::Held::Late(late) = held {
+                    pending.push(Message::tool_results(vec![late]).into());
+                    resumed = true;
+                }
+                let mut steered = Vec::new();
+                state
+                    .steers_between(
+                        request,
+                        index
+                            .saturating_add(1)
+                            .saturating_add(cursor.model_step_offset),
+                        &mut steered,
+                    )
+                    .await?;
+                for steer in steered {
+                    State::read_steers(&mut cursor, &mut pending, steer);
+                    resumed = true;
+                }
+                if resumed {
+                    break;
+                }
+            }
+            if resumed {
+                conversation.messages.clone_from(&pending);
+                conversation.summary.clear();
+                conversation.advance_boundary();
+                cursor.index = index + 1;
+                state.retain_pending(&mut cursor, &pending);
+                cursor.usage = usage.clone();
+                state
+                    .defer_cursor(&mut cursor, conversation, journal)
+                    .await?;
+                continue;
             }
             let fresh_attempt_left = state
                 .finish_retries

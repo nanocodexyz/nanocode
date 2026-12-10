@@ -2394,6 +2394,7 @@ const fn usage_is_empty(usage: &Usage) -> bool {
         && usage.cache_read_input_tokens == 0
         && usage.cache_creation_input_tokens == 0
         && usage.output_tokens == 0
+        && usage.reasoning_output_tokens == 0
         && usage.cache_creation.is_none()
         && usage.cost.is_none()
         && usage.estimated_cost.is_none()

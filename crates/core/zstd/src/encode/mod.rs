@@ -172,13 +172,21 @@ impl PreparedDictionary {
         if dictionary.is_empty() {
             return compress(content, level);
         }
-        let chosen = tabled(choose(level, content.len(), dictionary.len())?, TABLE_LOG_MAX);
+        let chosen = tabled(
+            choose(level, content.len(), dictionary.len())?,
+            TABLE_LOG_MAX,
+        );
         let window = 1_usize << chosen.window_log;
         let single_segment = content.len() <= window;
         let mut out = Vec::with_capacity(
             content.len().min(BLOCK_SIZE_MAX) + BLOCK_HEADER_SIZE + FRAME_HEADER_MAX,
         );
-        write_frame_header(&mut out, content.len() as u64, chosen.window_log, single_segment);
+        write_frame_header(
+            &mut out,
+            content.len() as u64,
+            chosen.window_log,
+            single_segment,
+        );
         let total_len = dictionary.len() + content.len();
         let distance_max = if single_segment { total_len } else { window };
         let key = PrimedKey {
@@ -223,7 +231,12 @@ impl PreparedDictionary {
             }
             scratch.data.extend_from_slice(content);
             let EncodeScratch { data, encoder, .. } = &mut *scratch;
-            let encoder = get_encoder(encoder, chosen, distance_max, content.len().min(BLOCK_SIZE_MAX));
+            let encoder = get_encoder(
+                encoder,
+                chosen,
+                distance_max,
+                content.len().min(BLOCK_SIZE_MAX),
+            );
             encoder.matcher.prepare(
                 chosen.strategy,
                 chosen.hash_log,
@@ -247,7 +260,10 @@ impl PreparedDictionary {
                 out.len() - frame_start <= content.len() + blocks * BLOCK_HEADER_SIZE,
                 "a frame is never larger than its raw blocks"
             );
-            if chosen.hash_log > 13 || chosen.strategy == Strategy::DoubleFast || content.len() > 8 * 1024 {
+            if chosen.hash_log > 13
+                || chosen.strategy == Strategy::DoubleFast
+                || content.len() > 8 * 1024
+            {
                 scratch.encoder = None;
             }
             if scratch.data.capacity() > 16 * 1024 {
@@ -276,6 +292,7 @@ fn get_encoder(
     let encoder = slot.get_or_insert_with(|| Encoder::new(chosen, distance_max, block_max));
     encoder.emitter.reset();
     encoder.sequences.reset();
+    encoder.huffman.reset();
     encoder
 }
 
@@ -291,13 +308,21 @@ pub fn compress_with_dictionary(content: &[u8], dictionary: &[u8], level: i32) -
     if dictionary.is_empty() {
         return compress_joined(content, content.len(), 0, level, TABLE_LOG_MAX);
     }
-    let chosen = tabled(choose(level, content.len(), dictionary.len())?, TABLE_LOG_MAX);
+    let chosen = tabled(
+        choose(level, content.len(), dictionary.len())?,
+        TABLE_LOG_MAX,
+    );
     let window = 1_usize << chosen.window_log;
     let single_segment = content.len() <= window;
     let mut out = Vec::with_capacity(
         content.len().min(BLOCK_SIZE_MAX) + BLOCK_HEADER_SIZE + FRAME_HEADER_MAX,
     );
-    write_frame_header(&mut out, content.len() as u64, chosen.window_log, single_segment);
+    write_frame_header(
+        &mut out,
+        content.len() as u64,
+        chosen.window_log,
+        single_segment,
+    );
     let total_len = dictionary.len() + content.len();
     let distance_max = if single_segment { total_len } else { window };
     SCRATCH.with(|cell| {
@@ -308,7 +333,12 @@ pub fn compress_with_dictionary(content: &[u8], dictionary: &[u8], level: i32) -
         scratch.data.extend_from_slice(dictionary);
         scratch.data.extend_from_slice(content);
         let EncodeScratch { data, encoder, .. } = &mut *scratch;
-        let encoder = get_encoder(encoder, chosen, distance_max, content.len().min(BLOCK_SIZE_MAX));
+        let encoder = get_encoder(
+            encoder,
+            chosen,
+            distance_max,
+            content.len().min(BLOCK_SIZE_MAX),
+        );
         encoder.matcher.prepare(
             chosen.strategy,
             chosen.hash_log,
@@ -359,7 +389,12 @@ fn compress_joined(
     let distance_max = if single_segment { data.len() } else { window };
     SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
-        let encoder = get_encoder(&mut scratch.encoder, chosen, distance_max, content.min(BLOCK_SIZE_MAX));
+        let encoder = get_encoder(
+            &mut scratch.encoder,
+            chosen,
+            distance_max,
+            content.min(BLOCK_SIZE_MAX),
+        );
         encoder.matcher.prepare_exact_zero(
             chosen.strategy,
             chosen.hash_log,
@@ -558,6 +593,60 @@ impl Streamed {
     }
 }
 
+pub struct FlushingEncoder {
+    encoder: Encoder,
+    window_log: u32,
+    window: usize,
+    data: Vec<u8>,
+    position: usize,
+    started: bool,
+}
+
+impl FlushingEncoder {
+    pub fn new(level: i32, window_log: u32) -> Result<Self> {
+        let chosen = capped(choose(level, 1 << 30, 0)?, window_log);
+        let window = 1_usize << chosen.window_log;
+        let encoder = Encoder::new(chosen, window, BLOCK_SIZE_MAX);
+        Ok(Self {
+            encoder,
+            window_log: chosen.window_log,
+            window,
+            data: Vec::with_capacity(window + BLOCK_SIZE_MAX),
+            position: 0,
+            started: false,
+        })
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+    }
+
+    pub fn flush(&mut self, out: &mut Vec<u8>) {
+        if !self.started {
+            out.extend_from_slice(&ZSTD_MAGIC_NUMBER.to_le_bytes());
+            out.push(0);
+            out.push(((self.window_log - WINDOW_LOG_MIN) << 3) as u8);
+            self.started = true;
+        }
+        if self.position == self.data.len() {
+            return;
+        }
+        while self.position < self.data.len() {
+            let end = (self.position + BLOCK_SIZE_MAX).min(self.data.len());
+            self.encoder
+                .block(out, &self.data, self.position, end, false);
+            self.position = end;
+        }
+        let keep = self.window + 1;
+        if self.position > keep + DRAIN_BYTES {
+            let shift = self.position - keep;
+            self.data.drain(..shift);
+            self.position -= shift;
+            self.encoder.matcher.rebase(shift);
+        }
+    }
+}
+
 fn write_frame_header(out: &mut Vec<u8>, size: u64, window_log: u32, single_segment: bool) {
     out.extend_from_slice(&ZSTD_MAGIC_NUMBER.to_le_bytes());
     let size_code: u8 = if single_segment && size < SINGLE_BYTE_CONTENT_SIZE_BELOW {
@@ -659,6 +748,7 @@ impl Encoder {
             write_block_header(out, last, BlockType::Compressed, self.block.len());
             out.extend_from_slice(&self.block);
             self.sequences.commit();
+            self.huffman.commit();
         } else {
             write_block_header(out, last, BlockType::Raw, raw.len());
             out.extend_from_slice(raw);

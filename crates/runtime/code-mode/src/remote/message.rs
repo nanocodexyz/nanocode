@@ -1,29 +1,43 @@
-use std::fmt::Display;
+use std::{
+    fmt::Display,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use nanocode_sync::future::{self, Either};
 use nanocode_sync::{OnceCell, Slot};
 use nanocode_sync::{Sink, SinkExt, Stream, StreamExt};
 use nanocode_sync::{mpsc, oneshot};
 
+#[cfg(not(target_family = "wasm"))]
+use super::wire::WireDecoder;
+use super::wire::WireEncoder;
 use super::{PEER_CLOSED, RemoteDelivery, RemoteFrame, RemoteLink};
 use crate::embedded::{CodeModeHostError, HostFuture};
 
 const STREAM_LOST: &str = "the message stream was lost when its reader could not start";
 const READER_STOPPED: &str = "the message stream's reader stopped";
 
-type Received = Option<Result<String, String>>;
-type Reads = mpsc::UnboundedSender<oneshot::Sender<Received>>;
+type Received = Result<String, String>;
 
-type Writes<M> = mpsc::UnboundedSender<(Vec<M>, Option<oneshot::Sender<bool>>)>;
+enum Queued<M> {
+    Frames(Vec<String>),
+    Raw(Vec<M>),
+}
+
+type Writes<M> = mpsc::UnboundedSender<(Queued<M>, Option<oneshot::Sender<bool>>)>;
 
 pub struct MessageWriter<M> {
     writes: Writes<M>,
+    failed: Arc<AtomicBool>,
 }
 
 impl<M> Clone for MessageWriter<M> {
     fn clone(&self) -> Self {
         Self {
             writes: self.writes.clone(),
+            failed: Arc::clone(&self.failed),
         }
     }
 }
@@ -36,18 +50,32 @@ impl<M: Send + 'static> MessageWriter<M> {
     pub fn new<Si>(mut sink: Si) -> (Self, impl Future<Output = ()> + Send)
     where
         Si: Sink<M> + Unpin + Send + 'static,
+        M: From<String>,
     {
         let (writes, mut written) =
-            mpsc::unbounded_channel::<(Vec<M>, Option<oneshot::Sender<bool>>)>();
+            mpsc::unbounded_channel::<(Queued<M>, Option<oneshot::Sender<bool>>)>();
+        let failed = Arc::new(AtomicBool::new(false));
+        let failed_writer = Arc::clone(&failed);
         let writer = async move {
             let mut waiting = Vec::new();
             while let Some(write) = written.recv().await {
                 let mut wrote = true;
                 let mut next = Some(write);
-                while let Some((messages, done)) = next.take() {
-                    for message in messages {
-                        if wrote && sink.feed(message).await.is_err() {
-                            wrote = false;
+                while let Some((queued, done)) = next.take() {
+                    match queued {
+                        Queued::Frames(frames) => {
+                            for frame in frames {
+                                if wrote && sink.feed(M::from(frame)).await.is_err() {
+                                    wrote = false;
+                                }
+                            }
+                        }
+                        Queued::Raw(messages) => {
+                            for message in messages {
+                                if wrote && sink.feed(message).await.is_err() {
+                                    wrote = false;
+                                }
+                            }
                         }
                     }
                     waiting.extend(done);
@@ -58,18 +86,84 @@ impl<M: Send + 'static> MessageWriter<M> {
                     let _ = done.send(wrote);
                 }
                 if !wrote {
+                    failed_writer.store(true, Ordering::Release);
                     return;
                 }
             }
             let _ = sink.close().await;
         };
-        (Self { writes }, writer)
+        (Self { writes, failed }, writer)
+    }
+
+    pub fn compressed<Si>(
+        mut sink: Si,
+        to_binary: fn(Vec<u8>) -> M,
+    ) -> (Self, impl Future<Output = ()> + Send)
+    where
+        Si: Sink<M> + Unpin + Send + 'static,
+    {
+        let (writes, mut written) =
+            mpsc::unbounded_channel::<(Queued<M>, Option<oneshot::Sender<bool>>)>();
+        let failed = Arc::new(AtomicBool::new(false));
+        let failed_writer = Arc::clone(&failed);
+        let writer = async move {
+            let mut encoder = WireEncoder::new();
+            let mut waiting = Vec::new();
+            let mut batch = Vec::new();
+            while let Some(write) = written.recv().await {
+                let mut wrote = true;
+                let mut next = Some(write);
+                while let Some((queued, done)) = next.take() {
+                    match queued {
+                        Queued::Frames(frames) => batch.extend(frames),
+                        Queued::Raw(messages) => {
+                            if !batch.is_empty() {
+                                if wrote {
+                                    let bytes = encoder.encode_batch(&batch);
+                                    if sink.feed(to_binary(bytes)).await.is_err() {
+                                        wrote = false;
+                                    }
+                                }
+                                batch.clear();
+                            }
+                            for message in messages {
+                                if wrote && sink.feed(message).await.is_err() {
+                                    wrote = false;
+                                }
+                            }
+                        }
+                    }
+                    waiting.extend(done);
+                    next = written.try_recv().ok();
+                }
+                if !batch.is_empty() {
+                    if wrote {
+                        let bytes = encoder.encode_batch(&batch);
+                        if sink.feed(to_binary(bytes)).await.is_err() {
+                            wrote = false;
+                        }
+                    }
+                    batch.clear();
+                }
+                wrote = wrote && sink.flush().await.is_ok();
+                for done in waiting.drain(..) {
+                    let _ = done.send(wrote);
+                }
+                if !wrote {
+                    failed_writer.store(true, Ordering::Release);
+                    return;
+                }
+            }
+            let _ = sink.close().await;
+        };
+        (Self { writes, failed }, writer)
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub fn spawn<Si>(sink: Si) -> Self
     where
         Si: Sink<M> + Unpin + Send + 'static,
+        M: From<String>,
     {
         let (writer, writing) = Self::new(sink);
         nanocode_platform::spawn_task(writing);
@@ -77,13 +171,33 @@ impl<M: Send + 'static> MessageWriter<M> {
     }
 
     pub async fn send(&self, message: M) -> Result<(), CodeModeHostError> {
-        self.write(vec![message]).await
+        self.write_raw(vec![message]).await
     }
 
-    async fn write(&self, messages: Vec<M>) -> Result<(), CodeModeHostError> {
+    pub async fn write_frames(&self, frames: Vec<String>) -> Result<(), CodeModeHostError> {
         let (done, written) = oneshot::channel();
         self.writes
-            .send((messages, Some(done)))
+            .send((Queued::Frames(frames), Some(done)))
+            .map_err(|_| write_failed())?;
+        match written.await {
+            Ok(true) => Ok(()),
+            _ => Err(write_failed()),
+        }
+    }
+
+    pub fn post_frames(&self, frames: Vec<String>) -> Result<(), CodeModeHostError> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(write_failed());
+        }
+        self.writes
+            .send((Queued::Frames(frames), None))
+            .map_err(|_| write_failed())
+    }
+
+    async fn write_raw(&self, messages: Vec<M>) -> Result<(), CodeModeHostError> {
+        let (done, written) = oneshot::channel();
+        self.writes
+            .send((Queued::Raw(messages), Some(done)))
             .map_err(|_| write_failed())?;
         match written.await {
             Ok(true) => Ok(()),
@@ -93,13 +207,31 @@ impl<M: Send + 'static> MessageWriter<M> {
 
     #[cfg(not(target_family = "wasm"))]
     fn post(&self, message: M) {
-        let _ = self.writes.send((vec![message], None));
+        let _ = self.writes.send((Queued::Raw(vec![message]), None));
+    }
+}
+
+struct ReaderState {
+    rx: Slot<mpsc::UnboundedReceiver<Received>>,
+    pending_error: Slot<String>,
+}
+
+struct ReceiverGuard<'a> {
+    slot: &'a Slot<mpsc::UnboundedReceiver<Received>>,
+    rx: Option<mpsc::UnboundedReceiver<Received>>,
+}
+
+impl Drop for ReceiverGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(rx) = self.rx.take() {
+            self.slot.put(rx);
+        }
     }
 }
 
 pub struct MessageLink<St, M> {
     stream: Slot<St>,
-    reader: OnceCell<Reads>,
+    reader: OnceCell<ReaderState>,
     writer: MessageWriter<M>,
     max_frame_bytes: Option<usize>,
     resumes: Option<String>,
@@ -119,6 +251,67 @@ impl<St, M> MessageLink<St, M> {
             max_frame_bytes,
             resumes,
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn from_channel(
+        rx: mpsc::UnboundedReceiver<Received>,
+        writer: MessageWriter<M>,
+        max_frame_bytes: Option<usize>,
+        resumes: Option<String>,
+    ) -> Self {
+        let reader = OnceCell::new();
+        let _ = reader.set(ReaderState {
+            rx: Slot::new(Some(rx)),
+            pending_error: Slot::new(None),
+        });
+        Self {
+            stream: Slot::new(None),
+            reader,
+            writer,
+            max_frame_bytes,
+            resumes,
+        }
+    }
+
+    async fn receive_texts<E>(&self) -> Result<Vec<String>, CodeModeHostError>
+    where
+        St: Stream<Item = Result<String, E>> + Unpin + Send + 'static,
+        E: Display + 'static,
+    {
+        let reader = self
+            .reader
+            .get_or_try_init(|| std::future::ready(start_reader(self.stream.take())))
+            .await
+            .map_err(|error| CodeModeHostError::new(error.to_string()))?;
+        if let Some(error) = reader.pending_error.take() {
+            return Err(CodeModeHostError::new(error));
+        }
+        let rx = reader
+            .rx
+            .take()
+            .ok_or_else(|| CodeModeHostError::new(READER_STOPPED))?;
+        let mut guard = ReceiverGuard {
+            slot: &reader.rx,
+            rx: Some(rx),
+        };
+        let rx = guard.rx.as_mut().expect("receiver is held");
+        let first = match rx.recv().await {
+            Some(Ok(text)) => text,
+            Some(Err(error)) => return Err(CodeModeHostError::new(error)),
+            None => return Err(CodeModeHostError::new(PEER_CLOSED)),
+        };
+        let mut frames = vec![first];
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                Ok(text) => frames.push(text),
+                Err(error) => {
+                    reader.pending_error.put(error);
+                    break;
+                }
+            }
+        }
+        Ok(frames)
     }
 }
 
@@ -142,11 +335,11 @@ where
     fn send_encoded(
         &self,
         frames: Vec<(RemoteFrame, Option<String>)>,
-        _: RemoteDelivery,
+        delivery: RemoteDelivery,
     ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             let limit = self.max_frame_bytes.unwrap_or(usize::MAX);
-            let mut messages = Vec::with_capacity(frames.len());
+            let mut texts = Vec::with_capacity(frames.len());
             for (frame, text) in frames {
                 let text = match text {
                     Some(text) => text,
@@ -154,35 +347,29 @@ where
                         .encode(limit)
                         .map_err(|error| CodeModeHostError::unsent(error.to_string()))?,
                 };
-                messages.push(M::from(text));
+                texts.push(text);
             }
-            self.writer.write(messages).await
+            match delivery {
+                RemoteDelivery::Immediate => self.writer.post_frames(texts),
+                RemoteDelivery::Durable => self.writer.write_frames(texts).await,
+            }
         })
     }
 
     fn receive(&self) -> HostFuture<'_, Result<Vec<RemoteFrame>, CodeModeHostError>> {
         Box::pin(async move {
-            let reader = self
-                .reader
-                .get_or_try_init(|| std::future::ready(start_reader(self.stream.take())))
-                .await
-                .map_err(|error| CodeModeHostError::new(error.to_string()))?;
-            let (reply, received) = oneshot::channel();
-            reader
-                .send(reply)
-                .map_err(|_| CodeModeHostError::new(READER_STOPPED))?;
-            let received = received
-                .await
-                .map_err(|_| CodeModeHostError::new(READER_STOPPED))?;
-            match received {
-                Some(Ok(text)) => Ok(vec![RemoteFrame::decode(
-                    &text,
-                    self.max_frame_bytes.unwrap_or(usize::MAX),
-                )?]),
-                Some(Err(error)) => Err(CodeModeHostError::new(error)),
-                None => Err(CodeModeHostError::new(PEER_CLOSED)),
+            let limit = self.max_frame_bytes.unwrap_or(usize::MAX);
+            let texts = self.receive_texts().await?;
+            let mut frames = Vec::with_capacity(texts.len());
+            for text in texts {
+                frames.push(RemoteFrame::decode(&text, limit)?);
             }
+            Ok(frames)
         })
+    }
+
+    fn receive_raw(&self) -> Option<HostFuture<'_, Result<Vec<String>, CodeModeHostError>>> {
+        Some(Box::pin(self.receive_texts()))
     }
 
     fn close<'a>(&'a self, _: &'a str) -> HostFuture<'a, ()> {
@@ -198,15 +385,18 @@ where
     }
 }
 
-fn start_reader<St, E>(stream: Option<St>) -> std::io::Result<Reads>
+fn start_reader<St, E>(stream: Option<St>) -> std::io::Result<ReaderState>
 where
     St: Stream<Item = Result<String, E>> + Unpin + Send + 'static,
     E: Display + 'static,
 {
     let stream = stream.ok_or_else(|| std::io::Error::other(STREAM_LOST))?;
-    let (reads, requests) = mpsc::unbounded_channel();
-    spawn_reader(read(stream, requests))?;
-    Ok(reads)
+    let (tx, rx) = mpsc::unbounded_channel();
+    spawn_reader(read(stream, tx))?;
+    Ok(ReaderState {
+        rx: Slot::new(Some(rx)),
+        pending_error: Slot::new(None),
+    })
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -223,34 +413,22 @@ fn spawn_reader(reading: impl Future<Output = ()> + 'static) -> std::io::Result<
     Ok(())
 }
 
-async fn read<St, E>(
-    mut stream: St,
-    mut requests: mpsc::UnboundedReceiver<oneshot::Sender<Received>>,
-) where
+async fn read<St, E>(mut stream: St, tx: mpsc::UnboundedSender<Received>)
+where
     St: Stream<Item = Result<String, E>> + Unpin,
     E: Display,
 {
-    while let Some(mut reply) = requests.recv().await {
-        if reply.is_closed() {
-            continue;
-        }
-        let received = {
-            let abandoned = std::pin::pin!(reply.closed());
-            match future::select(stream.next(), abandoned).await {
-                Either::Left((received, _)) => {
-                    Some(received.map(|item| item.map_err(|error| error.to_string())))
-                }
-                Either::Right(_) => None,
-            }
-        };
-        if let Some(received) = received {
-            let _ = reply.send(received);
+    while let Some(item) = stream.next().await {
+        let mapped = item.map_err(|error| error.to_string());
+        if tx.send(mapped).is_err() {
+            return;
         }
     }
 }
 
 pub enum SocketMessage<M> {
     Text(String),
+    Binary(Vec<u8>),
     Ping(M),
     Pong,
     Close,
@@ -275,6 +453,38 @@ where
     St: Stream<Item = Result<M, E>> + Send + 'static,
     M: Send + 'static,
 {
+    websocket_with_decoder(
+        stream,
+        writer,
+        max_frame_bytes,
+        resumes,
+        None,
+        classify,
+        ping,
+        (interval, timeout),
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(clippy::type_complexity, reason = "the link's boxed message stream")]
+#[allow(clippy::too_many_arguments)]
+pub fn websocket_with_decoder<St, M, E>(
+    stream: St,
+    writer: MessageWriter<M>,
+    max_frame_bytes: Option<usize>,
+    resumes: Option<String>,
+    decoder: Option<WireDecoder>,
+    classify: fn(M) -> SocketMessage<M>,
+    ping: fn() -> M,
+    (interval, timeout): (std::time::Duration, std::time::Duration),
+) -> (
+    MessageLink<nanocode_sync::stream::BoxStream<'static, Result<String, &'static str>>, M>,
+    impl Future<Output = &'static str> + Send,
+)
+where
+    St: Stream<Item = Result<M, E>> + Send + 'static,
+    M: Send + 'static,
+{
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -283,26 +493,58 @@ where
     let start = nanocode_platform::now();
     let answered = Arc::new(AtomicU64::new(0));
     let (replies, pong) = (writer.clone(), Arc::clone(&answered));
-    let messages = stream.filter_map(move |message| {
-        let message = message.map(classify).map_err(drop);
-        let text = match message {
-            Ok(SocketMessage::Text(text)) => Some(Ok(text)),
-            Ok(SocketMessage::Ping(reply)) => {
-                replies.post(reply);
-                None
+    let (tx, rx) = mpsc::unbounded_channel::<Received>();
+    nanocode_platform::spawn_task(async move {
+        let mut decoder = decoder;
+        let mut stream = std::pin::pin!(stream);
+        while let Some(item) = stream.next().await {
+            let message = item.map(classify).map_err(drop);
+            match message {
+                Ok(SocketMessage::Text(text)) => {
+                    if tx.send(Ok(text)).is_err() {
+                        return;
+                    }
+                }
+                Ok(SocketMessage::Binary(bytes)) => match decoder.as_mut() {
+                    Some(decoder) => match decoder.decode(&bytes) {
+                        Ok(frames) => {
+                            for frame in frames {
+                                if tx.send(Ok(frame)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err.to_string()));
+                            return;
+                        }
+                    },
+                    None => {
+                        let _ = tx.send(Err("unexpected binary frame".into()));
+                        return;
+                    }
+                },
+                Ok(SocketMessage::Ping(reply)) => replies.post(reply),
+                Ok(SocketMessage::Pong) => {
+                    let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    pong.store(elapsed, Ordering::Relaxed);
+                }
+                Ok(SocketMessage::Invalid(error)) => {
+                    let _ = tx.send(Err(error.into()));
+                    return;
+                }
+                Ok(SocketMessage::Close) => {
+                    let _ = tx.send(Err(PEER_CLOSED.into()));
+                    return;
+                }
+                Err(()) => {
+                    let _ = tx.send(Err("socket read failed".into()));
+                    return;
+                }
             }
-            Ok(SocketMessage::Pong) => {
-                let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                pong.store(elapsed, Ordering::Relaxed);
-                None
-            }
-            Ok(SocketMessage::Invalid(error)) => Some(Err(error)),
-            Ok(SocketMessage::Close) => Some(Err(PEER_CLOSED)),
-            Err(()) => Some(Err("socket read failed")),
-        };
-        std::future::ready(text)
+        }
     });
-    let link = MessageLink::new(messages.boxed(), writer.clone(), max_frame_bytes, resumes);
+    let link = MessageLink::from_channel(rx, writer.clone(), max_frame_bytes, resumes);
     let heartbeat = async move {
         let mut heartbeat = nanocode_platform::interval(interval);
         loop {

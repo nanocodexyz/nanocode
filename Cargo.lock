@@ -662,6 +662,7 @@ dependencies = [
  "nanocode-tools",
  "nanocode-trace",
  "nanocode-types-core",
+ "nanocode-zstd",
  "serde",
  "serde_json",
 ]
@@ -2219,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 dependencies = [
  "indexmap",
  "itoa",
