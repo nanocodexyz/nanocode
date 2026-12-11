@@ -295,10 +295,6 @@ impl Inner {
                 carried = request.carried_steers.clone();
             }
         }
-        let cancel = Signal::new();
-        if request.cancel_on_admission {
-            cancel.fire();
-        }
         let turn = Arc::new(Turn {
             key: request.key.0,
             id: id.clone(),
@@ -309,10 +305,11 @@ impl Inner {
                 .unwrap_or_else(|| Arc::from(id.as_str())),
             pending,
             automatic,
-            cancel,
+            cancel_on_admission: request.cancel_on_admission,
+            cancel: Signal::new(),
             stop: Signal::new(),
             started: AtomicBool::new(false),
-            accepting: AtomicBool::new(!request.cancel_on_admission),
+            accepting: AtomicBool::new(true),
             calls: AtomicU32::new(0),
             steered: AtomicU32::new(0),
             steers: Atom::default(),
@@ -394,14 +391,8 @@ impl Inner {
             return self.settle_local(ended).await;
         };
         if turn.cancel.is_fired() {
-            if crate::sim::mutated(crate::sim::Mutation::CancelAdmissionSkipsAttempt) {
-                self.retire(owner, &turn.id).await;
-                return Err(NanocodeError::TurnCancelled);
-            }
-            if !(turn.pending && self.facts_only()) && self.cancel_unstarted(owner, &turn.id).await
-            {
-                return Err(NanocodeError::TurnCancelled);
-            }
+            self.retire(owner, &turn.id).await;
+            return Err(NanocodeError::TurnCancelled);
         }
         if self.life() != OPEN {
             let _ = owner.release_claim(turn.id.clone()).await;
@@ -412,6 +403,11 @@ impl Inner {
         }
         if let Err(error) = owner.begin_attempt(turn.id.clone()).await {
             let error = agent_error(error);
+            let blocked =
+                error.execution_policy_disposition() == Some(ExecutionPolicyDisposition::Retry);
+            if blocked && turn.cancel_on_admission && self.cancel_unstarted(owner, &turn.id).await {
+                return Err(NanocodeError::TurnCancelled);
+            }
             match turn.automatic {
                 true => self.retire(owner, &turn.id).await,
                 false => {
@@ -420,7 +416,7 @@ impl Inner {
             }
             return Err(error);
         }
-        if !turn.carried.is_empty() && !turn.cancel.is_fired() {
+        if !turn.carried.is_empty() {
             let accepted = match self.facts_only() {
                 true => crate::steers::accept(owner, &turn.id, &turn.carried).await,
                 false => {
@@ -456,10 +452,6 @@ impl Inner {
                 return Err(recovery_error(error));
             }
         };
-        if turn.cancel.is_fired() {
-            self.save(&state);
-            return self.settle(owner, turn, Ended::Cancelled).await;
-        }
         if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
             let started = match owner.model_calls_started(turn.id.clone()).await {
                 Ok(started) => started,

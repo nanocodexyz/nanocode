@@ -139,7 +139,7 @@ impl Formats {
     }
 
     pub fn layout(layout: Layout) -> Result<Layout, LayoutError> {
-        if layout.release() == Release::Unreleased {
+        if layout.release() == Release::Unreleased && !crate::sim::released(layout) {
             return Err(LayoutError::Unreleased { layout });
         }
         assert!(
@@ -157,7 +157,9 @@ impl Formats {
 
     pub fn writing(layout: Layout) -> Result<Layout, LayoutError> {
         let layout = Self::layout(layout)?;
-        if Self::writes(layout) {
+        if crate::sim::mutated(crate::sim::Mutation::UnwrittenLayoutAccepted)
+            || Self::writes(layout)
+        {
             return Ok(layout);
         }
         Err(LayoutError::Unwritten { layout })
@@ -175,10 +177,18 @@ impl Formats {
 
     #[must_use]
     pub fn written(layout: Layout, opted: u16) -> bool {
+        let opted = if crate::sim::mutated(crate::sim::Mutation::OptInIgnored) {
+            u16::MIN
+        } else {
+            opted
+        };
         let Ok(layout) = Self::layout(layout) else {
             return false;
         };
-        false
+        if crate::sim::withheld(layout) {
+            return false;
+        }
+        crate::sim::released(layout)
             || layout.release() == Release::Unreleased
             || layout.default_written() == Written::Written
             || opted & layout.bit() != 0

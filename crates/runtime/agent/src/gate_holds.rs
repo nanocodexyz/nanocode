@@ -5,10 +5,11 @@ use nanocode_gatelog::Session;
 use nanocode_gates::{GateFactLog, GatesError, SharedGates};
 use nanocode_sync::Atom;
 use nanocode_tool_host::{
-    effects::{Carried, EffectClass, Effects, RemoteBarrier},
+    effects::{Carried, RemoteBarrier},
     embedded::HostFuture,
-    hold::{Answer, Answered, HoldCall, HoldError, HoldLedger, LedgerError, Resumption, Running},
+    hold::{Answer, HoldCall, HoldError, HoldLedger, LedgerError, Resumption, Running},
 };
+use nanocode_turnlog::{EffectClass, Effects};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -161,7 +162,7 @@ impl HoldLedger for GateHolds {
             if existing {
                 return Err(LedgerError::Hold(HoldError::Answered {
                     key: key.to_owned(),
-                    answered: Answered::Approved,
+                    answered: nanocode_turnlog::Answered::Approved,
                 }));
             }
 
