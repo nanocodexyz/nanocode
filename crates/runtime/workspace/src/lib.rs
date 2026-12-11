@@ -12,6 +12,7 @@ use nanocode_sync::{oneshot, unbounded};
 
 pub use cells::WorkspaceHost;
 pub use machine::Platform;
+pub use nanocode_context_vm as context_vm;
 pub use nanocode_shell::{Changes, Ended, Kind, Limit, Ran};
 pub use stream::Uploading;
 
@@ -33,6 +34,19 @@ pub struct Config {
     pub strict: bool,
     pub git: bool,
     pub slice: u32,
+}
+
+impl Config {
+    #[must_use]
+    pub fn with_context_vm(mut self, memory: nanocode_context_vm::ContextMemory) -> Self {
+        let files = Arc::clone(&self.files);
+        let fs_mem = memory.clone();
+        self.files = Arc::new(move || nanocode_context_vm::mount_fs(files(), fs_mem.clone()));
+        let commands = Arc::clone(&self.commands);
+        self.commands =
+            Arc::new(move || nanocode_context_vm::mount_commands(commands(), memory.clone()));
+        self
+    }
 }
 
 pub struct Command {

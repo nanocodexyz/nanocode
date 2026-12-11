@@ -730,6 +730,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-context-vm"
+version = "0.7.0"
+dependencies = [
+ "nanocode-bytes",
+ "nanocode-digest",
+ "nanocode-shell",
+ "nanocode-sync",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-cost-fold"
 version = "0.7.0"
 dependencies = [
@@ -1406,6 +1418,7 @@ dependencies = [
  "nanocode-code-mode",
  "nanocode-code-mode-engine",
  "nanocode-compression",
+ "nanocode-context-vm",
  "nanocode-cost-fold",
  "nanocode-credential-pool",
  "nanocode-digest",
@@ -1736,6 +1749,7 @@ version = "0.7.0"
 dependencies = [
  "nanocode-bytes",
  "nanocode-code-mode",
+ "nanocode-context-vm",
  "nanocode-digest",
  "nanocode-hands",
  "nanocode-platform",
