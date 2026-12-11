@@ -349,7 +349,7 @@ async fn submitted(log: &GateLog, id: &str, prompt: &str, recovered: bool) -> Re
         request_id: id.to_owned(),
         prompt: Prompt::new(prompt),
         hand: None,
-        metadata: serde_json::value::to_raw_value(&json!({})).expect("json"),
+        metadata: crate::threadscope::raw(&json!({})),
     };
     let running = match log.submit(&submission).await {
         Ok(Submitted::Accepted { .. }) => false,

@@ -53,7 +53,6 @@ members = [
     "crates/core/http",
     "crates/core/google-auth",
     "crates/core/bytes",
-    "crates/core/cell-journal",
     "crates/core/zstd",
     "crates/core/digest",
     "crates/core/url",
@@ -180,7 +179,6 @@ nanocode-home = { version = "0.7.0", path = "crates/core/home" }
 nanocode-http = { version = "0.7.0", path = "crates/core/http" }
 nanocode-google-auth = { version = "0.7.0", path = "crates/core/google-auth" }
 nanocode-bytes = { version = "0.7.0", path = "crates/core/bytes" }
-nanocode-cell-journal = { version = "0.7.0", path = "crates/core/cell-journal" }
 nanocode-machine = { version = "0.7.0", path = "crates/core/machine" }
 nanocode-mcp = { version = "0.7.0", path = "crates/core/mcp" }
 nanocode-mcp-http = { version = "0.7.0", path = "crates/core/mcp-http" }
@@ -200,7 +198,7 @@ nanocode-repo-cache = { version = "0.7.0", path = "crates/core/repo-cache" }
 nanocode-shell = { version = "0.7.0", path = "crates/core/shell" }
 nanocode-workspace-fs = { version = "0.7.0", path = "crates/core/workspace-fs", default-features = false }
 nanocode-durability = { version = "0.7.0", path = "crates/runtime/durability" }
-nanocode-subagents = { version = "0.7.0", path = "crates/runtime/subagents", default-features = false }
+nanocode-subagents = { version = "0.7.0", path = "crates/runtime/subagents" }
 nanocode-board-fold = { version = "0.7.0", path = "crates/core/board-fold" }
 nanocode-cost-fold = { version = "0.7.0", path = "crates/core/cost-fold" }
 nanocode-live-fold = { version = "0.7.0", path = "crates/core/live-fold" }
@@ -293,7 +291,7 @@ unicode-normalization = { path = "crates/core/unicode-normalization" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nanocode_claude_only)", "cfg(nanocode_claude_codex_only)", "cfg(nanocode_gates_only)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nanocode_claude_only)", "cfg(nanocode_gates_only)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

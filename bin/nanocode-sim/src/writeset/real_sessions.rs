@@ -388,7 +388,7 @@ async fn turn(
         request_id: request.clone(),
         prompt: nanocode::backend::Prompt::new(prompt(session, at)),
         hand: None,
-        metadata: serde_json::value::to_raw_value(&json!({})).expect("json"),
+        metadata: crate::threadscope::raw(&json!({})),
     };
     match log.submit(&submission).await {
         Ok(Submitted::Accepted { .. }) => {}

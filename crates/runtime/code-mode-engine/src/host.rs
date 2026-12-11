@@ -16,7 +16,7 @@ use crate::{
         BOOTSTRAP_MODULE, CellTools, ExecutionState, NEXT, Prepared, RUN_CELL, Replaying, Reply,
         RuntimeEvent, Unprepared, prepared,
     },
-    CellJournaling, JournalEntry,
+    journal::{CellJournaling, JournalEntry},
 };
 
 #[cfg(target_family = "wasm")]

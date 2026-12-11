@@ -162,21 +162,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "log-query-pg"
-version = "0.1.0"
-dependencies = [
- "nanocode-durability-core",
- "nanocode-executor",
- "nanocode-gatelog",
- "nanocode-log-query",
- "nanocode-log-query-runtime",
- "nanocode-store-sql",
- "nanocode-sync",
- "nanocode-tool-host",
- "serde_json",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 dependencies = [
@@ -240,11 +225,13 @@ dependencies = [
  "nanocode-gates",
  "nanocode-platform",
  "nanocode-process-contracts",
+ "nanocode-scope",
  "nanocode-subagents",
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
  "nanocode-trace",
+ "nanocode-turnlog",
  "serde",
  "serde_json",
 ]
@@ -303,6 +290,7 @@ dependencies = [
  "nanocode-tool-host",
  "nanocode-tool-runtime",
  "nanocode-trace",
+ "nanocode-turnlog",
  "serde",
  "serde_json",
 ]
@@ -607,15 +595,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nanocode-cell-journal"
-version = "0.7.0"
-dependencies = [
- "nanocode-sync",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "nanocode-chatgpt-extension"
 version = "0.7.0"
 dependencies = [
@@ -679,7 +658,6 @@ name = "nanocode-code-mode"
 version = "0.7.0"
 dependencies = [
  "nanocode-audio",
- "nanocode-cell-journal",
  "nanocode-code-mode-engine",
  "nanocode-digest",
  "nanocode-image",
@@ -700,7 +678,6 @@ name = "nanocode-code-mode-engine"
 version = "0.7.0"
 dependencies = [
  "djs-embed",
- "nanocode-cell-journal",
  "nanocode-compression",
  "nanocode-digest",
  "nanocode-executor",
@@ -896,6 +873,7 @@ dependencies = [
  "nanocode-tool-contracts",
  "nanocode-tool-host",
  "nanocode-trace",
+ "nanocode-turnlog",
  "nanocode-workspace-fs",
  "serde",
  "serde_json",
@@ -1045,9 +1023,28 @@ name = "nanocode-log-query"
 version = "0.7.0"
 dependencies = [
  "nanocode-durability-core",
+ "nanocode-partitions",
  "nanocode-platform",
  "nanocode-sync",
+ "nanocode-turnlog",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-log-query-pg"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-executor",
+ "nanocode-log-query",
+ "nanocode-log-query-runtime",
+ "nanocode-partitions",
+ "nanocode-platform",
+ "nanocode-store-sql",
+ "nanocode-sync",
+ "nanocode-tool-host",
+ "nanocode-turnlog",
  "serde_json",
 ]
 
@@ -1064,6 +1061,7 @@ dependencies = [
  "nanocode-sync",
  "nanocode-tool-host",
  "nanocode-tools",
+ "nanocode-turnlog",
  "serde",
  "serde_json",
 ]
@@ -1144,6 +1142,7 @@ dependencies = [
  "nanocode-tool-provider",
  "nanocode-tools",
  "nanocode-trace",
+ "nanocode-turnlog",
  "nanocode-types",
  "serde",
  "serde_json",
@@ -1581,6 +1580,7 @@ dependencies = [
  "nanocode-tool-provider",
  "nanocode-tools",
  "nanocode-trace",
+ "nanocode-turnlog",
  "nanocode-types",
  "nanocode-types-core",
  "serde",
@@ -1671,6 +1671,7 @@ dependencies = [
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-sys",
+ "nanocode-trace",
  "nanocode-types-core",
  "serde",
  "serde_json",

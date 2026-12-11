@@ -32,7 +32,6 @@ pub enum PgPoolMutation {
     WaitsUnbounded,
     CallBoundSkipsCancel,
     UnacquiredReadBusy,
-    UnacquiredWriteBusy,
     StartupDropsSettings,
     PartialTipSkipsGate,
     StaleRootSnapshotTrusted,
@@ -41,12 +40,11 @@ pub enum PgPoolMutation {
 }
 
 impl PgPoolMutation {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 9] = [
         Self::None,
         Self::WaitsUnbounded,
         Self::CallBoundSkipsCancel,
         Self::UnacquiredReadBusy,
-        Self::UnacquiredWriteBusy,
         Self::StartupDropsSettings,
         Self::PartialTipSkipsGate,
         Self::StaleRootSnapshotTrusted,
@@ -60,7 +58,6 @@ impl PgPoolMutation {
             Self::WaitsUnbounded => Rule::WaitsUnbounded,
             Self::CallBoundSkipsCancel => Rule::CallBoundSkipsCancel,
             Self::UnacquiredReadBusy => Rule::UnacquiredReadBusy,
-            Self::UnacquiredWriteBusy => Rule::UnacquiredWriteBusy,
             Self::StartupDropsSettings => Rule::StartupDropsSettings,
             Self::PartialTipSkipsGate => Rule::PartialTipSkipsGate,
             Self::StaleRootSnapshotTrusted => Rule::StaleRootSnapshotTrusted,
@@ -301,7 +298,6 @@ enum Called {
     Refused,
     Unlent,
     Unadmitted { capacity: u32, admit_ms: u64 },
-    Unstarted,
 }
 
 struct Statement(Call);
@@ -417,7 +413,6 @@ fn bound_calls(seed: u64, clock: &Arc<Clock>) -> Outcome {
                             Called::Unadmitted { capacity, admit_ms }
                         }
                         StoreError::Busy => Called::Unlent,
-                        StoreError::NotCommitted(_) => Called::Unstarted,
                         _ => Called::Unknown,
                     },
                     Ok(Err(Refusal)) => Called::Refused,
@@ -494,7 +489,6 @@ fn called(
             Called::Refused => 'r',
             Called::Unlent => 'l',
             Called::Unadmitted { .. } => 'n',
-            Called::Unstarted => 's',
         });
         if answer == Called::Unknown {
             stats.unknown += 1;
@@ -513,13 +507,12 @@ fn called(
             }
             Called::Refused => call.store != Store::Refuses,
             Called::Busy => false,
-            Called::Unlent => true,
+            Called::Unlent => call.access == SqlAccess::Read,
             Called::Unadmitted { capacity, admit_ms } => {
                 call.access != SqlAccess::Read || (capacity, admit_ms) != pool
             }
-            Called::Unstarted => call.access == SqlAccess::Read,
         };
-        let unlent = matches!(answer, Called::Unadmitted { .. } | Called::Unstarted);
+        let unlent = matches!(answer, Called::Unlent | Called::Unadmitted { .. });
         if wrong || (call.store == Store::Unanswered && !unlent) {
             return Some(format!("bound call {index} ({call:?}) answered {answer:?}"));
         }

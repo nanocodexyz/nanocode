@@ -58,28 +58,21 @@ nanocode-scope.workspace = true
 nanocode-subagents = { workspace = true, optional = true }
 nanocode-tool-runtime.workspace = true
 nanocode-turnlog.workspace = true
-nanocode-log-query-runtime = { workspace = true, optional = true }
+nanocode-log-query-runtime.workspace = true
 
 [target.'cfg(not(nanocode_claude_only))'.dependencies]
-nanocode-backend-codex-client = { workspace = true, optional = true }
-nanocode-backend-codex = { workspace = true, optional = true }
-
-[target.'cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))'.dependencies]
-nanocode-backend-antigravity = { workspace = true, optional = true }
-nanocode-backend-pi = { workspace = true, optional = true }
+nanocode-backend-codex-client.workspace = true
+nanocode-backend-codex.workspace = true
+nanocode-backend-antigravity.workspace = true
+nanocode-backend-pi.workspace = true
 
 [features]
-default = ["antigravity", "code-mode", "codex", "local-cells", "cua", "log-query", "pi", "subagents"]
-log-query = ["dep:nanocode-log-query-runtime"]
-antigravity = ["dep:nanocode-backend-antigravity"]
-codex = ["dep:nanocode-backend-codex", "dep:nanocode-backend-codex-client"]
-pi = ["dep:nanocode-backend-pi"]
-subagents-lite = ["nanocode-agent/full", "dep:nanocode-subagents"]
-subagents = ["subagents-lite", "nanocode-subagents?/board"]
+default = ["code-mode", "local-cells", "cua", "subagents"]
+subagents = ["nanocode-agent/full", "dep:nanocode-subagents"]
 code-mode = ["dep:nanocode-code-mode"]
 # Computer use: re-exports nanocode-computer and lets agents use it.
 cua = ["dep:nanocode-computer", "nanocode-agent-host/cua"]
-local-cells = ["code-mode", "nanocode-agent/local-cells", "nanocode-code-mode/local-cells"]
+local-cells = ["code-mode", "nanocode-code-mode/local-cells"]
 
 [lints]
 workspace = true

@@ -5,12 +5,12 @@ use std::sync::Arc;
 use nanocode_gatelog::Session;
 use nanocode_gates::{GateFactLog, GatesError, SharedGates};
 use nanocode_sync::Atom;
-use nanocode_tool_host::turn_types::{ArmedWake, Wake};
+use nanocode_turnlog::{ArmedWake, Wake, WakeRider, WakeSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, value::RawValue};
 
 use crate::{
-    durability::{StoreError, WakeRider, WakeSummary},
+    durability::StoreError,
     log_common::{Fire, Heard, WakeError},
     session_log::Submission,
 };
@@ -331,10 +331,7 @@ impl GateWakes {
                 self.complete_fire(key, next).await?;
                 Ok(Fire::Taken(record))
             }
-            crate::session_log::Submitted::Accepted {
-                record: _,
-                event: _,
-            } => {
+            crate::session_log::Submitted::Accepted { record: _, event: _ } => {
                 let had_next = next.is_some();
                 self.complete_fire(key, next).await?;
                 // Start the turn

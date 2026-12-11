@@ -24,7 +24,6 @@ pub fn headless_exec_description_for_sim() -> String {
             heading: None,
             undeclared: std::sync::Arc::from([]),
             headless: true,
-            omit_copy: false,
         },
     )
 }

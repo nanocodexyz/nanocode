@@ -109,7 +109,7 @@ pub use crate::{CodeModeToolObservation, CodeModeToolset};
 pub use local::LocalCells;
 #[cfg(target_family = "wasm")]
 pub use nanocode_code_mode_engine::DEFAULT_INTERRUPT_CHECKS;
-pub use nanocode_cell_journal::JournalEntry;
+pub use nanocode_code_mode_engine::JournalEntry;
 pub use nanocode_code_mode_engine::bytes;
 use nanocode_code_mode_engine::{
     CellTools, EmbeddedHost as ExecutionWorker, Interrupt, RuntimeEvent,
@@ -796,7 +796,6 @@ impl CodeModeRuntime {
             host_context: context.host_context.clone(),
             tool_settings: context.tool_settings,
             cell_gate: None,
-            deferred_output: false,
         };
         let stored = journal.stored_values();
         let metadata = crate::toolset::shared_tool_metadata(journal.tools.iter().cloned());

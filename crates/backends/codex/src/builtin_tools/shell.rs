@@ -96,7 +96,7 @@ impl Tool for ExecCommandHandler {
                     arguments.cmd = rest;
                     if arguments.cmd.is_empty() {
                         let (direct_limit, output_unit) =
-                            shell_output_limit(arguments.max_output_tokens, context);
+                            output_limit(arguments.max_output_tokens, context);
                         return Ok(shell_execution(
                             &ExecCommandResult {
                                 chunk_id: None,
@@ -114,7 +114,7 @@ impl Tool for ExecCommandHandler {
                     }
                 }
                 let (direct_limit, output_unit) =
-                    shell_output_limit(arguments.max_output_tokens, context);
+                    output_limit(arguments.max_output_tokens, context);
                 let command = ExecCommand::new(
                     arguments.cmd,
                     arguments.workdir,
@@ -122,7 +122,7 @@ impl Tool for ExecCommandHandler {
                     arguments.login,
                     arguments.tty,
                     arguments.yield_time_ms,
-                    direct_limit,
+                    Some(direct_limit),
                 )
                 .with_output_unit(output_unit)
                 .with_min_wait_ms(context.tool_settings().min_wait_ms)
@@ -172,12 +172,12 @@ impl Tool for WriteStdinHandler {
             let output: ToolResult = {
                 let arguments = input.decode_json::<WriteStdinArguments>()?;
                 let (direct_limit, output_unit) =
-                    shell_output_limit(arguments.max_output_tokens, context);
+                    output_limit(arguments.max_output_tokens, context);
                 let request = WriteStdin::new(
                     arguments.session_id,
                     arguments.chars,
                     arguments.yield_time_ms,
-                    direct_limit,
+                    Some(direct_limit),
                 )
                 .with_output_unit(output_unit)
                 .with_min_wait_ms(context.tool_settings().min_wait_ms)
@@ -188,17 +188,6 @@ impl Tool for WriteStdinHandler {
             output
         })
     }
-}
-
-fn shell_output_limit(
-    requested: Option<usize>,
-    context: ToolContext<'_>,
-) -> (Option<usize>, OutputUnit) {
-    if context.deferred_output() {
-        return (requested, OutputUnit::Tokens);
-    }
-    let (limit, output_unit) = output_limit(requested, context);
-    (Some(limit), output_unit)
 }
 
 pub(crate) fn output_limit(
@@ -219,7 +208,7 @@ pub(crate) fn output_limit(
 
 fn shell_execution(
     result: &ExecCommandResult,
-    direct_limit: Option<usize>,
+    direct_limit: usize,
     output_unit: OutputUnit,
 ) -> ToolOutput {
     if let Some(error) = &result.error {
@@ -244,7 +233,7 @@ fn shell_execution(
 
 fn shell_response_text(
     result: &ExecCommandResult,
-    direct_limit: Option<usize>,
+    direct_limit: usize,
     output_unit: OutputUnit,
 ) -> String {
     let mut sections = Vec::new();
@@ -278,7 +267,7 @@ fn shell_response_text(
         redact_and_limit_in(
             result.output.clone(),
             &[],
-            effective_token_limit(direct_limit),
+            effective_token_limit(Some(direct_limit)),
             output_unit,
         )
         .0

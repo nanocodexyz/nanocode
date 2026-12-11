@@ -341,13 +341,9 @@ impl EmbeddedToolRuntime {
                     .cloned(),
             );
         }
-        let code_mode_definitions = code_mode_definitions
-            .into_iter()
-            .map(|definition| crate::policy::code_mode_definition(&self.policies, definition))
-            .collect::<Vec<_>>();
         direct_definitions = direct_definitions
             .into_iter()
-            .map(|definition| crate::policy::augment_direct_definition(&self.policies, definition))
+            .map(crate::code_mode_description::augment_definition_for_code_mode)
             .collect();
         direct_definitions.extend(
             self.local

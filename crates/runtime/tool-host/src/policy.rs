@@ -1,7 +1,5 @@
-use std::sync::Arc;
-
 use nanocode_code_mode::CodeModeToolObservation;
-use nanocode_tools::{ToolDefinition, ToolOutputContent};
+use nanocode_tools::ToolOutputContent;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FileAccess {
@@ -101,41 +99,4 @@ pub trait CodeModeToolPolicy: Send + Sync {
     ) -> Option<std::time::Duration> {
         None
     }
-
-    fn code_mode_definition(&self, _definition: &ToolDefinition) -> Option<ToolDefinition> {
-        None
-    }
-}
-
-pub(crate) fn code_mode_definition(
-    policies: &[Arc<dyn CodeModeToolPolicy>],
-    definition: ToolDefinition,
-) -> ToolDefinition {
-    policies
-        .iter()
-        .find_map(|policy| policy.code_mode_definition(&definition))
-        .unwrap_or(definition)
-}
-
-pub(crate) fn augment_direct_definition(
-    policies: &[Arc<dyn CodeModeToolPolicy>],
-    mut definition: ToolDefinition,
-) -> ToolDefinition {
-    let Some(nested) = policies
-        .iter()
-        .find_map(|policy| policy.code_mode_definition(&definition))
-    else {
-        return crate::code_mode_description::augment_definition_for_code_mode(definition);
-    };
-    let augmented = crate::code_mode_description::augment_definition_for_code_mode(nested);
-    match &mut definition {
-        ToolDefinition::Function { description, .. }
-        | ToolDefinition::Custom { description, .. } => {
-            *description = Arc::from(augmented.description());
-        }
-        ToolDefinition::Namespace { .. }
-        | ToolDefinition::ToolSearch { .. }
-        | ToolDefinition::WebSearch { .. } => {}
-    }
-    definition
 }

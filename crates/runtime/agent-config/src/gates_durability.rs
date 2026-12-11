@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, future::Future, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use nanocode_agent_core::{
     Agent, AgentEvents, BackendRegistration, BackendRequest, ExecutionPolicyDisposition,
@@ -11,10 +16,9 @@ pub use nanocode_durability_core::{
     KnownSummary, ListedState, Migrated, Migration, MissingColumn, OperationStatus, OwnedCommit,
     OwnedState, OwnerId, OwnerToken, Result, Schema, Settle, SharedBlobStore, Sql, SqlAccess,
     SqlDialect, SqlRow, SqlStatement, StateCommit, StatePage, StateQuery, StateReader, StateStore,
-    StateSummary, Statements, StepStatus, StoreError, StoreEvent, StoreFuture, StoreRecord,
-    StoreUpdate, StoredState, SummaryFilter, SummaryUpdate, Transition, WakeRider, WakeSummary,
-    base64_data_url, build_index_concurrently, drop_index_concurrently, get_blob, migrate_format,
-    preview_text,
+    StateSummary, StepStatus, StoreError, StoreEvent, StoreFuture, StoreRecord, StoreUpdate,
+    StoredState, SummaryFilter, SummaryUpdate, Transition, base64_data_url,
+    build_index_concurrently, drop_index_concurrently, get_blob, migrate_format, preview_text,
 };
 use nanocode_sync::{AtomMap, Budget, mpsc, oneshot};
 use serde::{Deserialize, Serialize};
@@ -311,8 +315,7 @@ impl StoreSlot {
     ) -> std::result::Result<(), StoreError> {
         for item in &summaries {
             if let Some(ref summary) = item.summary {
-                self.summaries
-                    .insert(item.state_id.clone(), summary.clone());
+                self.summaries.insert(item.state_id.clone(), summary.clone());
             } else {
                 self.summaries.remove_if(&item.state_id, |_| true);
             }
@@ -414,11 +417,7 @@ impl SessionStore {
         self.session(record).await
     }
 
-    pub fn open_durable(
-        &self,
-        id: impl Into<String>,
-        record: Option<SessionRecord>,
-    ) -> DurableSession {
+    pub fn open_durable(&self, id: impl Into<String>, record: Option<SessionRecord>) -> DurableSession {
         self.durable_session(id.into(), record)
     }
 
@@ -584,10 +583,7 @@ impl DurableSession {
         self.slot.read_summary(&self.state_id).await
     }
 
-    pub async fn remember_summary(
-        &self,
-        summary: StateSummary,
-    ) -> std::result::Result<(), StoreError> {
+    pub async fn remember_summary(&self, summary: StateSummary) -> std::result::Result<(), StoreError> {
         self.slot
             .remember_summaries(vec![KnownSummary {
                 state_id: self.state_id.clone(),
