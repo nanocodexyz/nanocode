@@ -595,6 +595,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-cell-journal"
+version = "0.7.0"
+dependencies = [
+ "nanocode-sync",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-chatgpt-extension"
 version = "0.7.0"
 dependencies = [
@@ -658,6 +667,7 @@ name = "nanocode-code-mode"
 version = "0.7.0"
 dependencies = [
  "nanocode-audio",
+ "nanocode-cell-journal",
  "nanocode-code-mode-engine",
  "nanocode-digest",
  "nanocode-image",
@@ -678,6 +688,7 @@ name = "nanocode-code-mode-engine"
 version = "0.7.0"
 dependencies = [
  "djs-embed",
+ "nanocode-cell-journal",
  "nanocode-compression",
  "nanocode-digest",
  "nanocode-executor",
