@@ -17,6 +17,7 @@ nanocode-digest.workspace = true
 nanocode-hands.workspace = true
 nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true
+nanocode-context-vm.workspace = true
 nanocode-shell.workspace = true
 nanocode-sync.workspace = true
 serde_json.workspace = true

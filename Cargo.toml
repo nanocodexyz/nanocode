@@ -72,6 +72,7 @@ members = [
     "crates/core/schema",
     "crates/core/repo-cache",
     "crates/core/shell",
+    "crates/core/context-vm",
     "crates/core/workspace-fs",
     "crates/core/tool-provider",
     "crates/core/image",
@@ -196,6 +197,7 @@ nanocode-tempo = { version = "0.7.0", path = "crates/core/tempo" }
 nanocode-schema = { version = "0.7.0", path = "crates/core/schema" }
 nanocode-repo-cache = { version = "0.7.0", path = "crates/core/repo-cache" }
 nanocode-shell = { version = "0.7.0", path = "crates/core/shell" }
+nanocode-context-vm = { version = "0.7.0", path = "crates/core/context-vm" }
 nanocode-workspace-fs = { version = "0.7.0", path = "crates/core/workspace-fs", default-features = false }
 nanocode-durability = { version = "0.7.0", path = "crates/runtime/durability" }
 nanocode-subagents = { version = "0.7.0", path = "crates/runtime/subagents" }

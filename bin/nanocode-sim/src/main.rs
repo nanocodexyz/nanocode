@@ -6,6 +6,7 @@ mod agents;
 mod alloc;
 mod antigravitydurable;
 mod append;
+mod audit_parity;
 mod backendfacts;
 mod board;
 mod board_brief;
@@ -20,9 +21,11 @@ mod cells;
 mod children;
 mod claudefacts;
 mod codexfacts;
+mod contextvm;
 mod controlplane;
 mod cost;
 mod credential_pool;
+mod cross_provider_parity;
 mod disk;
 mod dispatcher;
 mod dlog;
@@ -79,6 +82,7 @@ mod onelog;
 mod pageparity;
 mod partitions;
 mod pgpool;
+mod pi_parity;
 mod plog;
 mod refusals;
 mod repocache;
@@ -139,9 +143,6 @@ mod turns;
 mod wakes;
 mod websocket;
 mod whole;
-mod audit_parity;
-mod cross_provider_parity;
-mod pi_parity;
 mod wire_parity;
 mod wiring;
 mod workspacecrash;
@@ -159,6 +160,7 @@ use crate::{
     agents::{AgentStats, AgentsMutation},
     antigravitydurable::{AntigravityMutation, AntigravityStats},
     append::{AppendMutation, AppendStats},
+    audit_parity::{AuditParityMutation, AuditParityStats},
     backendfacts::BackendFactsMutation,
     board::{BoardMutation, BoardStats},
     board_brief::{BriefMutation as BoardBriefMutation, BriefStats as BoardBriefStats},
@@ -167,9 +169,11 @@ use crate::{
     board_sync::{SyncMutation as BoardSyncMutation, SyncStats as BoardSyncStats},
     cellcalls::{CellCallsMutation, CellCallsStats},
     children::ChildMutation,
+    contextvm::{ContextVmMutation, ContextVmStats},
     controlplane::{ControlplaneMutation, ControlplaneStats},
     cost::{CostMutation, CostStats},
     credential_pool::{CredentialPoolMutation, CredentialPoolStats},
+    cross_provider_parity::{CrossProviderParityMutation, CrossProviderParityStats},
     dispatcher::{DispatcherMutation, DispatcherStats},
     dlog::{LiveSeqs, Protections},
     durable::{DurableMutation, DurableStats},
@@ -202,6 +206,7 @@ use crate::{
     pageparity::{PageParityMutation, PageParityStats},
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
+    pi_parity::{PiParityMutation, PiParityStats},
     plog::{PlogMutation, PlogStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
@@ -221,9 +226,6 @@ use crate::{
     wakes::{WakesMutation, WakesStats},
     websocket::{WebSocketMutation, WebSocketStats},
     whole::{ChildMode, JournalMutation, StoreKind, WholeOptions, WholeStats, WireKind},
-    audit_parity::{AuditParityMutation, AuditParityStats},
-    cross_provider_parity::{CrossProviderParityMutation, CrossProviderParityStats},
-    pi_parity::{PiParityMutation, PiParityStats},
     wire_parity::{WireParityMutation, WireParityStats},
     workspacecrash::{WorkspaceCrashMutation, WorkspaceCrashStats},
     workspacefs::{WorkspaceFsMutation, WorkspaceFsStats},
@@ -280,6 +282,7 @@ enum Scenario {
     BackendFacts,
     BoardShards,
     HandRouter,
+    ContextVm,
     WorkspaceHost,
     BoardSync,
     Dispatcher,
@@ -369,6 +372,7 @@ struct Args {
     backend_facts: BackendFactsMutation,
     board_shards: ShardsMutation,
     hand_router: HandRouterMutation,
+    context_vm: ContextVmMutation,
     workspace_host: WorkspaceHostMutation,
     board_sync: BoardSyncMutation,
     dispatcher: DispatcherMutation,
@@ -630,6 +634,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut backend_facts = BackendFactsMutation::None;
     let mut board_shards = ShardsMutation::None;
     let mut hand_router = HandRouterMutation::None;
+    let mut context_vm = ContextVmMutation::None;
     let mut workspace_host = WorkspaceHostMutation::None;
     let mut board_sync = BoardSyncMutation::None;
     let mut dispatcher = DispatcherMutation::NONE;
@@ -792,6 +797,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "backend_facts" => Scenario::BackendFacts,
                     "board_shards" => Scenario::BoardShards,
                     "hand_router" => Scenario::HandRouter,
+                    "context_vm" => Scenario::ContextVm,
                     "workspace_host" => Scenario::WorkspaceHost,
                     "board_sync" => Scenario::BoardSync,
                     "dispatcher" => Scenario::Dispatcher,
@@ -905,6 +911,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Lease, Some(name)) => lease = LeaseMutation::parse(name)?,
         (Scenario::Durable, Some(name)) => durable = DurableMutation::parse(name)?,
         (Scenario::Scale, Some(name)) => scale.mutation = ScaleMutation::parse(name)?,
+        (Scenario::ContextVm, Some(name)) => context_vm = ContextVmMutation::parse(name)?,
         (Scenario::WorkspaceHost, Some(name)) => {
             workspace_host = WorkspaceHostMutation::parse(name)?
         }
@@ -1024,6 +1031,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         backend_facts,
         board_shards,
         hand_router,
+        context_vm,
         workspace_host,
         board_sync,
         dispatcher,
@@ -1195,6 +1203,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::HandRouter {
         return handrouter::replay(seed, args.hand_router);
+    }
+    if args.scenario == Scenario::ContextVm {
+        return contextvm::replay(seed, args.context_vm);
     }
     if args.scenario == Scenario::WorkspaceHost {
         return workspacehost::replay(seed, args.workspace_host);
@@ -1640,6 +1651,7 @@ fn mutations() -> ExitCode {
     add("backend_facts", backendfacts::names());
     add("board_shards", ShardsMutation::names());
     add("hand_router", HandRouterMutation::names());
+    add("context_vm", ContextVmMutation::names());
     add("workspace_host", WorkspaceHostMutation::names());
     add("board_sync", BoardSyncMutation::names());
     add("dispatcher", DispatcherMutation::names());
@@ -1676,7 +1688,10 @@ fn mutations() -> ExitCode {
     add("flips", FlipsMutation::names());
     add("admission", AdmissionMutation::names());
     add("audit_parity", AuditParityMutation::names());
-    add("cross_provider_parity", CrossProviderParityMutation::names());
+    add(
+        "cross_provider_parity",
+        CrossProviderParityMutation::names(),
+    );
     add("pi_parity", PiParityMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
@@ -1751,6 +1766,7 @@ struct Totals {
     imports_totals: ImportsStats,
     shards_totals: ShardsStats,
     hand_router_totals: HandRouterStats,
+    context_vm_totals: ContextVmStats,
     workspace_host_totals: WorkspaceHostStats,
     board_sync_totals: BoardSyncStats,
     dispatcher_totals: DispatcherStats,
@@ -1835,6 +1851,7 @@ impl Totals {
         self.imports_totals.add(&other.imports_totals);
         self.shards_totals.add(&other.shards_totals);
         self.hand_router_totals.add(&other.hand_router_totals);
+        self.context_vm_totals.add(&other.context_vm_totals);
         self.workspace_host_totals.add(&other.workspace_host_totals);
         self.board_sync_totals.add(&other.board_sync_totals);
         self.dispatcher_totals.add(&other.dispatcher_totals);
@@ -2111,6 +2128,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.hand_router_totals,
+        ),
+        Scenario::ContextVm => contextvm::judge(
+            seed,
+            args.context_vm,
+            args.twice,
+            args.options.verbose,
+            &mut totals.context_vm_totals,
         ),
         Scenario::WorkspaceHost => workspacehost::judge(
             seed,
@@ -2622,6 +2646,7 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Lease && args.lease != LeaseMutation::None)
         || (args.scenario == Scenario::Durable && args.durable != DurableMutation::None)
         || (args.scenario == Scenario::Scale && args.scale.mutation != ScaleMutation::None)
+        || (args.scenario == Scenario::ContextVm && args.context_vm != ContextVmMutation::None)
         || (args.scenario == Scenario::WorkspaceHost
             && args.workspace_host != WorkspaceHostMutation::None)
         || (args.scenario == Scenario::BoardSync && args.board_sync != BoardSyncMutation::None)
@@ -2659,7 +2684,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::PgPool && args.pg_pool != PgPoolMutation::None)
         || (args.scenario == Scenario::Flips && args.flips != FlipsMutation::None)
         || (args.scenario == Scenario::Admission && args.admission != AdmissionMutation::NONE)
-        || (args.scenario == Scenario::AuditParity && args.audit_parity != AuditParityMutation::None)
+        || (args.scenario == Scenario::AuditParity
+            && args.audit_parity != AuditParityMutation::None)
         || (args.scenario == Scenario::CrossProviderParity
             && args.cross_provider_parity != CrossProviderParityMutation::None)
         || (args.scenario == Scenario::PiParity && args.pi_parity != PiParityMutation::None)
@@ -2753,6 +2779,7 @@ fn main() -> ExitCode {
         imports_totals,
         shards_totals,
         hand_router_totals,
+        context_vm_totals,
         workspace_host_totals,
         board_sync_totals,
         dispatcher_totals,
@@ -3082,6 +3109,16 @@ fn main() -> ExitCode {
             args.twice,
             args.repo_cache,
             &repo_cache_totals,
+        );
+    }
+    if args.scenario == Scenario::ContextVm {
+        return contextvm::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.context_vm,
+            &context_vm_totals,
         );
     }
     if args.scenario == Scenario::WorkspaceHost {

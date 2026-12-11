@@ -221,6 +221,13 @@ default_table='
 1 canary_hands_mangle_runtime canary:200 --scenario hands --mutation mangle_runtime
 1 canary_hands_reply_overwrites canary:40 --scenario hands --mutation reply_overwrites
 1 canary_hands_resume_waiting_only canary:350 --scenario hands --mutation resume_waiting_only
+4 context_vm pass --scenario context_vm
+1 canary_context_vm_allow_compact_pinned canary:8 --scenario context_vm --mutation allow_compact_pinned
+1 canary_context_vm_allow_split_tool_pair canary:8 --scenario context_vm --mutation allow_split_tool_pair
+1 canary_context_vm_allow_buried_restore canary:8 --scenario context_vm --mutation allow_buried_restore
+1 canary_context_vm_evict_pinned_on_fallback canary:8 --scenario context_vm --mutation evict_pinned_on_fallback
+1 canary_context_vm_drop_compacted_objects canary:8 --scenario context_vm --mutation drop_compacted_objects
+1 canary_context_vm_allow_unpin_harness canary:8 --scenario context_vm --mutation allow_unpin_harness
 4 workspace_host pass --scenario workspace_host
 1 canary_workspace_host_hand_environment_ignored canary:8 --scenario workspace_host --mutation hand_environment_ignored
 1 canary_workspace_host_shell_environment_dropped canary:8 --scenario workspace_host --mutation shell_environment_dropped
