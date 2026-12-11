@@ -545,7 +545,6 @@ pub mod gates {
 
 pub mod session_host {
     pub use nanocode_agent::Guarded;
-    #[cfg(not(nanocode_gates_only))]
     pub use nanocode_agent::{
         Attach, Delivery, Dispatch, Driven, EventLog, Halt, ImportedTurn, InboxError, InboxHost,
         LogEntry, LogPage, LoggedEvent, MovedQueued, Next, PassEnd, Recording, Replaced,
