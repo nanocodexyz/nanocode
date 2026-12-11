@@ -278,7 +278,10 @@ impl ModelSelection {
                     let mut bits = 0;
                     let mut index = 0;
                     while index < Thinking::ALL.len() {
-                        if model.supports_thinking(Thinking::ALL[index]) {
+                        if model.supports_thinking(Thinking::ALL[index])
+                            && (Thinking::ALL[index] != Thinking::Persistent
+                                || self.backend == BackendId::Codex)
+                        {
                             bits |= thinking_bit(Thinking::ALL[index]);
                         }
                         index += 1;
@@ -367,7 +370,13 @@ impl ModelSelection {
                     };
                     (thinking, default_thinking, false, false, false)
                 }
-                _ => (set(&Thinking::ALL), Medium, false, false, false),
+                _ => (
+                    set(&Thinking::ALL) & !thinking_bit(Thinking::Persistent),
+                    Medium,
+                    false,
+                    false,
+                    false,
+                ),
             };
         ModelCapabilities {
             model: self.clone(),
@@ -382,6 +391,25 @@ impl ModelSelection {
 
     pub fn display_name(&self) -> &'static str {
         display_name(self)
+    }
+
+    pub fn description(&self) -> Option<&'static str> {
+        match self.as_codex()? {
+            Model::Astra63 => Some("Our most capable and intuitive model."),
+            Model::Sol62 => Some("Fast, go-to model for coding and everyday work."),
+            Model::Astra62 | Model::Astra => {
+                Some("Previous generation model for complex coding and professional work.")
+            }
+            Model::Sol => Some("Previous generation model for coding and everyday work."),
+            Model::Terra => {
+                Some("Efficient model that excels at visual understanding and computer use.")
+            }
+            Model::Luna => Some("Fast and affordable model for easier tasks."),
+            Model::DaybreakBlue => Some(
+                "Latest frontier agentic coding model for broad defensive cybersecurity work.",
+            ),
+            _ => None,
+        }
     }
 
     pub fn for_family(family: HarnessFamily) -> impl Iterator<Item = Self> {

@@ -20,7 +20,10 @@ pub use nanocode_process_contracts as process;
 
 pub use nanocode_agent::HarnessRequest;
 pub use nanocode_backend_claude::ClaudeHarness;
-#[cfg(all(feature = "antigravity", not(nanocode_claude_only)))]
+#[cfg(all(
+    feature = "antigravity",
+    not(any(nanocode_claude_only, nanocode_claude_codex_only))
+))]
 pub mod antigravity {
     pub use nanocode_backend_antigravity::{
         AntigravityHarness, Auth, AuthMethod, Client, ClientError, DEFAULT_MODEL, Endpoint, FAMILY,
@@ -45,7 +48,10 @@ pub mod antigravity {
         }
     }
 }
-#[cfg(all(feature = "pi", not(nanocode_claude_only)))]
+#[cfg(all(
+    feature = "pi",
+    not(any(nanocode_claude_only, nanocode_claude_codex_only))
+))]
 pub mod pi {
     pub use nanocode_backend_pi::{
         ADDITIONAL_TOOLS_NOTE, AnthropicEndpoint, AnthropicRequestOptions, BASH_DESCRIPTION,
@@ -150,7 +156,7 @@ pub use nanocode_agent::durability::DurableAgentExt;
     not(target_family = "wasm"),
     feature = "codex",
     feature = "pi",
-    not(nanocode_claude_only)
+    not(any(nanocode_claude_only, nanocode_claude_codex_only))
 ))]
 pub mod hand {
     use std::{net::SocketAddr, path::PathBuf};
@@ -240,24 +246,9 @@ pub fn session_store<S: durability::StateStore + 'static>(
 
 #[cfg(not(nanocode_gates_only))]
 pub mod turnlog {
-    pub use nanocode_agent::{
-        ChildScope, Done, Exported, FinishedFilter, Fire, Found, Heard, Imported, Job, KeptFact,
-        Moved, OneLog, OneLogJournals, OneLogOver, OneLogStore, Policy, Probe, Probes, Probing,
-        ServedStore, Staged, ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds, ThreadJournals,
-        ThreadLog, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy, ThreadReply, ThreadState,
-        ThreadStore, ThreadTurns, ThreadWakes, WakeError, Window, child_scope, facts_sim,
-        import_sim, session_log_sim, thread_history, thread_scope_sim,
-    };
+    pub use nanocode_agent::{Fire, Heard, WakeError, session_log_sim};
     pub use nanocode_tool_runtime::effects::{EffectCall, EffectGate};
     pub use nanocode_turnlog::*;
-
-    #[cfg(feature = "code-mode")]
-    pub struct Parts {
-        pub gate: std::sync::Arc<dyn EffectGate>,
-        pub journals: nanocode_code_mode::code_mode::CellJournals,
-        pub log: std::sync::Arc<OneLog>,
-        pub store: crate::durability::SessionStore,
-    }
 }
 
 #[cfg(feature = "subagents")]
@@ -275,9 +266,15 @@ pub struct BuiltinExtraFormats;
 impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormats {
     fn builtin_formats() -> Vec<std::sync::Arc<dyn durability::CheckpointFormat>> {
         let formats: &[fn() -> Vec<std::sync::Arc<dyn durability::CheckpointFormat>>] = &[
-            #[cfg(all(feature = "antigravity", not(nanocode_claude_only)))]
+            #[cfg(all(
+                feature = "antigravity",
+                not(any(nanocode_claude_only, nanocode_claude_codex_only))
+            ))]
             <antigravity::AntigravityHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats,
-            #[cfg(all(feature = "pi", not(nanocode_claude_only)))]
+            #[cfg(all(
+                feature = "pi",
+                not(any(nanocode_claude_only, nanocode_claude_codex_only))
+            ))]
             <pi::PiHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats,
         ];
         formats.iter().flat_map(|formats| formats()).collect()
@@ -285,9 +282,15 @@ impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormat
 
     fn gate_extracts() -> Vec<(BackendId, std::sync::Arc<dyn nanocode_gates::Extract>)> {
         let extracts: &[fn() -> Vec<(BackendId, std::sync::Arc<dyn nanocode_gates::Extract>)>] = &[
-            #[cfg(all(feature = "antigravity", not(nanocode_claude_only)))]
+            #[cfg(all(
+                feature = "antigravity",
+                not(any(nanocode_claude_only, nanocode_claude_codex_only))
+            ))]
             <antigravity::AntigravityHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts,
-            #[cfg(all(feature = "pi", not(nanocode_claude_only)))]
+            #[cfg(all(
+                feature = "pi",
+                not(any(nanocode_claude_only, nanocode_claude_codex_only))
+            ))]
             <pi::PiHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts,
         ];
         extracts.iter().flat_map(|extracts| extracts()).collect()
@@ -523,12 +526,18 @@ pub mod gates {
     pub use nanocode_agent_host::{GateLogs, gate_sessions};
     #[cfg(not(target_family = "wasm"))]
     pub use nanocode_store_sqlite::home_gates;
-    #[cfg(all(feature = "antigravity", not(nanocode_claude_only)))]
+    #[cfg(all(
+        feature = "antigravity",
+        not(any(nanocode_claude_only, nanocode_claude_codex_only))
+    ))]
     pub use nanocode_backend_antigravity::{AntigravityExtract, AntigravityFold};
     pub use nanocode_backend_claude::durability::{ClaudeExtract, ClaudeFold};
     #[cfg(all(feature = "codex", not(nanocode_claude_only)))]
     pub use nanocode_backend_codex::durability::{CodexExtract, CodexFold};
-    #[cfg(all(feature = "pi", not(nanocode_claude_only)))]
+    #[cfg(all(
+        feature = "pi",
+        not(any(nanocode_claude_only, nanocode_claude_codex_only))
+    ))]
     pub use nanocode_backend_pi::{PiExtract, PiFold};
     pub use nanocode_gatelog as log;
     pub use nanocode_gates::*;
@@ -537,9 +546,6 @@ pub mod gates {
 pub mod session_host {
     pub use nanocode_agent::Guarded;
     #[cfg(not(nanocode_gates_only))]
-    pub use nanocode_agent::{
-        Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
-    };
     pub use nanocode_agent::{
         Attach, Delivery, Dispatch, Driven, EventLog, Halt, ImportedTurn, InboxError, InboxHost,
         LogEntry, LogPage, LoggedEvent, MovedQueued, Next, PassEnd, Recording, Replaced,
@@ -626,12 +632,18 @@ pub mod prelude {
     pub use crate::{Claude, ClaudeClient};
 
     pub use crate::AgentEvents;
-    #[cfg(all(feature = "antigravity", not(nanocode_claude_only)))]
+    #[cfg(all(
+        feature = "antigravity",
+        not(any(nanocode_claude_only, nanocode_claude_codex_only))
+    ))]
     pub use crate::antigravity::{AntigravityHarness, GoogleBuilder, GoogleConfig};
     #[cfg(not(nanocode_gates_only))]
     pub use crate::durability::MemoryStore;
     pub use crate::durability::SessionStore;
-    #[cfg(all(feature = "pi", not(nanocode_claude_only)))]
+    #[cfg(all(
+        feature = "pi",
+        not(any(nanocode_claude_only, nanocode_claude_codex_only))
+    ))]
     pub use crate::pi::{AnthropicEndpoint, OpenAiEndpoint, PiBuilder, PiHarness};
     #[cfg(all(feature = "codex", not(nanocode_claude_only)))]
     pub use crate::{CodexBuilder, OpenAi};
