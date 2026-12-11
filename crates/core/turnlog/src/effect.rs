@@ -11,6 +11,10 @@ impl Effects {
         [
             "Glob",
             "Grep",
+<<<<<<< 77a03711632797df48918745765e466a5668c02a
+            "list_agent_models",
+=======
+>>>>>>> 98eb40566330875029bc02bc9ae4c906a63eb415
             "list_agents",
             "LS",
             "memories__list",
