@@ -2,23 +2,14 @@
 use nanocode_subagents::{AgentUpdate, ScopedAgentUpdate};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::ToolInput;
+use nanocode_tool_host::turn_types::Unfit;
 #[cfg(not(nanocode_gates_only))]
 use nanocode_turnlog::{Outcome, Phase, Turn};
-use nanocode_turnlog::Unfit;
 use serde::Serialize;
+use serde_json::value::RawValue;
 #[cfg(not(nanocode_gates_only))]
 use serde_json::{Map, Value};
-use serde_json::value::RawValue;
 
-#[cfg(not(nanocode_gates_only))]
-use crate::{
-    durability::{
-        StoreRecord,
-        facts::{Decision, Fact, Marker, Outcome as FactOutcome, StoredFact},
-    },
-    input::Prompt,
-    session_log::{TurnRetry, TurnState},
-};
 use crate::{
     SessionEvent,
     durability::StoreError,
@@ -27,6 +18,15 @@ use crate::{
     stored_event::Stored,
     turn_inbox::Envelope,
     turn_log::Recording,
+};
+#[cfg(not(nanocode_gates_only))]
+use crate::{
+    durability::{
+        StoreRecord,
+        facts::{Decision, Fact, Marker, Outcome as FactOutcome, StoredFact},
+    },
+    input::Prompt,
+    session_log::{TurnRetry, TurnState},
 };
 
 #[cfg(not(nanocode_gates_only))]
@@ -219,8 +219,10 @@ pub(crate) const fn fact_outcome(outcome: Outcome) -> FactOutcome {
 
 #[cfg(not(nanocode_gates_only))]
 pub(crate) fn stored_key(state: &str, key: &str) -> String {
-    format!("{state}
-{key}")
+    format!(
+        "{state}
+{key}"
+    )
 }
 
 #[cfg(not(nanocode_gates_only))]

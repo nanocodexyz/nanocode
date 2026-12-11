@@ -55,11 +55,7 @@ const NEXT_DUE: Dialects = [
     "SELECT CAST(due_ms AS TEXT) FROM nanocode_wake_due ORDER BY due_ms LIMIT 1",
 ];
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WakeSummary {
-    pub next_due: Option<u64>,
-    pub topics: Vec<String>,
-}
+pub use nanocode_durability_core::{Statements, WakeRider, WakeSummary};
 
 impl Wakes {
     #[must_use]
@@ -76,22 +72,6 @@ impl Wakes {
             topics,
         }
     }
-}
-
-pub type Statements = Vec<(&'static str, Vec<String>)>;
-
-pub trait WakeRider: Send + Sync {
-    fn host(&self) -> usize;
-
-    fn statements(&self, scope: &str, summary: &WakeSummary) -> Statements;
-
-    fn prepare(&self) -> StoreFuture<'_, Result<(), StoreError>>;
-
-    fn write<'a>(
-        &'a self,
-        scope: &'a str,
-        summary: &'a WakeSummary,
-    ) -> StoreFuture<'a, Result<(), StoreError>>;
 }
 
 pub struct WakeIndex<H: ?Sized> {

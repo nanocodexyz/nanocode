@@ -5009,7 +5009,7 @@ impl Fold {
         let excess = self.retire_turns(keep);
         let index = &self.index;
         self.holds
-            .retain(|_, hold| !hold.prunable(|turn| index.contains_key(turn)));
+            .retain(|_, hold| !crate::hold::prunable(hold, |turn| index.contains_key(turn)));
         excess
     }
 
