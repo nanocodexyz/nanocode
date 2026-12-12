@@ -4352,7 +4352,14 @@ impl Registry {
                 listed.store(true, Ordering::SeqCst);
                 let _ = ready.send(RestorationState::Ready);
             };
-            match crate::tools::reopened_facts(&parent, &registry, &root, true, &ready_once).await
+            match crate::tools::reopened_facts(
+                &parent,
+                &registry,
+                &root,
+                crate::tools::Reopen::All,
+                &ready_once,
+            )
+            .await
             {
                 Ok(tree) if !tree.children.is_empty() => {
                     nanocode_trace::info!(
@@ -9868,15 +9875,7 @@ impl SubagentControl {
     }
 
     pub async fn reopen_facts(&self, root_session_id: &str, resume: bool) -> std::io::Result<usize> {
-        let parent = self
-            .registry
-            .session_handles
-            .read(|handles| handles.get(root_session_id).cloned())
-            .ok_or_else(|| {
-                std::io::Error::other(format!(
-                    "facts-only root {root_session_id} reopens its task tree only once its session is open"
-                ))
-            })?;
+        let parent = self.facts_parent(root_session_id)?;
         let tree = if resume {
             crate::tools::reopen_facts(&parent, &self.registry, root_session_id).await
         } else {
@@ -9884,6 +9883,36 @@ impl SubagentControl {
         }
         .map_err(|error| std::io::Error::other(error.to_string()))?;
         Ok(tree.children.len())
+    }
+
+    fn facts_parent(&self, root_session_id: &str) -> std::io::Result<AgentHandle> {
+        self.registry.session_handle(root_session_id).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "facts-only root {root_session_id} reopens its task tree only once its session is open"
+            ))
+        })
+    }
+
+    pub async fn reopen_moved_facts(
+        &self,
+        root_session_id: &str,
+        moved: &BTreeMap<AgentId, String>,
+    ) -> std::io::Result<Vec<AgentId>> {
+        let parent = self.facts_parent(root_session_id)?;
+        let tree = crate::tools::reopened_facts(
+            &parent,
+            &self.registry,
+            root_session_id,
+            crate::tools::Reopen::Moved(moved),
+            &|| {},
+        )
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(tree
+            .children
+            .into_iter()
+            .map(|child| child.of.agent_id)
+            .collect())
     }
 
     pub fn set_manual_resume(&self, manual: bool) {

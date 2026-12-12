@@ -1395,6 +1395,9 @@ impl State {
             && !crate::sim::mutated(crate::sim::Mutation::FoldResumeReadmits)
         {
             cursor.prepared = true;
+            if !crate::sim::mutated(crate::sim::Mutation::ResumeDropsRevision) {
+                cursor.instruction_revision = prompt.and_then(Prompt::instruction_revision);
+            }
             cursor.index = calls;
             let mut usage = resumed_usage.as_deref().map(|(_, total, _)| total.clone());
             if let Some(round) = conversation.unresolved.take()
