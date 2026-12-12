@@ -641,6 +641,7 @@ default_table='
 1 canary_write_set_runtime_resume_estimates_context canary:16 --scenario write_set --subject runtime --mutation runtime_resume_estimates_context
 1 canary_write_set_runtime_resume_forgets_usage canary:16 --scenario write_set --subject runtime --mutation runtime_resume_forgets_usage
 1 canary_write_set_runtime_resume_drops_usage canary:16 --scenario write_set --subject runtime --mutation runtime_resume_drops_usage
+1 canary_write_set_runtime_resume_drops_revision canary:16 --scenario write_set --subject runtime --mutation runtime_resume_drops_revision
 1 canary_write_set_runtime_journal_on_store canary:16 --scenario write_set --subject runtime --mutation runtime_journal_on_store
 1 canary_write_set_runtime_reconcile_ignored canary:16 --scenario write_set --subject runtime --mutation runtime_reconcile_ignored
 1 canary_write_set_runtime_final_answer_asked canary:16 --scenario write_set --subject runtime --mutation runtime_final_answer_asked
@@ -807,6 +808,7 @@ default_table='
 1 canary_write_set_subagents_batch_ids_random canary:16 --scenario write_set --subject subagents --mutation subagents_batch_ids_random
 1 canary_write_set_subagents_spawns_unread canary:16 --scenario write_set --subject subagents --mutation subagents_spawns_unread
 1 canary_write_set_subagents_listing_resumes canary:16 --scenario write_set --subject subagents --mutation subagents_listing_resumes
+1 canary_write_set_subagents_reopen_by_number canary:16 --scenario write_set --subject subagents --mutation subagents_reopen_by_number
 1 canary_write_set_subagents_unlisted_uses_dropped canary:16 --scenario write_set --subject subagents --mutation subagents_unlisted_uses_dropped
 1 canary_write_set_subagents_gemini_fork_id_minted canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_fork_id_minted
 1 canary_write_set_subagents_gemini_result_formatted canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_result_formatted
@@ -885,6 +887,8 @@ default_table='
 1 canary_harness_bisect_stringify_image_as_text canary:8 --scenario harness_bisect --mutation stringify_image_as_text
 1 canary_harness_bisect_refusal_surface_drift canary:8 --scenario harness_bisect --mutation refusal_surface_drift
 1 canary_harness_bisect_early_stop_without_tool canary:8 --scenario harness_bisect --mutation early_stop_without_tool
+1 canary_harness_bisect_reset_persistent_budget canary:8 --scenario harness_bisect --mutation reset_persistent_budget
+1 canary_harness_bisect_allow_ultra_for_persistent canary:8 --scenario harness_bisect --mutation allow_ultra_for_persistent
 4 audit_parity pass --scenario audit_parity
 1 audit_parity_twice pass --scenario audit_parity --twice
 1 canary_audit_parity_schema_order_variance canary:8 --scenario audit_parity --mutation schema_order_variance

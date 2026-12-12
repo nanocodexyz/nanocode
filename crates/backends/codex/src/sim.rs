@@ -46,6 +46,7 @@ static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 
 #[doc(hidden)]
 pub use crate::model::run::responses::prefix_key_for_sim;
+pub use crate::model::{BudgetPhase, persistent_budget_update};
 
 #[doc(hidden)]
 pub fn compaction_decision_for_sim(

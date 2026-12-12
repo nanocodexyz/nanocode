@@ -42,7 +42,6 @@ pub(crate) struct ContextState {
     visible: Option<ContextSnapshot>,
     host_instructions: Option<String>,
     persistent_mode: Option<String>,
-    persistent_deadline: Option<std::time::SystemTime>,
 }
 
 pub(crate) struct ContextUpdate {
@@ -60,7 +59,6 @@ impl ContextState {
             },
             host_instructions: None,
             persistent_mode: None,
-            persistent_deadline: None,
         }
     }
 
@@ -99,17 +97,6 @@ impl ContextState {
 
     pub(crate) fn observe_persistent_mode(&mut self, current: Option<String>) -> Option<String> {
         std::mem::replace(&mut self.persistent_mode, current)
-    }
-
-    pub(crate) const fn persistent_deadline(&self) -> Option<std::time::SystemTime> {
-        self.persistent_deadline
-    }
-
-    pub(crate) const fn set_persistent_deadline(
-        &mut self,
-        deadline: Option<std::time::SystemTime>,
-    ) {
-        self.persistent_deadline = deadline;
     }
 
     pub(crate) fn observe_host_instructions(&mut self, current: &str) -> bool {
