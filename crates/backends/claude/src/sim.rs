@@ -39,6 +39,7 @@ pub enum Mutation {
     TokensAnchorUnrestored,
     ResumeForgetsUsage,
     ResumeDropsUsage,
+    ResumeDropsRevision,
     FactsSteerUnwritten,
     FactsSteerFoldIgnored,
     FactsPlacedSteerCarried,

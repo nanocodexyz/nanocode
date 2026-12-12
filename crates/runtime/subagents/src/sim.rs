@@ -43,6 +43,7 @@ pub enum Mutation {
     FactsSpawnIdsRandom,
     FactsSpawnsUnread,
     FactsListingResumes,
+    FactsReopenByNumber,
     FactsTreeUnreopened,
     FactsRemoteCallsUnread,
     FactsRemoteCallsUnlogged,
@@ -69,7 +70,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 64] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -110,6 +111,7 @@ impl Mutation {
         Self::FactsSpawnIdsRandom,
         Self::FactsSpawnsUnread,
         Self::FactsListingResumes,
+        Self::FactsReopenByNumber,
         Self::FactsTreeUnreopened,
         Self::FactsRemoteCallsUnread,
         Self::FactsRemoteCallsUnlogged,
@@ -177,6 +179,7 @@ impl Mutation {
             Self::FactsSpawnIdsRandom => "subagents_facts_spawn_ids_random",
             Self::FactsSpawnsUnread => "subagents_facts_spawns_unread",
             Self::FactsListingResumes => "subagents_facts_listing_resumes",
+            Self::FactsReopenByNumber => "subagents_facts_reopen_by_number",
             Self::FactsTreeUnreopened => "subagents_facts_tree_unreopened",
             Self::FactsRemoteCallsUnread => "subagents_facts_remote_calls_unread",
             Self::FactsRemoteCallsUnlogged => "subagents_facts_remote_calls_unlogged",
