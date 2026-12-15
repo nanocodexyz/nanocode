@@ -169,6 +169,7 @@ pub(super) fn run(
         if let Err(error) = terminal.close(&app.transcript.release_scrollback()) {
             eprintln!("nanocode: could not print the transcript: {error}");
         }
+        app.finish_accent_write().await;
         let session = app.session_id();
         let moved = app.moved;
         let executor = app.reload.then(|| app.reload_executor());

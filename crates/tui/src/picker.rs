@@ -2,7 +2,7 @@ use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::ui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
@@ -144,6 +144,7 @@ pub struct Picker {
     title: String,
     footer: Option<String>,
     items: Vec<PickerItem>,
+    badge_colors: Vec<Color>,
     filterable: bool,
     query: String,
     visible: Vec<usize>,
@@ -158,6 +159,7 @@ impl Picker {
             title: title.into(),
             footer: None,
             items,
+            badge_colors: Vec::new(),
             filterable: false,
             query: String::new(),
             visible: Vec::new(),
@@ -171,6 +173,29 @@ impl Picker {
         if current.is_some() {
             picker.selected = current;
         }
+        picker
+    }
+
+    #[must_use]
+    pub fn colors(title: impl Into<String>, current: Color) -> Self {
+        let mut colors = Color::NAMED.to_vec();
+        if !colors.contains(&current) {
+            colors.insert(0, current);
+        }
+        let items = colors
+            .iter()
+            .map(|&color| {
+                let item = PickerItem::choice(color.to_string())
+                    .badge("██")
+                    .current(color == current);
+                match color {
+                    Color::Reset => item.detail("terminal default"),
+                    _ => item,
+                }
+            })
+            .collect();
+        let mut picker = Self::new(title, items);
+        picker.badge_colors = colors;
         picker
     }
 
@@ -488,9 +513,14 @@ impl Picker {
                     if badge_width > 0 {
                         let badge = item.badge.clone().unwrap_or_default();
                         let padding = " ".repeat(badge_width - unicode::width(&badge));
+                        let color = self
+                            .badge_colors
+                            .get(*index)
+                            .copied()
+                            .unwrap_or_else(|| theme.thinking_high());
                         spans.push(Span::styled(
                             format!("  {badge}{padding}"),
-                            Style::default().fg(theme.thinking_high()),
+                            Style::default().fg(color),
                         ));
                     }
                     if !item.detail.is_empty() {

@@ -108,6 +108,20 @@ fn cli_home(cli: &Cli) -> Result<PathBuf> {
     host::home_dir(explicit_home)
 }
 
+fn write_settings(path: &Path, settings: &impl serde::Serialize) -> Result<()> {
+    let directory = path.parent().ok_or("missing settings directory")?;
+    let mut bytes = serde_json::to_vec_pretty(settings)?;
+    bytes.push(b'\n');
+    let written = (|| {
+        std::fs::create_dir_all(directory)?;
+        let mut file = nanocode_platform::TemporaryFile::new_in(directory)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map(drop).map_err(|error| error.error)
+    })();
+    written.map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
 fn install_telemetry(
     cli: &Cli,
     home: &Path,

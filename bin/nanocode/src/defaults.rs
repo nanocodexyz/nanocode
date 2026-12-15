@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, io::Write as _};
+use std::fmt::Write as _;
 
 use super::*;
 
@@ -80,16 +80,7 @@ fn write(home: &Path, defaults: &Defaults) -> Result<()> {
             _ => Ok(()),
         };
     }
-    let mut bytes = serde_json::to_vec_pretty(defaults)?;
-    bytes.push(b'\n');
-    let written = (|| {
-        std::fs::create_dir_all(home)?;
-        let mut file = nanocode_platform::TemporaryFile::new_in(home)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(&path).map(drop).map_err(|error| error.error)
-    })();
-    written.map_err(|error| format!("{}: {error}", path.display()).into())
+    crate::write_settings(&path, defaults)
 }
 
 pub fn show_local(home: &Path, clients: &ModelClients) -> Result<Option<String>> {

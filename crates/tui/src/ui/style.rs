@@ -28,6 +28,54 @@ pub enum Color {
     Indexed(u8),
 }
 
+impl Color {
+    pub const NAMED: [Self; 17] = [
+        Self::Black,
+        Self::Red,
+        Self::Green,
+        Self::Yellow,
+        Self::Blue,
+        Self::Magenta,
+        Self::Cyan,
+        Self::Gray,
+        Self::DarkGray,
+        Self::LightRed,
+        Self::LightGreen,
+        Self::LightYellow,
+        Self::LightBlue,
+        Self::LightMagenta,
+        Self::LightCyan,
+        Self::White,
+        Self::Reset,
+    ];
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Color::Reset => formatter.write_str("reset"),
+            Color::Black => formatter.write_str("black"),
+            Color::Red => formatter.write_str("red"),
+            Color::Green => formatter.write_str("green"),
+            Color::Yellow => formatter.write_str("yellow"),
+            Color::Blue => formatter.write_str("blue"),
+            Color::Magenta => formatter.write_str("magenta"),
+            Color::Cyan => formatter.write_str("cyan"),
+            Color::Gray => formatter.write_str("gray"),
+            Color::DarkGray => formatter.write_str("dark-gray"),
+            Color::LightRed => formatter.write_str("light-red"),
+            Color::LightGreen => formatter.write_str("light-green"),
+            Color::LightYellow => formatter.write_str("light-yellow"),
+            Color::LightBlue => formatter.write_str("light-blue"),
+            Color::LightMagenta => formatter.write_str("light-magenta"),
+            Color::LightCyan => formatter.write_str("light-cyan"),
+            Color::White => formatter.write_str("white"),
+            Color::Rgb(red, green, blue) => write!(formatter, "#{red:02X}{green:02X}{blue:02X}"),
+            Color::Indexed(index) => write!(formatter, "{index}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParseColorError;
 

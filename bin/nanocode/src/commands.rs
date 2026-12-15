@@ -1,4 +1,4 @@
-pub const COMMANDS: [(&str, &str, &str); 55] = [
+pub const COMMANDS: [(&str, &str, &str); 56] = [
     (
         "/model",
         "[model]",
@@ -104,6 +104,11 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
         "list the MCP servers configured in mcp.json",
     ),
     ("/theme", "[auto|dark|light]", "choose the theme"),
+    (
+        "/accent",
+        "[name|#RRGGBB|0-255]",
+        "pick an accent or set it directly and save it to tui.json",
+    ),
     ("/skills", "", "insert a skill from this workspace"),
     (
         "/image",
@@ -496,6 +501,17 @@ impl App {
                         name.to_owned()
                     };
                     (route.label(&model), detail)
+                })
+                .collect(),
+            "/accent" => nanocode_tui::ui::style::Color::NAMED
+                .into_iter()
+                .map(|color| {
+                    let detail = if color == self.theme.accent() {
+                        "current"
+                    } else {
+                        ""
+                    };
+                    (color.to_string(), detail.to_owned())
                 })
                 .collect(),
             "/thinking" | "/effort" => capabilities

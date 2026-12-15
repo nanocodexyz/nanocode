@@ -1,6 +1,6 @@
 use crate::ui::style::Color;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::{fmt, str::FromStr};
+use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -117,6 +117,11 @@ impl Theme {
 
     pub const fn set_mode(&mut self, mode: ThemeMode) {
         self.mode = mode;
+    }
+
+    pub const fn set_accent(&mut self, color: Color) {
+        self.light.accent = ThemeColor(color);
+        self.dark.accent = ThemeColor(color);
     }
 
     pub fn set_system_scheme(&mut self, scheme: ColorScheme) -> bool {
@@ -343,34 +348,6 @@ impl Serialize for ThemeColor {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&ColorName(self.0).to_string())
-    }
-}
-
-struct ColorName(Color);
-
-impl fmt::Display for ColorName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Color::Reset => formatter.write_str("reset"),
-            Color::Black => formatter.write_str("black"),
-            Color::Red => formatter.write_str("red"),
-            Color::Green => formatter.write_str("green"),
-            Color::Yellow => formatter.write_str("yellow"),
-            Color::Blue => formatter.write_str("blue"),
-            Color::Magenta => formatter.write_str("magenta"),
-            Color::Cyan => formatter.write_str("cyan"),
-            Color::Gray => formatter.write_str("gray"),
-            Color::DarkGray => formatter.write_str("dark-gray"),
-            Color::LightRed => formatter.write_str("light-red"),
-            Color::LightGreen => formatter.write_str("light-green"),
-            Color::LightYellow => formatter.write_str("light-yellow"),
-            Color::LightBlue => formatter.write_str("light-blue"),
-            Color::LightMagenta => formatter.write_str("light-magenta"),
-            Color::LightCyan => formatter.write_str("light-cyan"),
-            Color::White => formatter.write_str("white"),
-            Color::Rgb(red, green, blue) => write!(formatter, "#{red:02X}{green:02X}{blue:02X}"),
-            Color::Indexed(index) => write!(formatter, "{index}"),
-        }
+        serializer.collect_str(&self.0)
     }
 }

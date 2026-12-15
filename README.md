@@ -122,6 +122,15 @@ nc
 
 `nc default` saves the harness, model, thinking and tier every new session starts with: `nc default claude opus high fast`. `nc default` alone shows them and where they come from, and `nc default reset` clears them. `--model`, `--harness`, `--thinking`, `--tier` and `NANOCODE_MODEL` still win for one run. In the terminal UI, `/default` saves the selected settings and `/default show` displays them.
 
+### Accent color
+
+Enter `/accent` to see the current color and browse swatches. Press Enter to save or Esc to cancel.
+
+Set a color directly with a name (`/accent magenta`), hex (`/accent #7AA2F7`), or a terminal index from 0 to 255 (`/accent 208`).
+Use `/accent blue` for Nanocode's original color or `/accent reset` for the terminal default.
+
+The change takes effect immediately. Nanocode saves the color in `tui.json` in its home directory and replaces any separate light and dark accent settings.
+
 ### Stop a run
 
 On Unix, a single `nanocode exec` run stops its managed commands on `SIGTERM`, `SIGINT`, or `SIGHUP`. Deliberately detached commands can outlive the run. `SIGKILL` cannot run cleanup; on Linux, supervisors can run `nanocode` in a dedicated cgroup and stop that cgroup to stop the entire local process tree.

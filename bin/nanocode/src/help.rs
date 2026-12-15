@@ -235,10 +235,8 @@ pub const SECTIONS: [Section; 8] = [
             ),
             key("/model /thinking /fast", "harness, model, thinking, speed"),
             key("/resume · /new", "switch sessions"),
-            key(
-                "/theme /copy /context /skills",
-                "theme, copy reply, usage, skills",
-            ),
+            key("/theme /accent", "choose the theme or save an accent color"),
+            key("/copy /context /skills", "copy reply, usage, skills"),
             key("/hands", "list and manage hand connections and listeners"),
         ],
     },

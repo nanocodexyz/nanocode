@@ -262,6 +262,7 @@ pub enum PickerPurpose {
     Session(crate::sessions::SessionPicker),
     Recent(Vec<String>),
     Theme,
+    Accent,
     Skill(Vec<String>),
     Rewind(Vec<crate::rewind::Rewind>),
     Help(Vec<Option<crate::slash::HelpEntry>>),
@@ -3173,6 +3174,8 @@ impl App {
             "agent" | "focus" => self.focus_command(Scope::Main, argument),
             "theme" if argument.is_empty() => self.open_theme_picker(),
             "theme" => self.set_theme(argument),
+            "accent" if argument.is_empty() => self.open_accent_picker(),
+            "accent" => self.set_accent(argument),
             "copy" => self.copy_last_reply(),
             "context" | "usage" => self.context_report(),
             "skills" | "skill" => self.open_skills(),
@@ -3644,6 +3647,11 @@ impl App {
                 if let Some(item) = picker.items().get(index) {
                     let name = item.label.clone();
                     self.set_theme(&name);
+                }
+            }
+            PickerPurpose::Accent => {
+                if let Some(item) = picker.items().get(index) {
+                    self.set_accent(&item.label);
                 }
             }
             PickerPurpose::Skill(names) => {

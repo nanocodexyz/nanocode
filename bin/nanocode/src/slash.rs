@@ -1,17 +1,21 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use nanocode_sync::watch;
 use nanocode_tui::{
     picker::{Picker, PickerItem},
     terminal::{Notifications, TerminalSession},
     theme::Theme,
     transcript::NoticeLevel,
+    ui::style::Color,
 };
 
-use crate::app::{App, Overlay, PickerPurpose, TurnState};
+use crate::app::{App, AppEvent, Overlay, PickerPurpose, TurnState};
 use crate::commands::COMMANDS;
 use crate::host::Result;
 
 pub const INTERRUPTED_TURN: &str = "Interrupted turn · /resume to continue";
+
+const STYLE_FILE: &str = "tui.json";
 
 const SECTIONS: [&str; 6] = [
     "Sessions",
@@ -141,15 +145,42 @@ pub struct Style {
 }
 
 pub async fn style(home: &Path) -> Result<Style> {
-    let path = home.join("tui.json");
-    let (read, path) =
-        nanocode_platform::spawn_blocking(move || (std::fs::read(&path), path)).await?;
-    match read {
+    let path = home.join(STYLE_FILE);
+    nanocode_platform::spawn_blocking(move || read_style(&path)).await?
+}
+
+fn read_style<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match std::fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)
             .map_err(|error| format!("{}: {error}", path.display()))?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Style::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(error) => Err(format!("{}: {error}", path.display()).into()),
     }
+}
+
+async fn save_accent(mut path: PathBuf, color: Color) -> Result<PathBuf> {
+    nanocode_platform::spawn_blocking(move || {
+        if path.is_symlink() {
+            path = path
+                .canonicalize()
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+        let mut style: serde_json::Map<String, serde_json::Value> = read_style(&path)?;
+        for mode in ["light", "dark"] {
+            if let Some(serde_json::Value::Object(palette)) = style.get_mut(mode) {
+                palette.shift_remove("accent");
+            }
+        }
+        style.insert("accent".to_owned(), color.to_string().into());
+        crate::write_settings(&path, &style)?;
+        Ok(path)
+    })
+    .await?
+}
+
+pub(crate) struct AccentWriter {
+    colors: watch::Sender<Color>,
+    task: nanocode_executor::JoinHandle<()>,
 }
 
 pub enum TerminalRequest {
@@ -166,6 +197,7 @@ pub enum LastSession {
 
 #[derive(Default)]
 pub struct Slash {
+    pub(crate) accent_writer: Option<AccentWriter>,
     pub statusline: StatusLine,
     pub terminal: Option<TerminalRequest>,
     pub unmuted: Option<Notifications>,
@@ -210,6 +242,71 @@ pub async fn last_session(host: &crate::host::Host) -> LastSession {
 }
 
 impl App {
+    pub(crate) fn open_accent_picker(&mut self) {
+        let color = self.theme.accent();
+        let picker = Picker::colors(format!("Accent · {color}"), color)
+            .filterable()
+            .footer("enter save · esc cancel");
+        self.overlay = Some(Overlay::Picker(PickerPurpose::Accent, picker));
+    }
+
+    pub(crate) fn set_accent(&mut self, argument: &str) {
+        let Ok(color) = argument.parse::<Color>() else {
+            self.notice(
+                NoticeLevel::Error,
+                format!("unknown color {argument:?}. Use a name like magenta, #RRGGBB or 0-255"),
+            );
+            return;
+        };
+        self.theme.set_accent(color);
+        if let Some(writer) = &self.slash.accent_writer {
+            if let Err(error) = writer.colors.send(color) {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("could not save accent: {error}"),
+                );
+            }
+            return;
+        }
+        self.slash.accent_writer = Some(self.start_accent_writer(color));
+    }
+
+    fn start_accent_writer(&self, color: Color) -> AccentWriter {
+        let (colors, mut pending) = watch::channel(color);
+        let home = self.home.clone();
+        let tx = self.tx.clone();
+        let task = nanocode_platform::spawn_task(async move {
+            loop {
+                let color = *pending.borrow_and_update();
+                let notice = match save_accent(home.join(STYLE_FILE), color).await {
+                    Ok(path) => AppEvent::Notice(
+                        NoticeLevel::Info,
+                        format!("accent {color}, saved to {}", path.display()),
+                    ),
+                    Err(error) => AppEvent::Notice(
+                        NoticeLevel::Error,
+                        format!(
+                            "accent {color} applies to this session only. Save failed ({error})"
+                        ),
+                    ),
+                };
+                if tx.send(notice).is_err() || pending.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        AccentWriter { colors, task }
+    }
+
+    pub(crate) async fn finish_accent_write(&mut self) {
+        if let Some(writer) = self.slash.accent_writer.take() {
+            drop(writer.colors);
+            if let Err(error) = writer.task.await {
+                eprintln!("nanocode: could not save the accent: {error}");
+            }
+        }
+    }
+
     pub(crate) fn show_last_session(&mut self, last: LastSession) {
         match last {
             LastSession::Interrupted => self.trace(INTERRUPTED_TURN),
