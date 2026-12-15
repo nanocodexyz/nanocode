@@ -311,10 +311,12 @@ pub(super) struct Instance {
 
 #[cfg(unix)]
 impl Instance {
-    pub(super) fn start(tx: nanocode_sync::mpsc::UnboundedSender<AppEvent>) -> Result<Self> {
+    pub(super) fn start(
+        tx: nanocode_sync::mpsc::UnboundedSender<AppEvent>,
+        home: PathBuf,
+    ) -> Result<Self> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let directory =
-            std::env::temp_dir().join(format!("nanocode-{}", nanocode_platform::unix::user_id()));
+        let directory = directory();
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -332,15 +334,21 @@ impl Instance {
         let socket = std::sync::Arc::new(nanocode_executor::UnixDatagram::bind(&path)?);
         let receiver = socket.clone();
         let listener = nanocode_platform::spawn_task(async move {
-            let mut message = [0; REQUEST.len() + 1];
+            let mut message = [0; ACCENT_MESSAGE_LEN + 1];
             loop {
-                match receiver.recv(&mut message).await {
-                    Ok(length) if &message[..length] == REQUEST => {
-                        if tx.send(AppEvent::Reload).is_err() {
-                            break;
+                let event = match receiver.recv(&mut message).await {
+                    Ok(length) if &message[..length] == REQUEST => AppEvent::Reload,
+                    Ok(ACCENT_MESSAGE_LEN) if message.starts_with(ACCENT) => {
+                        match changed_accent(&home, &message[..ACCENT_MESSAGE_LEN]).await {
+                            Ok(Some(event)) => event,
+                            Ok(None) => continue,
+                            Err(error) => AppEvent::Notice(
+                                NoticeLevel::Warning,
+                                format!("could not refresh accent: {error}"),
+                            ),
                         }
                     }
-                    Ok(_) => {}
+                    Ok(_) => continue,
                     Err(error) => {
                         drop(tx.send(AppEvent::Notice(
                             NoticeLevel::Error,
@@ -348,6 +356,9 @@ impl Instance {
                         )));
                         break;
                     }
+                };
+                if tx.send(event).is_err() {
+                    break;
                 }
             }
         });
@@ -359,17 +370,24 @@ impl Instance {
     }
 
     pub(super) async fn broadcast(&self) -> Result<()> {
-        let mut entries = nanocode_executor::fs::read_dir(
-            self.path.parent().ok_or("reload socket has no directory")?,
-        )
-        .await?;
+        Self::send(&self.socket, REQUEST, Some(&self.path)).await
+    }
+
+    async fn send(
+        socket: &nanocode_executor::UnixDatagram,
+        message: &[u8],
+        skip: Option<&std::path::Path>,
+    ) -> Result<()> {
+        let mut entries = nanocode_executor::fs::read_dir(directory()).await?;
         let mut failures = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            if path == self.path || path.extension().is_none_or(|extension| extension != "sock") {
+            if Some(path.as_path()) == skip
+                || path.extension().is_none_or(|extension| extension != "sock")
+            {
                 continue;
             }
-            match self.socket.send_to(REQUEST, &path).await {
+            match socket.send_to(message, &path).await {
                 Ok(_) => {}
                 Err(error)
                     if matches!(
@@ -418,6 +436,48 @@ impl Instance {
 }
 
 #[cfg(unix)]
+fn directory() -> PathBuf {
+    std::env::temp_dir().join(format!("nanocode-{}", nanocode_platform::unix::user_id()))
+}
+
+#[cfg(unix)]
+const ACCENT: &[u8] = b"accent:";
+#[cfg(unix)]
+const ACCENT_MESSAGE_LEN: usize = ACCENT.len() + size_of::<[u64; 2]>();
+
+#[cfg(unix)]
+async fn accent_message(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = nanocode_executor::fs::metadata(path).await?;
+    Ok([
+        ACCENT,
+        &metadata.dev().to_le_bytes(),
+        &metadata.ino().to_le_bytes(),
+    ]
+    .concat())
+}
+
+#[cfg(unix)]
+pub(crate) async fn broadcast_accent(path: &std::path::Path) -> Result<()> {
+    let message = accent_message(path).await?;
+    let socket = nanocode_executor::UnixDatagram::unbound()?;
+    Instance::send(&socket, &message, None).await
+}
+
+#[cfg(unix)]
+async fn changed_accent(home: &std::path::Path, message: &[u8]) -> Result<Option<AppEvent>> {
+    match accent_message(&home.join(crate::slash::STYLE_FILE)).await {
+        Ok(local) if local == message => {
+            let style = crate::slash::style(home).await?;
+            Ok(Some(AppEvent::AccentChanged(style.theme.accent())))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
 const REQUEST: &[u8] = b"reload";
 
 #[cfg(not(unix))]
@@ -425,7 +485,10 @@ pub(super) struct Instance;
 
 #[cfg(not(unix))]
 impl Instance {
-    pub(super) fn start(_: nanocode_sync::mpsc::UnboundedSender<AppEvent>) -> Result<Self> {
+    pub(super) fn start(
+        _: nanocode_sync::mpsc::UnboundedSender<AppEvent>,
+        _: PathBuf,
+    ) -> Result<Self> {
         Ok(Self)
     }
     pub(super) async fn broadcast(&self) -> Result<()> {

@@ -129,7 +129,7 @@ Enter `/accent` to see the current color and browse swatches. Press Enter to sav
 Set a color directly with a name (`/accent magenta`), hex (`/accent #7AA2F7`), or a terminal index from 0 to 255 (`/accent 208`).
 Use `/accent blue` for Nanocode's original color or `/accent reset` for the terminal default.
 
-The change takes effect immediately. Nanocode saves the color in `tui.json` in its home directory and replaces any separate light and dark accent settings.
+Nanocode applies the color immediately and saves it in `tui.json`, replacing any separate light and dark accents. On Unix, other open windows that share the same settings file also refresh.
 
 ### Stop a run
 

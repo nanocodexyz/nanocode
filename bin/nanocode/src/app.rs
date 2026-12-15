@@ -70,6 +70,8 @@ const PROGRAM_STATUS_APP: &str = "nanocode";
 
 pub enum AppEvent {
     Reload,
+    #[cfg(unix)]
+    AccentChanged(nanocode_tui::ui::style::Color),
     Compacted {
         since: usize,
     },
@@ -174,6 +176,8 @@ impl AppEvent {
     const fn kind(&self) -> &'static str {
         match self {
             Self::Reload => "reload",
+            #[cfg(unix)]
+            Self::AccentChanged(_) => "accent_changed",
             Self::Compacted { .. } => "compacted",
             Self::TurnStarted { .. } => "turn_started",
             Self::RoutedTurn { .. } => "routed_turn",
@@ -740,7 +744,8 @@ impl App {
                     if first {
                         first = false;
                         drop(FIRST_FRAME.set(()));
-                        *instance = Some(reload::Instance::start(self.tx.clone())?);
+                        *instance =
+                            Some(reload::Instance::start(self.tx.clone(), self.home.clone())?);
                     }
                     dirty = false;
                     if self.status.as_ref().is_some_and(|(_, until)| *until <= now) {
@@ -1073,6 +1078,11 @@ impl App {
         match event {
             AppEvent::Reload => {
                 self.request_reload(false);
+                Redraw::Immediate
+            }
+            #[cfg(unix)]
+            AppEvent::AccentChanged(color) => {
+                self.theme.set_accent(color);
                 Redraw::Immediate
             }
             AppEvent::TurnStarted {

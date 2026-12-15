@@ -15,7 +15,7 @@ use crate::host::Result;
 
 pub const INTERRUPTED_TURN: &str = "Interrupted turn · /resume to continue";
 
-const STYLE_FILE: &str = "tui.json";
+pub(crate) const STYLE_FILE: &str = "tui.json";
 
 const SECTIONS: [&str; 6] = [
     "Sessions",
@@ -279,10 +279,19 @@ impl App {
             loop {
                 let color = *pending.borrow_and_update();
                 let notice = match save_accent(home.join(STYLE_FILE), color).await {
-                    Ok(path) => AppEvent::Notice(
-                        NoticeLevel::Info,
-                        format!("accent {color}, saved to {}", path.display()),
-                    ),
+                    Ok(path) => {
+                        #[cfg(unix)]
+                        if let Err(error) = crate::app::reload::broadcast_accent(&path).await {
+                            drop(tx.send(AppEvent::Notice(
+                                NoticeLevel::Warning,
+                                format!("could not refresh the accent in other windows: {error}"),
+                            )));
+                        }
+                        AppEvent::Notice(
+                            NoticeLevel::Info,
+                            format!("accent {color}, saved to {}", path.display()),
+                        )
+                    }
                     Err(error) => AppEvent::Notice(
                         NoticeLevel::Error,
                         format!(
