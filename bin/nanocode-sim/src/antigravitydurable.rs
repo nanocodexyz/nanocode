@@ -11,6 +11,7 @@ mod output;
 mod placement;
 mod prefix;
 mod priority;
+mod read_image;
 mod retry;
 mod steers;
 mod streak;
@@ -131,10 +132,12 @@ pub enum AntigravityMutation {
     ModelRetriesKeepsStale,
     NeonAliasUnresolved,
     RoutedSessionIdDropped,
+    ReadImageDropped,
+    ReadImageStructuredDropped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 61] = [
+    const ALL: [Self; 63] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -196,6 +199,8 @@ impl AntigravityMutation {
         Self::ModelRetriesKeepsStale,
         Self::NeonAliasUnresolved,
         Self::RoutedSessionIdDropped,
+        Self::ReadImageDropped,
+        Self::ReadImageStructuredDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -267,6 +272,8 @@ impl AntigravityMutation {
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
             Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
+            Self::ReadImageDropped => "antigravity_read_image_dropped",
+            Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
         }
     }
 
@@ -315,6 +322,8 @@ impl AntigravityMutation {
             Self::CompactionOverflowNotRecovered => Production::CompactionOverflowNotRecovered,
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
+            Self::ReadImageDropped => Production::ReadImageDropped,
+            Self::ReadImageStructuredDropped => Production::ReadImageStructuredDropped,
             Self::RoutedSessionIdDropped
             | Self::NeonAliasUnresolved
             | Self::RetryHintKept
@@ -434,7 +443,9 @@ impl AntigravityMutation {
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
             | Self::NeonAliasUnresolved
-            | Self::RoutedSessionIdDropped => Types::None,
+            | Self::RoutedSessionIdDropped
+            | Self::ReadImageDropped
+            | Self::ReadImageStructuredDropped => Types::None,
         }
     }
 
@@ -1572,6 +1583,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.cases += 1;
     stats.epochs += 1;
     wrong.extend(environment::simulate(seed));
+    let (calls, errors) = read_image::simulate(seed);
+    stats.cases += 2;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
     wrong.extend(check_pricing());
     wrong.extend(subscription::simulate(seed));
     nanocode_backend_antigravity::sim::mutate(Production::None);
