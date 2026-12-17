@@ -72,6 +72,7 @@ impl Split {
     pub fn launch(
         &self,
         session: &str,
+        family: &nanocode::HarnessFamily,
         home: &Path,
         workspace: &Path,
     ) -> Result<&'static str, String> {
@@ -81,6 +82,8 @@ impl Split {
             home.as_os_str(),
             OsStr::new("-C"),
             workspace.as_os_str(),
+            OsStr::new("--harness"),
+            OsStr::new(family.as_str()),
             OsStr::new("resume"),
             OsStr::new(session),
         ]

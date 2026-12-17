@@ -1244,18 +1244,15 @@ impl Host {
     }
 
     pub(crate) async fn fork_side(&self, parent: &Agent) -> Result<(Agent, AgentEvents)> {
-        let (side, events) = parent
-            .fork(nanocode::ForkRequest::latest().side_conversation())
-            .await?;
+        let request = nanocode::ForkRequest::latest().side_conversation();
         let Some(gates) = &self.config.gates else {
-            return Ok((side, events));
+            return Ok(parent.fork(request).await?);
         };
-        let id = side.session_id();
+        let id = nanocode::platform::uuid_v7().to_string();
         let facts = gates.facts();
-        if let Some(extract) = family_extract(&side.harness_family()) {
-            facts.bind(id, &extract)?;
-        }
-        let turns = nanocode_agent::GateTurns::open(facts.log(id), id).await?;
+        facts.bind(&id, &facts.log(parent.session_id()).extract())?;
+        let turns = nanocode_agent::GateTurns::open(facts.log(&id), &id).await?;
+        let (side, events) = parent.fork(request.session_id(id)).await?;
         Ok((side.with_durable_turns(std::sync::Arc::new(turns)), events))
     }
 

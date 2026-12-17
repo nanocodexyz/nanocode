@@ -978,6 +978,7 @@ impl App {
             }
         };
         let session = agent.session_id().to_owned();
+        let family = agent.harness_family();
         if self.host.config.store.is_none() {
             self.side_notice(
                 NoticeLevel::Warning,
@@ -1022,8 +1023,10 @@ impl App {
             }
             let launched = {
                 let session = session.clone();
-                nanocode_platform::spawn_blocking(move || split.launch(&session, &home, &workspace))
-                    .await
+                nanocode_platform::spawn_blocking(move || {
+                    split.launch(&session, &family, &home, &workspace)
+                })
+                .await
             };
             match launched {
                 Ok(Ok(destination)) => notice(
