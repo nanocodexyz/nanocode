@@ -10,7 +10,18 @@ const EDIT_POLL_MS: u64 = 50;
 const PROBE_TICKS: u8 = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const SPLIT_LUA: &str = "vim.schedule(function() vim.cmd('botright vsplit'); vim.fn.termopen(vim.json.decode(_A)); vim.cmd('wincmd p') end)";
+const SPLIT_LUA: &str = concat!(
+    "(function() ",
+    "local args = vim.json.decode(_A); ",
+    "vim.cmd('botright vnew'); ",
+    "local ok, job = pcall(vim.fn.termopen, args); ",
+    "if not ok or job <= 0 then ",
+    "vim.cmd('close'); ",
+    "error(ok and 'could not start nanocode' or job) ",
+    "end; ",
+    "vim.cmd('wincmd p'); ",
+    "return job end)()",
+);
 const EDIT_LUA: &str = "vim.schedule(function() local args = vim.json.decode(_A); vim.cmd('botright split ' .. vim.fn.fnameescape(args[1])); local buf = vim.api.nvim_get_current_buf(); vim.bo[buf].bufhidden = 'wipe'; vim.bo[buf].filetype = 'markdown'; vim.api.nvim_create_autocmd('BufWipeout', { buffer = buf, once = true, callback = function() vim.fn.writefile({'done'}, args[2]) end }) end)";
 
 pub(crate) enum HostEditOutcome {

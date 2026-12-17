@@ -6,7 +6,7 @@ use std::{
 use nanocode_executor::AbortHandle;
 
 use nanocode::{
-    ForkRequest, PromptRequest, TurnControl,
+    PromptRequest, TurnControl,
     agent::{
         Agent,
         events::{AgentEvent, AgentEventKind},
@@ -454,7 +454,7 @@ impl App {
                     }
                     return;
                 }
-                match agent.fork(ForkRequest::latest().side_conversation()).await {
+                match host.fork_side(&agent).await {
                     Ok((side, mut events)) => {
                         if !send(SideUpdate::Forked(side.clone())) {
                             drop(side.shutdown().await);
