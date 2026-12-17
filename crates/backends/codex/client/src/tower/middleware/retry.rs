@@ -372,6 +372,8 @@ pub const STREAM_MAX_RETRIES: u32 = 5;
 
 fn reconnectable(error: &ResponsesError) -> bool {
     if error.is_terminal_provider_error()
+        || (!crate::sim::mutated(crate::sim::Mutation::ClientRejectionReconnects)
+            && error.is_client_rejection())
         || error.is_empty_incomplete()
         || error.cut_output().is_some()
     {
@@ -383,6 +385,12 @@ fn reconnectable(error: &ResponsesError) -> bool {
         ResponsesError::Api { .. } => true,
         _ => error.retry_advice().is_some(),
     }
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn reconnectable_for_sim(error: &ResponsesError) -> bool {
+    reconnectable(error)
 }
 
 const fn reconnect_delay(reconnect: u32) -> Duration {

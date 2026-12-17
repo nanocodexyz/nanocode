@@ -190,6 +190,23 @@ pub(super) fn api_error_is_terminal(event: &str) -> bool {
         .is_some_and(|event| event.is_terminal())
 }
 
+pub(super) fn api_error_is_client_rejection(event: &str) -> bool {
+    if retryable_api_error(event).is_some() || api_error_is_checkpoint_missing(event) {
+        return false;
+    }
+    let Ok(envelope) = serde_json::from_str::<ApiErrorEnvelope>(event) else {
+        return false;
+    };
+    let status_rejected = envelope.status.is_some_and(|status| {
+        (400..500).contains(&status)
+            && status != 425
+            && !retry::retryable_status_with_body(status, event)
+    });
+    let invalid_request =
+        envelope.error().and_then(|error| error.kind.as_deref()) == Some("invalid_request_error");
+    status_rejected || invalid_request
+}
+
 fn upstream_client_error(detail: &str) -> bool {
     detail
         .split_once(": ")

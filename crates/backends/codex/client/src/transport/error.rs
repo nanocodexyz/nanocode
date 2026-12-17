@@ -5,9 +5,10 @@ use nanocode_http::layer::retry;
 use super::RetryAfter;
 
 use super::api_error::{
-    api_error_has_code, api_error_is_checkpoint_missing, api_error_is_connection_expired,
-    api_error_is_content_filter, api_error_is_terminal, api_error_throttle,
-    invalid_tool_schema_path, retryable_api_error, retryable_api_error_received,
+    api_error_has_code, api_error_is_checkpoint_missing, api_error_is_client_rejection,
+    api_error_is_connection_expired, api_error_is_content_filter, api_error_is_terminal,
+    api_error_throttle, invalid_tool_schema_path, retryable_api_error,
+    retryable_api_error_received,
 };
 
 #[derive(Debug)]
@@ -419,6 +420,37 @@ impl ResponsesError {
             | Self::HandshakeRejected {
                 body, should_retry, ..
             } => *should_retry != Some(true) && api_error_is_terminal(body),
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn is_client_rejection(&self) -> bool {
+        if self.is_checkpoint_missing() {
+            return false;
+        }
+        match self {
+            Self::Api { event, .. } => api_error_is_client_rejection(event),
+            Self::HttpRejected {
+                status,
+                body,
+                should_retry,
+                ..
+            }
+            | Self::HandshakeRejected {
+                status,
+                body,
+                should_retry,
+                ..
+            } => {
+                *should_retry != Some(true)
+                    && (400..500).contains(status)
+                    && *status != 425
+                    && !retry::retryable_status_with_body(*status, body)
+            }
+            Self::InvalidToolSchema { .. }
+            | Self::GatewayUnsupported { .. }
+            | Self::CrossVendorModel { .. } => true,
             _ => false,
         }
     }

@@ -16,6 +16,9 @@ pub enum Mutation {
     ChatDropsPromptCacheKey,
     AnthropicSingleMessageBreakpoint,
     StoredWsRenewalDropsContinuation,
+    LiteDirectParallelToolCalls,
+    ClientRejectionReconnects,
+    ClientRejectionUnclassified,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -118,6 +118,7 @@ pub mod __private {
             },
         },
         tower::attempt::{ResponsesAttemptFactory, TransportFallback},
+        tower::middleware::reconnectable_for_sim,
         tower::stream::{decode_incomplete_end_turn_for_sim, final_message_for_sim},
     };
 

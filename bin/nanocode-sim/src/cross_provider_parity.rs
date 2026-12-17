@@ -70,6 +70,9 @@ pub enum CrossProviderParityMutation {
     UnpricedAsZero,
     CodexServedTierIgnored,
     ClaudeServedSpeedIgnored,
+    CodexLiteDirectParallelToolCalls,
+    CodexClientRejectionReconnects,
+    CodexClientRejectionUnclassified,
 }
 
 impl CrossProviderParityMutation {
@@ -86,6 +89,9 @@ impl CrossProviderParityMutation {
             "unpriced_as_zero" => Some(Self::UnpricedAsZero),
             "codex_served_tier_ignored" => Some(Self::CodexServedTierIgnored),
             "claude_served_speed_ignored" => Some(Self::ClaudeServedSpeedIgnored),
+            "codex_lite_direct_parallel_tool_calls" => Some(Self::CodexLiteDirectParallelToolCalls),
+            "codex_client_rejection_reconnects" => Some(Self::CodexClientRejectionReconnects),
+            "codex_client_rejection_unclassified" => Some(Self::CodexClientRejectionUnclassified),
             _ => None,
         }
     }
@@ -103,6 +109,9 @@ impl CrossProviderParityMutation {
             Self::UnpricedAsZero => "unpriced_as_zero",
             Self::CodexServedTierIgnored => "codex_served_tier_ignored",
             Self::ClaudeServedSpeedIgnored => "claude_served_speed_ignored",
+            Self::CodexLiteDirectParallelToolCalls => "codex_lite_direct_parallel_tool_calls",
+            Self::CodexClientRejectionReconnects => "codex_client_rejection_reconnects",
+            Self::CodexClientRejectionUnclassified => "codex_client_rejection_unclassified",
         }
     }
 
@@ -118,6 +127,9 @@ impl CrossProviderParityMutation {
             "unpriced_as_zero",
             "codex_served_tier_ignored",
             "claude_served_speed_ignored",
+            "codex_lite_direct_parallel_tool_calls",
+            "codex_client_rejection_reconnects",
+            "codex_client_rejection_unclassified",
         ]
         .join("|")
     }
@@ -3156,11 +3168,99 @@ fn check_model_selection_matrix(
     Ok(())
 }
 
+fn check_codex_responses_lite_and_client_rejection(digest: &mut u64) -> Result<(), String> {
+    use nanocode_backend_codex::client::{
+        __private::{reconnectable_for_sim, shared_request_prefix},
+        ContentItem, MessageRole, ModelConfig, ResponseError, ResponsesError,
+        responses::{RequestProfile, ResponsesInput, render_json_for_sim},
+    };
+
+    let direct_tools = vec![CodexToolDefinition::function(
+        "web_search",
+        "search the web",
+        json!({"type": "object", "properties": {}}),
+    )];
+    let prefix = shared_request_prefix("lite-direct-key", direct_tools, "sys")
+        .map_err(|error| format!("lite direct prefix failed: {error}"))?;
+    let profile = RequestProfile::new("sim-lite-direct", "lite-direct-key", prefix);
+    let hist = [ResponseItem::message(
+        MessageRole::User,
+        [ContentItem::input_text("hi")],
+    )];
+    let input = ResponsesInput::new(profile.prefix(), &hist, None);
+    for model in [Model::Sol62, Model::Astra62, Model::Terra, Model::Luna] {
+        let cfg = ModelConfig::for_sim(model);
+        let rendered = render_json_for_sim(&cfg, model, input, None, &profile)
+            .map_err(|error| format!("lite direct render failed: {error}"))?;
+        if rendered["parallel_tool_calls"].as_bool() != Some(false) {
+            return Err(format!(
+                "codex lite model {} emitted parallel_tool_calls={:?} in direct mode",
+                model.as_str(),
+                rendered["parallel_tool_calls"]
+            ));
+        }
+        *digest = fnv(*digest, model.as_str().as_bytes());
+    }
+    let custom_model: Model = "custom-non-lite".parse().expect("custom model");
+    let custom_cfg = ModelConfig::for_sim(custom_model);
+    let custom_rendered = render_json_for_sim(&custom_cfg, custom_model, input, None, &profile)
+        .map_err(|error| format!("custom non-lite render failed: {error}"))?;
+    if custom_rendered["parallel_tool_calls"].as_bool() != Some(true) {
+        return Err(format!(
+            "codex non-lite model emitted parallel_tool_calls={:?}",
+            custom_rendered["parallel_tool_calls"]
+        ));
+    }
+
+    let ws_400_unsupported = ResponsesError::Api {
+        event: r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"unsupported_value","param":"parallel_tool_calls","message":"X-OpenAI-Internal-Codex-Responses-Lite requires parallel_tool_calls to be false"}}"#.to_owned(),
+        retry_after: None,
+    };
+    if reconnectable_for_sim(&ws_400_unsupported) {
+        return Err("codex WS 400 invalid_request_error was treated as reconnectable".to_owned());
+    }
+    if !nanocode::NanocodeError::from(ResponseError::from(ws_400_unsupported)).rejected() {
+        return Err("codex WS 400 invalid_request_error was not classified as rejected".to_owned());
+    }
+    let http_400_unsupported = ResponsesError::HttpRejected {
+        status: 400,
+        body: r#"{"error":{"type":"invalid_request_error","code":"unsupported_value","param":"parallel_tool_calls"}}"#.to_owned(),
+        retry_after: None,
+        should_retry: None,
+    };
+    if !nanocode::NanocodeError::from(ResponseError::from(http_400_unsupported)).rejected() {
+        return Err(
+            "codex HTTP 400 invalid_request_error was not classified as rejected".to_owned(),
+        );
+    }
+    let retryable_503 = ResponsesError::Api {
+        event: r#"{"type":"error","status":503,"error":{"code":"server_is_overloaded","message":"overloaded"}}"#.to_owned(),
+        retry_after: None,
+    };
+    if !reconnectable_for_sim(&retryable_503)
+        || nanocode::NanocodeError::from(ResponseError::from(retryable_503)).rejected()
+    {
+        return Err("codex WS 503 overload was misclassified as client rejection".to_owned());
+    }
+    let checkpoint_400 = ResponsesError::Api {
+        event: r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"previous_response_not_found","message":"Previous response not found"}}"#.to_owned(),
+        retry_after: None,
+    };
+    if nanocode::NanocodeError::from(ResponseError::from(checkpoint_400)).rejected() {
+        return Err("codex checkpoint_missing was misclassified as client rejection".to_owned());
+    }
+    *digest = fnv(*digest, b"codex_lite_and_4xx_rejection_ok");
+    Ok(())
+}
+
 fn run_checks(
     seed: u64,
     mutation: CrossProviderParityMutation,
 ) -> Result<(u64, CrossProviderParityStats), String> {
     claude_client_sim::mutate(mutation.claude_client_rule());
+    use nanocode_backend_codex::client::sim::{
+        self as codex_client_sim, Mutation as CodexClientMutation,
+    };
     use nanocode_backend_codex::sim::{self, Mutation};
 
     if mutation == CrossProviderParityMutation::UnpricedAsZero {
@@ -3169,7 +3269,20 @@ fn run_checks(
     if mutation == CrossProviderParityMutation::CodexServedTierIgnored {
         sim::mutate(Mutation::ServedTierIgnored);
     }
+    codex_client_sim::mutate(match mutation {
+        CrossProviderParityMutation::CodexLiteDirectParallelToolCalls => {
+            CodexClientMutation::LiteDirectParallelToolCalls
+        }
+        CrossProviderParityMutation::CodexClientRejectionReconnects => {
+            CodexClientMutation::ClientRejectionReconnects
+        }
+        CrossProviderParityMutation::CodexClientRejectionUnclassified => {
+            CodexClientMutation::ClientRejectionUnclassified
+        }
+        _ => CodexClientMutation::None,
+    });
     let checked = run_checks_mutated(seed, mutation);
+    codex_client_sim::mutate(CodexClientMutation::None);
     sim::mutate(Mutation::None);
     claude_client_sim::mutate(ClaudeClientRule::None);
     checked
@@ -3188,6 +3301,7 @@ fn run_checks_mutated(
         check_codex_anthropic_wire(seed, mutation, &mut digest, &mut stats)?;
         check_model_selection_matrix(&mut digest, &mut stats)?;
         check_claude_served_speed()?;
+        check_codex_responses_lite_and_client_rejection(&mut digest)?;
 
         let async_result: RefCell<Option<Result<(u64, u64, u64, u64, u64), String>>> =
             RefCell::new(None);

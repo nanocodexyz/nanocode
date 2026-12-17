@@ -857,6 +857,9 @@ default_table='
 1 canary_cross_provider_parity_codex_anthropic_cache_drift canary:8 --scenario cross_provider_parity --mutation codex_anthropic_cache_drift
 1 canary_cross_provider_parity_codex_anthropic_freeform_drift canary:8 --scenario cross_provider_parity --mutation codex_anthropic_freeform_drift
 1 canary_cross_provider_parity_codex_anthropic_first_party_retarget canary:8 --scenario cross_provider_parity --mutation codex_anthropic_first_party_retarget
+1 canary_cross_provider_parity_codex_lite_direct_parallel_tool_calls canary:8 --scenario cross_provider_parity --mutation codex_lite_direct_parallel_tool_calls
+1 canary_cross_provider_parity_codex_client_rejection_reconnects canary:8 --scenario cross_provider_parity --mutation codex_client_rejection_reconnects
+1 canary_cross_provider_parity_codex_client_rejection_unclassified canary:8 --scenario cross_provider_parity --mutation codex_client_rejection_unclassified
 1 wire_parity_twice pass --scenario wire_parity --twice
 1 canary_wire_parity_mutate_prefix_byte canary:8 --scenario wire_parity --mutation mutate_prefix_byte
 1 canary_wire_parity_reorder_tools canary:8 --scenario wire_parity --mutation reorder_tools
