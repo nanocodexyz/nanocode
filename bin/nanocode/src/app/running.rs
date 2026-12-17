@@ -113,6 +113,10 @@ pub(super) fn run(
                 ..crate::slash::Slash::default()
             },
         };
+        if launch.vim || launch.style.vim {
+            app.composer
+                .set_editor_mode(nanocode_tui::composer::EditorMode::Vim);
+        }
         if !terminal.options().alternate_screen {
             app.transcript.keep_scrollback();
         }

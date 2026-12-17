@@ -330,6 +330,7 @@ pub struct Launch {
     pub tab_notice: Option<String>,
     pub last_session: crate::slash::LastSession,
     pub style: crate::slash::Style,
+    pub vim: bool,
 }
 
 pub struct App {
@@ -1689,6 +1690,9 @@ impl App {
         }
         if event.kind == AgentEventKind::ToolResult {
             self.sync_listeners();
+            if crate::nvim::server().is_some() && may_mutate_files(event) {
+                crate::nvim::checktime();
+            }
         }
         let mapped = self.mapper.apply(&mut self.transcript, event, delta);
         let shown = self.focus.and_then(|id| self.views.get(&id)).is_none();
@@ -2418,6 +2422,34 @@ impl App {
         if self.command_popup_key(key) {
             return;
         }
+        let vim_normal = self.composer.vim_normal();
+        let vim_escape = self.composer.vim_captures_escape()
+            && (key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('[')));
+        if vim_escape {
+            self.composer.handle_key(key);
+            self.update_finder();
+            return;
+        }
+        if vim_normal && control {
+            match key.code {
+                KeyCode::Char('u') => {
+                    let transcript = self.active_transcript();
+                    transcript.scroll_up((transcript.page() / 2).max(1));
+                    return;
+                }
+                KeyCode::Char('d') => {
+                    let transcript = self.active_transcript();
+                    transcript.scroll_down((transcript.page() / 2).max(1));
+                    return;
+                }
+                KeyCode::Char('r') => {
+                    self.composer.handle_key(key);
+                    self.update_finder();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Char('c')
                 if control && self.panes.side_active() && self.composer.is_empty() =>
@@ -2428,7 +2460,7 @@ impl App {
                 self.close_full_detail();
             }
             KeyCode::Char('c') if control => self.ctrl_c(busy),
-            KeyCode::Char('d') if control && self.composer.is_empty() && !busy => {
+            KeyCode::Char('d') if control && !vim_normal && self.composer.is_empty() && !busy => {
                 self.quit = true;
             }
             KeyCode::Char('z') if alt => self.restore_draft(),
@@ -2832,9 +2864,6 @@ impl App {
 
     fn edit_externally(&mut self, terminal: &mut TerminalSession) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "edit_externally", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let editor = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| "vi".to_owned());
         let path = std::env::temp_dir().join(format!("nanocode-prompt-{}.md", std::process::id()));
         if let Err(error) = std::fs::write(&path, self.composer.text()) {
             self.notice(
@@ -2843,11 +2872,34 @@ impl App {
             );
             return;
         }
+        match crate::nvim::edit_in_host(&path) {
+            Ok(true) => {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => self.composer.set_text(text.trim_end_matches('\n')),
+                    Err(error) => self.notice(
+                        NoticeLevel::Error,
+                        format!("could not read {}: {error}", path.display()),
+                    ),
+                }
+                drop(std::fs::remove_file(&path));
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.notice(NoticeLevel::Error, error);
+                drop(std::fs::remove_file(&path));
+                return;
+            }
+        }
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "vi".to_owned());
         let Some(words) = shlex_words(&editor).filter(|words| !words.is_empty()) else {
             self.notice(
                 NoticeLevel::Error,
                 format!("could not parse editor command {editor:?}"),
             );
+            drop(std::fs::remove_file(&path));
             return;
         };
         drop(terminal.suspend());
@@ -3181,6 +3233,7 @@ impl App {
             "images" => self.images(argument),
             "detach" => self.images("clear"),
             "mouse" => self.toggle_mouse = true,
+            "vim" => self.vim_command(argument),
             "help" => self.open_help(),
             "keys" | "?" => self.overlay = Some(Overlay::Help(0)),
             "quit" | "exit" | "q" => self.quit = true,
@@ -3475,8 +3528,10 @@ impl App {
                     KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1) => {
                         self.overlay = None;
                     }
-                    KeyCode::Tab | KeyCode::Right => *section = (*section + 1) % sections,
-                    KeyCode::BackTab | KeyCode::Left => {
+                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                        *section = (*section + 1) % sections;
+                    }
+                    KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                         *section = (*section + sections - 1) % sections;
                     }
                     _ => {}
@@ -3821,4 +3876,26 @@ fn shlex_words(command: &str) -> Option<Vec<String>> {
         words.push(current);
     }
     Some(words)
+}
+
+fn may_mutate_files(event: &AgentEvent) -> bool {
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload.get()) else {
+        return false;
+    };
+    matches!(
+        payload["tool"].as_str(),
+        Some(
+            "Edit"
+                | "MultiEdit"
+                | "NotebookEdit"
+                | "Write"
+                | "apply_patch"
+                | "edit_file"
+                | "write_file"
+                | "exec"
+                | "Bash"
+                | "exec_command"
+                | "run_command"
+        )
+    )
 }
