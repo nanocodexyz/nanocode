@@ -2,14 +2,22 @@ use std::{
     env,
     ffi::OsString,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
+    process::Stdio,
     time::Duration,
 };
 
 const EDIT_POLL_MS: u64 = 50;
+const PROBE_TICKS: u8 = 5;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SPLIT_LUA: &str = "vim.schedule(function() vim.cmd('botright vsplit'); vim.fn.termopen(vim.json.decode(_A)); vim.cmd('wincmd p') end)";
 const EDIT_LUA: &str = "vim.schedule(function() local args = vim.json.decode(_A); vim.cmd('botright split ' .. vim.fn.fnameescape(args[1])); local buf = vim.api.nvim_get_current_buf(); vim.bo[buf].bufhidden = 'wipe'; vim.bo[buf].filetype = 'markdown'; vim.api.nvim_create_autocmd('BufWipeout', { buffer = buf, once = true, callback = function() vim.fn.writefile({'done'}, args[2]) end }) end)";
+
+pub(crate) enum HostEditOutcome {
+    Closed(String),
+    Disconnected(String),
+    Failed(String),
+}
 
 pub(crate) fn server() -> Option<OsString> {
     env::var_os("NVIM").filter(|value| !value.is_empty())
@@ -35,42 +43,49 @@ pub(crate) fn split_arguments(
     ))
 }
 
-pub(crate) fn edit_in_host(path: &Path) -> Result<bool, String> {
-    let Some(address) = server() else {
-        return Ok(false);
+pub(crate) async fn edit_in_host(address: OsString, path: PathBuf) -> HostEditOutcome {
+    let Some(path_str) = path.to_str() else {
+        return HostEditOutcome::Failed(format!("{} is not valid UTF-8", path.display()));
     };
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| format!("{} is not valid UTF-8", path.display()))?;
-    let sentinel = sentinel_path(path);
-    let sentinel_str = sentinel
-        .to_str()
-        .ok_or_else(|| format!("{} is not valid UTF-8", sentinel.display()))?;
-    drop(std::fs::remove_file(&sentinel));
-    let encoded = serde_json::to_string(&[path_str, sentinel_str])
-        .map_err(|error| format!("could not encode editor paths: {error}"))?;
-    let args = remote_expr_arguments(&address, &luaeval_expr(EDIT_LUA, &encoded));
-    let output = Command::new("nvim")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| format!("could not run nvim --server: {error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("nvim exited with {}", output.status)
-        } else {
-            format!("nvim failed: {stderr}")
-        });
+    let sentinel = sentinel_path(&path);
+    let Some(sentinel_str) = sentinel.to_str() else {
+        return HostEditOutcome::Failed(format!("{} is not valid UTF-8", sentinel.display()));
+    };
+    drop(nanocode_executor::fs::remove_file(&sentinel).await);
+    let encoded = match serde_json::to_string(&[path_str, sentinel_str]) {
+        Ok(encoded) => encoded,
+        Err(error) => {
+            return HostEditOutcome::Failed(format!("could not encode editor paths: {error}"));
+        }
+    };
+    let expr = luaeval_expr(EDIT_LUA, &encoded);
+    if let Err(error) = run_remote_expr(&address, &expr, REQUEST_TIMEOUT).await {
+        return HostEditOutcome::Failed(error);
     }
     let poll_interval = Duration::from_millis(EDIT_POLL_MS);
-    while !sentinel.exists() {
-        thread::sleep(poll_interval);
+    let mut ticks = 0u8;
+    loop {
+        if nanocode_executor::fs::try_exists(&sentinel)
+            .await
+            .unwrap_or(false)
+        {
+            return finish_edit(&path, &sentinel).await;
+        }
+        ticks = ticks.saturating_add(1);
+        if ticks >= PROBE_TICKS {
+            ticks = 0;
+            if let Err(error) = run_remote_expr(&address, "1", PROBE_TIMEOUT).await {
+                if nanocode_executor::fs::try_exists(&sentinel)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return finish_edit(&path, &sentinel).await;
+                }
+                return HostEditOutcome::Disconnected(error);
+            }
+        }
+        nanocode_platform::sleep(poll_interval).await;
     }
-    drop(std::fs::remove_file(&sentinel));
-    Ok(true)
 }
 
 pub(crate) fn checktime() {
@@ -90,6 +105,40 @@ pub(crate) fn checktime() {
             .kill_on_drop(true);
         drop(command.status().await);
     });
+}
+
+async fn finish_edit(path: &Path, sentinel: &Path) -> HostEditOutcome {
+    drop(nanocode_executor::fs::remove_file(sentinel).await);
+    match nanocode_executor::fs::read_to_string(path).await {
+        Ok(text) => HostEditOutcome::Closed(text),
+        Err(error) => {
+            HostEditOutcome::Disconnected(format!("could not read {}: {error}", path.display()))
+        }
+    }
+}
+
+async fn run_remote_expr(address: &OsString, expr: &str, limit: Duration) -> Result<(), String> {
+    let args = remote_expr_arguments(address, expr);
+    let mut command = nanocode_executor::process::Command::new("nvim");
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = match nanocode_platform::timeout(limit, command.output()).await {
+        Ok(result) => result.map_err(|error| format!("could not run nvim --server: {error}"))?,
+        Err(_) => return Err("nvim --server timed out".to_owned()),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("nvim exited with {}", output.status)
+        } else {
+            format!("nvim failed: {stderr}")
+        });
+    }
+    Ok(())
 }
 
 fn sentinel_path(path: &Path) -> PathBuf {

@@ -168,6 +168,10 @@ pub enum AppEvent {
     },
     Notice(NoticeLevel, String),
     Applied(std::result::Result<(ModelSelection, Thinking, ServiceTier, String), String>),
+    HostEditFinished {
+        id: u64,
+        outcome: crate::nvim::HostEditOutcome,
+    },
 }
 
 impl AppEvent {
@@ -205,6 +209,7 @@ impl AppEvent {
             Self::AgentsListed { .. } => "agents_listed",
             Self::Notice(..) => "notice",
             Self::Applied(_) => "applied",
+            Self::HostEditFinished { .. } => "host_edit_finished",
         }
     }
 }
@@ -252,6 +257,19 @@ pub(crate) enum Unseen {
     Nothing,
     Done(String),
     Failed(String),
+}
+
+struct HostEdit {
+    id: u64,
+    path: PathBuf,
+    original: String,
+    task: nanocode_executor::JoinHandle<()>,
+}
+
+impl Drop for HostEdit {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 pub enum PickerPurpose {
@@ -401,6 +419,7 @@ pub struct App {
     esc_armed: Option<(Escape, Instant)>,
     pub(crate) shells: Vec<crate::extras::Shell>,
     stashed_draft: Option<String>,
+    host_edit: Option<HostEdit>,
     dragging: Option<bool>,
     autoscroll_at: Option<Instant>,
     pub(crate) clock_deadline: Option<Instant>,
@@ -1433,6 +1452,10 @@ impl App {
                     }
                 }
                 self.after_turn();
+                Redraw::Immediate
+            }
+            AppEvent::HostEditFinished { id, outcome } => {
+                self.finish_host_edit(id, outcome);
                 Redraw::Immediate
             }
         }
@@ -2864,6 +2887,38 @@ impl App {
 
     fn edit_externally(&mut self, terminal: &mut TerminalSession) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "edit_externally", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        if let Some(address) = crate::nvim::server() {
+            if self.host_edit.is_some() {
+                self.flash("draft already open in neovim");
+                return;
+            }
+            self.next_local = self.next_local.saturating_add(1);
+            let id = self.next_local;
+            let path = std::env::temp_dir()
+                .join(format!("nanocode-prompt-{}-{id}.md", std::process::id()));
+            let original = self.composer.text().to_owned();
+            if let Err(error) = std::fs::write(&path, &original) {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("could not write {}: {error}", path.display()),
+                );
+                return;
+            }
+            let tx = self.tx.clone();
+            let task_path = path.clone();
+            let task = nanocode_platform::spawn_task(async move {
+                let outcome = crate::nvim::edit_in_host(address, task_path).await;
+                drop(tx.send(AppEvent::HostEditFinished { id, outcome }));
+            });
+            self.host_edit = Some(HostEdit {
+                id,
+                path,
+                original,
+                task,
+            });
+            self.flash("editing draft in neovim");
+            return;
+        }
         let path = std::env::temp_dir().join(format!("nanocode-prompt-{}.md", std::process::id()));
         if let Err(error) = std::fs::write(&path, self.composer.text()) {
             self.notice(
@@ -2871,25 +2926,6 @@ impl App {
                 format!("could not write {}: {error}", path.display()),
             );
             return;
-        }
-        match crate::nvim::edit_in_host(&path) {
-            Ok(true) => {
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => self.composer.set_text(text.trim_end_matches('\n')),
-                    Err(error) => self.notice(
-                        NoticeLevel::Error,
-                        format!("could not read {}: {error}", path.display()),
-                    ),
-                }
-                drop(std::fs::remove_file(&path));
-                return;
-            }
-            Ok(false) => {}
-            Err(error) => {
-                self.notice(NoticeLevel::Error, error);
-                drop(std::fs::remove_file(&path));
-                return;
-            }
         }
         let editor = std::env::var("VISUAL")
             .or_else(|_| std::env::var("EDITOR"))
@@ -2923,6 +2959,70 @@ impl App {
             ),
         }
         drop(std::fs::remove_file(&path));
+    }
+
+    fn finish_host_edit(&mut self, id: u64, outcome: crate::nvim::HostEditOutcome) {
+        let Some(edit) = self.host_edit.take() else {
+            return;
+        };
+        if edit.id != id {
+            self.host_edit = Some(edit);
+            return;
+        }
+        match outcome {
+            crate::nvim::HostEditOutcome::Closed(text) => {
+                let edited = text.trim_end_matches('\n');
+                if edited != edit.original {
+                    self.composer.set_text(edited);
+                }
+                drop(std::fs::remove_file(&edit.path));
+            }
+            crate::nvim::HostEditOutcome::Disconnected(reason) => {
+                match std::fs::read_to_string(&edit.path) {
+                    Ok(text) => {
+                        let saved = text.trim_end_matches('\n');
+                        if saved != edit.original {
+                            if self.composer.text() == edit.original {
+                                self.composer.set_text(saved);
+                                self.notice(
+                                    NoticeLevel::Warning,
+                                    format!(
+                                        "neovim host disconnected ({reason}); restored saved draft (file kept at {})",
+                                        edit.path.display()
+                                    ),
+                                );
+                            } else {
+                                self.notice(
+                                    NoticeLevel::Warning,
+                                    format!(
+                                        "neovim host disconnected ({reason}); kept current draft and saved file at {}",
+                                        edit.path.display()
+                                    ),
+                                );
+                            }
+                        } else {
+                            self.notice(
+                                NoticeLevel::Warning,
+                                format!(
+                                    "neovim host disconnected ({reason}); draft preserved at {}",
+                                    edit.path.display()
+                                ),
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        self.notice(
+                            NoticeLevel::Warning,
+                            format!("neovim host disconnected ({reason}); draft preserved"),
+                        );
+                    }
+                }
+            }
+            crate::nvim::HostEditOutcome::Failed(reason) => {
+                drop(std::fs::remove_file(&edit.path));
+                self.notice(NoticeLevel::Error, format!("{reason}; draft unchanged"));
+            }
+        }
     }
 
     fn recallable(&self) -> Option<&QueuedPrompt> {

@@ -92,6 +92,7 @@ pub(super) fn run(
             esc_armed: None,
             shells: Vec::new(),
             stashed_draft: None,
+            host_edit: None,
             dragging: None,
             autoscroll_at: None,
             clock_deadline: None,
