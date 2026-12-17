@@ -2961,6 +2961,25 @@ impl App {
         drop(std::fs::remove_file(&path));
     }
 
+    fn apply_host_edit(&mut self, edit: &HostEdit, text: &str) {
+        let edited = text.strip_suffix('\n').unwrap_or(text);
+        let current = self.composer.text();
+        if text != edit.original && edited != edit.original && edited != current {
+            if current != edit.original {
+                self.notice(
+                    NoticeLevel::Warning,
+                    format!(
+                        "draft changed in both editors. Kept this draft and saved Neovim edits at {}",
+                        edit.path.display()
+                    ),
+                );
+                return;
+            }
+            self.composer.set_text(edited);
+        }
+        drop(std::fs::remove_file(&edit.path));
+    }
+
     fn finish_host_edit(&mut self, id: u64, outcome: crate::nvim::HostEditOutcome) {
         let Some(edit) = self.host_edit.take() else {
             return;
@@ -2970,13 +2989,7 @@ impl App {
             return;
         }
         match outcome {
-            crate::nvim::HostEditOutcome::Closed(text) => {
-                let edited = text.trim_end_matches('\n');
-                if edited != edit.original {
-                    self.composer.set_text(edited);
-                }
-                drop(std::fs::remove_file(&edit.path));
-            }
+            crate::nvim::HostEditOutcome::Closed(text) => self.apply_host_edit(&edit, &text),
             crate::nvim::HostEditOutcome::Disconnected(reason) => {
                 match std::fs::read_to_string(&edit.path) {
                     Ok(text) => {
