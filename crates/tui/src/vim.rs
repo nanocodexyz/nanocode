@@ -1891,10 +1891,8 @@ fn pair_object(
 ) -> Option<(usize, usize)> {
     let mut depth = 0_usize;
     let mut open_pos = None;
-    for (offset, ch) in text[..=cursor.min(text.len().saturating_sub(1))]
-        .char_indices()
-        .rev()
-    {
+    let end = next_grapheme_in(text, cursor);
+    for (offset, ch) in text[..end].char_indices().rev() {
         if ch == close && offset != cursor {
             depth += 1;
         } else if ch == open {
