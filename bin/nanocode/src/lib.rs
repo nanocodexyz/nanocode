@@ -7,6 +7,7 @@ mod arguments;
 mod attempts;
 mod cells;
 mod cli;
+mod climb;
 mod commands;
 #[cfg(unix)]
 mod cua;
