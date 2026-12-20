@@ -17,6 +17,7 @@ pub enum PromptCacheMutation {
     ToolHostNestedToolsUnsorted,
     ToolHostDirectToolsUnsorted,
     ToolHostCodeModePinsSkipped,
+    ToolHostDirectFallbackDisabled,
     CodeModeExecDescPlatformDrift,
     CodeModeReplayWallTimeResets,
     SubagentsIdBeforePreamble,
@@ -83,6 +84,7 @@ impl PromptCacheMutation {
         Self::ToolHostNestedToolsUnsorted,
         Self::ToolHostDirectToolsUnsorted,
         Self::ToolHostCodeModePinsSkipped,
+        Self::ToolHostDirectFallbackDisabled,
         Self::CodeModeExecDescPlatformDrift,
         Self::CodeModeReplayWallTimeResets,
         Self::SubagentsIdBeforePreamble,
@@ -157,6 +159,7 @@ impl PromptCacheMutation {
             Self::ToolHostNestedToolsUnsorted => "tool_host_nested_tools_unsorted",
             Self::ToolHostDirectToolsUnsorted => "tool_host_direct_tools_unsorted",
             Self::ToolHostCodeModePinsSkipped => "tool_host_code_mode_pins_skipped",
+            Self::ToolHostDirectFallbackDisabled => "tool_host_direct_fallback_disabled",
             Self::CodeModeExecDescPlatformDrift => "code_mode_exec_desc_platform_drift",
             Self::CodeModeReplayWallTimeResets => "code_mode_replay_wall_time_resets",
             Self::SubagentsIdBeforePreamble => "subagents_id_before_preamble",
@@ -255,6 +258,11 @@ impl PromptCacheMutation {
             Self::ToolHostDirectToolsUnsorted => {
                 nanocode_tool_host::sim::mutate(
                     nanocode_tool_host::sim::Mutation::DirectToolsUnsorted,
+                );
+            }
+            Self::ToolHostDirectFallbackDisabled => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::DirectFallbackDisabled,
                 );
             }
             Self::ToolHostCodeModePinsSkipped => {
