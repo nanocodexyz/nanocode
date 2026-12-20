@@ -2544,18 +2544,20 @@ impl nanocode_tool_host::runtime::DynamicToolProvider for FallbackProvider {
 
 fn check_direct_fallback_wire(seed: u64) -> Result<(), String> {
     let clock = Clock::new();
-    let transport = MockTransport::scripted(
-        &clock,
-        vec![ScriptedReply::Sse {
-            status: 200,
-            body: sse_text("msg_direct_fallback", MODEL_SONNET, "done", 100, 10),
-        }],
-    );
-    let client = sim_client(Arc::clone(&transport), "http://claude.sim")?;
-    run_sync(seed, "claude_direct_fallback", &clock, async {
+    let requests = run_sync(seed, "claude_direct_fallback", &clock, async {
+        let transport = MockTransport::scripted(
+            &clock,
+            vec![ScriptedReply::Sse {
+                status: 200,
+                body: sse_text("msg_direct_fallback", MODEL_SONNET, "done", 100, 10),
+            }],
+        );
+        let client = sim_client(Arc::clone(&transport), "http://claude.sim")?;
         let runtime = Nanocode::builder()
             .workspace(std::env::temp_dir())
             .runner_management(false)
+            .without_cua()
+            .gates(gate_facts(&Arc::new(MemoryGates::new()), Vec::new()))
             .tool_provider(FallbackProvider)
             .claude(ClaudeHarness::new(client).direct_tools_with_code_fallback_for(|_| true))
             .build()
@@ -2568,9 +2570,9 @@ fn check_direct_fallback_wire(seed: u64) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         drop(events);
         let _ = run_prompt(&agent, PromptRequest::new("Inspect the workspace.")).await?;
-        agent.shutdown().await.map_err(|error| error.to_string())
+        agent.shutdown().await.map_err(|error| error.to_string())?;
+        Ok(transport.captured())
     })?;
-    let requests = transport.captured();
     let [request] = requests.as_slice() else {
         return Err(format!(
             "expected one fallback request, got {}",
