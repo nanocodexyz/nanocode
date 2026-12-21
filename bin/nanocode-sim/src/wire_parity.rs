@@ -1752,6 +1752,7 @@ fn check_codex_harness_parity(
     }
     for model in [
         nanocode::ClaudeModel::Opus55,
+        nanocode::ClaudeModel::Opus56,
         nanocode::ClaudeModel::Sonnet55,
         nanocode::ClaudeModel::Fable52,
         nanocode::ClaudeModel::Haiku55,

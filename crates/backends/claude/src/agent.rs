@@ -963,10 +963,10 @@ fn model_max_tokens(model: &str) -> Option<u32> {
         return Some(128_000);
     }
     match model {
-        "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
-        | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
-        | "claude-opus-5" | "claude-sonnet-5" | "claude-opus-4-8" | "claude-opus-4-7"
-        | "claude-opus-4-6" | "claude-sonnet-4-6" => Some(128_000),
+        "claude-opus-5-6" | "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2"
+        | "claude-mythos-5-2" | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5"
+        | "claude-haiku-5-5" | "claude-opus-5" | "claude-sonnet-5" | "claude-opus-4-8"
+        | "claude-opus-4-7" | "claude-opus-4-6" | "claude-sonnet-4-6" => Some(128_000),
         "claude-haiku-4-5"
         | "claude-haiku-4-5-20251001"
         | "claude-sonnet-4-5"
@@ -1043,10 +1043,10 @@ pub fn default_context_window_tokens(model: &str) -> u64 {
         };
     }
     match model {
-        "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
-        | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
-        | "claude-sonnet-5" | "claude-opus-5" | "claude-fable-5" | "claude-mythos-5"
-        | "claude-opus-4-8" | "claude-opus-4-7" => 1_000_000,
+        "claude-opus-5-6" | "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2"
+        | "claude-mythos-5-2" | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5"
+        | "claude-haiku-5-5" | "claude-sonnet-5" | "claude-opus-5" | "claude-fable-5"
+        | "claude-mythos-5" | "claude-opus-4-8" | "claude-opus-4-7" => 1_000_000,
         _ => STANDARD_CONTEXT_WINDOW_TOKENS,
     }
 }
@@ -2811,6 +2811,7 @@ fn refusal_fallback(model: &str, details: Option<&Value>) -> Option<&'static str
     }
     let category = details?.get("category")?.as_str()?;
     let fallback = match (model, category) {
+        ("claude-opus-5-6", "cryptanalysis") => "claude-opus-5-5",
         ("claude-opus-5-5", "bio" | "frontier_llm") => "claude-opus-5",
         ("claude-opus-5-5" | "claude-opus-5", "cyber") => "claude-opus-4-8",
         ("claude-sonnet-5-5", "cyber" | "frontier_llm") => "claude-sonnet-5",
@@ -2831,6 +2832,7 @@ fn recovery_thinking(model: &str) -> RecoveryThinking {
         Some(nanocode_agent_core::ClaudeModel::Sonnet55) => RecoveryThinking::BetweenTools,
         Some(
             nanocode_agent_core::ClaudeModel::Opus55
+            | nanocode_agent_core::ClaudeModel::Opus56
             | nanocode_agent_core::ClaudeModel::Fable55
             | nanocode_agent_core::ClaudeModel::Fable52
             | nanocode_agent_core::ClaudeModel::Mythos52
@@ -6534,6 +6536,7 @@ impl State {
             "claude-opus-4-6"
                 | "claude-sonnet-4-6"
                 | "claude-opus-5-5"
+                | "claude-opus-5-6"
                 | "claude-sonnet-5-5"
                 | "claude-haiku-5-5"
                 | "claude-fable-5-5"
@@ -6620,6 +6623,7 @@ impl State {
                     nanocode_agent_core::ClaudeModel::Opus46
                         | nanocode_agent_core::ClaudeModel::Sonnet46
                         | nanocode_agent_core::ClaudeModel::Opus55
+                        | nanocode_agent_core::ClaudeModel::Opus56
                         | nanocode_agent_core::ClaudeModel::Sonnet55
                         | nanocode_agent_core::ClaudeModel::Haiku55
                         | nanocode_agent_core::ClaudeModel::Fable55

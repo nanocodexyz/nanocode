@@ -67,6 +67,8 @@ impl FromStr for HarnessFamily {
 pub enum ClaudeModel {
     Opus55,
 
+    Opus56,
+
     Sonnet55,
 
     Haiku55,
@@ -89,8 +91,9 @@ pub enum ClaudeModel {
 }
 
 impl ClaudeModel {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Opus55,
+        Self::Opus56,
         Self::Sonnet55,
         Self::Haiku55,
         Self::Fable55,
@@ -106,6 +109,7 @@ impl ClaudeModel {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Opus55 => "claude-opus-5-5",
+            Self::Opus56 => "claude-opus-5-6",
             Self::Sonnet55 => "claude-sonnet-5-5",
             Self::Haiku55 => "claude-haiku-5-5",
             Self::Fable55 => "claude-fable-5-5",
@@ -135,6 +139,7 @@ impl ClaudeModel {
         matches!(
             self,
             Self::Opus55
+                | Self::Opus56
                 | Self::Sonnet55
                 | Self::Haiku55
                 | Self::Fable55
@@ -158,6 +163,7 @@ impl FromStr for ClaudeModel {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "claude-opus-5-5" | "opus" => Ok(Self::Opus55),
+            "claude-opus-5-6" => Ok(Self::Opus56),
             "claude-sonnet-5-5" | "sonnet" => Ok(Self::Sonnet55),
             "claude-haiku-5-5" | "haiku" => Ok(Self::Haiku55),
             "claude-fable-5-5" => Ok(Self::Fable55),
@@ -321,6 +327,7 @@ impl ModelSelection {
                     },
                     match model {
                         ClaudeModel::Opus55
+                        | ClaudeModel::Opus56
                         | ClaudeModel::Sonnet55
                         | ClaudeModel::Fable52
                         | ClaudeModel::Haiku55 => Medium,
@@ -705,6 +712,7 @@ fn display_name(model: &ModelSelection) -> &'static str {
         (Some(Model::Mimo), _, _) => "MiMo V2.6 Pro",
         (Some(Model::DaybreakBlue), _, _) => "GPT Daybreak Blue",
         (_, Some(ClaudeModel::Opus55), _) => "Claude Opus 5.5",
+        (_, Some(ClaudeModel::Opus56), _) => "Claude Opus 5.6",
         (_, Some(ClaudeModel::Sonnet55), _) => "Claude Sonnet 5.5",
         (_, Some(ClaudeModel::Haiku55), _) => "Claude Haiku 5.5",
         (_, Some(ClaudeModel::Fable55), _) => "Claude Fable 5.5",

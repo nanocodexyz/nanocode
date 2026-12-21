@@ -557,11 +557,12 @@ const FILE_STATE: &str =
 const STALE: &str = " (note: the file had been modified on disk since you last read it \u{2014} the edit applied cleanly, but the file contains other changes not in your context. Read it before edits that depend on surrounding content.)";
 pub const MODIFIED_SINCE_READ: &str = "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.";
 pub const NOT_READ: &str = "File has not been read yet. Read it first before writing to it.";
-const READS_FIRST: [(&str, bool, bool); 22] = [
+const READS_FIRST: [(&str, bool, bool); 23] = [
     ("claude-fable-5-1", false, false),
     ("claude-fable-5", false, false),
     ("claude-mythos-5-1", false, false),
     ("claude-mythos-5", false, false),
+    ("claude-opus-5-6", false, false),
     ("claude-opus-5-5", false, false),
     ("claude-opus-5", false, false),
     ("claude-opus-4-8", false, false),
