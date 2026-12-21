@@ -63,10 +63,11 @@ pub enum Mutation {
     ReplyWhenOpen,
     CompactionContextNoticeDropped,
     PreloadedToolsUnbound,
+    HistoryPendingSteersShown,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 57] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -123,6 +124,7 @@ impl Mutation {
         Self::ReplyWhenOpen,
         Self::CompactionContextNoticeDropped,
         Self::PreloadedToolsUnbound,
+        Self::HistoryPendingSteersShown,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -183,6 +185,7 @@ impl Mutation {
             Self::ReplyWhenOpen => "gates_reply_when_open",
             Self::CompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
             Self::PreloadedToolsUnbound => "gates_preloaded_tools_unbound",
+            Self::HistoryPendingSteersShown => "gates_history_pending_steers_shown",
         }
     }
 }
