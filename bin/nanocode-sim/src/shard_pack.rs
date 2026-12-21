@@ -1128,7 +1128,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
                 hash: key.hash,
                 body: stored_body.clone(),
             };
-            let plain = chunk_body(&row, Some(dict.id()))
+            let plain = chunk_body(&row, None)
                 .map_err(|error| format!("chunk_body verify failed: {error}"))?;
             if &plain != want_plain {
                 return Err(format!("chunk plain bytes mismatch at seq {}", key.seq));

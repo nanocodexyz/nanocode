@@ -5,17 +5,17 @@
 
 #[inline(always)]
 pub fn acos(n: f64) -> f64 {
-    djs_libm::acos(n)
+    nanocode_libm::acos(n)
 }
 
 #[inline(always)]
 pub fn asin(n: f64) -> f64 {
-    djs_libm::asin(n)
+    nanocode_libm::asin(n)
 }
 
 #[inline(always)]
 pub fn atan(n: f64) -> f64 {
-    djs_libm::atan(n)
+    nanocode_libm::atan(n)
 }
 
 #[inline(always)]
@@ -35,39 +35,39 @@ pub fn sin(n: f64) -> f64 {
 
 #[inline(always)]
 pub fn tan(n: f64) -> f64 {
-    djs_libm::tan(n)
+    nanocode_libm::tan(n)
 }
 
 // Hyperbolic functions
 
 #[inline(always)]
 pub fn acosh(n: f64) -> f64 {
-    djs_libm::acosh(n)
+    nanocode_libm::acosh(n)
 }
 
 #[inline(always)]
 pub fn asinh(n: f64) -> f64 {
-    djs_libm::asinh(n)
+    nanocode_libm::asinh(n)
 }
 
 #[inline(always)]
 pub fn atanh(n: f64) -> f64 {
-    djs_libm::atanh(n)
+    nanocode_libm::atanh(n)
 }
 
 #[inline(always)]
 pub fn cosh(n: f64) -> f64 {
-    djs_libm::cosh(n)
+    nanocode_libm::cosh(n)
 }
 
 #[inline(always)]
 pub fn sinh(n: f64) -> f64 {
-    djs_libm::sinh(n)
+    nanocode_libm::sinh(n)
 }
 
 #[inline(always)]
 pub fn tanh(n: f64) -> f64 {
-    djs_libm::tanh(n)
+    nanocode_libm::tanh(n)
 }
 
 // Exponential and logarithmic functions
@@ -84,7 +84,7 @@ pub fn exp2(n: f64) -> f64 {
 
 #[inline(always)]
 pub fn expm1(n: f64) -> f64 {
-    djs_libm::expm1(n)
+    nanocode_libm::expm1(n)
 }
 
 #[inline(always)]
@@ -99,7 +99,7 @@ pub fn log10(n: f64) -> f64 {
 
 #[inline(always)]
 pub fn log1p(n: f64) -> f64 {
-    djs_libm::log1p(n)
+    nanocode_libm::log1p(n)
 }
 
 #[inline(always)]
@@ -111,24 +111,24 @@ pub fn log2(n: f64) -> f64 {
 
 #[inline(always)]
 pub fn hypot(x: f64, y: f64) -> f64 {
-    djs_libm::hypot(x, y)
+    nanocode_libm::hypot(x, y)
 }
 
 #[inline(always)]
 pub fn pow(x: f64, y: f64) -> f64 {
-    djs_libm::pow(x, y)
+    nanocode_libm::pow(x, y)
 }
 
 #[inline(always)]
 pub fn sqrt(n: f64) -> f64 {
-    djs_libm::sqrt(n)
+    nanocode_libm::sqrt(n)
 }
 
 // Floating-point manipulation functions
 
 #[inline(always)]
 pub fn ceil(n: f64) -> f64 {
-    djs_libm::ceil(n)
+    nanocode_libm::ceil(n)
 }
 
 #[inline(always)]
@@ -138,17 +138,17 @@ pub fn copysign(x: f64, y: f64) -> f64 {
 
 #[inline(always)]
 pub fn fabs(n: f64) -> f64 {
-    djs_libm::fabs(n)
+    nanocode_libm::fabs(n)
 }
 
 #[inline(always)]
 pub fn floor(n: f64) -> f64 {
-    djs_libm::floor(n)
+    nanocode_libm::floor(n)
 }
 
 #[inline(always)]
 pub fn fmod(x: f64, y: f64) -> f64 {
-    djs_libm::fmod(x, y)
+    nanocode_libm::fmod(x, y)
 }
 
 #[inline(always)]
@@ -160,7 +160,7 @@ pub fn frexp(n: f64, exp: &mut i32) -> f64 {
 
 #[inline(always)]
 pub fn ldexp(x: f64, n: i32) -> f64 {
-    djs_libm::ldexp(x, n)
+    nanocode_libm::ldexp(x, n)
 }
 
 #[inline(always)]
@@ -182,7 +182,7 @@ pub fn remainder(x: f64, y: f64) -> f64 {
 
 #[inline(always)]
 pub fn trunc(n: f64) -> f64 {
-    djs_libm::trunc(n)
+    nanocode_libm::trunc(n)
 }
 
 // Special functions
@@ -202,5 +202,5 @@ pub fn erfc(n: f64) -> f64 {
 #[cfg(feature = "complex")]
 #[inline(always)]
 pub fn sincos(x: f64) -> (f64, f64) {
-    (djs_libm::sin(x), djs_libm::cos(x))
+    (nanocode_libm::sin(x), nanocode_libm::cos(x))
 }

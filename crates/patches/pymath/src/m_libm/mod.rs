@@ -30,7 +30,7 @@ pub use modf::modf;
 pub use nextafter::nextafter;
 pub use remainder::remainder;
 
-use djs_libm::{exp, fabs, scalbn};
+use nanocode_libm::{exp, fabs, scalbn};
 use remquo::remquo;
 
 const SIGN_MASK: u64 = 1 << (u64::BITS - 1);

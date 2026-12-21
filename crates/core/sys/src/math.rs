@@ -1,4 +1,4 @@
-use djs_libm as libm;
+use nanocode_libm as libm;
 
 #[unsafe(no_mangle)]
 extern "C" fn atan2(y: f64, x: f64) -> f64 {

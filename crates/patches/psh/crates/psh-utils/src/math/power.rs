@@ -3,7 +3,7 @@ use super::{
     ONE_HIGH_WORD, SIGNIFICAND_BITS, SMALLEST_NORMAL_HIGH_WORD, from_words, high_word, low_word,
     power_of_two, power_of_two_high_word, with_high_word, with_low_word,
 };
-use djs_libm::scalbn;
+use nanocode_libm::scalbn;
 
 const BASE: [f64; 2] = [1.0, 1.5];
 const LOG2_BASE_HIGH: [f64; 2] = [0.0, 0.5849624872207642];

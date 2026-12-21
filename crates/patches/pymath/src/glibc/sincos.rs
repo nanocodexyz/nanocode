@@ -1,6 +1,6 @@
 //! sin and cos as glibc 2.28+ computes them (sysdeps/ieee754/dbl-64/s_sin.c
 //! and branred.c, IBM Accurate Mathematical Library), so math.sin and
-//! math.cos return what CPython does on Linux: djs_libm's fdlibm versions,
+//! math.cos return what CPython does on Linux: nanocode_libm's fdlibm versions,
 //! which the binary exports for the JavaScript engine, differ from glibc's in
 //! about 3 percent of inputs. x86_64 glibc runs s_sin.c built with -mfma,
 //! where gcc fuses each product that feeds additions only: fma() marks the

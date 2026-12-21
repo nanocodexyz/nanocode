@@ -105,18 +105,14 @@ pub use crate::embedded::{
     CodeModeCell, CodeModeExecution, CodeModeNotification, CodeModeObserver, CodeModeUpdate,
     NestedToolCall,
 };
+#[cfg(target_family = "wasm")]
+pub use crate::engine::DEFAULT_INTERRUPT_CHECKS;
+pub use crate::engine::bytes;
+use crate::engine::{CellTools, EmbeddedHost as ExecutionWorker, Interrupt, RuntimeEvent};
+pub use crate::engine::{cell_memory, set_cell_memory, set_interrupt_checks};
 pub use crate::{CodeModeToolObservation, CodeModeToolset};
 pub use local::LocalCells;
 pub use nanocode_cell_journal::JournalEntry;
-#[cfg(target_family = "wasm")]
-pub use nanocode_code_mode_engine::DEFAULT_INTERRUPT_CHECKS;
-pub use nanocode_code_mode_engine::bytes;
-use nanocode_code_mode_engine::{
-    CellTools, EmbeddedHost as ExecutionWorker, Interrupt, RuntimeEvent,
-};
-pub use nanocode_code_mode_engine::{
-    SnapshotStore, cell_memory, set_cell_memory, set_interrupt_checks, set_snapshot_store,
-};
 use nanocode_tool_contracts::{ToolProcessTraceWire, ToolReceipt};
 pub use replay::{
     CELL_JOURNAL_VERSION, CellHold, CellJournal, CellJournalHeader, CellJournalSink,
@@ -823,7 +819,7 @@ impl CodeModeRuntime {
             prelude: journal.prelude,
             yield_time_ms: journal.yield_time_ms,
             max_output_tokens: journal.max_output_tokens,
-            journal: nanocode_code_mode_engine::SharedJournal::new(),
+            journal: crate::engine::SharedJournal::new(),
             status: nanocode_sync::Atom::new(CellStatus {
                 observer_call_id: journal.observer_call_id.clone(),
                 observer_yield_ms: journal.observer_yield_ms,
@@ -1135,7 +1131,7 @@ impl CodeModeRuntime {
                     prelude: self.prelude.is_some(),
                     yield_time_ms: source.yield_time_ms.unwrap_or(millis(self.yields.exec)),
                     max_output_tokens: Some(output_token_budget),
-                    journal: nanocode_code_mode_engine::SharedJournal::new(),
+                    journal: crate::engine::SharedJournal::new(),
                     status: nanocode_sync::Atom::new(CellStatus {
                         observer_since_ms: Some(replay::wall_ms()),
                         ..CellStatus::new(CellLife::started(Replay::Live))
@@ -3771,14 +3767,11 @@ async fn run_cell_actor(
         ),
         None => (None, None, None),
     };
-    let engine_journaling =
-        record
-            .as_ref()
-            .map(|record| nanocode_code_mode_engine::CellJournaling {
-                journal: record.journal.clone(),
-                replay: plan.as_mut().map(|plan| std::mem::take(&mut plan.entries)),
-                started_at_ms: record.started_at_ms,
-            });
+    let engine_journaling = record.as_ref().map(|record| crate::engine::CellJournaling {
+        journal: record.journal.clone(),
+        replay: plan.as_mut().map(|plan| std::mem::take(&mut plan.entries)),
+        started_at_ms: record.started_at_ms,
+    });
     let run = async {
         host.worker
             .start_cell(

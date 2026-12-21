@@ -8,7 +8,7 @@ mod rounding;
 mod trigonometric;
 
 pub use bessel::{j0, j1, jn, y0, y1, yn};
-pub use djs_libm::{
+pub use nanocode_libm::{
     acos, acosh, asin, asinh, atan, atan2, atanh, cbrt, cos, cosh, exp, expm1, fmod, hypot, ldexp,
     log, log1p, log2, log10, scalbn, sin, sinh, tan, tanh,
 };

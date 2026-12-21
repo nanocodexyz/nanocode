@@ -1,6 +1,6 @@
 //! atan2 as glibc 2.28+ computes it (sysdeps/ieee754/dbl-64/e_atan2.c, IBM
 //! Accurate Mathematical Library), so math.atan2 returns what CPython does on
-//! Linux. djs_libm's fdlibm atan2, which the binary exports as atan2 for the
+//! Linux. nanocode_libm's fdlibm atan2, which the binary exports as atan2 for the
 //! JavaScript engine, differs from glibc's in about 1 in 6 random inputs.
 //! x86_64 glibc runs this file built with -mfma, where gcc fuses each product
 //! that feeds one addition: fma() below marks the same places, so the results

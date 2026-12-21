@@ -30,9 +30,9 @@ No duplicated packages, no library compiled twice for different features, 3 proc
 ## Ranked changes
 
 1. **Stop python-data's build script rerunning on core edits (about 18-22 s per affected edit).**
-   It build-depends on nanocode-compression (which pulls nanocode-sys and djs-libm) and rustpython-compiler, so any
+   It build-depends on nanocode-compression (which pulls nanocode-sys and nanocode-libm) and rustpython-compiler, so any
    edit in that closure relinks the build script and reruns it: 30.0 s of the 42.4 s sys-edit build. 175 of 2558
-   commits in 30 days touched that closure (79 touched compression, sys or djs-libm alone). Fix: key the compiled
+   commits in 30 days touched that closure (79 touched compression, sys or nanocode-libm alone). Fix: key the compiled
    frozen bytecode by a hash of the Python sources, build.rs and the rustpython compiler sources, cached like
    python-capi's archive (bd9cd5994), and redo only the deflate step on a hit; or compress with something outside
    the workspace's core crates. Expected nanocode-sys edit: 35 s to about 13-15 s (analyzer: 17.9 s wall).
@@ -42,7 +42,7 @@ No duplicated packages, no library compiled twice for different features, 3 proc
    files. Publish the archive through the remote buildcache (prefetch on box start) and key objects per source
    file so one changed .c recompiles one object.
 3. **Drop the nanocode-compression build-dependency from rustpython-unicode and rustpython-doc (about 5 s per affected edit).**
-   Same pattern as 1: their build scripts rerun on every compression/sys/djs-libm edit, 4.5 s run + 1.4 s compile on
+   Same pattern as 1: their build scripts rerun on every compression/sys/nanocode-libm edit, 4.5 s run + 1.4 s compile on
    the sys-edit critical path (analyzer 4.8 s). Generate the tables once into checked-in or content-keyed output.
 4. **Narrow nanocode-sys / nanocode-platform / nanocode-executor fan-out (about 5-8 s per edit after 1 and 3).**
    sys: 61 edits in 30 days, 83 dependents (43 direct); platform: 30 edits, 61 dependents; executor: 22 edits, 62

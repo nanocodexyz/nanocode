@@ -1,6 +1,6 @@
 //! Ports of glibc's libm routines that CPython 3.12 on Linux returns bit for
 //! bit, used natively and on wasm alike. The native binary can't take them
-//! from the system libm: nanocode-sys exports djs_libm's fdlibm versions under
+//! from the system libm: nanocode-sys exports nanocode_libm's fdlibm versions under
 //! the C names (atan2, log, log2, log10, sin, cos, ...) for the JavaScript
 //! engine, which shadow glibc's.
 
@@ -20,7 +20,7 @@ pub(crate) use sincos::{cos, sin};
 
 #[cfg(test)]
 mod tests {
-    // glibc 2.39 results (CPython 3.12 on Linux), where djs_libm's differ.
+    // glibc 2.39 results (CPython 3.12 on Linux), where nanocode_libm's differ.
     #[test]
     fn matches_glibc() {
         let cases: [(f64, f64); 5] = [

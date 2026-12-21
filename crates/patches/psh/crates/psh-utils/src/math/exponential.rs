@@ -7,7 +7,7 @@ use super::{
     EXPONENT_BIAS, HIGH_MAGNITUDE_MASK, NON_FINITE_HIGH_WORD, WORD_BITS, biased_exponent,
     power_of_two, power_of_two_high_word,
 };
-use djs_libm::scalbn;
+use nanocode_libm::scalbn;
 
 const OVERFLOW_SCALE: f64 = power_of_two(1023);
 const EXP2_ROUNDING_BITS: u64 = 0x4338_0000_0000_0000;

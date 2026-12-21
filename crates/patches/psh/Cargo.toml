@@ -22,7 +22,7 @@ psh-pattern = { package = "nanocode-psh-pattern", version = "1.0.0", path = "cra
 nanocode-sys = { version = "1.0.0", path = "../../core/sys" }
 nanocode-compression = { version = "1.0.0", path = "../../core/compression" }
 nanocode-digest = { version = "1.0.0", path = "../../core/digest" }
-djs-libm = { package = "nanocode-djs-libm", version = "1.0.0", path = "../djs/crates/djs-libm" }
+nanocode-libm = { version = "1.0.0", path = "../libm" }
 
 # Every crate opts in with `[lints] workspace = true`. `unsafe` is forbidden outside the
 # OS host crates (AGENTS.md); psh-os declares its own lint table when it lands.

@@ -21,7 +21,6 @@ members = [
     "crates/runtime/tool-host",
     "crates/runtime/code-mode",
     "crates/runtime/workspace",
-    "crates/runtime/code-mode-engine",
     "crates/runtime/durability",
     "crates/runtime/subagents",
     "crates/core/board-fold",
@@ -140,6 +139,7 @@ categories = ["api-bindings", "asynchronous", "development-tools"]
 publish = true
 
 [workspace.dependencies]
+zembed = { git = "https://github.com/wevm/zembed", rev = "bbb23dc69cc6c44bc55d894adaf1c02b27e650ec" }
 nanocode-backend-claude-tools = { version = "1.0.0", path = "crates/backends/claude/tools" }
 nanocode-agent-types = { version = "1.0.0", path = "crates/core/agent-types" }
 nanocode-hedge = { version = "1.0.0", path = "crates/core/hedge" }
@@ -226,12 +226,10 @@ psh-classify = { package = "nanocode-psh-classify", version = "1.0.0", path = "c
 psh-syntax = { package = "nanocode-psh-syntax", version = "1.0.0", path = "crates/patches/psh/crates/psh-syntax" }
 nanocode-mcp-tools = { version = "1.0.0", path = "crates/integrations/mcp-tools" }
 nanocode-mpp = { version = "1.0.0", path = "crates/integrations/mpp" }
-nanocode-code-mode-engine = { version = "1.0.0", path = "crates/runtime/code-mode-engine" }
 nanocode-tools-macros = { version = "1.0.0", path = "crates/core/tools-macros" }
 nanocode-macro-support = { version = "1.0.0", path = "crates/core/macro-support" }
 graviola = "0.4.1"
 rustls = { version = "0.23.45", default-features = false, features = ["std"] }
-djs-embed = { package = "nanocode-djs-embed", version = "1.0.0", path = "crates/patches/djs/crates/djs-embed" }
 psh-engine = { package = "nanocode-psh-engine", version = "1.0.0", path = "crates/patches/psh/crates/psh-engine" }
 psh-utils = { package = "nanocode-psh-utils", version = "1.0.0", path = "crates/patches/psh/crates/psh-utils" }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
@@ -323,23 +321,7 @@ strip = "symbols"
 panic = "unwind"
 codegen-units = 16
 
-[profile.release.package.djs-core]
-opt-level = 3
-codegen-units = 16
-
-[profile.release.package.djs-embed]
-opt-level = 3
-codegen-units = 16
-
-[profile.release.package.djs-libm]
-opt-level = 3
-codegen-units = 16
-
-[profile.release.package.djs-prelude]
-opt-level = 3
-codegen-units = 16
-
-[profile.release.package.nanocode-code-mode-engine]
+[profile.release.package.nanocode-libm]
 opt-level = 3
 codegen-units = 16
 
@@ -686,16 +668,7 @@ opt-level = "z"
 [profile.dist.package.unicode-normalization]
 opt-level = "z"
 
-[profile.dist.package.djs-core]
-opt-level = 3
-
-[profile.dist.package.djs-embed]
-opt-level = 3
-
-[profile.dist.package.djs-libm]
-opt-level = 3
-
-[profile.dist.package.djs-prelude]
+[profile.dist.package.nanocode-libm]
 opt-level = 3
 
 [profile.dist.package.psh]
@@ -800,7 +773,7 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-[profile.wasm.package.djs-core]
+[profile.wasm.package.zembed]
 opt-level = 3
 
 [profile.wasm.package.memchr]

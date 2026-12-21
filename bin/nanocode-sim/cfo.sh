@@ -229,6 +229,7 @@ default_table='
 1 canary_workspace_crash_stale_surfaces canary:200 --scenario workspace_crash --mutation stale_surfaces
 1 canary_workspace_crash_seq_rename_copies canary:200 --scenario workspace_crash --mutation seq_rename_copies
 1 canary_workspace_crash_held_redirect_appends canary:200 --scenario workspace_crash --mutation held_redirect_appends
+1 canary_workspace_crash_journal_drops_workspace canary:200 --scenario workspace_crash --mutation journal_drops_workspace
 8 workspace_sql pass --scenario workspace_sql
 1 canary_workspace_sql_stale_read_skips_reload canary:400 --scenario workspace_sql --mutation stale_read_skips_reload
 1 canary_workspace_sql_sweep_ignores_refs canary:200 --scenario workspace_sql --mutation sweep_ignores_refs
@@ -563,7 +564,6 @@ default_table='
 1 canary_cell_calls_observer_save_held canary:8 --scenario cell_calls --mutation observer_save_held
 1 canary_cell_calls_nested_ends_first canary:8 --scenario cell_calls --mutation nested_ends_first
 1 canary_cell_calls_nested_starts_first canary:8 --scenario cell_calls --mutation nested_starts_first
-1 canary_cell_calls_image_not_inflated canary:8 --scenario cell_calls --mutation image_not_inflated
 1 canary_cell_calls_failure_drops_delivered canary:8 --scenario cell_calls --mutation failure_drops_delivered
 1 canary_cell_calls_finished_keeps_cell canary:8 --scenario cell_calls --mutation finished_keeps_cell
 1 canary_cell_calls_turn_keeps_catalog canary:8 --scenario cell_calls --mutation turn_keeps_catalog

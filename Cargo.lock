@@ -31,13 +31,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "djs-base"
-version = "1.0.0"
-dependencies = [
- "nanocode-djs-core",
-]
-
-[[package]]
 name = "dlmalloc"
 version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -659,12 +652,13 @@ version = "1.0.0"
 dependencies = [
  "nanocode-audio",
  "nanocode-cell-journal",
- "nanocode-code-mode-engine",
  "nanocode-digest",
+ "nanocode-executor",
  "nanocode-image",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-sync",
+ "nanocode-sys",
  "nanocode-tool-contracts",
  "nanocode-tools",
  "nanocode-trace",
@@ -672,24 +666,7 @@ dependencies = [
  "nanocode-zstd",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "nanocode-code-mode-engine"
-version = "1.0.0"
-dependencies = [
- "nanocode-cell-journal",
- "nanocode-compression",
- "nanocode-digest",
- "nanocode-djs-embed",
- "nanocode-executor",
- "nanocode-platform",
- "nanocode-sync",
- "nanocode-sys",
- "nanocode-tool-contracts",
- "nanocode-trace",
- "serde",
- "serde_json",
+ "zembed",
 ]
 
 [[package]]
@@ -785,32 +762,6 @@ dependencies = [
  "nanocode-board",
  "nanocode-dispatch",
  "nanocode-platform",
-]
-
-[[package]]
-name = "nanocode-djs-core"
-version = "1.0.0"
-dependencies = [
- "nanocode-djs-libm",
-]
-
-[[package]]
-name = "nanocode-djs-embed"
-version = "1.0.0"
-dependencies = [
- "nanocode-djs-core",
- "nanocode-djs-prelude",
-]
-
-[[package]]
-name = "nanocode-djs-libm"
-version = "1.0.0"
-
-[[package]]
-name = "nanocode-djs-prelude"
-version = "1.0.0"
-dependencies = [
- "nanocode-djs-core",
 ]
 
 [[package]]
@@ -1015,6 +966,10 @@ version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
+
+[[package]]
+name = "nanocode-libm"
+version = "1.0.0"
 
 [[package]]
 name = "nanocode-live"
@@ -1302,7 +1257,7 @@ dependencies = [
  "memchr",
  "nanocode-compression",
  "nanocode-digest",
- "nanocode-djs-libm",
+ "nanocode-libm",
  "nanocode-psh-classify",
  "nanocode-psh-engine",
  "nanocode-psh-pattern",
@@ -1332,7 +1287,7 @@ dependencies = [
 name = "nanocode-python-capi"
 version = "1.0.0"
 dependencies = [
- "nanocode-djs-libm",
+ "nanocode-libm",
  "nanocode-numeric",
  "nanocode-platform",
  "rustpython-vm",
@@ -1451,7 +1406,6 @@ dependencies = [
 name = "nanocode-sim"
 version = "1.0.0"
 dependencies = [
- "djs-base",
  "graviola",
  "nanocode",
  "nanocode-agent",
@@ -1469,7 +1423,6 @@ dependencies = [
  "nanocode-board-sync",
  "nanocode-bytes",
  "nanocode-code-mode",
- "nanocode-code-mode-engine",
  "nanocode-compression",
  "nanocode-computer",
  "nanocode-cost-fold",
@@ -1591,7 +1544,7 @@ dependencies = [
 name = "nanocode-sys"
 version = "1.0.0"
 dependencies = [
- "nanocode-djs-libm",
+ "nanocode-libm",
 ]
 
 [[package]]
@@ -1874,8 +1827,8 @@ dependencies = [
 name = "pymath"
 version = "0.2.0"
 dependencies = [
- "nanocode-djs-libm",
  "nanocode-libc",
+ "nanocode-libm",
  "nanocode-numeric",
 ]
 
@@ -2333,4 +2286,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "zembed"
+version = "0.0.0"
+source = "git+https://github.com/wevm/zembed?rev=bbb23dc69cc6c44bc55d894adaf1c02b27e650ec#bbb23dc69cc6c44bc55d894adaf1c02b27e650ec"
+dependencies = [
+ "serde",
+ "serde_json",
 ]

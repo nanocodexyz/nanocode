@@ -28,9 +28,8 @@ use nanocode_code_mode::{
     },
     sim::{Mutation as CodeModeMutation, mutate as mutate_code_mode, nested_overlap},
 };
-use nanocode_code_mode_engine::{
+use nanocode_code_mode::engine::{
     CellTools, EmbeddedHost, Interrupt, RuntimeEvent, embedded_snapshot_loads,
-    sim::{Mutation as EngineMutation, mutate as mutate_engine},
 };
 use nanocode_sync::mpsc;
 use nanocode_sync::watch;
@@ -65,7 +64,6 @@ pub enum CellCallsMutation {
     ObserverSaveHeld,
     NestedEndsFirst,
     NestedStartsFirst,
-    ImageNotInflated,
     FinishedKeepsCell,
     TurnKeepsCatalog,
     TurnKeepsMetadata,
@@ -77,7 +75,7 @@ pub enum CellCallsMutation {
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 16] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -86,7 +84,6 @@ impl CellCallsMutation {
         Self::ObserverSaveHeld,
         Self::NestedEndsFirst,
         Self::NestedStartsFirst,
-        Self::ImageNotInflated,
         Self::FinishedKeepsCell,
         Self::TurnKeepsCatalog,
         Self::TurnKeepsMetadata,
@@ -113,7 +110,6 @@ impl CellCallsMutation {
             Self::ObserverSaveHeld => "observer_save_held",
             Self::NestedEndsFirst => "nested_ends_first",
             Self::NestedStartsFirst => "nested_starts_first",
-            Self::ImageNotInflated => "image_not_inflated",
             Self::FinishedKeepsCell => "finished_keeps_cell",
             Self::TurnKeepsCatalog => "turn_keeps_catalog",
             Self::TurnKeepsMetadata => "turn_keeps_metadata",
@@ -389,13 +385,21 @@ fn spin<T>(
     spawned: &mut Vec<nanocode_platform::HostFuture>,
     clock: &Clock,
 ) -> Option<T> {
-    let mut cx = Context::from_waker(Waker::noop());
+    let ready = Arc::new(crate::executor::Woken::default());
+    let waker = Waker::from(ready.clone());
+    let mut cx = Context::from_waker(&waker);
     for _ in 0..OBSERVER_SPINS_MAX {
+        ready.0.store(false, Ordering::SeqCst);
         if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
             return Some(value);
         }
         spawned.extend(crate::host::spawned().into_iter().map(|(future, _)| future));
         spawned.retain_mut(|future| future.as_mut().poll(&mut cx).is_pending());
+        let added = crate::host::spawned();
+        if !added.is_empty() || ready.0.load(Ordering::SeqCst) {
+            spawned.extend(added.into_iter().map(|(future, _)| future));
+            continue;
+        }
         if !clock.advance_to_next() {
             std::thread::yield_now();
         }
@@ -1686,11 +1690,6 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     );
     let tools = CellTools::encode(&[json!({ "kind": "function", "name": "t", "tool_name": "t" })])
         .expect("the cell tool encodes");
-    mutate_engine(if mutation == CellCallsMutation::ImageNotInflated {
-        EngineMutation::ImageNotInflated
-    } else {
-        EngineMutation::None
-    });
     let embedded = embedded_snapshot_loads()
         .map_err(|error| format!("the embedded Code Mode image does not load: {error}"));
     let admitted = crate::host::entered(seed, &Clock::new(), || admission(seed, mutation));

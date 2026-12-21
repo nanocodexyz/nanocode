@@ -1,6 +1,6 @@
 //! log, log2 and log10 as glibc 2.28+ computes them (sysdeps/ieee754/dbl-64
 //! e_log.c, e_log2.c and e_log10.c), so math.log* return what CPython does on
-//! Linux. djs_libm's fdlibm versions, which the binary exports for the
+//! Linux. nanocode_libm's fdlibm versions, which the binary exports for the
 //! JavaScript engine, differ from glibc's in a few percent of inputs.
 //! x86_64 glibc runs e_log.c and e_log2.c built with -mfma, where gcc fuses
 //! each product that feeds one addition: fma() marks the same places.

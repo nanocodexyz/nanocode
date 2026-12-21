@@ -13,14 +13,12 @@ const SIMULATED: &[&str] = &[
     "crates/core/websocket/src",
     "crates/integrations/store-sql/src",
     "crates/runtime/agent/src",
-    "crates/runtime/code-mode-engine/src",
     "crates/runtime/code-mode/src/code_mode",
+    "crates/runtime/code-mode/src/engine",
     "crates/runtime/durability/src",
     "crates/runtime/subagents/src",
     "crates/runtime/tool-host/src",
 ];
-
-const BASE_DIR: &str = "crates/patches/djs/crates/djs-prelude/base";
 
 const BYPASSES_HOST: &str = "bypasses nanocode-platform's host";
 const WAKE_ORDER: &str = "yields its futures in the order they were woken, which tokio's watch and HashMap iteration draw at random; use nanocode_sync::InOrder";
@@ -287,13 +285,6 @@ pub fn check(root: &Path) -> std::io::Result<Vec<String>> {
     problems.extend(crate::tidy_formats::check(root)?);
     problems.extend(crate::tidy_stamps::check(root)?);
     problems.extend(crate::tidy_wiring::check(root)?);
-    let base = djs_base::make();
-    let base_dir = root.join(BASE_DIR);
-    for file in djs_base::stale(&base_dir, &base) {
-        problems.push(format!(
-            "{BASE_DIR}/{file}: not what this djs-core makes; run crates/patches/djs/scripts/base.sh"
-        ));
-    }
     Ok(problems)
 }
 

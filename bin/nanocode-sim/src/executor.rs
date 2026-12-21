@@ -131,7 +131,8 @@ impl Drop for Sleep {
 
 pub type Task<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
-struct Woken(AtomicBool);
+#[derive(Default)]
+pub(crate) struct Woken(pub(crate) AtomicBool);
 
 impl Wake for Woken {
     fn wake(self: Arc<Self>) {

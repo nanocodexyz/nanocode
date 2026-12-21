@@ -20,5 +20,5 @@ checked against `/usr/bin/bash`, not psh's nested `bash` command.
 The commands in AGENTS.md pass with Rust 1.100.0 on Linux x86_64: four engine unit
 tests, two documentation tests, and native and wasm32 library checks. This is
 focused regression coverage, not general Bash compatibility or a performance
-claim. The standalone lockfile records nanocode-sys's existing local djs-libm
+claim. The standalone lockfile records nanocode-sys's existing local nanocode-libm
 dependency; no package versions or release artifacts change.

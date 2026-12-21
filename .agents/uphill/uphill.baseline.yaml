@@ -123,7 +123,7 @@ size:
     "[other]": { baseline: 1702160B }
     alloc: { baseline: 5002609B, target: 4283kB }
     core: { baseline: 9467488B }
-    djs_core: { baseline: 3211536B, target: 3194kB }
+    zembed: { baseline: 3211536B, target: 3194kB }
     nanocode_backend_antigravity: { baseline: 948193B }
     nanocode_backend_claude: { baseline: 2000193B, target: 1436kB }
     nanocode_backend_codex: { baseline: 1352.9kB, target: 1070kB }
@@ -212,10 +212,10 @@ long-session:
 engines:
   engine-instructions:
     "*": { target: 1010000000 }
-    djs/int-loop: { target: 84780000 }
-    djs/json: { target: 294500000 }
-    djs/objects: { target: 1010000000 }
-    djs/strings: { target: 250600000 }
+    zembed/int-loop: { target: 84780000 }
+    zembed/json: { target: 294500000 }
+    zembed/objects: { target: 1010000000 }
+    zembed/strings: { target: 250600000 }
     psh/awk: { target: 198500000 }
     psh/jq: { target: 167700000 }
     psh/sed: { target: 108600000 }

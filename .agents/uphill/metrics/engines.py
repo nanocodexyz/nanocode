@@ -4,10 +4,10 @@ from harness import *
 
 BASE = "text(1 + 1)"
 CASES = {
-    "djs/int-loop": "let s = 0; for (let i = 0; i < 2000000; i++) s += i % 7; text(s)",
-    "djs/objects": "const a = []; for (let i = 0; i < 200000; i++) a.push({ id: i, name: 'n' + i }); text(a.filter(x => x.id % 3 == 0).map(x => x.name.length).reduce((p, q) => p + q, 0))",
-    "djs/json": "const v = []; for (let i = 0; i < 20000; i++) v.push({ i, s: 'x'.repeat(16), l: [i, i + 1] }); const t = JSON.stringify(v); text(JSON.parse(t).length + t.length)",
-    "djs/strings": "let s = ''; for (let i = 0; i < 100000; i++) s += String.fromCharCode(97 + i % 26); text(s.split('a').length + s.replace(/b/g, 'c').length)",
+    "zembed/int-loop": "let s = 0; for (let i = 0; i < 2000000; i++) s += i % 7; text(s)",
+    "zembed/objects": "const a = []; for (let i = 0; i < 200000; i++) a.push({ id: i, name: 'n' + i }); text(a.filter(x => x.id % 3 == 0).map(x => x.name.length).reduce((p, q) => p + q, 0))",
+    "zembed/json": "const v = []; for (let i = 0; i < 20000; i++) v.push({ i, s: 'x'.repeat(16), l: [i, i + 1] }); const t = JSON.stringify(v); text(JSON.parse(t).length + t.length)",
+    "zembed/strings": "let s = ''; for (let i = 0; i < 100000; i++) s += String.fromCharCode(97 + i % 26); text(s.split('a').length + s.replace(/b/g, 'c').length)",
     "psh/awk": "const r = await tools.Bash({ command: \"seq 1 150000 | awk '{ s += $1 * 2 } END { printf \\\"%d\\\\n\\\", s }'\" }); text(r.stdout)",
     "psh/sed": "const r = await tools.Bash({ command: \"seq 1 100000 | sed -e 's/1/one/g' -e '/9$/d' | wc -l\" }); text(r.stdout)",
     "psh/sort": "const r = await tools.Bash({ command: \"seq 1 100000 | sort -r | uniq | head -1\" }); text(r.stdout)",

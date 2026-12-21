@@ -60,7 +60,7 @@
 //! the held job) a redirect that appends instead of truncating.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     future::Future,
@@ -74,10 +74,13 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
-use nanocode_code_mode_engine::{CellTools, EmbeddedHost, Interrupt, RuntimeEvent};
+use nanocode_code_mode::engine::{
+    CellJournaling, CellTools, EmbeddedHost, Interrupt, JournalEntry, RuntimeEvent, SharedJournal,
+    backend,
+};
 use nanocode_durability_core::StoreFuture;
 use nanocode_shell::{
     Commands, Config as ShellConfig, Credentials, Ended, Fetch, FileDownload, FileSystem,
@@ -85,7 +88,6 @@ use nanocode_shell::{
     SHA256_BYTES, Script, Shell, Stat, WholeFile, Write, Wrote,
 };
 use nanocode_sync::{Atom, Vector};
-use nanocode_sys::base64::STANDARD;
 use nanocode_workspace_fs::{
     Batch, Blob, Caps, Digest, Failure, Manifest, MemStore, Store, WorkspaceFs,
     sim::{self as fs_sim, Mutation as FsRule},
@@ -164,6 +166,9 @@ const SEQ: [&str; 4] = ["s0.txt", "s1.txt", "d/s2.txt", "d/s3.txt"];
 const SEQ_MIN: u64 = 3;
 const SEQ_MAX: u64 = 8;
 const HELD: &str = "h.txt";
+const JOURNALED: &str = "j.txt";
+const RECORDED_RUN_MS: f64 = 3_600_000.0;
+const PIXEL: &str = "data:image/png;base64,iVBORw0KGgo=";
 const REDIRECT_MAX: u64 = 3;
 const GIT_ENV: &str = "export GIT_AUTHOR_NAME=Agent GIT_AUTHOR_EMAIL=agent@sim GIT_COMMITTER_NAME=Agent GIT_COMMITTER_EMAIL=agent@sim";
 
@@ -183,10 +188,11 @@ pub enum WorkspaceCrashMutation {
     AtomicReplaceRemovesTarget,
     SeqRenameCopies,
     HeldRedirectAppends,
+    JournalDropsWorkspace,
 }
 
 impl WorkspaceCrashMutation {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::None,
         Self::TornCommit,
         Self::BackendFailureAcked,
@@ -201,6 +207,7 @@ impl WorkspaceCrashMutation {
         Self::AtomicReplaceRemovesTarget,
         Self::SeqRenameCopies,
         Self::HeldRedirectAppends,
+        Self::JournalDropsWorkspace,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -225,6 +232,7 @@ impl WorkspaceCrashMutation {
             Self::AtomicReplaceRemovesTarget => "atomic_replace_removes_target",
             Self::SeqRenameCopies => "seq_rename_copies",
             Self::HeldRedirectAppends => "held_redirect_appends",
+            Self::JournalDropsWorkspace => "journal_drops_workspace",
         }
     }
 
@@ -251,7 +259,8 @@ impl WorkspaceCrashMutation {
             | Self::ManyMoveRemovesFirst
             | Self::AtomicReplaceRemovesTarget
             | Self::SeqRenameCopies
-            | Self::HeldRedirectAppends => FsRule::None,
+            | Self::HeldRedirectAppends
+            | Self::JournalDropsWorkspace => FsRule::None,
         }
     }
 
@@ -938,26 +947,6 @@ async fn answer(files: &Rc<dyn FileSystem>, input: &Value) -> Result<Value, Stri
         .map_err(|error| error.to_string())
 }
 
-/// Makes path and every directory above it that is missing.
-async fn mkdir_all(files: &Rc<dyn FileSystem>, path: &[u8]) -> std::io::Result<()> {
-    let mut at = Vec::with_capacity(path.len());
-    for part in path
-        .split(|&byte| byte == b'/')
-        .filter(|part| !part.is_empty())
-    {
-        at.push(b'/');
-        at.extend_from_slice(part);
-        match files.stat(&at, true).get().await {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                files.mkdir(&at, 0o755).get().await?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
 fn under(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let mut path = dir.to_vec();
     if !path.ends_with(b"/") {
@@ -967,121 +956,148 @@ fn under(dir: &[u8], name: &[u8]) -> Vec<u8> {
     path
 }
 
-/// Removes path and everything under it; a missing path is fine.
-async fn remove_all(files: &Rc<dyn FileSystem>, path: &[u8]) -> std::io::Result<()> {
-    let mut stack = vec![(path.to_vec(), false)];
-    while let Some((at, listed)) = stack.pop() {
-        let stat = match files.stat(&at, false).get().await {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if stat.kind != Kind::Dir {
-            files.remove(&at, Remove::File).get().await?;
-        } else if listed {
-            files.remove(&at, Remove::Dir).get().await?;
-        } else {
-            let names = files.list(&at).get().await?;
-            stack.push((at.clone(), true));
-            stack.extend(names.iter().map(|name| (under(&at, name), false)));
+/// Serves a connected cell's files from the thread's workspace, as a host's synchronous
+/// storage does. Paths arrive under the cell's root, so `/src/a` names `/w/src/a`.
+struct Storage;
+
+impl Storage {
+    fn on<T, F: Future<Output = std::io::Result<T>>>(
+        work: impl FnOnce(Rc<dyn FileSystem>) -> F,
+    ) -> Result<T, backend::Failure> {
+        let files = WORKSPACE
+            .with_borrow(Clone::clone)
+            .ok_or(backend::Failure::Storage)?;
+        let mut work = std::pin::pin!(work(files));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..POLLS_MAX {
+            if let Poll::Ready(result) = work.as_mut().poll(&mut cx) {
+                return result.map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => backend::Failure::NotFound,
+                    ErrorKind::AlreadyExists => backend::Failure::Exists,
+                    ErrorKind::NotADirectory => backend::Failure::NotDirectory,
+                    ErrorKind::IsADirectory => backend::Failure::IsDirectory,
+                    ErrorKind::DirectoryNotEmpty => backend::Failure::NotEmpty,
+                    ErrorKind::PermissionDenied => backend::Failure::Denied,
+                    _ => backend::Failure::Storage,
+                });
+            }
         }
+        Err(backend::Failure::Storage)
     }
-    Ok(())
+
+    fn path(path: &str) -> Vec<u8> {
+        format!("{ROOT}{}", path.trim_end_matches('/')).into_bytes()
+    }
 }
 
-/// Answers one call a cell's node:fs makes to its connected workspace (the
-/// protocol node:internal/workspace documents) over files, as a host's
-/// synchronous provider does.
-async fn bridge(files: &Rc<dyn FileSystem>, input: &Value) -> Result<Value, String> {
-    let field = |name: &str| input.get(name).and_then(Value::as_str).unwrap_or_default();
-    let failed = |error: std::io::Error| error.to_string();
-    let path = field("path").as_bytes();
-    match field("op") {
-        "info" => Ok(json!({ "cwd": ROOT, "env": {}, "append": true })),
-        "read" => match files.stat(path, true).get().await {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(json!({ "kind": "none" })),
-            Err(error) => Err(failed(error)),
-            Ok(stat) if stat.kind == Kind::Dir => Ok(json!({ "kind": "dir" })),
-            Ok(_) => {
-                let bytes = files.read(path, u64::MAX).get().await.map_err(failed)?;
-                Ok(json!({ "kind": "file", "data": STANDARD.encode(&bytes) }))
-            }
-        },
-        "list" => {
+impl backend::Backend for Storage {
+    fn read(&self, path: &str) -> Result<Vec<u8>, backend::Failure> {
+        let path = Self::path(path);
+        Self::on(|files| async move { Ok(files.read(&path, u64::MAX).get().await?.to_vec()) })
+    }
+
+    fn write(&self, path: &str, data: &[u8]) -> Result<(), backend::Failure> {
+        let path = Self::path(path);
+        let data = data.to_vec();
+        Self::on(|files| async move { files.write(&path, &data, Write::Replace).get().await })
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<backend::Entry>, backend::Failure> {
+        let path = Self::path(path);
+        Self::on(|files| async move {
             let mut entries = Vec::new();
-            for name in files.list(path).get().await.map_err(failed)? {
-                let stat = files
-                    .stat(&under(path, &name), true)
-                    .get()
-                    .await
-                    .map_err(failed)?;
-                let kind = if stat.kind == Kind::Dir {
-                    "dir"
-                } else {
-                    "file"
-                };
-                entries.push(json!([String::from_utf8_lossy(&name), kind]));
+            for name in files.list(&path).get().await? {
+                let stat = files.stat(&under(&path, &name), true).get().await?;
+                entries.push(backend::Entry {
+                    name: String::from_utf8_lossy(&name).into_owned(),
+                    kind: if stat.kind == Kind::Dir {
+                        backend::Kind::Directory
+                    } else {
+                        backend::Kind::File
+                    },
+                });
             }
-            Ok(json!({ "entries": entries }))
-        }
-        "write" => {
-            let data = STANDARD
-                .decode(field("data"))
-                .map_err(|error| error.to_string())?;
-            files
-                .write(path, &data, Write::Replace)
-                .get()
-                .await
-                .map_err(failed)?;
-            Ok(json!({}))
-        }
-        "append" => {
-            let data = STANDARD
-                .decode(field("data"))
-                .map_err(|error| error.to_string())?;
-            files
-                .write(path, &data, Write::Append)
-                .get()
-                .await
-                .map_err(failed)?;
-            Ok(json!({}))
-        }
-        "mkdir" => mkdir_all(files, path)
-            .await
-            .map(|()| json!({}))
-            .map_err(failed),
-        "remove" => remove_all(files, path)
-            .await
-            .map(|()| json!({}))
-            .map_err(failed),
-        "rename" => files
-            .rename(field("from").as_bytes(), field("to").as_bytes())
-            .get()
-            .await
-            .map(|()| json!({}))
-            .map_err(failed),
-        other => Err(format!("no workspace op {other}")),
+            Ok(entries)
+        })
+    }
+
+    fn stat(&self, path: &str) -> Result<backend::Stat, backend::Failure> {
+        let path = Self::path(path);
+        Self::on(|files| async move {
+            let stat = files.stat(&path, true).get().await?;
+            let offset = Duration::from_nanos(stat.mtime_ns.unsigned_abs());
+            let modified = if stat.mtime_ns < 0 {
+                UNIX_EPOCH - offset
+            } else {
+                UNIX_EPOCH + offset
+            };
+            Ok(backend::Stat {
+                kind: if stat.kind == Kind::Dir {
+                    backend::Kind::Directory
+                } else {
+                    backend::Kind::File
+                },
+                size: stat.size,
+                mode: Some(stat.mode),
+                modified: Some(modified),
+            })
+        })
+    }
+
+    fn mkdir(&self, path: &str) -> Result<(), backend::Failure> {
+        let path = Self::path(path);
+        Self::on(|files| async move { files.mkdir(&path, 0o755).get().await })
+    }
+
+    fn remove(&self, path: &str) -> Result<(), backend::Failure> {
+        let path = Self::path(path);
+        Self::on(|files| async move {
+            let what = if files.stat(&path, false).get().await?.kind == Kind::Dir {
+                Remove::Dir
+            } else {
+                Remove::File
+            };
+            files.remove(&path, what).get().await
+        })
+    }
+
+    fn rename(&self, source: &str, target: &str) -> Result<(), backend::Failure> {
+        let (source, target) = (Self::path(source), Self::path(target));
+        Self::on(|files| async move { files.rename(&source, &target).get().await })
     }
 }
 
 /// Runs code as a Code Mode cell whose tools.w calls write through files;
 /// each call's ack field names what it acknowledges when it succeeds.
 async fn cell(files: Rc<dyn FileSystem>, code: String) -> Said {
-    cell_with(files, code, None).await
+    cell_with(files, code, false).await
 }
 
-/// The prelude that connects a cell's node:fs to the workspace through the
-/// synchronous host call BRIDGE, as a host connects it.
-const BRIDGED: &str =
-    "globalThis.__nanocodeNodeWorkspace = (request) => callSync(\"ws\", request);";
+thread_local! {
+    static WORKSPACE: RefCell<Option<Rc<dyn FileSystem>>> = const { RefCell::new(None) };
+}
 
-/// Runs code as a Code Mode cell, with prelude when given: its tools.w calls go
-/// to answer and its node:fs workspace calls (tool ws) to bridge, both over files.
-async fn cell_with(files: Rc<dyn FileSystem>, code: String, prelude: Option<&str>) -> Said {
+async fn bridged(files: Rc<dyn FileSystem>, code: String) -> Said {
+    in_workspace(files.clone(), cell_with(files, code, true)).await
+}
+
+async fn in_workspace<T>(files: Rc<dyn FileSystem>, job: impl Future<Output = T>) -> T {
+    let mut job = std::pin::pin!(job);
+    std::future::poll_fn(|cx| {
+        let previous = WORKSPACE.replace(Some(files.clone()));
+        let result = job.as_mut().poll(cx);
+        WORKSPACE.set(previous);
+        result
+    })
+    .await
+}
+
+async fn cell_with(files: Rc<dyn FileSystem>, code: String, connected: bool) -> Said {
     let tools = CellTools::encode(&[json!({ "kind": "function", "name": "w", "tool_name": "w" })])
         .expect("the cell tool encodes");
     let mut said = Said::default();
     let mut host = match EmbeddedHost::spawn() {
+        Ok(host) if connected => host.with_workspace(ROOT.to_owned(), Arc::new(Storage)),
         Ok(host) => host,
         Err(error) => {
             said.output = format!("spawn: {error}");
@@ -1093,7 +1109,7 @@ async fn cell_with(files: Rc<dyn FileSystem>, code: String, prelude: Option<&str
         &code,
         HashMap::new(),
         Arc::new(tools),
-        prelude.map(Arc::from),
+        None,
         None,
         Interrupt::new(),
     ) {
@@ -1103,14 +1119,8 @@ async fn cell_with(files: Rc<dyn FileSystem>, code: String, prelude: Option<&str
     let mut failed = false;
     loop {
         match host.read_event().await {
-            Ok(RuntimeEvent::ToolCall {
-                id, name, input, ..
-            }) => {
-                let answered = if name == "ws" {
-                    bridge(&files, &input).await
-                } else {
-                    answer(&files, &input).await
-                };
+            Ok(RuntimeEvent::ToolCall { id, input, .. }) => {
+                let answered = answer(&files, &input).await;
                 let ok = answered.is_ok();
                 if let (true, Some(ack)) = (ok, input.get("ack").and_then(Value::as_str)) {
                     said.acked.push(ack.to_owned());
@@ -2237,7 +2247,7 @@ impl ManyFiles {
 async fn write_many(writer: Author, files: Rc<dyn FileSystem>, code: String) -> Said {
     match writer {
         Author::Python => psh(files, code).await,
-        Author::Bridge => cell_with(files, code, Some(BRIDGED)).await,
+        Author::Bridge => bridged(files, code).await,
     }
 }
 
@@ -2728,7 +2738,7 @@ fn seq(
         },
     );
     let job_fn: JobFn = Box::new(move |files: Rc<dyn FileSystem>| -> Boxed<'static, Said> {
-        Box::pin(cell_with(files, code.clone(), Some(BRIDGED)))
+        Box::pin(bridged(files, code.clone()))
     });
     let _ = write!(shape, " calls={}", ops.len());
     let Some(died) = die_during(rng, stats, digest, shape, "seq", &setup_fn, &job_fn)? else {
@@ -2755,7 +2765,7 @@ fn seq(
     if landed < ops.len() {
         let files = one(open(Dying::new(died.inner.clone(), None)), rng)??;
         let rest = node_code(&ops[landed..]);
-        let resumed = one(cell_with(Rc::new(files), rest, Some(BRIDGED)), rng)?;
+        let resumed = one(bridged(Rc::new(files), rest), rng)?;
         if !resumed.ok {
             return Err(format!(
                 "{when}: making the calls after call {landed} again failed: {}",
@@ -2831,7 +2841,7 @@ fn held(
     let job_fn: JobFn = {
         let code = code.clone();
         Box::new(move |files: Rc<dyn FileSystem>| -> Boxed<'static, Said> {
-            Box::pin(cell_with(files, code.clone(), Some(BRIDGED)))
+            Box::pin(bridged(files, code.clone()))
         })
     };
     let label = if appends { "held:append" } else { "held:read" };
@@ -2850,7 +2860,7 @@ fn held(
         ));
     }
     let files = one(open(Dying::new(died.inner.clone(), None)), rng)??;
-    let resumed = one(cell_with(Rc::new(files), code, Some(BRIDGED)), rng)?;
+    let resumed = one(bridged(Rc::new(files), code), rng)?;
     if !resumed.ok {
         return Err(format!(
             "{when}: running the job again failed: {}",
@@ -2863,6 +2873,272 @@ fn held(
         return Err(format!(
             "{when}: after running the job again the store holds {:?}, not {HELD} as {done:?}",
             texts(&again)
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Crash {
+    AtCall,
+    AtCheckpoint,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Until(Crash),
+    Restored(Option<u64>),
+}
+
+enum Ran {
+    Crashed(Option<u64>),
+    Done {
+        stored: HashMap<String, Arc<serde_json::value::RawValue>>,
+        detail: Option<String>,
+    },
+}
+
+/// Runs code as a journaled connected cell with tools.w, a tools.v whose schema needs x, and
+/// view_image as its image reader. A first run stops at the crash: the first w call, or the
+/// checkpoint at its first node:fs write. A restored run answers the w call, the replayed one
+/// given its id, and runs the cell to its end.
+async fn journaled_cell(
+    files: Rc<dyn FileSystem>,
+    code: String,
+    journaling: CellJournaling,
+    run: Run,
+) -> Result<Ran, String> {
+    let schema =
+        json!({"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]});
+    let tools = CellTools::encode(&[
+        json!({ "kind": "function", "name": "w", "tool_name": "w" }),
+        json!({ "kind": "function", "name": "v", "tool_name": "v", "input_schema": schema }),
+        json!({ "kind": "function", "name": "view_image", "image_reader": "path" }),
+    ])?;
+    let mut host = EmbeddedHost::spawn()?.with_workspace(ROOT.to_owned(), Arc::new(Storage));
+    let tools = Arc::new(tools);
+    let interrupt = Interrupt::new();
+    host.start_cell(
+        1,
+        &code,
+        HashMap::new(),
+        tools,
+        None,
+        Some(journaling),
+        interrupt,
+    )?;
+    let read = json!({ "op": "read", "path": JOURNALED });
+    if let Run::Restored(Some(id)) = run {
+        host.send_tool_result(1, id, answer(&files, &read).await?.to_string(), true)?;
+    }
+    let mut detail = None;
+    loop {
+        match host.read_event().await? {
+            RuntimeEvent::Waiting { .. } if run == Run::Until(Crash::AtCheckpoint) => {
+                return Ok(Ran::Crashed(None));
+            }
+            RuntimeEvent::ToolCall { id, name, .. } if name == "w" => match run {
+                Run::Until(Crash::AtCall) => return Ok(Ran::Crashed(Some(id))),
+                Run::Restored(None) => {
+                    host.send_tool_result(1, id, answer(&files, &read).await?.to_string(), true)?;
+                }
+                _ => return Err(format!("the cell called w at {id} unexpectedly")),
+            },
+            RuntimeEvent::ToolCall {
+                id, name, input, ..
+            } if name == "view_image" => {
+                detail = input
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                host.send_tool_result(1, id, Value::from(PIXEL).to_string(), true)?;
+            }
+            RuntimeEvent::ToolCall { name, input, .. } => {
+                return Err(format!("the cell called {name} {input} unexpectedly"));
+            }
+            RuntimeEvent::Done { stored, .. } => return Ok(Ran::Done { stored, detail }),
+            RuntimeEvent::Error { message, .. } => {
+                return Err(format!("the cell failed: {message}"));
+            }
+            RuntimeEvent::Diverged { reason, .. } => {
+                return Err(format!("the restored cell diverged: {reason}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The journal of a first run that read performance.now() RECORDED_RUN_MS later than it did,
+/// without its node:fs calls under journal_drops_workspace.
+fn restoring(
+    journal: &SharedJournal,
+    mutation: WorkspaceCrashMutation,
+) -> Result<Vec<JournalEntry>, String> {
+    let mut entries = journal
+        .entries()
+        .ok_or("the first run's journal overflowed")?;
+    let mut dropped = Vec::new();
+    entries.retain_mut(|entry| match entry {
+        JournalEntry::Monotonic { value } => {
+            *value += RECORDED_RUN_MS;
+            true
+        }
+        JournalEntry::Call { id, name, .. }
+            if name == "ws" && mutation == WorkspaceCrashMutation::JournalDropsWorkspace =>
+        {
+            dropped.push(*id);
+            false
+        }
+        JournalEntry::Result { id, .. } => !dropped.contains(id),
+        _ => true,
+    });
+    Ok(entries)
+}
+
+struct Restored {
+    stored: HashMap<String, Arc<serde_json::value::RawValue>>,
+    detail: Option<String>,
+    recorded: Option<f64>,
+    journal: SharedJournal,
+}
+
+/// Runs code as a journaled connected cell over files up to the crash, then restores it on a
+/// fresh host from the first run's journal and runs it to its end.
+fn restore(
+    rng: &mut Rng,
+    files: &Rc<dyn FileSystem>,
+    code: &str,
+    crash: Crash,
+    mutation: WorkspaceCrashMutation,
+) -> Result<Restored, String> {
+    let journal = SharedJournal::new();
+    let journaling = CellJournaling {
+        journal: journal.clone(),
+        replay: None,
+        started_at_ms: None,
+    };
+    let job = journaled_cell(
+        files.clone(),
+        code.to_owned(),
+        journaling,
+        Run::Until(crash),
+    );
+    let Ran::Crashed(call) = one(in_workspace(files.clone(), job), rng)?? else {
+        return Err("the journaled cell finished before its crash".to_owned());
+    };
+    let replay = Some(restoring(&journal, mutation)?);
+    let recorded = replay.iter().flatten().find_map(|entry| match entry {
+        JournalEntry::Monotonic { value } => Some(*value),
+        _ => None,
+    });
+    let journal = SharedJournal::new();
+    let journaling = CellJournaling {
+        journal: journal.clone(),
+        replay,
+        started_at_ms: None,
+    };
+    let job = journaled_cell(
+        files.clone(),
+        code.to_owned(),
+        journaling,
+        Run::Restored(call),
+    );
+    match one(in_workspace(files.clone(), job), rng)?? {
+        Ran::Done { stored, detail } => Ok(Restored {
+            stored,
+            detail,
+            recorded,
+            journal,
+        }),
+        Ran::Crashed(_) => Err("the restored cell stopped at its crash again".to_owned()),
+    }
+}
+
+/// Checks what a restored cell read and reported: performance.now() never falls below a
+/// recorded reading and the journal holds what the cell read, the first write reports an
+/// unknown outcome exactly when the crash came at its checkpoint, a schema-invalid call
+/// rejects into the cell's catch, and image(path, 'original') asks view_image for the original.
+fn readings(restored: Restored, crash: Crash) -> Result<(), String> {
+    let (t0, t1, caught, unknown): (f64, f64, String, String) = restored
+        .stored
+        .get("t")
+        .and_then(|t| serde_json::from_str(t.get()).ok())
+        .ok_or("the restored cell stored no readings")?;
+    let entries = restored.journal.entries().unwrap_or_default();
+    let read = entries.into_iter().rev().find_map(|entry| match entry {
+        JournalEntry::Monotonic { value } => Some(value),
+        _ => None,
+    });
+    let replayed = crash == Crash::AtCheckpoint || Some(t0) == restored.recorded;
+    if !replayed || t1 < t0 || read != Some(t1) {
+        return Err(format!(
+            "performance.now() read {t0} then {t1} after replaying {:?}, and the journal holds {read:?}",
+            restored.recorded
+        ));
+    }
+    if unknown.contains("outcome is unknown") != (crash == Crash::AtCheckpoint) {
+        return Err(format!("the first write reported {unknown:?}"));
+    }
+    if !caught.contains("Invalid arguments for tool v") {
+        return Err(format!("the invalid call rejected with {caught:?}"));
+    }
+    if restored.detail.as_deref() != Some("original") {
+        let detail = restored.detail;
+        return Err(format!("view_image read pic.png with detail {detail:?}"));
+    }
+    Ok(())
+}
+
+/// A crash in a journaled connected cell, at its tool call or at the checkpoint before its
+/// first node:fs write, restored on a fresh host from the journal. A write the journal answers
+/// replays its reply without reaching the file again, and a write whose checkpoint the crash
+/// interrupted reports an unknown outcome instead of running.
+fn journaled(
+    rng: &mut Rng,
+    stats: &mut WorkspaceCrashStats,
+    digest: &mut u64,
+    shape: &mut String,
+    mutation: WorkspaceCrashMutation,
+) -> Result<(), String> {
+    let crash = if rng.chance(HALF_PPM) {
+        Crash::AtCall
+    } else {
+        Crash::AtCheckpoint
+    };
+    let first = words(rng, 4);
+    let (before, after) = (
+        format!("<b{}>", words(rng, 2)),
+        format!("<a{}>", words(rng, 2)),
+    );
+    let path = Value::from(absolute(JOURNALED));
+    let (b, a) = (Value::from(before.as_str()), Value::from(after.as_str()));
+    let code = format!(
+        "const fs = require(\"node:fs\");\nlet unknown = \"\";\ntry {{ fs.appendFileSync({path}, {b}); }} catch (error) {{ unknown = error.message; }}\nconst t0 = performance.now();\nawait tools.w({{ op: \"read\", path: \"{JOURNALED}\" }});\nfs.appendFileSync({path}, {a});\nlet caught = \"\";\ntry {{ await tools.v({{}}); }} catch (error) {{ caught = String(error); }}\nimage(\"pic.png\", \"original\");\nstore(\"t\", [t0, performance.now(), caught, unknown]);\n"
+    );
+    let inner = Arc::new(MemStore::new());
+    let files = one(open(Dying::new(inner.clone(), None)), rng)??;
+    one(setup(files.clone(), vec![(JOURNALED, first.clone())]), rng)??;
+    let files: Rc<dyn FileSystem> = Rc::new(files);
+    let label = match crash {
+        Crash::AtCall => "call",
+        Crash::AtCheckpoint => "checkpoint",
+    };
+    let _ = write!(shape, " journaled={label}");
+    let restored = restore(rng, &files, &code, crash, mutation)
+        .and_then(|restored| readings(restored, crash))
+        .map_err(|e| format!("journaled at {label}: {e}"));
+    drop(files);
+    restored?;
+    stats.resumed += 1;
+    let contents = reopened(&inner, rng, digest)?;
+    let done = match crash {
+        Crash::AtCall => format!("{first}{before}{after}"),
+        Crash::AtCheckpoint => format!("{first}{after}"),
+    };
+    if lossy(contents.get(&keyed(JOURNALED))).as_ref() != Some(&done) {
+        let held = texts(&contents);
+        return Err(format!(
+            "journaled at {label}: the restored cell left {held:?}, not {done:?}"
         ));
     }
     Ok(())
@@ -2918,6 +3194,10 @@ fn simulate(seed: u64, mutation: WorkspaceCrashMutation) -> WorkspaceCrashOutcom
         .and_then(|()| {
             let mut rng = Rng::derive(seed, "workspace_crash_held");
             held(&mut rng, &mut stats, &mut digest, &mut shape)
+        })
+        .and_then(|()| {
+            let mut rng = Rng::derive(seed, "workspace_crash_journaled");
+            journaled(&mut rng, &mut stats, &mut digest, &mut shape, mutation)
         })
         .err();
     fs_sim::mutate(FsRule::None);

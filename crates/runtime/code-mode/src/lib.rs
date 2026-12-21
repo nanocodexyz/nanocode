@@ -4,6 +4,9 @@
 #[cfg(any(not(target_family = "wasm"), feature = "local-cells"))]
 pub mod code_mode;
 
+#[cfg(any(not(target_family = "wasm"), feature = "local-cells"))]
+pub mod engine;
+
 #[path = "code_mode/description.rs"]
 pub mod code_mode_description;
 
@@ -23,9 +26,9 @@ pub use toolset::{CodeModeToolObservation, CodeModeToolset, shared_tool_metadata
 
 pub mod contract {
     pub use nanocode_tool_contracts::{
-        CellGate, DEFAULT_TOOL_OUTPUT_TOKENS, HistorySource, SharedHistory, Tool, ToolContext,
-        ToolDefinition, ToolError, ToolInput, ToolInputError, ToolOutput, ToolOutputBody,
-        ToolCallFuture, ToolOutputContent, ToolOutputWire, ToolProcessTraceWire, ToolResult,
+        CellGate, DEFAULT_TOOL_OUTPUT_TOKENS, HistorySource, SharedHistory, Tool, ToolCallFuture,
+        ToolContext, ToolDefinition, ToolError, ToolInput, ToolInputError, ToolOutput,
+        ToolOutputBody, ToolOutputContent, ToolOutputWire, ToolProcessTraceWire, ToolResult,
     };
 }
 
@@ -68,9 +71,7 @@ pub mod code_mode {
         clippy::unnecessary_wraps,
         reason = "replay shares the fallible owner spawn of the local cell runtime"
     )]
-    fn spawn_owner(
-        future: impl std::future::Future<Output = ()> + 'static,
-    ) -> std::io::Result<()> {
+    fn spawn_owner(future: impl std::future::Future<Output = ()> + 'static) -> std::io::Result<()> {
         nanocode_platform::spawn_local(future);
         Ok(())
     }

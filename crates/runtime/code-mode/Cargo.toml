@@ -32,15 +32,18 @@ serde.workspace = true
 serde_json.workspace = true
 nanocode-trace.workspace = true
 
+nanocode-sys.workspace = true
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-nanocode-code-mode-engine.workspace = true
+nanocode-executor.workspace = true
+zembed = { workspace = true, features = ["external-image", "node"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-nanocode-code-mode-engine = { path = "../code-mode-engine", version = "1.0.0", default-features = false, optional = true }
+zembed = { workspace = true, features = ["external-image"], optional = true }
 
 [features]
-local-cells = ["dep:nanocode-code-mode-engine"]
-local-cells-builtins = ["local-cells", "nanocode-code-mode-engine/builtins"]
+local-cells = ["dep:zembed"]
+local-cells-builtins = ["local-cells", "zembed/node"]
 
 [lints]
 workspace = true

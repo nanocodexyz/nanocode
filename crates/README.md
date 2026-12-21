@@ -49,8 +49,7 @@
 | `nanocode-agent` | `AgentRuntime`, `TurnInbox`, `SessionLog`, session event batching |
 | `nanocode-agent-config` | Assembly interfaces, so backends do not depend on `nanocode-agent` |
 | `nanocode-subagents` | The task tree: spawning, waiting, messages, residency, completions, budgets, the journal |
-| `nanocode-code-mode` | `exec` and `wait`, cell orchestration and replay, the remote hand protocol |
-| `nanocode-code-mode-engine` | The QuickJS cell worker pool (native) and stepped execution (WASM) |
+| `nanocode-code-mode` | `exec` and `wait`, cell orchestration and replay, the remote hand protocol, and zembed cells on native and WASM hosts |
 | `nanocode-workspace` | A workspace without a machine: the psh shell and file host interfaces over an embedder's filesystem, owned by one worker |
 | `nanocode-durability` | Session drivers, the `SessionStore` catalog, `SharedStore`, `MemoryStore`, branches, the record cache |
 | `nanocode-gates` | Minimum write set sessions (unreleased, opt-in for new sessions): one writer per session over a `GateStore`, uncertain-append resolution, fencing, reconciliation of open effects, compaction with a caller-set dedupe window |
