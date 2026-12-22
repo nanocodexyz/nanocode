@@ -36,6 +36,7 @@ pub enum PromptCacheMutation {
     ClaudeOpenAiForkChangesCacheKey,
     ClaudeCompactionDropsEffortUpdates,
     ClaudeCompactionRewritesCachedMedia,
+    ClaudeCompactionDropsInstructions,
     ClaudeToolSchemaKeysUncanonicalized,
     ClaudeBlobImageSizeUsesUrlLen,
     ClaudeSubscriptionDropsDefaultOneHourCache,
@@ -115,6 +116,7 @@ impl PromptCacheMutation {
         Self::ClaudeOpenAiForkChangesCacheKey,
         Self::ClaudeCompactionDropsEffortUpdates,
         Self::ClaudeCompactionRewritesCachedMedia,
+        Self::ClaudeCompactionDropsInstructions,
         Self::ClaudeToolSchemaKeysUncanonicalized,
         Self::ClaudeBlobImageSizeUsesUrlLen,
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
@@ -204,6 +206,7 @@ impl PromptCacheMutation {
             Self::ClaudeOpenAiForkChangesCacheKey => "claude_openai_fork_changes_cache_key",
             Self::ClaudeCompactionDropsEffortUpdates => "claude_compaction_drops_effort_updates",
             Self::ClaudeCompactionRewritesCachedMedia => "claude_compaction_rewrites_cached_media",
+            Self::ClaudeCompactionDropsInstructions => "claude_compaction_drops_instructions",
             Self::ClaudeToolSchemaKeysUncanonicalized => "claude_tool_schema_keys_uncanonicalized",
             Self::ClaudeBlobImageSizeUsesUrlLen => "claude_blob_image_size_uses_url_len",
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
@@ -392,6 +395,11 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionRewritesCachedMedia => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::CompactionRewritesCachedMedia,
+                );
+            }
+            Self::ClaudeCompactionDropsInstructions => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionDropsInstructions,
                 );
             }
             Self::ClaudeToolSchemaKeysUncanonicalized => {

@@ -1083,6 +1083,7 @@ impl Inner {
     #[allow(clippy::too_many_arguments)]
     async fn call_model(
         &self,
+        model: &str,
         system_prompt: &str,
         messages: &[PiMessage],
         specs: &[PiToolSpec],
@@ -1092,12 +1093,11 @@ impl Inner {
         events: &AgentEventPublisher,
     ) -> Result<PiModelResponse> {
         let model_call_index = self.model_calls.fetch_add(1, Ordering::AcqRel);
-        let model = self.model_name();
         let max_tokens = self
             .config
             .max_output_tokens
             .unwrap_or_else(|| default_max_output_tokens(model));
-        match self.provider_kind() {
+        match ProviderKind::for_model(model) {
             ProviderKind::Anthropic => {
                 let sender = self
                     .config
@@ -1259,10 +1259,36 @@ impl Inner {
         }
     }
 
+    async fn generate_title(
+        &self,
+        content: String,
+        model: ModelSelection,
+    ) -> Result<Option<String>> {
+        let Some(input) = nanocode_agent_core::title::input(&content) else {
+            return Ok(None);
+        };
+        let (runtime, _events) =
+            nanocode_agent_core::backend::BackendRuntime::new(self.config.session_id.clone());
+        let response = self
+            .call_model(
+                &model.model,
+                nanocode_agent_core::title::INSTRUCTIONS,
+                &[PiMessage::user_text(input)],
+                &[],
+                Thinking::Low,
+                None,
+                CacheRetention::None,
+                &runtime.events(),
+            )
+            .await?;
+        Ok(nanocode_agent_core::title::parse(&response.text()))
+    }
+
     async fn compact_messages(
         &self,
         messages: &mut Vec<PiMessage>,
         events: &AgentEventPublisher,
+        instructions: Option<&str>,
     ) -> Result<()> {
         let Some(plan) = plan_compaction_split(messages, DEFAULT_KEEP_RECENT_TOKENS) else {
             return Ok(());
@@ -1275,6 +1301,13 @@ impl Inner {
             .map(|start| &messages[start..split_idx])
             .unwrap_or(&[]);
 
+        let summary_input = |mut prompt: String| {
+            if let Some(text) = instructions {
+                prompt.push_str("\n\n## Compact Instructions\n");
+                prompt.push_str(text);
+            }
+            PiMessage::user_text(prompt)
+        };
         let summary_body = if let Some(turn_start) = plan.turn_start_idx {
             let history_text = if history_msgs.is_empty() {
                 plan.previous_summary
@@ -1285,8 +1318,9 @@ impl Inner {
                 let prompt = build_compaction_prompt(&transcript, plan.previous_summary.as_deref());
                 let resp = self
                     .call_model(
+                        self.model_name(),
                         SUMMARIZATION_SYSTEM_PROMPT,
-                        &[PiMessage::user_text(prompt)],
+                        &[summary_input(prompt)],
                         &[],
                         Thinking::Low,
                         None,
@@ -1301,8 +1335,9 @@ impl Inner {
             let prefix_prompt = build_turn_prefix_prompt(&prefix_transcript);
             let prefix_resp = self
                 .call_model(
+                    self.model_name(),
                     SUMMARIZATION_SYSTEM_PROMPT,
-                    &[PiMessage::user_text(prefix_prompt)],
+                    &[summary_input(prefix_prompt)],
                     &[],
                     Thinking::Low,
                     None,
@@ -1318,8 +1353,9 @@ impl Inner {
             let prompt = build_compaction_prompt(&transcript, plan.previous_summary.as_deref());
             let resp = self
                 .call_model(
+                    self.model_name(),
                     SUMMARIZATION_SYSTEM_PROMPT,
-                    &[PiMessage::user_text(prompt)],
+                    &[summary_input(prompt)],
                     &[],
                     Thinking::Low,
                     None,
@@ -1962,7 +1998,7 @@ impl Inner {
             if context_window > DEFAULT_RESERVE_TOKENS
                 && est_tokens > context_window.saturating_sub(DEFAULT_RESERVE_TOKENS)
             {
-                let _ = self.compact_messages(&mut messages, &events).await;
+                let _ = self.compact_messages(&mut messages, &events, None).await;
                 let after_est = estimate_model_messages_tokens(self.model_name(), &messages);
                 if after_est < est_now {
                     est_now = after_est;
@@ -1984,6 +2020,7 @@ impl Inner {
             let model_started = nanocode_platform::now();
             let model_result = {
                 let model_fut = self.call_model(
+                    self.model_name(),
                     &system_prompt,
                     &messages,
                     &specs,
@@ -2007,7 +2044,10 @@ impl Inner {
                         overflow_recoveries += 1;
                         let before_est =
                             estimate_model_messages_tokens(self.model_name(), &messages);
-                        if self.compact_messages(&mut messages, &events).await.is_ok()
+                        if self
+                            .compact_messages(&mut messages, &events, None)
+                            .await
+                            .is_ok()
                             && estimate_model_messages_tokens(self.model_name(), &messages)
                                 < before_est
                         {
@@ -2543,6 +2583,24 @@ fn spawned(turn: BackendTurn) -> BackendTurn {
     }
 }
 
+impl Driver {
+    fn compact_configured(&self, instructions: Option<String>) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
+            let mut msgs = (*inner.messages.get()).clone();
+            inner
+                .compact_messages(&mut msgs, &events, instructions.as_deref())
+                .await?;
+            inner.messages.set(msgs.clone());
+            inner.last_input_tokens.store(0, Ordering::Release);
+            inner.last_est_tokens.store(0, Ordering::Release);
+            inner.commit_compaction("", None, &msgs).await;
+            inner.persist_checkpoint().await
+        })
+    }
+}
+
 impl LifecycleBackend for Driver {
     fn harness_family(&self) -> HarnessFamily {
         HarnessFamily::new(FAMILY)
@@ -2714,17 +2772,20 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
+        self.compact_configured(None)
+    }
+
+    fn compact_with(&self, instructions: String) -> BackendFuture<Result<()>> {
+        self.compact_configured(Some(instructions))
+    }
+
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
-            let mut msgs = (*inner.messages.get()).clone();
-            inner.compact_messages(&mut msgs, &events).await?;
-            inner.messages.set(msgs.clone());
-            inner.last_input_tokens.store(0, Ordering::Release);
-            inner.last_est_tokens.store(0, Ordering::Release);
-            inner.commit_compaction("", None, &msgs).await;
-            inner.persist_checkpoint().await
-        })
+        Box::pin(async move { inner.generate_title(content, model).await })
     }
 
     fn side_question(&self, _question: String) -> BackendFuture<Result<SideAnswer>> {

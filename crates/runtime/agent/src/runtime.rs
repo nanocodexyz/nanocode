@@ -604,6 +604,9 @@ fn assemble(
         }
         None => None,
     };
+    if let Some(gated) = &gated {
+        let _ = ownership.gated.set(Arc::clone(gated));
+    }
     let recipe_services: Arc<dyn HostServices> = match &gated {
         Some(gated)
             if !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::EffectsUngated) =>
@@ -2260,6 +2263,7 @@ pub(crate) struct Ownership {
     tracked: AtomicUsize,
     opening: Swap<HashMap<String, Arc<Opening>>>,
     services: OnceLock<std::sync::Weak<dyn HostServices>>,
+    gated: OnceLock<Arc<Gated>>,
     reopener: OnceLock<Reopener>,
     idle: nanocode_sync::Notify,
     stopped: nanocode_sync::OnceCell<Option<Arc<ShutdownError>>>,
@@ -2535,6 +2539,29 @@ impl AgentOwner for Ownership {
             }));
         }
         true
+    }
+
+    fn attach_fork(&self, parent: &str, agent: Agent) -> BackendFuture<Result<Agent>> {
+        let gated = self
+            .gated
+            .get()
+            .filter(|gated| gated.turns.get(parent).is_some())
+            .cloned();
+        Box::pin(async move {
+            let Some(gated) = gated else {
+                return Ok(agent);
+            };
+            if crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::ForkTurnsUnhooked) {
+                return Ok(agent);
+            }
+            match gated.turns(agent.session_id()).await {
+                Ok(turns) => Ok(agent.with_durable_turns(Arc::new(turns))),
+                Err(error) => {
+                    agent.abandon_created().await;
+                    Err(error)
+                }
+            }
+        })
     }
 
     fn reopen(&self, session_id: &str) -> Option<BackendFuture<AgentResult>> {

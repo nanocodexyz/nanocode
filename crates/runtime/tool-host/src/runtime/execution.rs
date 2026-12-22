@@ -1,6 +1,6 @@
 use super::*;
 use crate::embedded::{CodeModeHost, CodeModeHostError};
-use nanocode_code_mode::remote::{CodeModeExecutors, HandRoute, Placement};
+use nanocode_code_mode::remote::{CodeModeExecutors, Placement};
 use nanocode_sync::Atom;
 
 use crate::effects::{Deferred, ended};
@@ -1214,6 +1214,22 @@ impl NativeToolRuntime {
         })
     }
 
+    async fn recover_local(&self, context: ToolContext<'_>) -> Option<CodeModeExecution> {
+        let session_id = context.session_id();
+        let recovered = self
+            .code_mode
+            .recover_with_updates(
+                self.registry.clone(),
+                OwnedToolContext::from_context(context),
+                &mut IgnoreUpdates,
+            )
+            .await;
+        if let Some(execution) = &recovered {
+            self.record(session_id, None, execution);
+        }
+        recovered
+    }
+
     pub fn recover_code<'call>(
         &'call self,
         context: ToolContext<'call>,
@@ -1222,22 +1238,23 @@ impl NativeToolRuntime {
         Result<Option<CodeModeExecution>, crate::embedded::CodeModeHostError>,
     > {
         Box::pin(async move {
-            match (&self.executors, self.placement(context.session_id())) {
-                (
-                    Some(_),
-                    Placement::Hand(HandRoute {
-                        host: Some(host), ..
-                    }),
-                ) => host.recover(context).await,
-                (_, Placement::Local) => Ok(self
-                    .code_mode
-                    .recover_with_updates(
-                        self.registry.clone(),
-                        OwnedToolContext::from_context(context),
-                        &mut IgnoreUpdates,
-                    )
-                    .await),
-                _ => Ok(None),
+            let local = self.recover_local(context).await;
+            let Some(executors) = &self.executors else {
+                return Ok(local);
+            };
+            self.track(context.session_id());
+            if let Some(execution) = local {
+                return Ok(Some(execution));
+            }
+            match executors.recover(context).await {
+                Ok(Some(execution)) => Ok(Some(execution)),
+                Err(error) if error.is_unsent() => {
+                    let local_unsent = self
+                        .code_mode
+                        .never_recorded(context.session_id(), context.call_id());
+                    if local_unsent { Err(error) } else { Ok(None) }
+                }
+                other => other,
             }
         })
     }

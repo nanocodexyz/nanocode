@@ -7,6 +7,7 @@ mod lifecycle;
 pub(crate) mod responses;
 mod side;
 mod state;
+mod title;
 mod tool_calls;
 mod turn;
 
@@ -15,6 +16,7 @@ use images::*;
 use lifecycle::*;
 use responses::*;
 pub(crate) use state::ContinuationPolicy;
+pub(crate) use title::generate_title;
 use state::*;
 use tool_calls::*;
 

@@ -180,6 +180,9 @@ rex.set("resume.trust.nanocode", {
 nanocode = { git = "https://github.com/nanocodexyz/nanocode" }
 ```
 
+In Rust, `agent.compact_with("Focus on open decisions").await?` adds instructions to one summary request.
+`agent.compact().await?` uses the harness default.
+
 | Component | Repository |
 | --- | --- |
 | TypeScript / WebAssembly | [nanocode-ts](https://github.com/nanocodexyz/nanocode-ts) |

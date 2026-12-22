@@ -87,6 +87,10 @@ pub enum Mutation {
     ReadImageStructuredDropped,
     ReadPdfDropped,
     NestedPdfHidden,
+    ToolResultPartsDropped,
+    ToolResultBase64Kept,
+    UnsentCellMoved,
+    UnsentCellAnyOutcome,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

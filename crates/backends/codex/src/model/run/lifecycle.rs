@@ -171,6 +171,7 @@ impl ModelRun {
                 auto_compact_token_limit,
                 factory,
                 self.compaction_effort(&conversation.reasoning),
+                None,
             )
             .await?;
         conversation.observe_server_reasoning(server_reasoning_included);
@@ -418,6 +419,10 @@ impl ModelRun {
         Err(error)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Compaction carries history, limits, effort and instructions"
+    )]
     pub(super) async fn perform_compaction(
         &mut self,
         after_model_call_index: u32,
@@ -426,6 +431,7 @@ impl ModelRun {
         auto_compact_token_limit: u64,
         factory: &ResponsesAttemptFactory,
         effort: CompactionEffort,
+        instructions: Option<&str>,
     ) -> Result<(ResponseItem, Option<Usage>, bool)> {
         let step_id = format!("compaction-{after_model_call_index}");
         let model = self.model;
@@ -500,13 +506,21 @@ impl ModelRun {
                 previous_response_id: history.previous_response_id(),
             },
         )?;
-        let mut local = !compaction::remote_compaction(model.as_str());
+        let mut local = instructions.is_some() || !compaction::remote_compaction(model.as_str());
         let build = |history: &RequestHistory, use_local: bool| {
             factory.compaction(
                 after_model_call_index,
                 history,
                 if use_local {
-                    compaction::local_trigger()
+                    instructions.map_or_else(compaction::local_trigger, |text| {
+                        ResponseItem::message(
+                            MessageRole::User,
+                            [
+                                ContentItem::input_text(compaction::SUMMARIZATION_PROMPT),
+                                ContentItem::input_text(format!("## Compact Instructions\n{text}")),
+                            ],
+                        )
+                    })
                 } else {
                     compaction::trigger()
                 },

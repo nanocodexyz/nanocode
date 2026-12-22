@@ -1425,7 +1425,11 @@ impl ResponsesService {
                     {
                         if matches!(
                             error.responses_error(),
-                            Some(ResponsesError::HandshakeRejected { status: 426, .. })
+                            Some(ResponsesError::HandshakeRejected {
+                                status: 426,
+                                should_retry: None | Some(true),
+                                ..
+                            })
                         ) && request.activate_https_fallback()
                         {
                             nanocode_trace::warn!(

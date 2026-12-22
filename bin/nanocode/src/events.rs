@@ -1237,8 +1237,21 @@ struct Outcome {
 fn outcome(name: &str, payload: &Value) -> Outcome {
     let mut texts = Vec::new();
     collect_text(&payload["result"], &mut texts);
-    let raw = texts.concat();
-    outcome_from_raw(name, raw, &payload["structured_result"])
+    outcome_from_raw(name, joined(texts), &payload["structured_result"])
+}
+
+fn joined(mut texts: Vec<String>) -> String {
+    if texts.len() <= 1 {
+        return texts.pop().unwrap_or_default();
+    }
+    let mut raw = String::new();
+    for text in texts.iter().filter(|text| !text.is_empty()) {
+        if !raw.is_empty() && !raw.ends_with('\n') && !text.starts_with('\n') {
+            raw.push('\n');
+        }
+        raw.push_str(text);
+    }
+    raw
 }
 
 fn outcome_from_raw(name: &str, raw: String, structured: &Value) -> Outcome {
@@ -1785,25 +1798,41 @@ fn collect_text(value: &Value, texts: &mut Vec<String>) {
         Value::String(text) => texts.push(text.clone()),
         Value::Array(items) => items.iter().for_each(|item| collect_text(item, texts)),
         Value::Object(map) => {
+            let kind = map.get("type").and_then(Value::as_str);
             if let Some(Value::String(text)) = map.get("text") {
                 texts.push(crate::rex_mentions::prompt_display(text).to_owned());
-            } else if map
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.contains("image"))
-            {
-                let source = ["path", "image_url", "file_id"]
-                    .into_iter()
-                    .find_map(|key| map.get(key).and_then(Value::as_str))
-                    .unwrap_or("attached");
-                let name = source.rsplit('/').next().unwrap_or(source);
-                texts.push(format!("[image: {name}]"));
+            } else if kind.is_some_and(|kind| kind.contains("image")) {
+                texts.push(media_label("image", map, &["path", "image_url", "file_id"]));
+            } else if matches!(kind, Some("input_file" | "file")) {
+                let keys = ["filename", "path", "file_data", "file_url", "file_id"];
+                texts.push(media_label("file", map, &keys));
             } else {
                 map.values().for_each(|item| collect_text(item, texts));
             }
         }
         _ => {}
     }
+}
+
+fn media_label(kind: &str, map: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
+    let name = keys
+        .iter()
+        .filter_map(|key| map.get(*key).and_then(Value::as_str))
+        .find_map(media_name)
+        .unwrap_or("attached");
+    format!("[{kind}: {name}]")
+}
+
+fn media_name(source: &str) -> Option<&str> {
+    let data = source
+        .split_at_checked(5)
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("data:"))
+        .map(|(_, rest)| rest);
+    let name = match data.or_else(|| source.strip_prefix("nanocode-blob:")) {
+        Some(rest) => rest.split([';', ',']).next().unwrap_or(rest),
+        None => source.rsplit('/').next().unwrap_or(source),
+    };
+    (!name.is_empty()).then_some(name)
 }
 
 pub fn humanize(text: &str) -> String {

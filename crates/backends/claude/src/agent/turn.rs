@@ -391,7 +391,7 @@ pub(super) fn summarize_locked<'a>(
     state: &'a State,
     context: &'a mut Conversation,
     cancel: &'a Cancellation,
-    mode: CompactionMode,
+    mode: CompactionMode<'a>,
     cursor: &'a Cursor,
     step: &'a str,
 ) -> AgentFuture<'a, Result<Usage>> {
@@ -408,8 +408,16 @@ pub(super) fn summarize_locked<'a>(
                 .await?;
         }
         let trigger = match mode {
-            CompactionMode::Manual => "manual",
+            CompactionMode::Manual(_) => "manual",
             _ => "auto",
+        };
+        let instructions = match mode {
+            CompactionMode::Manual(instructions)
+                if !crate::sim::mutated(crate::sim::Mutation::CompactionDropsInstructions) =>
+            {
+                instructions
+            }
+            _ => None,
         };
         let outcome = state
             .lifecycle(
@@ -418,7 +426,7 @@ pub(super) fn summarize_locked<'a>(
                 &format!("{step}-pre"),
                 crate::ClaudeLifecycleEvent::PreCompact {
                     trigger: trigger.into(),
-                    custom_instructions: String::new(),
+                    custom_instructions: instructions.unwrap_or_default().to_owned(),
                 },
             )
             .await?;
@@ -499,6 +507,8 @@ pub(super) fn summarize_locked<'a>(
                 }
             }
         }
+        let prompt = instructions
+            .map(|text| format!("{COMPACTION_INSTRUCTIONS}\n\n## Compact Instructions\n{text}"));
         let served = if matches!(mode, CompactionMode::ContextRecovery)
             || state.summary_refused.load(Ordering::SeqCst)
             || state.holds_back_formats()
@@ -512,7 +522,16 @@ pub(super) fn summarize_locked<'a>(
             None
         } else {
             state
-                .summarized_by_server(context, &messages, &tools, cancel, cursor, step, &template)
+                .summarized_by_server(
+                    context,
+                    &messages,
+                    &tools,
+                    cancel,
+                    cursor,
+                    step,
+                    &template,
+                    prompt.as_deref(),
+                )
                 .await?
         };
         if state.summary_refused.load(Ordering::SeqCst) {
@@ -527,7 +546,7 @@ pub(super) fn summarize_locked<'a>(
                     _ => String::new(),
                 };
                 let mut content = vec![block];
-                if !matches!(mode, CompactionMode::Manual) {
+                if !matches!(mode, CompactionMode::Manual(_)) {
                     content.push(ContentBlock::text(COMPACT_RESUME));
                 }
                 if !retained.is_empty() {
@@ -550,7 +569,13 @@ pub(super) fn summarize_locked<'a>(
                 if inline_effort_low {
                     messages.push(Message::effort(crate::Effort::Low).into());
                 }
-                messages.push(Message::text(Role::User, COMPACTION_INSTRUCTIONS).into());
+                messages.push(
+                    Message::text(
+                        Role::User,
+                        prompt.as_deref().unwrap_or(COMPACTION_INSTRUCTIONS),
+                    )
+                    .into(),
+                );
                 let forced = format!("{step}-text");
                 let mut response = None;
                 let mut stripped_thinking = false;
@@ -663,7 +688,7 @@ pub(super) fn summarize_locked<'a>(
                     tools_used(&messages),
                     compact_summary(&summary)
                 );
-                if !matches!(mode, CompactionMode::Manual) {
+                if !matches!(mode, CompactionMode::Manual(_)) {
                     continued.push('\n');
                     continued.push_str(COMPACT_RESUME);
                 }
@@ -704,7 +729,7 @@ pub(super) fn summarize_locked<'a>(
                 context.rapid_compactions.saturating_add(1)
             }
             CompactionMode::Automatic | CompactionMode::ContextRecovery => 1,
-            CompactionMode::Manual => 0,
+            CompactionMode::Manual(_) => 0,
         };
         context.rounds_since_compaction = 0;
         state

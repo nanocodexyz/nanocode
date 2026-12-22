@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use nanocode_agent_core::usage::{UsdAmount, usd_number};
+use nanocode_agent_core::usage::{AgentUsage, UsdAmount, usd_number};
 use nanocode_durability_core::{
     AgentMessageInput, Append, Decision, Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker,
     Outcome, Replay, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
@@ -230,19 +230,38 @@ pub(crate) async fn record_remote_call(
 #[derive(Deserialize, Serialize)]
 struct SettledRecord {
     revision: u64,
-    status: serde_json::Value,
+    status: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "AgentUsage::is_empty")]
+    usage: AgentUsage,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local: bool,
 }
 
 pub(crate) async fn record_settled(
     logs: &dyn FactLogs,
     child: &str,
     revision: u64,
-    status: &impl Serialize,
+    status: Option<&crate::AgentStatus>,
+    usage: AgentUsage,
+    local: bool,
 ) -> Result<(), StoreError> {
-    let turn = format!("{REMOTE_CALLS}:settled:{revision}");
+    let turn = if status.is_some() {
+        format!(
+            "{REMOTE_CALLS}:settled:{revision}:{}",
+            usage.completed_turns
+        )
+    } else {
+        format!("{REMOTE_CALLS}:settled:usage:{}", usage.completed_turns)
+    };
+    let status = status
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| invalid("does not encode", error))?;
     let value = raw(&SettledRecord {
         revision,
-        status: serde_json::to_value(status).map_err(|error| invalid("does not encode", error))?,
+        status,
+        usage,
+        local,
     })?;
     append_once(logs, child, &turn, value).await
 }
@@ -539,6 +558,7 @@ impl<'a> Values<'a> {
     }
 }
 
+#[derive(Default)]
 struct Session {
     spawns: Vec<(String, Vec<u8>)>,
     reports: BTreeMap<String, AgentId>,
@@ -554,6 +574,7 @@ struct Session {
     output: serde_json::Value,
     submitted: Option<u64>,
     settled: Option<(u64, serde_json::Value)>,
+    usage: AgentUsage,
     compacting: bool,
 }
 
@@ -568,7 +589,7 @@ fn read(
         replay,
         blobs: Vec::new(),
     };
-    let mut session = Session::empty();
+    let mut session = Session::default();
     for (_, fact) in &replay.facts {
         read_fact(
             fact,
@@ -633,26 +654,6 @@ impl Session {
             self.submitted = Some(revision);
         }
         Ok(())
-    }
-
-    const fn empty() -> Self {
-        Self {
-        spawns: Vec::new(),
-        reports: BTreeMap::new(),
-        sends: Vec::new(),
-        sent: BTreeMap::new(),
-        child: None,
-        turns: BTreeSet::new(),
-        dispatched: BTreeSet::new(),
-        finished: 0,
-        inputs: Vec::new(),
-        closed: BTreeSet::new(),
-        submits: Vec::new(),
-        output: serde_json::Value::Null,
-        submitted: None,
-        settled: None,
-        compacting: false,
-        }
     }
 }
 
@@ -760,7 +761,7 @@ async fn session_of(
         let replay = logs.scoped(state, false).replay().await?;
         read(&replay, calls, state, &mut tree.delivered, &mut tree.messages)?
     } else {
-        Session::empty()
+        Session::default()
     };
     let remote = remote_calls_state(state);
     let held = match probe {
@@ -770,10 +771,20 @@ async fn session_of(
     if !held || mutated(Mutation::FactsRemoteCallsUnread) {
         return Ok(session);
     }
-    tree.remote.insert(state.to_owned());
     let replay = logs.scoped(&remote, false).replay().await?;
     let recorded = read(&replay, calls, &remote, &mut tree.delivered, &mut tree.messages)?;
+    merge_remote(state, &mut session, &recorded, tree)?;
+    Ok(session)
+}
+
+fn merge_remote(
+    state: &str,
+    session: &mut Session,
+    recorded: &Session,
+    tree: &mut Tree,
+) -> Result<(), StoreError> {
     let mut answers = Vec::new();
+    let mut has_remote_facts = false;
     let settled_prefix = format!("{REMOTE_CALLS}:settled:");
     let dispatched_prefix = format!("{REMOTE_CALLS}:dispatched:");
     let dropped_prefix = format!("{REMOTE_CALLS}:dropped:");
@@ -781,6 +792,7 @@ async fn session_of(
         if !recorded.closed.contains(turn) {
             continue;
         }
+        has_remote_facts |= !turn.starts_with(&settled_prefix);
         if let Some(id) = turn
             .strip_prefix(&dropped_prefix)
             .and_then(|id| id.parse::<u64>().ok())
@@ -803,12 +815,21 @@ async fn session_of(
         if turn.starts_with(&settled_prefix) {
             let settled: SettledRecord = serde_json::from_slice(value)
                 .map_err(|error| invalid("holds a settled status it cannot read", error))?;
+            if !mutated(Mutation::FactsUsageDropped)
+                && settled.usage.completed_turns >= session.usage.completed_turns
+            {
+                session.usage = settled.usage;
+            }
+            let Some(status) = settled.status else {
+                continue;
+            };
+            has_remote_facts |= !settled.local;
             if session
                 .settled
                 .as_ref()
                 .is_none_or(|(revision, _)| *revision <= settled.revision)
             {
-                session.settled = Some((settled.revision, settled.status));
+                session.settled = Some((settled.revision, status));
             }
             continue;
         }
@@ -822,11 +843,14 @@ async fn session_of(
             _ => {}
         }
     }
+    if has_remote_facts {
+        tree.remote.insert(state.to_owned());
+    }
     for (id, output, revision) in answers {
         let revision = revision.unwrap_or(session.finished.max(1));
         session.answered(&id, output.as_bytes(), revision, &mut tree.messages)?;
     }
-    Ok(session)
+    Ok(())
 }
 
 pub async fn rebuild(
@@ -836,7 +860,8 @@ pub async fn rebuild(
     root: &str,
     cuts: bool,
 ) -> Result<Tree, StoreError> {
-    rebuild_for(logs, calls, probe, root, cuts, None).await
+    let (tree, _) = rebuild_for(logs, calls, probe, root, cuts, None).await?;
+    Ok(tree)
 }
 
 pub(crate) async fn rebuild_for(
@@ -846,8 +871,9 @@ pub(crate) async fn rebuild_for(
     root: &str,
     cuts: bool,
     moved: Option<&BTreeMap<AgentId, String>>,
-) -> Result<Tree, StoreError> {
+) -> Result<(Tree, BTreeMap<String, AgentUsage>), StoreError> {
     let mut tree = Tree::default();
+    let mut usage = BTreeMap::new();
     let mut parents = vec![root.to_owned()];
     while let Some(parent) = parents.pop() {
         let session = session_of(logs, calls, probe, &parent, &mut tree).await?;
@@ -886,7 +912,7 @@ pub(crate) async fn rebuild_for(
                 None => true,
             };
             let task = crate::harness::Delivery::Task.request_id(&state);
-            let mut child = Session::empty();
+            let mut child = Session::default();
             if held {
                 child = session_of(logs, calls, probe, &state, &mut tree).await?;
             } else if cuts {
@@ -935,6 +961,9 @@ pub(crate) async fn rebuild_for(
             let assign = dispatched
                 && child.submitted.is_none()
                 && child.dispatched.iter().all(|turn| !child.closed.contains(turn));
+            if !child.usage.is_empty() {
+                usage.insert(state.clone(), child.usage);
+            }
             tree.children.push(Child {
                 state,
                 of,
@@ -955,7 +984,7 @@ pub(crate) async fn rebuild_for(
         }
     }
     taken(&mut tree);
-    Ok(tree)
+    Ok((tree, usage))
 }
 
 fn taken(tree: &mut Tree) {

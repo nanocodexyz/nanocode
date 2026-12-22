@@ -598,6 +598,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn compact(&self) -> BackendFuture<Result<()>>;
 
+    fn compact_with(&self, _instructions: String) -> BackendFuture<Result<()>> {
+        unsupported("compaction_instructions")
+    }
+
     fn preconnect(&self) -> BackendFuture<Result<()>> {
         Box::pin(async { Ok(()) })
     }
@@ -607,6 +611,14 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     }
 
     fn generate_title(&self, _prompt: String) -> BackendFuture<Result<Option<String>>> {
+        unsupported("title_generation")
+    }
+
+    fn generate_title_with_model(
+        &self,
+        _content: String,
+        _model: crate::ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
         unsupported("title_generation")
     }
 

@@ -57,6 +57,7 @@ pub enum RequestCloseMutation {
     OwnedCancelCloses,
     CancelHoldKept,
     LatePassReplacesAnswer,
+    CompletionUsageDropped,
     HoldSubscribesFirst,
     AnswersUnread,
     UnloggedCancelIgnored,
@@ -65,11 +66,12 @@ pub enum RequestCloseMutation {
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
         Self::LatePassReplacesAnswer,
+        Self::CompletionUsageDropped,
         Self::HoldSubscribesFirst,
         Self::AnswersUnread,
         Self::UnloggedCancelIgnored,
@@ -84,6 +86,7 @@ impl RequestCloseMutation {
             Self::OwnedCancelCloses => "owned_cancel_closes",
             Self::CancelHoldKept => SubagentMutation::CancelHoldKept.name(),
             Self::LatePassReplacesAnswer => "late_pass_replaces_answer",
+            Self::CompletionUsageDropped => "completion_usage_dropped",
             Self::HoldSubscribesFirst => "hold_subscribes_first",
             Self::AnswersUnread => nanocode_gates::sim::Mutation::AnswersUnread.name(),
             Self::UnloggedCancelIgnored => "unlogged_cancel_ignored",
@@ -103,6 +106,7 @@ impl RequestCloseMutation {
             Self::OwnedRequestHeld => inbox_sim::Mutation::OwnedRequestHeld,
             Self::OwnedCancelCloses => inbox_sim::Mutation::OwnedCancelCloses,
             Self::LatePassReplacesAnswer => inbox_sim::Mutation::LatePassReplacesAnswer,
+            Self::CompletionUsageDropped => inbox_sim::Mutation::CompletionUsageDropped,
             Self::UnloggedCancelIgnored => inbox_sim::Mutation::UnloggedCancelIgnored,
             Self::ResumeReplaysActive => inbox_sim::Mutation::ResumeReplaysActive,
             Self::None
@@ -377,6 +381,7 @@ struct Inbox {
     hang_finishing: AtomicBool,
     owns: AtomicBool,
     answer: Atom<Option<String>>,
+    input_tokens: AtomicU64,
     replayed: Atom<Vec<String>>,
     placed_after_close: AtomicU64,
 }
@@ -423,6 +428,12 @@ impl InboxHost for Inbox {
                             .pointer("/ok/message")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
+                        self.input_tokens.store(
+                            body.pointer("/ok/usage/input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_default(),
+                            Ordering::Release,
+                        );
                         self.answer.set(message);
                     }
                 }
@@ -1030,6 +1041,13 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
     let message = inbox.answer.read(Clone::clone).unwrap_or_default();
     let root_calls = wire.root_calls.get();
     let root_calls: &Vec<String> = &root_calls;
+    let input_tokens = inbox.input_tokens.load(Ordering::Acquire);
+    if case == Case::NoCrash && input_tokens != root_calls.len() as u64 {
+        run.wrong.push(format!(
+            "the parent used {} input tokens including completion passes, reported {input_tokens}",
+            root_calls.len()
+        ));
+    }
     let delivered = |result: &str| {
         root_calls
             .iter()

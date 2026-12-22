@@ -11,6 +11,10 @@ impl ModelRun {
         self.elapsed_before_attempt = Duration::ZERO;
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Manual compaction carries turn settings and instructions"
+    )]
     pub(crate) async fn compact(
         &mut self,
         requested_workspace: Option<Arc<str>>,
@@ -19,6 +23,7 @@ impl ModelRun {
         logical_turn: u64,
         cancel: &mut nanocode_sync::oneshot::Receiver<()>,
         execution_steps: Option<ExecutionSteps>,
+        instructions: Option<&str>,
     ) -> Result<ModelCompactOutcome> {
         let configured = (Arc::clone(&self.config), self.model);
         let origin = origin::Origin {
@@ -33,12 +38,17 @@ impl ModelRun {
                 logical_turn,
                 cancel,
                 execution_steps,
+                instructions,
             ));
         let outcome = origin.scope(execution).await;
         self.restore_runtime(configured, logical_turn)?;
         outcome
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Manual compaction carries turn settings and instructions"
+    )]
     async fn compact_inner(
         &mut self,
         requested_workspace: Option<Arc<str>>,
@@ -47,6 +57,7 @@ impl ModelRun {
         logical_turn: u64,
         cancel: &mut nanocode_sync::oneshot::Receiver<()>,
         execution_steps: Option<ExecutionSteps>,
+        instructions: Option<&str>,
     ) -> Result<ModelCompactOutcome> {
         self.execution_steps = execution_steps;
         self.thinking = thinking;
@@ -97,6 +108,7 @@ impl ModelRun {
                 auto_compact_token_limit,
                 &session.factory,
                 self.compaction_effort(&session.conversation.reasoning),
+                instructions,
             );
             let mut compaction = std::pin::pin!(compaction);
             nanocode_sync::select! {

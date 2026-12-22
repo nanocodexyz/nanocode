@@ -1,5 +1,6 @@
 use crate::driver::{Inner, Progress, State, Turn, emit, response, response_with_parts};
 use crate::fold::Wrap;
+use crate::nanotools::RecoveredCall;
 use crate::profile::{Profile, SKIP_SIGNATURE, Thinking as ProfileThinking};
 use crate::prompts;
 use crate::request::Request;
@@ -10,7 +11,7 @@ use nanocode_agent_core::{
     input::{Prompt, PromptMessageRole},
 };
 use nanocode_backend_antigravity_client::{
-    ClientError, Content, FunctionCall, Part, Reply, StreamEvent,
+    ClientError, Content, FunctionCall, Json, Part, Reply, StreamEvent,
 };
 use nanocode_backend_antigravity_tools::{
     REMINDER, local_timestamp, system_message, truncate, with_header,
@@ -303,6 +304,17 @@ struct Ran {
     parts: Vec<Part>,
     wrapped: Option<(String, Wrap)>,
     truncated: bool,
+}
+
+enum RecoveredTool {
+    Found(Ran),
+    Unsent,
+}
+
+struct CallBatch<'a> {
+    turn: &'a Turn,
+    call_index: u64,
+    instruction_revision: Option<u64>,
 }
 
 fn finish_reason_error(reason: Option<&str>, called: bool) -> Option<NanocodeError> {
@@ -869,10 +881,17 @@ impl Inner {
         &self,
         state: &mut State,
         events: &AgentEventPublisher,
+        instructions: Option<&str>,
     ) -> Result<()> {
         emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
         self.write_transcript(state).await;
-        let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
+        let extra = Content::user(vec![match instructions {
+            Some(text) => Part::text(format!(
+                "{}\n\n## Compact Instructions\n{text}",
+                prompts::COMPACTION
+            )),
+            None => Part::text(prompts::COMPACTION),
+        }]);
         let (reply, next_calls) = match self.compact_reply(state, &extra, events).await {
             Ok(outcome) => outcome,
             Err(NanocodeError::TurnCancelled) => return Err(NanocodeError::TurnCancelled),
@@ -1035,42 +1054,50 @@ impl Inner {
         }
     }
 
-    async fn recover(&self, name: &str, context: ToolContext<'_>) -> Ran {
+    async fn recover(&self, name: &str, context: ToolContext<'_>) -> RecoveredTool {
         let nano = &self.config.nano;
-        if nano.handles(name)
-            && let Some(recovered) = nano.recover(name, context).await
-        {
-            return match recovered {
-                Ok(output) => Ran {
-                    key: "output",
-                    body: output.text,
-                    parts: output.parts,
-                    wrapped: None,
-                    truncated: output.truncated,
-                },
-                Err(output) if nano.is_code_mode(name) || nano.is_builtin(name) => Ran {
-                    key: "error",
-                    body: output.text,
-                    parts: output.parts,
-                    wrapped: None,
-                    truncated: false,
-                },
-                Err(output) => Ran {
-                    key: "error",
-                    body: format!("Encountered error in tool execution: {}", output.text),
-                    parts: output.parts,
-                    wrapped: None,
-                    truncated: false,
-                },
-            };
+        if nano.handles(name) {
+            match nano.recover(name, context).await {
+                RecoveredCall::Found(Ok(output)) => {
+                    return RecoveredTool::Found(Ran {
+                        key: "output",
+                        body: output.text,
+                        parts: output.parts,
+                        wrapped: None,
+                        truncated: output.truncated,
+                    });
+                }
+                RecoveredCall::Found(Err(output))
+                    if nano.is_code_mode(name) || nano.is_builtin(name) =>
+                {
+                    return RecoveredTool::Found(Ran {
+                        key: "error",
+                        body: output.text,
+                        parts: output.parts,
+                        wrapped: None,
+                        truncated: false,
+                    });
+                }
+                RecoveredCall::Found(Err(output)) => {
+                    return RecoveredTool::Found(Ran {
+                        key: "error",
+                        body: format!("Encountered error in tool execution: {}", output.text),
+                        parts: output.parts,
+                        wrapped: None,
+                        truncated: false,
+                    });
+                }
+                RecoveredCall::Unsent => return RecoveredTool::Unsent,
+                RecoveredCall::Unknown => {}
+            }
         }
-        Ran {
+        RecoveredTool::Found(Ran {
             key: "error",
             body: MOVED.to_owned(),
             parts: Vec::new(),
             wrapped: None,
             truncated: false,
-        }
+        })
     }
 
     fn finish_execution(&self, state: &mut State) {
@@ -1185,7 +1212,7 @@ impl Inner {
     }
 
     async fn run_compaction(&self, state: &mut State, turn: &Turn, advance: bool) -> Result<()> {
-        self.compact(state, &turn.events).await?;
+        self.compact(state, &turn.events, None).await?;
         self.fact_compacted(&turn.id, state, true).await?;
         assert!(state.prompt_tokens == 0);
         assert!(state.contents.len() == 1);
@@ -1505,6 +1532,91 @@ impl Inner {
         })
     }
 
+    async fn dispatch_call(
+        &self,
+        batch: &CallBatch<'_>,
+        call: &FunctionCall,
+        context: ToolContext<'_>,
+        allow_intended: bool,
+        preempt: &mut nanocode_sync::watch::Receiver<u64>,
+    ) -> Result<Ran> {
+        let turn = batch.turn;
+        let events = &turn.events;
+        let call_id = context.call_id();
+        emit(
+            events,
+            AgentEventKind::ToolCall,
+            json!({
+                "call_id": call_id,
+                "tool": call.name,
+                "arguments": call.args,
+                "model_call_index": batch.call_index,
+            }),
+        );
+        self.fact_intent(&turn.id, call_id, &call.name, allow_intended)
+            .await?;
+        self.pin_facts().await?;
+        let execution = self.execute(&call.name, &call.args, context, events, batch.call_index);
+        let mut execution = std::pin::pin!(execution);
+        loop {
+            nanocode_sync::select! {
+                ran = &mut execution => return Ok(ran),
+                changed = preempt.changed() => {
+                    if changed.is_err() {
+                        return Ok(execution.await);
+                    }
+                    if !turn.steers.get().is_empty()
+                        && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits)
+                    {
+                        self.config.nano.preempt_turn().await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn resolve_call(
+        &self,
+        batch: &CallBatch<'_>,
+        call: &FunctionCall,
+        call_id: &str,
+        recover: bool,
+        preempt: &mut nanocode_sync::watch::Receiver<u64>,
+    ) -> Result<Ran> {
+        if recover && let Some(settled) = self.settled_result(call_id).await? {
+            if settled.raw && self.facts_only() {
+                let (key, body, truncated) = self.formatted(&call.name, settled.key, settled.body);
+                return Ok(Ran {
+                    key,
+                    body,
+                    parts: settled.parts,
+                    wrapped: None,
+                    truncated,
+                });
+            }
+            return Ok(Ran {
+                key: settled.key,
+                body: settled.body,
+                parts: settled.parts,
+                wrapped: None,
+                truncated: false,
+            });
+        }
+        let replayed = self.config.nano.is_code_mode(&call.name)
+            && nanocode_gates::cells::replayed(&call.name);
+        let unstarted = recover && self.undispatched(call_id, replayed).await?;
+        let context = self.context(call_id, batch.turn, batch.instruction_revision);
+        let mut allow_intended = false;
+        if recover && !unstarted {
+            match self.recover(&call.name, context).await {
+                RecoveredTool::Found(ran) => return Ok(ran),
+                RecoveredTool::Unsent => allow_intended = true,
+            }
+        }
+        self.dispatch_call(batch, call, context, allow_intended, preempt)
+            .await
+    }
+
     async fn calls(&self, state: &mut State, turn: &Turn, recovering: bool) -> Result<()> {
         let events = &turn.events;
         let id = &turn.id;
@@ -1520,69 +1632,21 @@ impl Inner {
             .last()
             .map(|content| crate::record::call_ids(id, call_index, &content.parts))
             .unwrap_or_default();
+        assert_eq!(calls.len(), ids.len());
+        let batch = CallBatch {
+            turn,
+            call_index,
+            instruction_revision: state.progress.instruction_revision,
+        };
         let mut preempt = turn.preempt.subscribe();
         preempt.mark_unchanged();
         for (index, call) in calls.iter().enumerate().skip(start) {
             state.step += 1;
             let call_id = ids[index].clone();
             let recover = recovering && (index == start || self.facts_only());
-            let settled = match recover {
-                true => self.settled_result(&call_id).await?,
-                false => None,
-            };
-            let replayed = self.config.nano.is_code_mode(&call.name)
-                && nanocode_gates::cells::replayed(&call.name);
-            let unstarted =
-                recover && settled.is_none() && self.undispatched(&call_id, replayed).await?;
-            let context = self.context(&call_id, turn, state.progress.instruction_revision);
-            let mut ran = match settled {
-                Some(settled) if settled.raw && self.facts_only() => {
-                    let (key, body, truncated) =
-                        self.formatted(&call.name, settled.key, settled.body);
-                    Ran {
-                        key,
-                        body,
-                        parts: settled.parts,
-                        wrapped: None,
-                        truncated,
-                    }
-                }
-                Some(settled) => Ran {
-                    key: settled.key,
-                    body: settled.body,
-                    parts: settled.parts,
-                    wrapped: None,
-                    truncated: false,
-                },
-                None if recover && !unstarted => self.recover(&call.name, context).await,
-                None => {
-                    emit(
-                        events,
-                        AgentEventKind::ToolCall,
-                        json!({"call_id": call_id, "tool": call.name, "arguments": call.args, "model_call_index": call_index}),
-                    );
-                    self.fact_intent(id, &call_id, &call.name).await?;
-                    self.pin_facts().await?;
-                    let execution =
-                        self.execute(&call.name, &call.args, context, events, call_index);
-                    let mut execution = std::pin::pin!(execution);
-                    loop {
-                        nanocode_sync::select! {
-                            ran = &mut execution => break ran,
-                            changed = preempt.changed() => {
-                                if changed.is_err() {
-                                    break execution.await;
-                                }
-                                if !turn.steers.get().is_empty()
-                                    && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits)
-                                {
-                                    self.config.nano.preempt_turn().await;
-                                }
-                            }
-                        }
-                    }
-                }
-            };
+            let mut ran = self
+                .resolve_call(&batch, call, &call_id, recover, &mut preempt)
+                .await?;
             crate::images::offload_parts(&self.config.images, &mut ran.parts).await?;
             self.fact_result(
                 &call_id,
@@ -1593,7 +1657,12 @@ impl Inner {
                 None,
             )
             .await?;
-            let mut event = json!({"call_id": call_id, "tool": call.name, "result": ran.body, "status": if ran.key == "error" { "failed" } else { "completed" }});
+            let mut event = json!({
+                "call_id": call_id,
+                "tool": call.name,
+                "result": crate::record::event_result(&ran.body, &ran.parts),
+                "status": if ran.key == "error" { "failed" } else { "completed" },
+            });
             if ran.truncated
                 && let Some(object) = event.as_object_mut()
             {
@@ -1642,6 +1711,45 @@ impl Inner {
                 append(last, &system_message(REMINDER));
             }
         }
+    }
+
+    pub(crate) async fn generate_title(
+        &self,
+        content: String,
+        model: nanocode_agent_core::ModelSelection,
+    ) -> Result<Option<String>> {
+        let Some(input) = nanocode_agent_core::title::input(&content) else {
+            return Ok(None);
+        };
+        let profile = Profile::for_model(&model.model).with_level(Some("LOW"));
+        let mut generation = profile.generation(profile.max_output_tokens);
+        if let Json::Object(fields) = &mut generation {
+            fields.push(("responseMimeType".to_owned(), Json::str("application/json")));
+        }
+        let body = Json::object([
+            (
+                "contents",
+                Json::Array(vec![Json::object([
+                    ("role", Json::str("user")),
+                    (
+                        "parts",
+                        Json::Array(vec![Json::object([("text", Json::str(input))])]),
+                    ),
+                ])]),
+            ),
+            (
+                "systemInstruction",
+                crate::request::Prefix::new(nanocode_agent_core::title::INSTRUCTIONS, &[]).system,
+            ),
+            ("generationConfig", generation),
+        ])
+        .encode();
+        let reply = self
+            .origin(None)
+            .scope(self.config.client.generate(&profile.model, &body))
+            .await
+            .map_err(|error| model_error(&error))?;
+        Ok(nanocode_agent_core::title::parse(&visible(&reply.parts)))
     }
 
     pub(crate) async fn side_question(&self, question: String) -> Result<SideAnswer> {

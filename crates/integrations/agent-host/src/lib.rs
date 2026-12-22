@@ -34,6 +34,16 @@ pub use gate_sessions::{GateLogs, gate_sessions};
 mod process_routes;
 #[cfg(not(target_family = "wasm"))]
 mod runners;
+pub mod sim;
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+#[must_use]
+pub fn cell_journal_sink(
+    store: SharedStore,
+) -> Arc<dyn nanocode_tool_host::code_mode::CellJournalSink> {
+    cell_journals::DurableCellJournals::new(store)
+}
 
 #[derive(Clone)]
 pub struct Defaults<C, A, F = ()> {
@@ -287,7 +297,7 @@ impl HostServices for Services {
                     if tools.cell_journals().is_none() {
                         tools = tools.with_cell_journals(
                             nanocode_tool_host::code_mode::CellJournals::with_sink(
-                                cell_journals::DurableCellJournals::new(store.clone()),
+                                cell_journal_sink(store.clone()),
                             ),
                         );
                     }

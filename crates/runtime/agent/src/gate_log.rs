@@ -137,6 +137,7 @@ pub mod sim {
         UnlistedUsesDropped,
         SteerUnacked,
         FencedLogReused,
+        ForkTurnsUnhooked,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

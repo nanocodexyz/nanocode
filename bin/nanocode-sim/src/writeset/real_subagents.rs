@@ -2962,22 +2962,42 @@ async fn spoken(
     Ok(spoken)
 }
 
+struct Ran {
+    gates: Arc<CrashGates>,
+    ids: AgentIds,
+    usage: nanocode_agent_core::AgentUsage,
+}
+
 async fn live_run(
     plan: &Plan,
     memory: &Arc<MemoryGates>,
     crash: Crash,
     answers: &Arc<Answers>,
     family: Family,
-) -> Result<(Arc<CrashGates>, AgentIds), String> {
+) -> Result<Ran, String> {
     let (facts, crashing) = live_facts(memory, crash, family, plan);
     let live = open_live(memory, facts, answers, family, LIVE_MODEL).await?;
     let ids = drive_live(&live, memory, plan, None, family).await?;
     settle_live(&live, memory, plan).await?;
+    let (_, &first) = ids.first_key_value().ok_or("a live plan needs a child")?;
+    let usage = live
+        .control
+        .agents(ROOT)
+        .await
+        .map_err(|error| format!("list the settled children: {error}"))?
+        .into_iter()
+        .find(|entry| entry.agent_id == first)
+        .ok_or("the live directory lacks the first child")?
+        .usage;
     live.control
         .close_all(ROOT)
         .await
         .map_err(|error| format!("close the live children: {error}"))?;
-    Ok((crashing, ids))
+    Ok(Ran {
+        gates: crashing,
+        ids,
+        usage,
+    })
 }
 
 async fn live_moved(
@@ -2985,8 +3005,9 @@ async fn live_moved(
     memory: &Arc<MemoryGates>,
     answers: &Arc<Answers>,
     family: Family,
-    ids: &AgentIds,
+    reference: &Ran,
 ) -> Result<bool, String> {
+    let ids = &reference.ids;
     let (facts, counted) = live_facts(memory, Crash::Never, family, plan);
     let live = open_live(memory, facts, answers, family, LIVE_MODEL).await?;
     let before = counted.appends.load(Ordering::Acquire);
@@ -3017,6 +3038,15 @@ async fn live_moved(
         .agents(ROOT)
         .await
         .map_err(|error| format!("list the selected session: {error}"))?;
+    if let Some(entry) = listed.first()
+        && entry.agent_id == id
+        && entry.usage != reference.usage
+    {
+        return Err(format!(
+            "child {id} usage changed after reopen: {:?} before, {:?} after",
+            reference.usage, entry.usage
+        ));
+    }
     Ok(held == [id]
         && matches!(listed.as_slice(), [entry] if entry.agent_id == id && !entry.status.is_active())
         && counted.appends.load(Ordering::Acquire) == before)
@@ -3652,7 +3682,7 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
     }
     let reference = Arc::new(MemoryGates::new());
     let untouched = Answers::new(seed);
-    let (counted, reference_ids) = finished(
+    let reference_run = finished(
         "the live registry run",
         crate::host::entered(seed, &clock, || {
             epoch(
@@ -3668,7 +3698,7 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
             epoch(
                 seed,
                 &clock,
-                live_moved(plan, &reference, &untouched, family, &reference_ids),
+                live_moved(plan, &reference, &untouched, family, &reference_run),
             )
         }),
     )?;
@@ -3679,6 +3709,7 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
             "subagents live: a handoff changed a settled child or reopened the wrong session".into(),
         );
     }
+    let counted = &reference_run.gates;
     let total = counted.appends.load(Ordering::Acquire);
     let children = counted.children.get();
     let lasts: Vec<u64> = counted.lasts.get().values().copied().collect();
@@ -3747,7 +3778,9 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
             live_run(plan, &memory, crash, &before, family),
         )
     });
-    if matches!(crashed, (Ended::Finished, Some(Ok(_)))) {
+    if let (Ended::Finished, Some(Ok(ran))) = &crashed
+        && !ran.gates.dead.load(Ordering::Acquire)
+    {
         return Err(format!(
             "the live run never crashed at gate append {at} of {total}"
         ));

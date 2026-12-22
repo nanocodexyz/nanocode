@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use nanocode::{
-    Agent, ClaudeClient, PromptRequest, Tools,
+    Agent, ClaudeClient, ForkRequest, Nanocode, NanocodeError, PromptRequest, Tools,
     antigravity::GoogleBuilder,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     pi::{AnthropicEndpoint, OpenAiEndpoint, PiBuilder, PiExtract, PiHarness, host_tools},
@@ -60,12 +60,16 @@ pub enum ColdResumeWireMutation {
     CodexCheckpointMissingNoFallback,
     PiCacheStateUnrestored,
     PreloadedToolsUnbound,
+    ClaudeCompactionWithoutTemplate,
+    CodexCompactionWithoutTemplate,
 }
 
 impl ColdResumeWireMutation {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "none" => Some(Self::None),
+            "claude_compaction_without_template" => Some(Self::ClaudeCompactionWithoutTemplate),
+            "codex_compaction_without_template" => Some(Self::CodexCompactionWithoutTemplate),
             "claude_folded_cache_one_hour_dropped" => Some(Self::ClaudeFoldedCacheOneHourDropped),
             "claude_folded_date_refreshed" => Some(Self::ClaudeFoldedDateRefreshed),
             "codex_store_false_keeps_continuation" => Some(Self::CodexStoreFalseKeepsContinuation),
@@ -81,6 +85,8 @@ impl ColdResumeWireMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::ClaudeCompactionWithoutTemplate => "claude_compaction_without_template",
+            Self::CodexCompactionWithoutTemplate => "codex_compaction_without_template",
             Self::ClaudeFoldedCacheOneHourDropped => "claude_folded_cache_one_hour_dropped",
             Self::ClaudeFoldedDateRefreshed => "claude_folded_date_refreshed",
             Self::CodexStoreFalseKeepsContinuation => "codex_store_false_keeps_continuation",
@@ -97,7 +103,8 @@ impl ColdResumeWireMutation {
             "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|",
             "codex_store_false_keeps_continuation|codex_continuation_unrestored|",
             "codex_facts_cache_key_unrestored|codex_checkpoint_missing_no_fallback|",
-            "pi_cache_state_unrestored|gates_preloaded_tools_unbound"
+            "pi_cache_state_unrestored|gates_preloaded_tools_unbound|",
+            "claude_compaction_without_template|codex_compaction_without_template"
         )
         .to_owned()
     }
@@ -140,6 +147,9 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
         ColdResumeWireMutation::ClaudeFoldedDateRefreshed => {
             nanocode::claude::sim::Mutation::FoldedDateRefreshed
         }
+        ColdResumeWireMutation::ClaudeCompactionWithoutTemplate => {
+            nanocode::claude::sim::Mutation::CompactionWithoutTemplate
+        }
         _ => nanocode::claude::sim::Mutation::None,
     });
     nanocode_backend_codex::sim::mutate(match mutation {
@@ -148,6 +158,9 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
         }
         ColdResumeWireMutation::CodexFactsCacheKeyUnrestored => {
             nanocode_backend_codex::sim::Mutation::FactsCacheKeyUnrestored
+        }
+        ColdResumeWireMutation::CodexCompactionWithoutTemplate => {
+            nanocode_backend_codex::sim::Mutation::CompactionWithoutTemplate
         }
         _ => nanocode_backend_codex::sim::Mutation::None,
     });
@@ -595,8 +608,52 @@ async fn build_claude_agent(
     message_threads: bool,
     compact_window: Option<u64>,
 ) -> Result<Agent, String> {
-    let extract = Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new()));
-    let facts = open_gate_facts(gates, extract);
+    let facts = open_gate_facts(gates, claude_extract());
+    let runtime = claude_runtime(
+        seed,
+        direct,
+        Arc::clone(&facts),
+        mock,
+        one_hour,
+        message_threads,
+        compact_window,
+    )?;
+    let (agent, _events) = if fresh {
+        runtime
+            .spawn()
+            .session_id(session_id)
+            .backend::<nanocode::Claude>()
+            .model(nanocode::ClaudeModel::Haiku55)
+            .build()
+            .await
+            .map_err(|e| format!("claude spawn: {e}"))?
+    } else {
+        facts
+            .typed_history(session_id.to_owned())
+            .await
+            .map_err(|e| format!("claude read history: {e}"))?
+            .ok_or("missing Claude session history")?;
+        runtime
+            .open_session(session_id)
+            .await
+            .map_err(|e| format!("claude open: {e}"))?
+    };
+    Ok(agent)
+}
+
+fn claude_extract() -> Arc<dyn nanocode_gates::Extract> {
+    Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new()))
+}
+
+fn claude_runtime(
+    seed: u64,
+    direct: bool,
+    facts: Arc<GateFacts>,
+    mock: &Arc<ClaudeMock>,
+    one_hour: bool,
+    message_threads: bool,
+    compact_window: Option<u64>,
+) -> Result<Nanocode, String> {
     let client = ClaudeClient::messages_api(
         BASE_URL,
         "sk-sim",
@@ -619,34 +676,13 @@ async fn build_claude_agent(
             }
             Ok(b)
         });
-    let runtime = nanocode::Nanocode::builder()
+    Nanocode::builder()
         .runner_management(false)
-        .gates(Arc::clone(&facts))
+        .gates(facts)
         .tools(direct_tools(seed))
         .claude(harness)
         .build()
-        .map_err(|e| format!("claude runtime: {e}"))?;
-    let (agent, _events) = if fresh {
-        runtime
-            .spawn()
-            .session_id(session_id)
-            .backend::<nanocode::Claude>()
-            .model(nanocode::ClaudeModel::Haiku55)
-            .build()
-            .await
-            .map_err(|e| format!("claude spawn: {e}"))?
-    } else {
-        facts
-            .typed_history(session_id.to_owned())
-            .await
-            .map_err(|e| format!("claude read history: {e}"))?
-            .ok_or("missing Claude session history")?;
-        runtime
-            .open_session(session_id)
-            .await
-            .map_err(|e| format!("claude open: {e}"))?
-    };
-    Ok(agent)
+        .map_err(|e| format!("claude runtime: {e}"))
 }
 
 fn check_claude_cache_ttl_one_hour(body: &Value) -> bool {
@@ -1174,25 +1210,62 @@ async fn build_codex_agent(
     mock: &Arc<CodexMock>,
     stored: bool,
 ) -> Result<Agent, String> {
-    let extract = Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-        false,
-        vec![TOOL_NAME.to_owned()],
-    ));
-    let facts = open_gate_facts(gates, extract);
-    let model = if stored {
+    let runtime = codex_runtime(
+        seed,
+        fresh,
+        open_gate_facts(gates, codex_extract()),
+        mock,
+        stored,
+    )?;
+    let (agent, _events) = if fresh {
+        runtime
+            .spawn()
+            .session_id(session_id)
+            .backend::<nanocode::Codex>()
+            .model(codex_model(stored))
+            .build()
+            .await
+            .map_err(|e| format!("codex spawn: {e}"))?
+    } else {
+        runtime
+            .open_session(session_id)
+            .await
+            .map_err(|e| format!("codex open: {e}"))?
+    };
+    Ok(agent)
+}
+
+fn codex_model(stored: bool) -> nanocode::codex::Model {
+    if stored {
         nanocode::codex::Model::Custom(nanocode::CustomModel::new(CODEX_STORED_MODEL))
     } else {
         nanocode::codex::Model::Luna
-    };
+    }
+}
+
+fn codex_extract() -> Arc<dyn nanocode_gates::Extract> {
+    Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+        false,
+        vec![TOOL_NAME.to_owned()],
+    ))
+}
+
+fn codex_runtime(
+    seed: u64,
+    fresh: bool,
+    facts: Arc<GateFacts>,
+    mock: &Arc<CodexMock>,
+    stored: bool,
+) -> Result<Nanocode, String> {
     let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
         .api_base_url(BASE_URL)
         .transport(nanocode::codex::transport::ResponsesTransport::Https)
         .http_layer(CodexLayer(Arc::clone(mock)))
-        .model(model.clone())
+        .model(codex_model(stored))
         .store(stored)
         .build()
         .map_err(|e| format!("openai client: {e}"))?;
-    let runtime = nanocode::Nanocode::builder()
+    Nanocode::builder()
         .runner_management(false)
         .gates(facts)
         .tools_factory(move |_| Ok(direct_tools(seed)))
@@ -1209,23 +1282,7 @@ async fn build_codex_agent(
                 }),
         )
         .build()
-        .map_err(|e| format!("codex runtime: {e}"))?;
-    let (agent, _events) = if fresh {
-        runtime
-            .spawn()
-            .session_id(session_id)
-            .backend::<nanocode::Codex>()
-            .model(model)
-            .build()
-            .await
-            .map_err(|e| format!("codex spawn: {e}"))?
-    } else {
-        runtime
-            .open_session(session_id)
-            .await
-            .map_err(|e| format!("codex open: {e}"))?
-    };
-    Ok(agent)
+        .map_err(|e| format!("codex runtime: {e}"))
 }
 
 async fn check_codex_stateless(seed: u64, stats: &mut ColdResumeWireStats) -> Result<u64, String> {
@@ -2112,6 +2169,135 @@ async fn check_pi(seed: u64, stats: &mut ColdResumeWireStats) -> Result<u64, Str
     Ok(digest)
 }
 
+const INHERITED_PROMPT: &str = "the inherited ledger entry is PLUM";
+
+async fn inherited_agents(
+    runtime: &Nanocode,
+    parent: &Agent,
+    fork_id: &str,
+    resume_id: &str,
+) -> Result<[Agent; 2], String> {
+    run_prompt(parent, "initial", INHERITED_PROMPT).await?;
+    let (fork, _) = parent
+        .fork(ForkRequest::latest().session_id(fork_id))
+        .await
+        .map_err(|error| format!("fork with history: {error}"))?;
+    let checkpoint = parent
+        .checkpoint()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut value = serde_json::to_value(checkpoint).map_err(|error| error.to_string())?;
+    value["session_id"] = json!(resume_id);
+    value["lineage"]["root_session_id"] = json!(resume_id);
+    let (resumed, _) = runtime
+        .resume(serde_json::from_value(value).map_err(|error| error.to_string())?)
+        .await
+        .map_err(|error| format!("resume with history: {error}"))?;
+    Ok([fork, resumed])
+}
+
+async fn check_compaction_rejected(
+    agent: &Agent,
+    gates: &MeteredGates,
+    bodies: &impl Fn() -> Vec<Value>,
+) -> Result<(), String> {
+    let session = Session::new(agent.session_id());
+    let head = gates
+        .tip(&session)
+        .await
+        .map_err(|error| error.to_string())?;
+    let calls = bodies().len();
+    let compact = agent.compact().await;
+    let flushed = agent.flush().await;
+    if !matches!(&compact, Err(NanocodeError::InvalidRequest(_))) {
+        return Err(format!(
+            "compaction must reject a session without a template: {compact:?}; flush: {flushed:?}"
+        ));
+    }
+    flushed.map_err(|error| format!("flush after rejected compaction: {error}"))?;
+    if bodies().len() != calls {
+        return Err("rejected compaction reached the model".to_owned());
+    }
+    if gates
+        .tip(&session)
+        .await
+        .map_err(|error| error.to_string())?
+        != head
+    {
+        return Err("rejected compaction changed the gate tip".to_owned());
+    }
+    run_prompt(agent, "first", "continue the ledger session").await?;
+    if !bodies()
+        .last()
+        .is_some_and(|body| canonical_json(body).contains(INHERITED_PROMPT))
+    {
+        return Err("the first turn lost inherited history after rejected compaction".to_owned());
+    }
+    agent
+        .shutdown()
+        .await
+        .map_err(|error| format!("shutdown: {error}"))
+}
+
+async fn check_inherited_compaction(seed: u64, codex: bool) -> Result<(), String> {
+    let gates = MeteredGates::new();
+    let claude = ClaudeMock::new(0, 0, format!("inherited-summary-{seed}"));
+    let openai = CodexMock::new(seed, 0);
+    let runtime = |fresh| {
+        let extract = if codex {
+            codex_extract()
+        } else {
+            claude_extract()
+        };
+        let (_, logs) = nanocode::gates::gate_sessions(Arc::clone(&gates) as SharedGates, extract);
+        let facts = Arc::clone(logs.facts());
+        if codex {
+            codex_runtime(seed, fresh, facts, &openai, false)
+        } else {
+            claude_runtime(seed, true, facts, &claude, false, false, None)
+        }
+    };
+    let start = runtime(true)?;
+    let fork_id = format!("0190f5a2-7c1e-7000-8006-{seed:012x}");
+    let resume_id = format!("0190f5a2-7c1e-7000-8007-{seed:012x}");
+    let builder = start
+        .spawn()
+        .session_id(format!("0190f5a2-7c1e-7000-8005-{seed:012x}"));
+    let (parent, _) = if codex {
+        builder
+            .backend::<nanocode::Codex>()
+            .model(codex_model(false))
+            .build()
+            .await
+    } else {
+        builder
+            .backend::<nanocode::Claude>()
+            .model(nanocode::ClaudeModel::Haiku55)
+            .build()
+            .await
+    }
+    .map_err(|error| error.to_string())?;
+    let agents = inherited_agents(&start, &parent, &fork_id, &resume_id).await?;
+    let bodies = || {
+        if codex {
+            openai.bodies()
+        } else {
+            claude.bodies()
+        }
+    };
+    let mut errors = Vec::new();
+    for (source, agent) in ["fork", "resume"].into_iter().zip(agents) {
+        if let Err(error) = check_compaction_rejected(&agent, &gates, &bodies).await {
+            errors.push(format!("{source}: {error}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 fn run_seed(
     seed: u64,
     mutation: ColdResumeWireMutation,
@@ -2126,6 +2312,13 @@ fn run_seed(
             let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
             let run: Result<(), String> = async {
                 nanocode_platform::sleep(Duration::from_secs(seed % 86_400)).await;
+                let claude = check_inherited_compaction(seed, false).await;
+                let codex = check_inherited_compaction(seed, true).await;
+                if claude.is_err() || codex.is_err() {
+                    return Err(format!(
+                        "inherited compaction: Claude {claude:?}, Codex {codex:?}"
+                    ));
+                }
                 let resumed = check_claude_resumed_compaction(seed).await?;
                 digest = fnv(digest, &resumed.to_le_bytes());
                 let d1 = check_claude(seed, &mut stats).await?;

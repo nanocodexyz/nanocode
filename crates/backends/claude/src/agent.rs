@@ -5295,10 +5295,10 @@ impl State {
     }
 }
 #[derive(Clone, Copy)]
-enum CompactionMode {
+enum CompactionMode<'a> {
     Automatic,
     ContextRecovery,
-    Manual,
+    Manual(Option<&'a str>),
 }
 
 #[derive(Default)]
@@ -6461,7 +6461,7 @@ impl State {
         &'a self,
         events: &'a AgentEventPublisher,
         after_model_call_index: u32,
-        compaction: (&'a mut Conversation, &'a Cancellation, CompactionMode),
+        compaction: (&'a mut Conversation, &'a Cancellation, CompactionMode<'a>),
         cursor: &'a Cursor,
         step: &'a str,
     ) -> AgentFuture<'a, Result<Usage>> {
@@ -6478,7 +6478,7 @@ impl State {
         &self,
         events: &AgentEventPublisher,
         after_model_call_index: u32,
-        compaction: (&mut Conversation, &Cancellation, CompactionMode),
+        compaction: (&mut Conversation, &Cancellation, CompactionMode<'_>),
         cursor: &Cursor,
         step: &str,
     ) -> Result<Usage> {
@@ -7548,7 +7548,7 @@ impl State {
         &self,
         context: &mut Conversation,
         cancel: &Cancellation,
-        mode: CompactionMode,
+        mode: CompactionMode<'_>,
         cursor: &Cursor,
         step: &str,
     ) -> Result<Usage> {
@@ -7558,7 +7558,7 @@ impl State {
             trigger: match mode {
                 CompactionMode::Automatic => "auto",
                 CompactionMode::ContextRecovery => "context_recovery",
-                CompactionMode::Manual => "manual",
+                CompactionMode::Manual(_) => "manual",
             },
             step,
             active_context_tokens: context.active_context_tokens,
@@ -7583,7 +7583,7 @@ impl State {
         &'a self,
         context: &'a mut Conversation,
         cancel: &'a Cancellation,
-        mode: CompactionMode,
+        mode: CompactionMode<'a>,
         cursor: &'a Cursor,
         step: &'a str,
     ) -> AgentFuture<'a, Result<Usage>> {
@@ -7601,9 +7601,13 @@ impl State {
         cursor: &Cursor,
         step: &str,
         template: &MessagesRequest,
+        instructions: Option<&str>,
     ) -> Result<Option<(crate::MessageResponse, ContentBlock)>> {
         let mut template = template.clone();
-        template.compaction = Some(json!({"type":"summarize"}));
+        template.compaction = Some(match instructions {
+            Some(instructions) => json!({"type":"summarize","instructions":instructions}),
+            None => json!({"type":"summarize"}),
+        });
         template.context_management = None;
         let step = format!("{step}-server");
         let outcome = self
@@ -8556,7 +8560,10 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
-        driver::compact(self)
+        driver::compact(self, None)
+    }
+    fn compact_with(&self, instructions: String) -> BackendFuture<Result<()>> {
+        driver::compact(self, Some(instructions))
     }
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
         let state = self.state.clone();
@@ -8596,8 +8603,19 @@ impl LifecycleBackend for Driver {
         Box::pin(async move { state.side_question(question).await })
     }
     fn generate_title(&self, prompt: String) -> BackendFuture<Result<Option<String>>> {
+        self.generate_title_with_model(
+            prompt,
+            nanocode_agent_core::ModelSelection::Claude(nanocode_agent_core::ClaudeModel::Haiku45),
+        )
+    }
+
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: nanocode_agent_core::ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
         let state = self.state.clone();
-        Box::pin(async move { state.generate_title(prompt).await })
+        Box::pin(async move { state.generate_title(content, model).await })
     }
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {
         let state = self.state.clone();

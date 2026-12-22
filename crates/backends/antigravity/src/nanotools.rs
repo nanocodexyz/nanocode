@@ -48,6 +48,12 @@ impl ToolCallOutput {
     }
 }
 
+pub(crate) enum RecoveredCall {
+    Found(std::result::Result<ToolCallOutput, ToolCallOutput>),
+    Unsent,
+    Unknown,
+}
+
 #[derive(Clone)]
 enum Route {
     Function(String),
@@ -618,25 +624,36 @@ impl NanoTools {
         self.runtime.abandon(call_id).await
     }
 
-    pub async fn recover(
-        &self,
-        name: &str,
-        context: ToolContext<'_>,
-    ) -> Option<std::result::Result<ToolCallOutput, ToolCallOutput>> {
-        match self.routes.get(name)? {
-            Route::Exec | Route::Wait => {
-                let execution = self.runtime.recover_code(context).await.ok()??;
-                Some(rendered(execution))
-            }
+    pub(crate) async fn recover(&self, name: &str, context: ToolContext<'_>) -> RecoveredCall {
+        let Some(route) = self.routes.get(name) else {
+            return RecoveredCall::Unknown;
+        };
+        match route {
+            Route::Exec | Route::Wait => match self.runtime.recover_code(context).await {
+                Ok(Some(execution)) => RecoveredCall::Found(rendered(execution)),
+                Err(error)
+                    if (error.is_unsent()
+                        || crate::sim::mutated(crate::sim::Mutation::UnsentCellAnyOutcome))
+                        && !crate::sim::mutated(crate::sim::Mutation::UnsentCellMoved) =>
+                {
+                    RecoveredCall::Unsent
+                }
+                Ok(None) if crate::sim::mutated(crate::sim::Mutation::UnsentCellAnyOutcome) => {
+                    RecoveredCall::Unsent
+                }
+                Ok(None) | Err(_) => RecoveredCall::Unknown,
+            },
             Route::Function(target) | Route::Freeform(target) => {
-                let output = self.runtime.recover_tool(target, context).await?;
+                let Some(output) = self.runtime.recover_tool(target, context).await else {
+                    return RecoveredCall::Unknown;
+                };
                 let (text, parts) = body_parts(&output.output);
                 let result = ToolCallOutput {
                     text,
                     parts,
                     truncated: false,
                 };
-                Some(match output.success {
+                RecoveredCall::Found(match output.success {
                     true => Ok(result),
                     false => Err(result),
                 })

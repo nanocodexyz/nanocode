@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use nanocode_durability::MemoryBlobStore;
+use nanocode_agent_core::events::AgentEventKind;
+use nanocode_durability::{BlobUrl, MemoryBlobStore};
 use nanocode_http::layer::{BoxFuture, Error as HttpError, Request, Response, Sender};
 use nanocode_http::types::StatusCode;
 use nanocode_process_contracts::{FileHost, ProcessFuture};
@@ -259,7 +260,7 @@ async fn run_direct(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
         .model("gemini-4-neon")
         .build()
         .map_err(|e| format!("agy img runtime: {e}"))?;
-    let (agent, _events) = runtime
+    let (agent, mut events) = runtime
         .spawn()
         .build()
         .await
@@ -271,7 +272,114 @@ async fn run_direct(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
         .result()
         .await
         .map_err(|e| format!("agy img turn: {e}"))?;
-    verify_direct_checkpoint_and_resume(&runtime, &agent, &blobs, &sender, fixtures).await
+    let results = tool_results(&mut events);
+    let calls =
+        verify_direct_checkpoint_and_resume(&runtime, &agent, &blobs, &sender, fixtures).await?;
+    verify_direct_events(&results, fixtures)?;
+    Ok(calls)
+}
+
+fn tool_results(events: &mut nanocode::AgentEvents) -> Vec<Value> {
+    let mut results = Vec::new();
+    while let Some(event) = events.try_recv() {
+        if event.kind == AgentEventKind::ToolResult {
+            results.push(serde_json::from_str(event.payload.get()).unwrap_or(Value::Null));
+        }
+    }
+    results
+}
+
+fn verify_direct_events(results: &[Value], fixtures: &Fixtures) -> Result<(), String> {
+    let mimes = [
+        "image/png",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/png",
+        "image/png",
+        "image/png",
+    ];
+    let texts = [
+        "BM25 ranking algorithm",
+        "<html>404</html>",
+        "File is empty",
+        "invalid ByteOffset -1: must be non-negative",
+        "unable to decode image",
+        "unsupported or corrupt image",
+        "exceeds the",
+    ];
+    let expected = direct_tool_calls().len();
+    if results.len() != expected {
+        return Err(format!(
+            "expected {expected} tool result events, got {}",
+            results.len()
+        ));
+    }
+    let (pdf, rest) = results.split_last().ok_or("missing PDF event")?;
+    let items = pdf["result"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !matches!(items, [text, file] if text["type"] == "input_text"
+        && text["text"].as_str().is_some_and(|s| s.contains("application/pdf"))
+        && file["type"] == "input_file"
+        && file["file_data"].as_str().and_then(BlobUrl::parse)
+            .is_some_and(|blob| blob.media_type() == "application/pdf"))
+    {
+        return Err(format!("direct PDF event has no offloaded file: {pdf}"));
+    }
+    let (media, plain) = rest.split_at(mimes.len());
+    verify_direct_media_events(media, &mimes)?;
+    for (idx, (event, text)) in plain.iter().zip(texts).enumerate() {
+        if !event["result"]
+            .as_str()
+            .is_some_and(|result| result.contains(text))
+        {
+            return Err(format!(
+                "direct event[{}] expected {text:?}: {event}",
+                idx + mimes.len()
+            ));
+        }
+    }
+    let raw = Value::from(results).to_string();
+    let leaked = [
+        &fixtures.png_b64,
+        &fixtures.jpeg_b64,
+        &fixtures.webp_b64,
+        &fixtures.pdf_b64,
+    ]
+    .into_iter()
+    .any(|data| raw.contains(data.as_str()));
+    if leaked || raw.contains(";base64,") {
+        return Err("direct tool result events leaked inline base64".to_owned());
+    }
+    Ok(())
+}
+
+fn verify_direct_media_events(media: &[Value], mimes: &[&str]) -> Result<(), String> {
+    for (idx, (event, mime)) in media.iter().zip(mimes).enumerate() {
+        let result = &event["result"];
+        let items = result.as_array().map(Vec::as_slice).unwrap_or_default();
+        let shown = format!("Showing binary file of type {mime}");
+        let texts = items
+            .iter()
+            .filter(|item| item["type"] == "input_text")
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>();
+        let images = items
+            .iter()
+            .filter(|item| item["type"] == "input_image")
+            .map(|item| item["image_url"].as_str().and_then(BlobUrl::parse))
+            .collect::<Vec<_>>();
+        let described = matches!(texts.as_slice(), [text] if text.contains(&shown));
+        let offloaded = matches!(images.as_slice(), [Some(blob)] if blob.media_type() == *mime);
+        if !described || !offloaded || items.len() != 2 {
+            return Err(format!(
+                "direct event[{idx}] carries no offloaded {mime} part: {event}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn verify_direct_checkpoint_and_resume(
@@ -469,7 +577,7 @@ await tools.read_file({ Path: "/sim/doc.pdf" });
         .model("gemini-4-neon")
         .build()
         .map_err(|e| format!("agy cm img runtime: {e}"))?;
-    let (agent, _events) = runtime
+    let (agent, mut events) = runtime
         .spawn()
         .build()
         .await
@@ -483,8 +591,48 @@ await tools.read_file({ Path: "/sim/doc.pdf" });
         .map_err(|e| format!("agy cm img turn: {e}"))?;
     let bodies = sender.bodies.get();
     verify_code_mode_bodies(&bodies, fixtures)?;
+    verify_code_mode_event(&tool_results(&mut events), fixtures)?;
     verify_custom_read_schema()?;
     Ok(bodies.len() as u64)
+}
+
+fn verify_code_mode_event(results: &[Value], fixtures: &Fixtures) -> Result<(), String> {
+    let top = results
+        .iter()
+        .filter(|event| event["tool"] == "exec" && event.get("parent_call_id").is_none())
+        .collect::<Vec<_>>();
+    let [event] = top.as_slice() else {
+        return Err(format!(
+            "expected 1 exec tool result event, got {}",
+            top.len()
+        ));
+    };
+    let image = json!({
+        "type": "input_image",
+        "image_url": format!("data:image/png;base64,{}", fixtures.png_b64),
+        "detail": "auto",
+    });
+    let items = event["result"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let described = items
+        .first()
+        .is_some_and(|item| item["type"] == "input_text" && item["text"].is_string());
+    let shown = items.get(1..).unwrap_or_default();
+    let pdf = json!({
+        "type": "input_file",
+        "file_data": format!("data:application/pdf;base64,{}", fixtures.pdf_b64),
+    });
+    if !described
+        || !matches!(shown, [first, second, third, file]
+        if *first == image && *second == image && *third == image && *file == pdf)
+    {
+        return Err(format!(
+            "agy cm img exec event does not carry its inline images: {event}"
+        ));
+    }
+    Ok(())
 }
 
 fn verify_code_mode_bodies(bodies: &[Value], fixtures: &Fixtures) -> Result<(), String> {
@@ -557,11 +705,160 @@ fn verify_custom_read_schema() -> Result<(), String> {
     Ok(())
 }
 
+const ATTACH: &str = "attach";
+
+struct Attach {
+    image_url: String,
+    file_data: String,
+}
+
+impl nanocode::FunctionHandler for Attach {
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: Value,
+        _context: nanocode::tools::ToolContext<'a>,
+    ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            Ok(json!({"content": [
+                {"type": "input_text", "text": "attached media"},
+                {"type": "input_image", "image_url": self.image_url, "detail": "auto"},
+                {"type": "input_file", "file_data": self.file_data},
+            ]}))
+        })
+    }
+}
+
+fn inline_media() -> Result<(String, String), String> {
+    let mut rng = Rng::derive(0, "antigravity inline media");
+    let noise = (0..768)
+        .map(|_| rng.draw().to_le_bytes()[0])
+        .collect::<Vec<_>>();
+    let image = Image::new(16, 16, Pixels::Rgb8(noise.clone()))
+        .ok_or("16x16 rgb image dimensions match buffer")?;
+    let pdf = [b"%PDF-1.4\n".as_slice(), noise.as_slice()].concat();
+    Ok((
+        nanocode_sys::base64::STANDARD.encode(encode_png(&image)),
+        nanocode_sys::base64::STANDARD.encode(&pdf),
+    ))
+}
+
+async fn run_inline(kv: &SimSql) -> Result<u64, String> {
+    let (png_b64, pdf_b64) = inline_media()?;
+    let tools = Tools::builder()
+        .without_defaults()
+        .tool(
+            nanocode::FunctionTool::new(
+                ATTACH,
+                "Attach simulated media",
+                json!({"type": "object", "properties": {}}),
+                Arc::new(Attach {
+                    image_url: format!("data:image/png;base64,{png_b64}"),
+                    file_data: format!("data:application/pdf;base64,{pdf_b64}"),
+                }),
+            )
+            .content_results(true),
+        )
+        .build()
+        .map_err(|e| format!("agy inline tools: {e}"))?;
+    let store = nanocode::session_store(kv.store()).map_err(|e| format!("session store: {e}"))?;
+    let sender = ScriptedSender::new(vec![
+        finish_chunk(
+            vec![json!({"functionCall": {"name": ATTACH, "args": {}}})],
+            Some("STOP"),
+        ),
+        stop_chunk("saw inline media"),
+    ]);
+    let runtime = Nanocode::builder()
+        .tools(tools)
+        .durability(store)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .google(test_harness(Arc::clone(&sender) as Arc<dyn Sender>, true))
+        .for_backend::<Gemini>()
+        .model("gemini-4-neon")
+        .build()
+        .map_err(|e| format!("agy inline runtime: {e}"))?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .build()
+        .await
+        .map_err(|e| format!("agy inline spawn: {e}"))?;
+    agent
+        .prompt(PromptRequest::new("attach media"))
+        .await
+        .map_err(|e| format!("agy inline admit: {e}"))?
+        .result()
+        .await
+        .map_err(|e| format!("agy inline turn: {e}"))?;
+    let results = tool_results(&mut events);
+    let bodies = sender.bodies.get();
+    verify_inline(&results, &bodies, &png_b64, &pdf_b64)?;
+    Ok(bodies.len() as u64)
+}
+
+fn verify_inline(
+    results: &[Value],
+    bodies: &[Value],
+    png_b64: &str,
+    pdf_b64: &str,
+) -> Result<(), String> {
+    let sent = bodies
+        .get(1)
+        .and_then(|body| body.pointer("/contents/2/parts/0/functionResponse/parts"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let whole = [("image/png", png_b64), ("application/pdf", pdf_b64)];
+    let kept = sent.iter().zip(whole).all(|(part, (mime, data))| {
+        part["inlineData"]["mimeType"] == mime && part["inlineData"]["data"] == data
+    });
+    if bodies.len() != 2 || sent.len() != whole.len() || !kept {
+        return Err("agy inline model request lost its media parts".to_owned());
+    }
+    let [event] = results else {
+        return Err(format!(
+            "expected 1 inline tool result event, got {}",
+            results.len()
+        ));
+    };
+    let items = event["result"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let described = items.first().is_some_and(|item| {
+        item["type"] == "input_text"
+            && item["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("attached media"))
+    });
+    let (png_bytes, pdf_bytes) = (png_b64.len(), pdf_b64.len());
+    let image_url = format!("data:image/png;base64,[omitted base64: {png_bytes} bytes]");
+    let file_data = format!("data:application/pdf;base64,[omitted base64: {pdf_bytes} bytes]");
+    let redacted = [
+        json!({
+            "type": "input_image",
+            "image_url": image_url,
+            "detail": "auto",
+            "encoded_bytes": png_bytes,
+        }),
+        json!({"type": "input_file", "file_data": file_data, "encoded_bytes": pdf_bytes}),
+    ];
+    if !described || items.get(1..) != Some(redacted.as_slice()) {
+        return Err(format!(
+            "inline tool result event is not redacted: {}",
+            event["result"]
+        ));
+    }
+    Ok(())
+}
+
 async fn run_all(kv: SimSql) -> Result<u64, String> {
     let fixtures = build_fixtures()?;
     let direct_calls = run_direct(&kv, &fixtures).await?;
     let code_mode_calls = run_code_mode(&kv, &fixtures).await?;
-    Ok(direct_calls + code_mode_calls)
+    let inline_calls = run_inline(&kv).await?;
+    Ok(direct_calls + code_mode_calls + inline_calls)
 }
 
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {

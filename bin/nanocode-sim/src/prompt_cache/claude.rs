@@ -13,8 +13,9 @@ use nanocode::{
     Agent, Claude, ClaudeClient, ClaudeHarness, DurableAgentExt, ForkRequest, HarnessFamily,
     ModelSelection, Nanocode, PromptRequest, SessionCheckpoint, Thinking,
     claude::{
-        ClaudeToolReply, ClaudeTools, ThinkingRetention as ClaudeThinkingRetention, ToolDefinition,
-        ToolResultContent,
+        ClaudeHookFuture, ClaudeLifecycleEvent, ClaudeLifecycleInvocation, ClaudeLifecycleOutcome,
+        ClaudeToolDecision, ClaudeToolHooks, ClaudeToolInvocation, ClaudeToolReply, ClaudeTools,
+        ThinkingRetention as ClaudeThinkingRetention, ToolDefinition, ToolResultContent,
         durability::ClaudeExtract,
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
@@ -2605,12 +2606,133 @@ fn check_direct_fallback_wire(seed: u64) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default)]
+struct CompactHook(Atom<Option<String>>);
+
+impl ClaudeToolHooks for CompactHook {
+    fn handles_lifecycle(&self, event: &ClaudeLifecycleEvent) -> bool {
+        matches!(event, ClaudeLifecycleEvent::PreCompact { .. })
+    }
+
+    fn lifecycle<'a>(
+        &'a self,
+        invocation: &'a ClaudeLifecycleInvocation,
+    ) -> ClaudeHookFuture<'a, Result<ClaudeLifecycleOutcome, String>> {
+        Box::pin(async move {
+            if let ClaudeLifecycleEvent::PreCompact {
+                custom_instructions,
+                ..
+            } = &invocation.event
+            {
+                self.0.set(Some(custom_instructions.clone()));
+            }
+            Ok(ClaudeLifecycleOutcome::default())
+        })
+    }
+
+    fn before<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: &'a Value,
+        _invocation: &'a ClaudeToolInvocation,
+    ) -> ClaudeHookFuture<'a, Result<ClaudeToolDecision, String>> {
+        Box::pin(async { Ok(ClaudeToolDecision::Allow) })
+    }
+}
+
+fn check_manual_compaction_instructions(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    run_sync(seed, "claude_manual_compaction_instructions", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let transport = MockTransport::scripted(
+                &clock,
+                vec![
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_manual_intro", MODEL_SONNET, "ok", 120, 16),
+                    },
+                    ScriptedReply::Sse {
+                        status: 400,
+                        body: json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "compaction parameter is not supported"
+                            }
+                        })
+                        .to_string(),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_manual_summary", MODEL_SONNET, "a summary", 120, 16),
+                    },
+                ],
+            );
+            let hook = Arc::new(CompactHook::default());
+            let (agent, _) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_SONNET,
+            )
+            .tool_hooks(hook.clone())
+            .build()
+            .map_err(|err| err.to_string())?;
+            let instructions = format!("Prioritize the project milestones for sample {seed}.");
+            run_prompt(&agent, PromptRequest::new("The first milestone is a demo.")).await?;
+            agent
+                .compact_with(&instructions)
+                .await
+                .map_err(|err| err.to_string())?;
+            if hook.0.get().as_deref() != Some(instructions.as_str()) {
+                return Err("PreCompact did not receive the summary instructions".to_owned());
+            }
+            run_prompt(
+                &agent,
+                PromptRequest::new("Continue with the next milestone."),
+            )
+            .await?;
+            check_manual_compaction_wire(&transport.captured(), &instructions)
+        }
+    })
+}
+
+fn check_manual_compaction_wire(
+    captured: &[CapturedRequest],
+    instructions: &str,
+) -> Result<(), String> {
+    let [_, server, fallback, next] = captured else {
+        return Err(format!(
+            "manual compaction expected four requests, got {}",
+            captured.len()
+        ));
+    };
+    let server = parse_wire(&server.body, "manual compaction server")?;
+    if !server["compaction"]["instructions"]
+        .as_str()
+        .is_some_and(|prompt| prompt.contains(instructions) && prompt.contains("<summary>"))
+    {
+        return Err("server compaction did not receive the full summary prompt".to_owned());
+    }
+    let fallback = parse_wire(&fallback.body, "manual compaction fallback")?;
+    if !messages_contain_text(&fallback, instructions) {
+        return Err("fallback compaction did not receive the summary instructions".to_owned());
+    }
+    let next = parse_wire(&next.body, "first turn after manual compaction")?;
+    if messages_contain_text(&next, instructions) {
+        return Err("summary instructions leaked into a subsequent turn".to_owned());
+    }
+    Ok(())
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
+    check_manual_compaction_instructions(seed)?;
+    stats.claude_checks += 1;
+    stats.compactions += 1;
     check_direct_fallback_wire(seed)?;
     check_folded_cache_ttl(seed, stats, digest)?;
     check_folded_requested_at(seed, stats, digest)?;

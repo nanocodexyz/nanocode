@@ -52,6 +52,7 @@ pub enum Mutation {
     InputFileUngated,
     ViewPdfDecodedAsImage,
     NestedPdfHidden,
+    CompactionWithoutTemplate,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

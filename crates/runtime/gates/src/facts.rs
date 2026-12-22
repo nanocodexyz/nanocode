@@ -2672,7 +2672,15 @@ impl FactLogs for GateFacts {
         state: String,
         summary: StateSummary,
     ) -> StoreFuture<'_, Result<(), StoreError>> {
-        Box::pin(async move { self.index.describe(&state, summary).await })
+        Box::pin(async move {
+            if summary.attributes.get("origin").is_some_and(|origin| origin == "fork")
+                && let Some(parent) = summary.parent.as_deref()
+                && let Some(extract) = self.bound(parent)
+            {
+                self.bind(&state, &extract).map_err(stored)?;
+            }
+            self.index.describe(&state, summary).await
+        })
     }
 
     fn history(
