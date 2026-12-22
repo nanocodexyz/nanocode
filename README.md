@@ -182,6 +182,7 @@ nanocode = { git = "https://github.com/nanocodexyz/nanocode" }
 
 In Rust, `agent.compact_with("Focus on open decisions").await?` adds instructions to one summary request.
 `agent.compact().await?` uses the harness default.
+Summary instructions guide compaction. They do not delete retained history.
 
 | Component | Repository |
 | --- | --- |
