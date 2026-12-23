@@ -361,6 +361,7 @@ default_table='
 1 request_close_pinned_wait_read_bravo pass --scenario request_close --seed 3
 1 request_close_pinned_wait_read_alpha pass --scenario request_close --seed 8
 1 canary_request_close_hold_subscribes_first canary:100 --scenario request_close --mutation hold_subscribes_first
+1 canary_request_close_headless_hand_hold_ignores_steer canary:8 --scenario request_close --mutation headless_hand_hold_ignores_steer
 1 canary_request_close_answers_unread canary:8 --scenario request_close --mutation gates_answers_unread
 1 canary_request_close_unlogged_cancel_ignored canary:8 --scenario request_close --mutation unlogged_cancel_ignored
 1 canary_request_close_resume_replays_active canary:8 --scenario request_close --mutation resume_replays_active

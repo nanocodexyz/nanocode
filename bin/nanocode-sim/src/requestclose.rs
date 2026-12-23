@@ -1,3 +1,5 @@
+mod headless_hold;
+
 use std::{
     future::Future,
     ops::Range,
@@ -59,6 +61,7 @@ pub enum RequestCloseMutation {
     LatePassReplacesAnswer,
     CompletionUsageDropped,
     HoldSubscribesFirst,
+    HeadlessHandHoldIgnoresSteer,
     AnswersUnread,
     UnloggedCancelIgnored,
     ResumeReplaysActive,
@@ -66,13 +69,14 @@ pub enum RequestCloseMutation {
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
         Self::LatePassReplacesAnswer,
         Self::CompletionUsageDropped,
         Self::HoldSubscribesFirst,
+        Self::HeadlessHandHoldIgnoresSteer,
         Self::AnswersUnread,
         Self::UnloggedCancelIgnored,
         Self::ResumeReplaysActive,
@@ -88,6 +92,7 @@ impl RequestCloseMutation {
             Self::LatePassReplacesAnswer => "late_pass_replaces_answer",
             Self::CompletionUsageDropped => "completion_usage_dropped",
             Self::HoldSubscribesFirst => "hold_subscribes_first",
+            Self::HeadlessHandHoldIgnoresSteer => "headless_hand_hold_ignores_steer",
             Self::AnswersUnread => nanocode_gates::sim::Mutation::AnswersUnread.name(),
             Self::UnloggedCancelIgnored => "unlogged_cancel_ignored",
             Self::ResumeReplaysActive => "resume_replays_active",
@@ -112,6 +117,7 @@ impl RequestCloseMutation {
             Self::None
             | Self::CancelHoldKept
             | Self::HoldSubscribesFirst
+            | Self::HeadlessHandHoldIgnoresSteer
             | Self::AnswersUnread
             | Self::CancelMarkUnread => inbox_sim::Mutation::None,
         });
@@ -120,10 +126,11 @@ impl RequestCloseMutation {
         } else {
             nanocode_agent::backend::sim::Mutation::None
         });
-        nanocode::claude::sim::mutate(if self == Self::HoldSubscribesFirst {
-            nanocode::claude::sim::Mutation::HoldSubscribesFirst
-        } else {
-            nanocode::claude::sim::Mutation::None
+        use nanocode::claude::sim::{Mutation, mutate};
+        mutate(match self {
+            Self::HoldSubscribesFirst => Mutation::HoldSubscribesFirst,
+            Self::HeadlessHandHoldIgnoresSteer => Mutation::HeadlessHandHoldIgnoresSteer,
+            _ => Mutation::None,
         });
         nanocode_gates::sim::mutate(if self == Self::AnswersUnread {
             nanocode_gates::sim::Mutation::AnswersUnread
@@ -1172,6 +1179,26 @@ fn simulate(seed: u64) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
+    let clock = Clock::new();
+    let calls = Arc::new(AtomicU64::new(0));
+    let (ended, hold) = crate::host::entered(seed, &clock, || {
+        epoch(
+            seed,
+            &clock,
+            "headless Bash hold",
+            headless_hold::run(Arc::clone(&calls)),
+        )
+    });
+    let calls = calls.load(Ordering::Acquire);
+    stats.cases += 1;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    match (ended, hold) {
+        (Ended::Finished, Some(Ok(()))) => {}
+        (Ended::Finished, Some(Err(error))) => wrong.push(error),
+        (ended, _) => wrong.push(format!("headless Bash hold ended {ended:?}")),
+    }
     for case in CASES {
         let (run, calls) = simulate_case(seed, case);
         stats.cases += 1;

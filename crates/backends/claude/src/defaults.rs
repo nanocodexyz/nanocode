@@ -230,11 +230,13 @@ pub(crate) fn install_default_tools_with_providers(
         tools
     } else {
         match delivery {
-            crate::claude_bash::Delivery::Held => tools.turn_hold(move |_| held.hold()),
+            crate::claude_bash::Delivery::Held => {
+                tools.turn_hold(move |steered| held.hold(steered))
+            }
             crate::claude_bash::Delivery::Merged => {
                 let merged = held.clone();
                 tools
-                    .turn_hold(move |_| held.hold())
+                    .turn_hold(move |steered| held.hold(steered))
                     .round_notices(move || {
                         merged
                             .round_notices()
