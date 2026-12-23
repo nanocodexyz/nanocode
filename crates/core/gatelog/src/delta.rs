@@ -87,6 +87,11 @@ pub(crate) fn remember(windows: &Windows, session_key: u64, seq: u64, chained: b
     });
 }
 
+fn tail_window(plain: &[u8]) -> &[u8] {
+    let start = plain.len().saturating_sub(DELTA_WINDOW_MAX);
+    plain.get(start..).unwrap_or(plain)
+}
+
 fn push_window(window: &mut Vec<u8>, plain: &[u8]) {
     if plain.len() >= DELTA_WINDOW_MAX {
         window.clear();
@@ -461,11 +466,14 @@ impl Undelta {
                 })?;
                 self.window.clear();
                 push_window(&mut self.window, &previous);
-                let dict = if windowed { &self.window[..] } else { &previous[..] };
-                decode(self.session_key, body, dict)
+                decode(self.session_key, body, &self.window)
             }
             Previous::Plain(previous) if follows => {
-                let dict = if windowed { &self.window[..] } else { previous.plain() };
+                let dict = if windowed {
+                    &self.window[..]
+                } else {
+                    tail_window(previous.plain())
+                };
                 decode(self.session_key, body, dict)
             }
             _ => {
