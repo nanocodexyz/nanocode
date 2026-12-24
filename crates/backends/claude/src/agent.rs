@@ -8261,6 +8261,15 @@ impl LifecycleBackend for Driver {
         Ok(serde_json::json!({ "prompt": prompt }))
     }
 
+    fn recordable_prompt(&self, mut prompt: Prompt) -> BackendFuture<Prompt> {
+        Box::pin(async move {
+            if !crate::sim::mutated(crate::sim::Mutation::PromptImageUnbounded) {
+                crate::prompt::bound_images(&mut prompt).await;
+            }
+            prompt
+        })
+    }
+
     fn harness_family(&self) -> HarnessFamily {
         HarnessFamily::Claude
     }

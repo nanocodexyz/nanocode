@@ -68,6 +68,7 @@ mod pgpool;
 mod pi_parity;
 mod plog;
 mod prompt_cache;
+mod promptimage;
 mod refusals;
 mod repocache;
 mod requestclose;
