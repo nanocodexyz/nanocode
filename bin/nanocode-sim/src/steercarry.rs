@@ -108,6 +108,7 @@ pub enum CarryMutation {
     ClaudeFoldedDateRefreshed,
     CodexFactsStaleFoldKept,
     ClaudeMaxTokensKeepsThinking,
+    ClaudePromptImageUnbounded,
     AntigravityFactsResumeExecutes,
     AntigravityFactsTurnUnseeded,
     AntigravityFactsRedispatches,
@@ -128,7 +129,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 60] = [
+    const ALL: [Self; 61] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -172,6 +173,7 @@ impl CarryMutation {
         Self::ClaudeFoldedDateRefreshed,
         Self::CodexFactsStaleFoldKept,
         Self::ClaudeMaxTokensKeepsThinking,
+        Self::ClaudePromptImageUnbounded,
         Self::AntigravityFactsResumeExecutes,
         Self::AntigravityFactsTurnUnseeded,
         Self::AntigravityFactsRedispatches,
@@ -242,6 +244,7 @@ impl CarryMutation {
             Self::ClaudeFoldedDateRefreshed => "claude_folded_date_refreshed",
             Self::CodexFactsStaleFoldKept => "codex_facts_stale_fold_kept",
             Self::ClaudeMaxTokensKeepsThinking => "claude_max_tokens_keeps_thinking",
+            Self::ClaudePromptImageUnbounded => "claude_prompt_image_unbounded",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::AntigravityFactsTurnUnseeded => "antigravity_facts_turn_unseeded",
             Self::AntigravityFactsRedispatches => "antigravity_facts_redispatches",
@@ -340,7 +343,8 @@ impl CarryMutation {
             | Self::GatesSteerReadFromOperations
             | Self::GatesHistoryPendingSteersShown
             | Self::GatesTurnOutputSkipped
-            | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
+            | Self::ClaudeMaxTokensKeepsThinking
+            | Self::ClaudePromptImageUnbounded => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -412,6 +416,9 @@ impl CarryMutation {
             Self::ClaudeFoldedDateRefreshed => nanocode::claude::sim::Mutation::FoldedDateRefreshed,
             Self::ClaudeMaxTokensKeepsThinking => {
                 nanocode::claude::sim::Mutation::MaxTokensKeepsThinking
+            }
+            Self::ClaudePromptImageUnbounded => {
+                nanocode::claude::sim::Mutation::PromptImageUnbounded
             }
             _ => nanocode::claude::sim::Mutation::None,
         }
@@ -1283,7 +1290,8 @@ async fn carry_turn(
         | CarryMutation::GatesSteerReadFromOperations
         | CarryMutation::GatesHistoryPendingSteersShown
         | CarryMutation::GatesTurnOutputSkipped
-        | CarryMutation::ClaudeMaxTokensKeepsThinking => {
+        | CarryMutation::ClaudeMaxTokensKeepsThinking
+        | CarryMutation::ClaudePromptImageUnbounded => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -2289,6 +2297,17 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("max_tokens_thinking {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    nanocode::claude::sim::mutate(mutation.claude());
+    let promptimage = crate::promptimage::check(seed);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    match promptimage {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("prompt_image {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }

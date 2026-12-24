@@ -1149,6 +1149,7 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let admitted_id = request_id.clone();
         let (request, key, _, resuming) = self.admit(admitted_id.as_deref()).await?;
+        let prompt = self.recordable_prompt(prompt).await;
         let durable = match (&self.turns, &request_id) {
             (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
                 Begun::Run(turns, id) => Some((turns, id)),
@@ -1230,6 +1231,13 @@ impl Agent {
         })
     }
 
+    async fn recordable_prompt(&self, prompt: Prompt) -> Prompt {
+        match &self.turns {
+            Some(_) => self.backend.recordable_prompt(prompt).await,
+            None => prompt,
+        }
+    }
+
     fn durable_request_id(&self, request_id: Option<String>) -> Option<String> {
         match &self.turns {
             Some(_) => Some(request_id.unwrap_or_else(|| nanocode_platform::uuid_v7().to_string())),
@@ -1306,6 +1314,7 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let admitted_id = request_id.clone();
         let (request, key, interrupted, resuming) = self.admit(admitted_id.as_deref()).await?;
+        let prompt = self.recordable_prompt(prompt).await;
         let cancel_on_admission = cancel_on_admission
             || request_id
                 .as_deref()
