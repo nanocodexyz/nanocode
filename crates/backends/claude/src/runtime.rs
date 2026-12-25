@@ -163,6 +163,10 @@ impl Default for ClaudeHarness {
 }
 
 impl RuntimeBackend for ClaudeHarness {
+    fn supports_loop_guard(&self) -> bool {
+        true
+    }
+
     fn is_harness(&self) -> bool {
         true
     }
@@ -261,6 +265,9 @@ impl RuntimeBackend for ClaudeHarness {
             if let Some(configure) = configure {
                 builder =
                     configure(&spec, builder)?.workspace(workspace.to_string_lossy().into_owned());
+            }
+            if let Some(guard) = settings.loop_guard.clone() {
+                builder = builder.loop_guard(guard);
             }
             if let Some(deadline) = deadline {
                 builder = builder.deadline(deadline);

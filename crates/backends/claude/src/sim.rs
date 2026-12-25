@@ -113,9 +113,13 @@ pub enum Mutation {
     SeededHistoryRefused,
     HeadlessHandHoldIgnoresSteer,
     CancelLeavesToolUnsettled,
+    LifecycleFailsOpen,
+    LifecycleRepeatsInterrupted,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+
+pub use crate::hooks::run_lifecycle_hooks;
 
 #[doc(hidden)]
 pub use crate::agent::images::{evict_images_counts_for_sim, evict_images_for_sim};

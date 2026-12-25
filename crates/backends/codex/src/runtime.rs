@@ -144,6 +144,10 @@ impl Default for CodexHarness {
 }
 
 impl RuntimeBackend for CodexHarness {
+    fn supports_loop_guard(&self) -> bool {
+        true
+    }
+
     fn is_harness(&self) -> bool {
         true
     }
@@ -237,6 +241,9 @@ impl RuntimeBackend for CodexHarness {
             }
             if let Some(configure) = configure {
                 builder = configure(builder)?.workspace(workspace.to_path_buf());
+            }
+            if let Some(guard) = settings.loop_guard.clone() {
+                builder = builder.loop_guard(guard);
             }
             if let Some(preferred) = spec.options.selected_reasoning_mode() {
                 builder = builder.reasoning_mode(
