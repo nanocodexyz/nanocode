@@ -93,6 +93,7 @@ pub enum Mutation {
     UnsentCellMoved,
     UnsentCellAnyOutcome,
     ModelCallSpanMissing,
+    SubscriptionHarnessResetSkipped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

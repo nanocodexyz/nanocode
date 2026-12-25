@@ -601,6 +601,10 @@ fn assemble(
                     NanocodeError::InvalidRequest(format!("invalid backend identity: {error}"))
                 })?;
                 if let Some(extract) = backend.gate_extract(names.clone()) {
+                    if !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::ExtractUnbound)
+                    {
+                        facts.register_family(family.as_str(), Arc::clone(&extract));
+                    }
                     extracts.push((family, extract));
                 }
             }

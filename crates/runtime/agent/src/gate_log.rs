@@ -135,6 +135,7 @@ pub mod sim {
         ArchivedTurnUnread,
         PromptUnacked,
         UnlistedUsesDropped,
+        ChildrenExtractDefault,
         SteerUnacked,
         FencedLogReused,
         ForkTurnsUnhooked,

@@ -37,6 +37,7 @@ use serde_json::{json, value::RawValue};
 use super::{Invariant, Run, workload::Workload};
 
 mod gemini;
+mod mixed;
 use crate::{
     executor::{Clock, Ended, Executor, Task},
     rng::Rng,
@@ -68,10 +69,16 @@ pub enum Mutation {
     ListingResumes,
     ReopenByNumber,
     UnlistedUsesDropped,
+    ChildrenExtractDefault,
+    FamilyResolvePinsBound,
+    FamilyDescribedBypassesReplace,
+    FamilyResolveRereadsLive,
+    FamilyResolveLocksBeforeOpen,
+    FamilyBindMutatesInsideCas,
     CompactionReadAsModelOut,
 }
 
-pub const ALL: [Mutation; 25] = [
+pub const ALL: [Mutation; 31] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -96,6 +103,12 @@ pub const ALL: [Mutation; 25] = [
     Mutation::ListingResumes,
     Mutation::ReopenByNumber,
     Mutation::UnlistedUsesDropped,
+    Mutation::ChildrenExtractDefault,
+    Mutation::FamilyResolvePinsBound,
+    Mutation::FamilyDescribedBypassesReplace,
+    Mutation::FamilyResolveRereadsLive,
+    Mutation::FamilyResolveLocksBeforeOpen,
+    Mutation::FamilyBindMutatesInsideCas,
     Mutation::CompactionReadAsModelOut,
 ];
 
@@ -126,6 +139,12 @@ impl Mutation {
             Self::ListingResumes => "subagents_listing_resumes",
             Self::ReopenByNumber => "subagents_reopen_by_number",
             Self::UnlistedUsesDropped => "subagents_unlisted_uses_dropped",
+            Self::ChildrenExtractDefault => "subagents_children_extract_default",
+            Self::FamilyResolvePinsBound => "subagents_family_resolve_pins_bound",
+            Self::FamilyDescribedBypassesReplace => "subagents_family_described_bypasses_replace",
+            Self::FamilyResolveRereadsLive => "subagents_family_resolve_rereads_live",
+            Self::FamilyResolveLocksBeforeOpen => "subagents_family_resolve_locks_before_open",
+            Self::FamilyBindMutatesInsideCas => "subagents_family_bind_mutates_inside_cas",
             Self::CompactionReadAsModelOut => "subagents_compaction_read_as_model_out",
         }
     }
@@ -136,6 +155,12 @@ impl Mutation {
             Self::SpawnUnprobed => Invariant::D3,
             Self::TreeFromResults
             | Self::UnlistedUsesDropped
+            | Self::ChildrenExtractDefault
+            | Self::FamilyResolvePinsBound
+            | Self::FamilyDescribedBypassesReplace
+            | Self::FamilyResolveRereadsLive
+            | Self::FamilyResolveLocksBeforeOpen
+            | Self::FamilyBindMutatesInsideCas
             | Self::CompactionReadAsModelOut => Invariant::D1,
             Self::TurnUnlogged => Invariant::D1,
             Self::ChildUnkeyed => Invariant::D1,
@@ -181,6 +206,12 @@ impl Mutation {
             Self::ChildInMemory
             | Self::CodexChildInMemory
             | Self::UnlistedUsesDropped
+            | Self::ChildrenExtractDefault
+            | Self::FamilyResolvePinsBound
+            | Self::FamilyDescribedBypassesReplace
+            | Self::FamilyResolveRereadsLive
+            | Self::FamilyResolveLocksBeforeOpen
+            | Self::FamilyBindMutatesInsideCas
             | Self::ModelUnrestored
             | Self::GeminiForkIdMinted
             | Self::GeminiResultFormatted => Crate::None,
@@ -200,6 +231,9 @@ impl Mutation {
     const fn gates(self) -> nanocode_agent::gate_log_sim::Mutation {
         match self {
             Self::UnlistedUsesDropped => nanocode_agent::gate_log_sim::Mutation::UnlistedUsesDropped,
+            Self::ChildrenExtractDefault => {
+                nanocode_agent::gate_log_sim::Mutation::ChildrenExtractDefault
+            }
             _ => nanocode_agent::gate_log_sim::Mutation::None,
         }
     }
@@ -274,6 +308,7 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_crash_before_spawn_record",
     "subagents_live_crash_after_spawn_record",
     "subagents_compacted_reopened",
+    "subagents_mixed_family_extract",
 ];
 
 const SCOPE: &str = "write-set-subagents";
@@ -1688,6 +1723,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     live_scenario(run, &live_plan, Family::of(run.seed))?;
     live_scenario(run, &live_plan, Family::Gemini)?;
     compacted_scenario(run, &live_plan)?;
+    mixed::scenario(run, &live_plan)?;
     run.count("subagents_children", plan.agents.len() as u64);
     run.count("subagents_sends", plan.sends.len() as u64);
     run.count("subagents_appends", total);
@@ -1700,10 +1736,24 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         .into_iter()
         .find(|mutation| run.is(super::WriteSetMutation::Subagents(*mutation)));
     nanocode_subagents::sim::mutate(mutation.map_or(Crate::None, Mutation::crate_mutation));
-    nanocode_gates::sim::mutate(if mutation == Some(Mutation::ProbeSkipped) {
-        nanocode_gates::sim::Mutation::ReplayedUntipped
-    } else {
-        nanocode_gates::sim::Mutation::None
+    nanocode_gates::sim::mutate(match mutation {
+        Some(Mutation::ProbeSkipped) => nanocode_gates::sim::Mutation::ReplayedUntipped,
+        Some(Mutation::FamilyResolvePinsBound) => {
+            nanocode_gates::sim::Mutation::FamilyResolvePinsBound
+        }
+        Some(Mutation::FamilyDescribedBypassesReplace) => {
+            nanocode_gates::sim::Mutation::FamilyDescribedBypassesReplace
+        }
+        Some(Mutation::FamilyResolveRereadsLive) => {
+            nanocode_gates::sim::Mutation::FamilyResolveRereadsLive
+        }
+        Some(Mutation::FamilyResolveLocksBeforeOpen) => {
+            nanocode_gates::sim::Mutation::FamilyResolveLocksBeforeOpen
+        }
+        Some(Mutation::FamilyBindMutatesInsideCas) => {
+            nanocode_gates::sim::Mutation::FamilyBindMutatesInsideCas
+        }
+        _ => nanocode_gates::sim::Mutation::None,
     });
     nanocode_agent::gate_log_sim::mutate(
         mutation.map_or(nanocode_agent::gate_log_sim::Mutation::None, Mutation::gates),

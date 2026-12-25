@@ -501,6 +501,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
     }
 
+    fn recordable_prompt(&self, prompt: Prompt) -> BackendFuture<Prompt> {
+        Box::pin(async move { prompt })
+    }
+
     fn harness_family(&self) -> crate::HarnessFamily;
 
     fn capabilities(&self) -> Capabilities;

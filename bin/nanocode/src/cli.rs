@@ -17,6 +17,7 @@ pub struct Cli {
 
 #[derive(Debug)]
 pub enum Command {
+    Acp(SessionArgs),
     Hand(HandArgs),
     Sessions(SessionsArgs),
     Log(LogArgs),
@@ -893,6 +894,11 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
             .about("List saved sessions (current workspace unless --all)")
             .groups(&[SESSIONS]),
         LOG,
+        arguments::Command::new("acp")
+            .about(
+                "Run an Agent Client Protocol (ACP) v1 JSON-RPC server over stdio backed by the persistent runtime and gate log",
+            )
+            .groups(&[SESSION, GATEWAY, GOOGLE, REMOTE]),
         arguments::Command::new("exec")
             .about(
                 "Run one prompt without the terminal interface, streaming the reply to stdout and reasoning summaries and tool calls to stderr",
@@ -954,6 +960,7 @@ impl Cli {
 impl Command {
     fn from_matches(name: &str, matches: &Matches) -> Self {
         match name {
+            "acp" => Self::Acp(SessionArgs::from_matches(matches)),
             "hand" => Self::Hand(HandArgs::from_matches(matches)),
             "sessions" => Self::Sessions(SessionsArgs::from_matches(matches)),
             "log" => Self::Log(LogArgs::from_matches(matches)),

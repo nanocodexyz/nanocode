@@ -109,7 +109,7 @@ default_table='
 1 canary_drop_cancelled_prompt canary:100 --scenario runtime --mutation drop-cancelled-prompt
 1 canary_runtime_prompt_unacked canary:16 --scenario runtime --store log --mutation prompt-unacked
 1 canary_runtime_resumed_order_lost canary:100 --scenario runtime --store log --children remote --mutation resumed-order-lost
-1 canary_runtime_close_by_prompt canary:256 --scenario runtime --store log --children remote --mutation close-by-prompt
+1 canary_runtime_close_by_prompt canary:512 --scenario runtime --store log --children remote --mutation close-by-prompt
 1 canary_websocket_corrupt_payload canary --scenario websocket --mutation corrupt_payload
 1 canary_websocket_drop_client_byte canary --scenario websocket --mutation drop_client_byte
 1 canary_websocket_hold_eof canary --scenario websocket --mutation hold_eof
@@ -263,6 +263,18 @@ default_table='
 4 board_steer pass --scenario board_steer
 2 board_steer_twice pass --scenario board_steer --twice
 1 canary_board_steer_lost_on_move canary:40 --scenario board_steer --mutation steer_lost_on_move
+4 acp pass --scenario acp
+1 acp_twice pass --scenario acp --twice
+1 canary_acp_pre_init_allowed canary:8 --scenario acp --mutation pre_init_allowed
+1 canary_acp_replays_interrupted_on_load canary:8 --scenario acp --mutation replays_interrupted_on_load
+1 canary_acp_drops_cancelled_stop_reason canary:8 --scenario acp --mutation drops_cancelled_stop_reason
+1 canary_acp_drops_unknown_session_code canary:8 --scenario acp --mutation drops_unknown_session_code
+1 canary_acp_shares_gate_facts_across_hosts canary:8 --scenario acp --mutation shares_gate_facts_across_hosts
+1 canary_acp_advertises_fixed_model_mutable canary:8 --scenario acp --mutation advertises_fixed_model_mutable
+1 canary_acp_exposes_nested_code_cell canary:8 --scenario acp --mutation exposes_nested_code_cell
+1 canary_acp_drops_command_terminal_meta canary:8 --scenario acp --mutation drops_command_terminal_meta
+1 canary_acp_shows_failed_patch_diff canary:8 --scenario acp --mutation shows_failed_patch_diff
+1 canary_acp_marks_non_zero_exit_completed canary:8 --scenario acp --mutation marks_non_zero_exit_completed
 1 canary_board_steer_redelivered_after_heed canary:40 --scenario board_steer --mutation steer_redelivered_after_heed
 1 canary_board_heed_from_stale_claim canary:40 --scenario board_steer --mutation heed_from_stale_claim
 1 canary_board_leases_never_expire canary:50 --scenario board --mutation leases_never_expire
@@ -339,6 +351,7 @@ default_table='
 1 canary_codex_cancel_leaves_tool_unsettled canary:4 --scenario steer_carry --mutation codex_cancel_leaves_tool_unsettled
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
+1 canary_claude_prompt_image_unbounded canary:4 --scenario steer_carry --mutation claude_prompt_image_unbounded
 1 canary_codex_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation codex_facts_stale_fold_kept
 1 canary_codex_continuation_unrestored canary:16 --scenario steer_carry --mutation codex_continuation_unrestored
 1 canary_codex_result_untruncated canary:16 --scenario steer_carry --mutation codex_result_untruncated
@@ -478,6 +491,16 @@ default_table='
 1 canary_antigravity_composite_refusal_returns_unknown canary:8 --scenario antigravity_durable --mutation antigravity_composite_refusal_returns_unknown
 1 canary_antigravity_model_call_span_missing canary:8 --scenario antigravity_durable --mutation antigravity_model_call_span_missing
 1 canary_antigravity_first_event_latency_missing canary:8 --scenario antigravity_durable --mutation antigravity_first_event_latency_missing
+1 canary_antigravity_subscription_cas_deadlocks canary:8 --scenario antigravity_durable --mutation antigravity_subscription_cas_deadlocks
+1 canary_antigravity_subscription_transient_latched canary:8 --scenario antigravity_durable --mutation antigravity_subscription_transient_latched
+1 canary_antigravity_subscription_cancel_deadlocks canary:8 --scenario antigravity_durable --mutation antigravity_subscription_cancel_deadlocks
+1 canary_antigravity_subscription_cancel_drops_rotation canary:8 --scenario antigravity_durable --mutation antigravity_subscription_cancel_drops_rotation
+1 canary_antigravity_subscription_cas_drops_rotation canary:8 --scenario antigravity_durable --mutation antigravity_subscription_cas_drops_rotation
+1 canary_antigravity_subscription_invalid_grant_premature canary:8 --scenario antigravity_durable --mutation antigravity_subscription_invalid_grant_premature
+1 canary_antigravity_subscription_ready_invalidate_race canary:8 --scenario antigravity_durable --mutation antigravity_subscription_ready_invalidate_race
+1 canary_antigravity_subscription_stale_project canary:8 --scenario antigravity_durable --mutation antigravity_subscription_stale_project
+1 canary_antigravity_subscription_login_reload_skipped canary:8 --scenario antigravity_durable --mutation antigravity_subscription_login_reload_skipped
+1 canary_antigravity_subscription_harness_reset_skipped canary:8 --scenario antigravity_durable --mutation antigravity_subscription_harness_reset_skipped
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress
@@ -880,6 +903,12 @@ default_table='
 1 canary_write_set_subagents_gemini_fork_id_minted canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_fork_id_minted
 1 canary_write_set_subagents_gemini_result_formatted canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_result_formatted
 1 canary_write_set_subagents_compaction_read_as_model_out canary:16 --scenario write_set --subject subagents --mutation subagents_compaction_read_as_model_out
+1 canary_write_set_subagents_children_extract_default canary:16 --scenario write_set --subject subagents --mutation subagents_children_extract_default
+1 canary_write_set_subagents_family_resolve_pins_bound canary:16 --scenario write_set --subject subagents --mutation subagents_family_resolve_pins_bound
+1 canary_write_set_subagents_family_described_bypasses_replace canary:16 --scenario write_set --subject subagents --mutation subagents_family_described_bypasses_replace
+1 canary_write_set_subagents_family_resolve_rereads_live canary:16 --scenario write_set --subject subagents --mutation subagents_family_resolve_rereads_live
+1 canary_write_set_subagents_family_resolve_locks_before_open canary:16 --scenario write_set --subject subagents --mutation subagents_family_resolve_locks_before_open
+1 canary_write_set_subagents_family_bind_mutates_inside_cas canary:16 --scenario write_set --subject subagents --mutation subagents_family_bind_mutates_inside_cas
 
 4 scope pass --scenario scope
 1 scope_twice pass --scenario scope --twice

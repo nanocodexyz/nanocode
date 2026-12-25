@@ -30,11 +30,13 @@ mod computer;
 mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]
 pub use gate_sessions::{GateLogs, gate_sessions};
+pub mod acp;
 #[cfg(not(target_family = "wasm"))]
 mod process_routes;
 #[cfg(not(target_family = "wasm"))]
 mod runners;
 pub mod sim;
+pub mod tool_display;
 
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
@@ -507,20 +509,20 @@ fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinF
                     match F::home_gates(home) {
                         Some(open) => open.await,
                         None => Err(nanocode_durability::StoreError::Backend(
-                            "no default gate store: give the runtime builder durability"
-                                .to_owned(),
+                            "no default gate store: give the runtime builder durability".to_owned(),
                         )),
                     }
                 })
             })
             .join()
             .map_err(|_| {
-                nanocode_durability::StoreError::Backend(
-                    "opening the gate log panicked".to_owned(),
-                )
+                nanocode_durability::StoreError::Backend("opening the gate log panicked".to_owned())
             })?
     })?;
     let (_, logs) = gate_sessions(gates, first);
+    for (family, extract) in extracts {
+        logs.facts().register_family(family.as_str(), extract);
+    }
     Ok(Arc::clone(logs.facts()))
 }
 

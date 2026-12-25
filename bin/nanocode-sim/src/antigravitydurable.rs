@@ -18,6 +18,7 @@ mod steers;
 mod streak;
 mod subscription;
 mod telemetry;
+mod subscription_auth;
 mod unsent_cell;
 mod user_rules;
 mod workspace;
@@ -155,10 +156,20 @@ pub enum AntigravityMutation {
     CompositeRefusalReturnsUnknown,
     ModelCallSpanMissing,
     FirstEventLatencyMissing,
+    SubscriptionCasDeadlocks,
+    SubscriptionTransientLatched,
+    SubscriptionCancelDeadlocks,
+    SubscriptionCancelDropsRotation,
+    SubscriptionCasDropsRotation,
+    SubscriptionInvalidGrantPremature,
+    SubscriptionReadyInvalidateRace,
+    SubscriptionStaleProject,
+    SubscriptionLoginReloadSkipped,
+    SubscriptionHarnessResetSkipped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 80] = [
+    const ALL: [Self; 90] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -239,6 +250,16 @@ impl AntigravityMutation {
         Self::CompositeRefusalReturnsUnknown,
         Self::ModelCallSpanMissing,
         Self::FirstEventLatencyMissing,
+        Self::SubscriptionCasDeadlocks,
+        Self::SubscriptionTransientLatched,
+        Self::SubscriptionCancelDeadlocks,
+        Self::SubscriptionCancelDropsRotation,
+        Self::SubscriptionCasDropsRotation,
+        Self::SubscriptionInvalidGrantPremature,
+        Self::SubscriptionReadyInvalidateRace,
+        Self::SubscriptionStaleProject,
+        Self::SubscriptionLoginReloadSkipped,
+        Self::SubscriptionHarnessResetSkipped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -331,6 +352,24 @@ impl AntigravityMutation {
             Self::CompositeRefusalReturnsUnknown => "antigravity_composite_refusal_returns_unknown",
             Self::ModelCallSpanMissing => "antigravity_model_call_span_missing",
             Self::FirstEventLatencyMissing => "antigravity_first_event_latency_missing",
+            Self::SubscriptionCasDeadlocks => "antigravity_subscription_cas_deadlocks",
+            Self::SubscriptionTransientLatched => "antigravity_subscription_transient_latched",
+            Self::SubscriptionCancelDeadlocks => "antigravity_subscription_cancel_deadlocks",
+            Self::SubscriptionCancelDropsRotation => {
+                "antigravity_subscription_cancel_drops_rotation"
+            }
+            Self::SubscriptionCasDropsRotation => "antigravity_subscription_cas_drops_rotation",
+            Self::SubscriptionInvalidGrantPremature => {
+                "antigravity_subscription_invalid_grant_premature"
+            }
+            Self::SubscriptionReadyInvalidateRace => {
+                "antigravity_subscription_ready_invalidate_race"
+            }
+            Self::SubscriptionStaleProject => "antigravity_subscription_stale_project",
+            Self::SubscriptionLoginReloadSkipped => "antigravity_subscription_login_reload_skipped",
+            Self::SubscriptionHarnessResetSkipped => {
+                "antigravity_subscription_harness_reset_skipped"
+            }
         }
     }
 
@@ -392,7 +431,17 @@ impl AntigravityMutation {
             Self::UnsentCellMoved => Production::UnsentCellMoved,
             Self::UnsentCellAnyOutcome => Production::UnsentCellAnyOutcome,
             Self::ModelCallSpanMissing => Production::ModelCallSpanMissing,
+            Self::SubscriptionHarnessResetSkipped => Production::SubscriptionHarnessResetSkipped,
             Self::FirstEventLatencyMissing
+            | Self::SubscriptionCasDeadlocks
+            | Self::SubscriptionTransientLatched
+            | Self::SubscriptionCancelDeadlocks
+            | Self::SubscriptionCancelDropsRotation
+            | Self::SubscriptionCasDropsRotation
+            | Self::SubscriptionInvalidGrantPremature
+            | Self::SubscriptionReadyInvalidateRace
+            | Self::SubscriptionStaleProject
+            | Self::SubscriptionLoginReloadSkipped
             | Self::CompositeRecoverShortCircuitsUnsent
             | Self::CompositeMissReturnsUnsent
             | Self::CompositeRefusalReturnsUnknown
@@ -459,6 +508,33 @@ impl AntigravityMutation {
             }
             Self::WebSearchUsesAgent => {
                 nanocode_backend_antigravity_client::sim::Mutation::WebSearchUsesAgent
+            }
+            Self::SubscriptionCasDeadlocks => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionCasDeadlocks
+            }
+            Self::SubscriptionTransientLatched => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionTransientLatched
+            }
+            Self::SubscriptionCancelDeadlocks => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionCancelDeadlocks
+            }
+            Self::SubscriptionCancelDropsRotation => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionCancelDropsRotation
+            }
+            Self::SubscriptionCasDropsRotation => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionCasDropsRotation
+            }
+            Self::SubscriptionInvalidGrantPremature => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionInvalidGrantPremature
+            }
+            Self::SubscriptionReadyInvalidateRace => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionReadyInvalidateRace
+            }
+            Self::SubscriptionStaleProject => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionStaleProject
+            }
+            Self::SubscriptionLoginReloadSkipped => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionLoginReloadSkipped
             }
             _ => nanocode_backend_antigravity_client::sim::Mutation::None,
         }
@@ -554,7 +630,17 @@ impl AntigravityMutation {
             | Self::CompositeMissReturnsUnsent
             | Self::CompositeRefusalReturnsUnknown
             | Self::ModelCallSpanMissing
-            | Self::FirstEventLatencyMissing => Types::None,
+            | Self::FirstEventLatencyMissing
+            | Self::SubscriptionCasDeadlocks
+            | Self::SubscriptionTransientLatched
+            | Self::SubscriptionCancelDeadlocks
+            | Self::SubscriptionCancelDropsRotation
+            | Self::SubscriptionCasDropsRotation
+            | Self::SubscriptionInvalidGrantPremature
+            | Self::SubscriptionReadyInvalidateRace
+            | Self::SubscriptionStaleProject
+            | Self::SubscriptionLoginReloadSkipped
+            | Self::SubscriptionHarnessResetSkipped => Types::None,
         }
     }
 
@@ -1748,6 +1834,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     wrong.extend(errors);
     wrong.extend(check_pricing());
     wrong.extend(subscription::simulate(seed));
+    wrong.extend(subscription_auth::simulate(seed));
     wrong.extend(providers::simulate(
         seed,
         mutation == AntigravityMutation::ConfiguredProvidersMissing,

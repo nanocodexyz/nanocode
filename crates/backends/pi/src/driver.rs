@@ -974,6 +974,30 @@ async fn execute_routed_tool(
     }
 }
 
+const MAX_PI_EVENT_RESULT_BYTES: usize = 64 * 1024;
+
+fn pi_result_text(content: &[PiContent]) -> String {
+    let mut out = String::new();
+    for block in content {
+        if let PiContent::Text { text } = block {
+            if !out.is_empty() && !out.ends_with('\n') && !text.starts_with('\n') {
+                out.push('\n');
+            }
+            let rem = MAX_PI_EVENT_RESULT_BYTES.saturating_sub(out.len());
+            if rem == 0 {
+                break;
+            }
+            if text.len() <= rem {
+                out.push_str(text);
+            } else {
+                out.push_str(&text[..text.floor_char_boundary(rem)]);
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn emit_event(events: &AgentEventPublisher, kind: AgentEventKind, payload: Value) {
     if let Ok(encoded) = EventPayload::encode(&payload) {
         let _ = events.publish_next(kind, encoded);
@@ -1940,6 +1964,7 @@ impl Inner {
                             "tool": call.name,
                             "status": if is_error { "failed" } else { "completed" },
                             "duration_ns": tool_duration_ns,
+                            "result": pi_result_text(&result_content),
                         }),
                     );
                     if let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
@@ -2510,6 +2535,7 @@ impl Inner {
                             "tool": call.name,
                             "status": if is_error { "failed" } else { "completed" },
                             "duration_ns": tool_duration_ns,
+                            "result": pi_result_text(&result_content),
                         }),
                     );
 

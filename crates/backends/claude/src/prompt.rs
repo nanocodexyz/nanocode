@@ -32,15 +32,17 @@ pub(crate) struct ImageResolution {
 }
 
 impl ImageResolution {
+    const LARGEST: Self = Self {
+        max_edge: 2576,
+        max_tokens: 4784,
+    };
+
     pub(crate) fn of(model: &str) -> Self {
         match model {
             "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-opus-5-5" | "claude-fable-5-5"
             | "claude-fable-5-2" | "claude-mythos-5-2" | "claude-fable-5-1"
             | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-opus-5"
-            | "claude-sonnet-5" => Self {
-                max_edge: 2576,
-                max_tokens: 4784,
-            },
+            | "claude-sonnet-5" => Self::LARGEST,
             _ => Self {
                 max_edge: 1568,
                 max_tokens: 1568,
@@ -206,17 +208,19 @@ pub(crate) async fn prepare_base64(
     }
 }
 
+fn is_data_url(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+}
+
 async fn prepare_image(
     image_url: String,
     resolution: ImageResolution,
 ) -> std::result::Result<String, &'static str> {
-    let Some(data) = image_url
-        .get(..5)
-        .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
-        .map(|_| &image_url[5..])
-    else {
+    if !is_data_url(&image_url) {
         return Err(IMAGE_URL_UNSUPPORTED);
-    };
+    }
+    let data = &image_url[5..];
     let Some((header, payload)) = data.split_once(',') else {
         return Err(IMAGE_UNPROCESSABLE);
     };
@@ -483,6 +487,50 @@ fn local_image(path: &std::path::Path) -> std::result::Result<String, &'static s
 #[cfg(target_family = "wasm")]
 const fn local_image(_path: &std::path::Path) -> std::result::Result<String, &'static str> {
     Err("requires a native filesystem")
+}
+
+fn fits_image_limit(url: &str) -> bool {
+    const {
+        assert!(MAX_IMAGE_BYTES % 3 == 2);
+    }
+    const ENCODED_LIMIT: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
+    if !is_data_url(url) {
+        return true;
+    }
+    if url.len() > ENCODED_LIMIT + 64 {
+        return false;
+    }
+    let Some((_, payload)) = url.get(5..).and_then(|data| data.split_once(',')) else {
+        return true;
+    };
+    payload.len() < ENCODED_LIMIT || (payload.len() == ENCODED_LIMIT && payload.ends_with('='))
+}
+
+pub(crate) async fn bound_images(prompt: &mut Prompt, resolution: ImageResolution) {
+    let PromptInput::Content(items) = &mut prompt.instruction else {
+        return;
+    };
+    if items.len() > 100
+        || items
+            .iter()
+            .filter(|item| matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. }))
+            .count()
+            > MAX_IMAGES
+    {
+        return;
+    }
+    for item in items {
+        let UserInput::Image { image_url, .. } = item else {
+            continue;
+        };
+        if fits_image_limit(image_url) {
+            continue;
+        }
+        match prepare_image(std::mem::take(image_url), resolution).await {
+            Ok(bounded) => *image_url = bounded,
+            Err(note) => *item = UserInput::Text { text: note.into() },
+        }
+    }
 }
 
 pub(crate) async fn freeze(

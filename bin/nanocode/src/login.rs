@@ -147,7 +147,7 @@ impl App {
                 };
                 nanocode_platform::spawn_task(google(
                     self.tx.clone(),
-                    self.host.config.google.clone(),
+                    self.host.clone(),
                     method,
                     model,
                     next,
@@ -346,7 +346,7 @@ async fn claude(
 
 async fn google(
     tx: UnboundedSender<AppEvent>,
-    args: crate::cli::GoogleArgs,
+    host: crate::host::Host,
     method: Option<nanocode::antigravity::AuthMethod>,
     model: String,
     next: String,
@@ -355,6 +355,7 @@ async fn google(
         nanocode_sync::mpsc::UnboundedReceiver<String>,
     ),
 ) {
+    let args = &host.config.google;
     let mut report = crate::setup::Report::Notices {
         events: tx.clone(),
         codes: Some(codes),
@@ -376,6 +377,7 @@ async fn google(
     };
     match crate::setup::google(&config, &model, &mut report).await {
         Ok(account) => {
+            host.reset_google_connection();
             let text = match config.method {
                 Some(AuthMethod::GoogleAiPlan) => format!(
                     "signed in to the Google AI plan; restart with nanocode -m {model} \

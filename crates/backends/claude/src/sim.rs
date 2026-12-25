@@ -113,6 +113,7 @@ pub enum Mutation {
     SeededHistoryRefused,
     HeadlessHandHoldIgnoresSteer,
     CancelLeavesToolUnsettled,
+    PromptImageUnbounded,
     LifecycleFailsOpen,
     LifecycleRepeatsInterrupted,
 }

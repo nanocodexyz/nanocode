@@ -360,6 +360,9 @@ impl LifecycleBackend for Owned {
     fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<serde_json::Value> {
         self.0.backend().encode_durable_prompt(prompt)
     }
+    fn recordable_prompt(&self, prompt: Prompt) -> BackendFuture<Prompt> {
+        self.0.backend().recordable_prompt(prompt)
+    }
     fn harness_family(&self) -> crate::HarnessFamily {
         self.0.backend().harness_family()
     }

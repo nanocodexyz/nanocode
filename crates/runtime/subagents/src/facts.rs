@@ -38,6 +38,18 @@ pub trait Calls: Send + Sync {
     fn compaction(&self, _decision: &RawValue) -> bool {
         false
     }
+
+    fn uses_for(&self, _state: &str, response: &RawValue) -> Result<Vec<Use>, String> {
+        self.uses(response)
+    }
+
+    fn bytes_for(&self, _state: &str, output: &RawValue) -> Result<Vec<u8>, String> {
+        self.bytes(output)
+    }
+
+    fn compaction_for(&self, _state: &str, decision: &RawValue) -> bool {
+        self.compaction(decision)
+    }
 }
 
 pub trait Probe: Send + Sync {
@@ -708,7 +720,7 @@ fn read_fact<'a>(
             }
         }
         Fact::Decision(Decision::Backend(body)) => {
-            if calls.compaction(body)
+            if calls.compaction_for(state, body)
                 && !mutated(Mutation::FactsCompactionReadAsModelOut)
             {
                 session.compacting = true;
@@ -719,7 +731,7 @@ fn read_fact<'a>(
                 return Ok(());
             }
             let uses = calls
-                .uses(values.get(&out.response)?)
+                .uses_for(state, values.get(&out.response)?)
                 .map_err(|error| invalid("holds a model output it cannot read", error))?;
             for call in uses {
                 session.called(call.id, &call.tool, call.input);
@@ -727,7 +739,7 @@ fn read_fact<'a>(
         }
         Fact::EffectResult(result) if session.answers(&result.call_id) => {
             let bytes = calls
-                .bytes(values.get(&result.output)?)
+                .bytes_for(state, values.get(&result.output)?)
                 .map_err(|error| invalid("holds a delegation result it cannot read", error))?;
             let revision = session.finished + 1;
             session.answered(&result.call_id, &bytes, revision, messages)?;

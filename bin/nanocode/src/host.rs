@@ -333,6 +333,50 @@ impl ModelClients {
     }
 
     #[must_use]
+    pub(crate) fn replace_mcp_server(
+        mut self,
+        name: impl Into<String>,
+        server: nanocode::tools::mcp::McpServer,
+    ) -> Self {
+        let name = name.into();
+        self.mcp_servers.retain(|(existing, _)| existing != &name);
+        self.mcp_servers.push((name, server));
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn context_window_for(&self, model: &ModelSelection) -> u64 {
+        let listed = self.listing_windows();
+        if let Some(tokens) = listed_window(listed.as_ref(), model.as_str())
+            .or_else(|| {
+                self.opencode_go
+                    .as_ref()
+                    .and_then(|go| go.window(model.as_str()))
+            })
+            .or_else(|| {
+                self.openrouter
+                    .as_ref()
+                    .and_then(|openrouter| openrouter.window(model.as_str()))
+            })
+        {
+            return tokens;
+        }
+        if let Some(codex) = model.as_codex() {
+            return codex.default_context_window_tokens();
+        }
+        if model.family() == nanocode::HarnessFamily::Claude {
+            return nanocode::claude::default_context_window_tokens(model.as_str());
+        }
+        if model.family().as_str() == FAMILY {
+            return nanocode::antigravity::Profile::for_model(model.as_str()).context_window;
+        }
+        if model.family().as_str() == nanocode::pi::FAMILY {
+            return nanocode::pi::default_context_window(model.as_str());
+        }
+        Model::default().default_context_window_tokens()
+    }
+
+    #[must_use]
     pub fn models(mut self, models: impl IntoIterator<Item = Model>) -> Self {
         self.models = Some(Served::Fixed(models.into_iter().collect()));
         self
@@ -861,6 +905,7 @@ const fn kind_name(kind: GatewayArg) -> &'static str {
 pub struct Host {
     pub config: HostConfig,
     pub runtime: Nanocode,
+    google: AntigravityHarness,
     hand: std::sync::Arc<nanocode_sync::Atom<Option<nanocode::HandDescription>>>,
 }
 
@@ -1209,7 +1254,7 @@ impl Host {
         let mut builder = Nanocode::builder()
             .openai(codex)
             .claude(claude)
-            .google(google)
+            .google(google.clone())
             .pi(pi)
             .workspace(config.workspace.clone())
             .tool_environment(config.clients.tool_environment.clone())
@@ -1262,8 +1307,13 @@ impl Host {
         Ok(Self {
             config,
             runtime,
+            google,
             hand,
         })
+    }
+
+    pub(crate) fn reset_google_connection(&self) {
+        self.google.reset_connection();
     }
 
     pub async fn replacement_hand(&self) {
@@ -1453,7 +1503,8 @@ pub async fn open_gate_listing(
         Some(model) => gate_extract(model)?,
         None => std::sync::Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new())),
     };
-    let (store, _) = nanocode_agent_host::gate_sessions(home_gates(home).await?, extract);
+    let (store, gates) = nanocode_agent_host::gate_sessions(home_gates(home).await?, extract);
+    register_family_extracts(gates.facts());
     Ok(nanocode::session_store(store)?)
 }
 
@@ -1475,6 +1526,7 @@ pub async fn open_gate_store(
 ) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
     let extract = gate_extract(model)?;
     let (store, gates) = nanocode_agent_host::gate_sessions(home_gates(home).await?, extract);
+    register_family_extracts(gates.facts());
     let store = nanocode::session_store(store)?;
     let store = if headless {
         store.with_deferred_start()
@@ -1482,6 +1534,20 @@ pub async fn open_gate_store(
         store
     };
     Ok((store, gates))
+}
+
+fn register_family_extracts(facts: &nanocode::gates::GateFacts) {
+    let families = [
+        nanocode::HarnessFamily::Codex,
+        nanocode::HarnessFamily::Claude,
+        nanocode::HarnessFamily::new(FAMILY),
+        nanocode::HarnessFamily::new(nanocode::pi::FAMILY),
+    ];
+    for family in &families {
+        if let Some(extract) = family_extract(family) {
+            facts.register_family(family.as_str(), extract);
+        }
+    }
 }
 
 fn family_extract(

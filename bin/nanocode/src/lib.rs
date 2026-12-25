@@ -1,5 +1,6 @@
 #![cfg(not(target_family = "wasm"))]
 
+mod acp;
 mod actions;
 mod app;
 #[cfg(target_os = "linux")]
@@ -95,14 +96,16 @@ fn session_gateway(cli: &Cli) -> Option<GatewayArgs> {
         None | Some(Command::Models { .. } | Command::Resume { .. } | Command::Default { .. }) => {
             Some(cli.session.gateway.clone())
         }
-        Some(Command::Exec(args)) => Some(args.clone().or(cli.session.clone()).gateway),
+        Some(Command::Acp(args) | Command::Exec(args)) => {
+            Some(args.clone().or(cli.session.clone()).gateway)
+        }
         _ => None,
     }
 }
 
 fn cli_home(cli: &Cli) -> Result<PathBuf> {
     let explicit_home = match &cli.command {
-        Some(Command::Exec(args)) => args.home.as_deref(),
+        Some(Command::Acp(args) | Command::Exec(args)) => args.home.as_deref(),
         Some(Command::Sessions(args)) => args.home.as_deref(),
         Some(Command::Log(LogArgs {
             command: LogCommand::Dump(args),
@@ -140,7 +143,8 @@ fn telemetry(
     let interactive = !matches!(
         cli.command,
         Some(
-            Command::Exec(_)
+            Command::Acp(_)
+                | Command::Exec(_)
                 | Command::Hand(_)
                 | Command::Sessions(_)
                 | Command::Log(_)
@@ -337,7 +341,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         Some(gateway) => match tempo::apply(
             clients,
             &gateway,
-            matches!(cli.command, Some(Command::Exec(_))),
+            matches!(cli.command, Some(Command::Exec(_) | Command::Acp(_))),
         ) {
             Ok(applied) => applied,
             Err(error) => {
@@ -449,6 +453,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 return on_worker(exec(Box::new(args.or(cli.session)), clients)).await;
             }
             _ if EXEC => Err("this executable runs only nanocode exec".into()),
+            Some(Command::Acp(args)) => {
+                return on_worker(acp::acp(Box::new(args.or(cli.session)), clients)).await;
+            }
             Some(Command::Hand(args)) => hand(args).await,
             #[cfg(unix)]
             Some(Command::Cua(args)) => cua::cua(args).await,

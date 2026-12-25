@@ -618,6 +618,13 @@ async fn build_claude_agent(
     compact_window: Option<u64>,
 ) -> Result<Agent, String> {
     let facts = open_gate_facts(gates, claude_extract());
+    if !fresh {
+        facts
+            .typed_history(session_id.to_owned())
+            .await
+            .map_err(|e| format!("claude read history: {e}"))?
+            .ok_or("missing Claude session history")?;
+    }
     let runtime = claude_runtime(
         seed,
         direct,
@@ -637,11 +644,6 @@ async fn build_claude_agent(
             .await
             .map_err(|e| format!("claude spawn: {e}"))?
     } else {
-        facts
-            .typed_history(session_id.to_owned())
-            .await
-            .map_err(|e| format!("claude read history: {e}"))?
-            .ok_or("missing Claude session history")?;
         runtime
             .open_session(session_id)
             .await

@@ -1185,6 +1185,7 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let admitted_id = request_id.clone();
         let (request, key, _, resuming) = self.admit(admitted_id.as_deref()).await?;
+        let prompt = self.recordable_prompt(prompt).await;
         let durable = match (&self.turns, &request_id) {
             (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
                 Begun::Run(turns, id) => Some((turns, id)),
@@ -1264,6 +1265,13 @@ impl Agent {
             request_id,
             events: event_stream,
         })
+    }
+
+    async fn recordable_prompt(&self, prompt: Prompt) -> Prompt {
+        match &self.turns {
+            Some(_) => self.backend.recordable_prompt(prompt).await,
+            None => prompt,
+        }
     }
 
     fn durable_request_id(&self, request_id: Option<String>) -> Option<String> {
@@ -1347,6 +1355,7 @@ impl Agent {
                 .as_deref()
                 .is_some_and(|id| self.is_request_cancelled(id));
         let submit_directly = interrupted || cancel_on_admission;
+        let prompt = self.recordable_prompt(prompt).await;
         let durable = match (&self.turns, &request_id) {
             (Some(_), Some(_))
                 if !submit_directly
@@ -1356,9 +1365,50 @@ impl Agent {
             {
                 None
             }
+            (Some(turns), Some(id)) if !submit_directly => {
+                match turns.queue(id.clone(), prompt.clone()).await {
+                    Ok(super::backend::TurnAdmission::Run) => {
+                        Some(((Arc::clone(turns), id.clone()), true))
+                    }
+                    Ok(super::backend::TurnAdmission::Finished { report })
+                        if report.get("steered") == Some(&serde_json::Value::Bool(true)) =>
+                    {
+                        match self.backend.steer_receipt(id.clone(), prompt).await? {
+                            SteerReceiptStatus::Accepted => {
+                                drop(resuming);
+                                self.requests.clear_cancelled(id);
+                                return Ok(PromptRoute::Steered);
+                            }
+                            SteerReceiptStatus::Different => {
+                                return Err(NanocodeError::InvalidRequest(format!(
+                                    "steering message `{id}` already has different input"
+                                )));
+                            }
+                            _ => {
+                                self.requests.clear_cancelled(id);
+                                return Err(finished(id));
+                            }
+                        }
+                    }
+                    Ok(super::backend::TurnAdmission::Finished { .. }) => {
+                        self.requests.clear_cancelled(id);
+                        return Err(finished(id));
+                    }
+                    Err(error) => {
+                        if self.backend.steer_receipt(id.clone(), prompt).await?
+                            == SteerReceiptStatus::Accepted
+                        {
+                            drop(resuming);
+                            self.requests.clear_cancelled(id);
+                            return Ok(PromptRoute::Steered);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
             (Some(turns), Some(id)) => Some((
-                running(turns, &self.requests, id, &prompt, !submit_directly).await?,
-                !submit_directly,
+                running(turns, &self.requests, id, &prompt, false).await?,
+                false,
             )),
             _ => None,
         };
