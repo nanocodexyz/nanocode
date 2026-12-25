@@ -14,6 +14,7 @@ use crate::types::{
     default_context_window, default_max_output_tokens, estimate_messages_tokens,
     estimate_model_messages_tokens, has_preservable_reasoning,
 };
+use nanocode_agent_core::loop_guard::{GuardDecision, GuardEvent};
 use nanocode_agent_core::{
     Agent, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage,
     ModelSelection, Mutability, NanocodeError, Persistence, Result, SessionCheckpoint, SideAnswer,
@@ -1405,6 +1406,66 @@ impl Inner {
         Ok(())
     }
 
+    async fn guarded_tool(
+        &self,
+        runtime: &ToolRuntime,
+        route: ToolRoute,
+        name: &str,
+        arguments: &Value,
+        context: ToolContext<'_>,
+        guard_turn_id: &str,
+    ) -> std::result::Result<(Vec<PiContent>, bool), String> {
+        if self.config.handle.loop_guard().is_some() {
+            self.config
+                .handle
+                .check_guard(
+                    guard_turn_id,
+                    GuardEvent::BeforeTool {
+                        call_id: context.call_id().to_owned(),
+                        name: name.to_owned(),
+                        input: arguments.to_string(),
+                    },
+                )
+                .await
+                .and_then(GuardDecision::admitted)
+                .map_err(|error| error.to_string())?;
+        }
+        execute_routed_tool(runtime, route, name, arguments, context).await
+    }
+
+    async fn guard(
+        &self,
+        turn_id: &str,
+        event: GuardEvent,
+        cancel: &Signal,
+    ) -> Result<GuardDecision> {
+        nanocode_sync::select! {
+            _ = cancel.wait() => Err(NanocodeError::TurnCancelled),
+            decision = self.config.handle.check_guard(turn_id, event) => decision,
+        }
+    }
+
+    async fn guard_notice(&self, messages: &mut Vec<PiMessage>, reason: String) -> Result<()> {
+        let content = vec![PiContent::Text {
+            text: format!("<system-reminder>\n{reason}\n</system-reminder>"),
+        }];
+        if self
+            .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::UserMessage {
+                content: content.clone(),
+            })))
+            .await
+            .is_none()
+            && self.config.fact_log.is_some()
+        {
+            return Err(NanocodeError::InvalidExecutionPolicy(
+                "loop guard continuation was not persisted".into(),
+            ));
+        }
+        messages.push(PiMessage::User { content });
+        self.messages.set(messages.clone());
+        self.persist_checkpoint().await
+    }
+
     async fn persist_checkpoint(&self) -> Result<()> {
         let Some(durable) = &self.config.durable else {
             return Ok(());
@@ -1608,6 +1669,17 @@ impl Inner {
         prompt: BackendPrompt,
         cancel: Arc<Signal>,
     ) -> Result<TurnResult> {
+        let result = self.clone().run_guarded_turn(prompt, cancel).await;
+        self.active.set(None);
+        self.busy.store(false, Ordering::Release);
+        result
+    }
+
+    async fn run_guarded_turn(
+        self: Arc<Self>,
+        prompt: BackendPrompt,
+        cancel: Arc<Signal>,
+    ) -> Result<TurnResult> {
         let turn_num = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("pi-turn-{turn_num}");
         self.model_calls.store(0, Ordering::Release);
@@ -1636,8 +1708,6 @@ impl Inner {
                 self.messages.set(messages);
                 let _ = self.persist_checkpoint().await;
             }
-            self.active.set(None);
-            self.busy.store(false, Ordering::Release);
             let elapsed_ns =
                 u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
             emit_event(
@@ -1660,6 +1730,10 @@ impl Inner {
         }
 
         let accepted_turn_id = events.turn_id().unwrap_or(events.request_id()).to_owned();
+        let guard_turn_id = prompt
+            .request_id
+            .clone()
+            .unwrap_or_else(|| accepted_turn_id.clone());
         let mut steer_index: u64 = 0;
         if !resuming_turn {
             emit_event(
@@ -1685,14 +1759,31 @@ impl Inner {
             run_started_payload(self.model_name(), provider, self.thinking()),
         );
 
+        let guard_context = self
+            .guard(
+                &guard_turn_id,
+                if resuming_turn {
+                    GuardEvent::Resume
+                } else {
+                    GuardEvent::TurnStart
+                },
+                &cancel,
+            )
+            .await?
+            .admitted()?;
         let mut messages = (*self.messages.get()).clone();
         if !resuming_turn {
             let prompt_content = prompt_to_contents(&prompt.prompt);
-            let steer_contents: Vec<Vec<PiContent>> = prompt
+            let mut steer_contents: Vec<Vec<PiContent>> = prompt
                 .carried_steers
                 .iter()
                 .map(|(_, steer_prompt)| prompt_to_contents(steer_prompt))
                 .collect();
+            steer_contents.extend(guard_context.into_iter().map(|text| {
+                vec![PiContent::Text {
+                    text: format!("<system-reminder>\n{text}\n</system-reminder>"),
+                }]
+            }));
             messages.push(PiMessage::User {
                 content: prompt_content.clone(),
             });
@@ -1702,13 +1793,21 @@ impl Inner {
                 });
             }
             self.messages.set(messages.clone());
-            let _ = self
+            let committed = self
                 .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::TurnStarted {
                     request_id: request_id_str.clone(),
                     prompt: prompt_content,
                     steers: steer_contents,
                 })))
                 .await;
+            if committed.is_none()
+                && self.config.fact_log.is_some()
+                && self.config.handle.loop_guard().is_some()
+            {
+                return Err(NanocodeError::InvalidExecutionPolicy(
+                    "guarded turn admission was not persisted".into(),
+                ));
+            }
         }
 
         let context_window = effective_auto_compact_window(
@@ -1732,6 +1831,25 @@ impl Inner {
         let mut last_tool_error: Option<String> = None;
         let mut consecutive_tool_errors: usize = 0;
 
+        let resumed_completed_text = match resumed_completed_text {
+            Some(text) => match self
+                .guard(
+                    &guard_turn_id,
+                    GuardEvent::TurnStop {
+                        message: text.clone(),
+                    },
+                    &cancel,
+                )
+                .await?
+            {
+                GuardDecision::Continue { .. } => Some(text),
+                GuardDecision::Block { reason } => {
+                    self.guard_notice(&mut messages, reason).await?;
+                    None
+                }
+            },
+            None => None,
+        };
         if resuming_turn && let Some(text) = resumed_completed_text {
             final_message = text;
             let turn_usage = total_usage.to_turn_usage(None);
@@ -1808,18 +1926,19 @@ impl Inner {
                             &[],
                             0,
                         )
-                        .with_turn_id(Some(&turn_id))
+                        .with_turn_id(Some(&accepted_turn_id))
                         .with_root_session_id(Some(&self.config.lineage.root_session_id));
                         let route = tool_routes
                             .get(&call.name)
                             .copied()
                             .unwrap_or(ToolRoute::Direct);
-                        let tool_fut = execute_routed_tool(
+                        let tool_fut = self.guarded_tool(
                             &self.config.runtime,
                             route,
                             &call.name,
                             &call.arguments,
                             ctx,
+                            &guard_turn_id,
                         );
                         let cancel_tool = cancel.wait();
                         match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
@@ -1890,6 +2009,14 @@ impl Inner {
             || outcome.is_ok()
             || matches!(outcome, Err(NanocodeError::TurnCancelled));
         for _round in 0..if skip_rounds { 0 } else { MAX_ROUNDS_PER_TURN } {
+            if let Err(error) = self
+                .guard(&guard_turn_id, GuardEvent::Resume, &cancel)
+                .await
+                .and_then(GuardDecision::admitted)
+            {
+                outcome = Err(error);
+                break;
+            }
             if cancel.is_fired() || self.life() != OPEN {
                 outcome = Err(NanocodeError::TurnCancelled);
                 break;
@@ -2219,6 +2346,29 @@ impl Inner {
                     ));
                     break;
                 }
+                match self
+                    .guard(
+                        &guard_turn_id,
+                        GuardEvent::TurnStop {
+                            message: text.clone(),
+                        },
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(GuardDecision::Continue { .. }) => {}
+                    Ok(GuardDecision::Block { reason }) => {
+                        if let Err(error) = self.guard_notice(&mut messages, reason).await {
+                            outcome = Err(error);
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
                 final_message = text;
                 let turn_usage = total_usage.to_turn_usage(None);
                 outcome = Ok(TurnResult {
@@ -2282,6 +2432,7 @@ impl Inner {
                 let session_id = &self.config.session_id;
                 let root_session_id = &self.config.lineage.root_session_id;
                 let runtime = &self.config.runtime;
+                let inner = self.as_ref();
                 let batch_results = join_in_order(batch.clone().map(|idx| {
                     let call = &tool_calls[idx];
                     let route = tool_routes
@@ -2289,7 +2440,8 @@ impl Inner {
                         .copied()
                         .unwrap_or(ToolRoute::Direct);
                     let cancel = Arc::clone(&cancel);
-                    let turn_id = turn_id.as_str();
+                    let turn_id = accepted_turn_id.as_str();
+                    let guard_turn_id = guard_turn_id.as_str();
                     async move {
                         let tool_started = nanocode_platform::now();
                         let outcome = if let Some(unparsed) = call
@@ -2313,12 +2465,13 @@ impl Inner {
                             let ctx = ToolContext::new(model_name, session_id, &call.id, &[], 0)
                                 .with_turn_id(Some(turn_id))
                                 .with_root_session_id(Some(root_session_id));
-                            let tool_fut = execute_routed_tool(
+                            let tool_fut = inner.guarded_tool(
                                 runtime,
                                 route,
                                 &call.name,
                                 &call.arguments,
                                 ctx,
+                                guard_turn_id,
                             );
                             let cancel_tool = cancel.wait();
                             match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
@@ -2486,8 +2639,6 @@ impl Inner {
         }
         self.messages.set(messages);
         let _ = self.persist_checkpoint().await;
-        self.active.set(None);
-        self.busy.store(false, Ordering::Release);
 
         let elapsed_ns =
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);

@@ -553,6 +553,7 @@ pub struct AgentHandle {
     pub(super) native: Arc<dyn super::backend::AgentFactory>,
     pub(super) factory: Option<Arc<dyn super::backend::AgentFactory>>,
     child_journal: Option<super::backend::ChildJournal>,
+    loop_guard: Option<Arc<dyn crate::loop_guard::LoopGuard>>,
 }
 
 impl AgentHandle {
@@ -571,6 +572,7 @@ impl AgentHandle {
             native,
             factory: None,
             child_journal: None,
+            loop_guard: None,
         }
     }
 
@@ -594,6 +596,40 @@ impl AgentHandle {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    #[must_use]
+    pub fn with_loop_guard(mut self, guard: Option<Arc<dyn crate::loop_guard::LoopGuard>>) -> Self {
+        self.loop_guard = guard;
+        self
+    }
+
+    pub fn shared_loop_guard(&self) -> Option<Arc<dyn crate::loop_guard::LoopGuard>> {
+        self.loop_guard.clone()
+    }
+
+    pub fn loop_guard(&self) -> Option<&dyn crate::loop_guard::LoopGuard> {
+        self.loop_guard.as_deref()
+    }
+
+    pub async fn check_guard(
+        &self,
+        turn_id: &str,
+        event: crate::loop_guard::GuardEvent,
+    ) -> Result<crate::loop_guard::GuardDecision> {
+        let Some(guard) = self.loop_guard() else {
+            return Ok(crate::loop_guard::GuardDecision::allow());
+        };
+        crate::loop_guard::check(
+            Some(guard),
+            &crate::loop_guard::GuardInvocation {
+                session_id: self.session_id().to_owned(),
+                root_session_id: self.root_session_id().to_owned(),
+                turn_id: turn_id.to_owned(),
+                event,
+            },
+        )
+        .await
     }
 
     #[must_use]

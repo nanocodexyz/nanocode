@@ -112,6 +112,21 @@ pub(super) fn run_rounds<'a>(
         let mut consecutive_pause_turns: u32 = 0;
         let mut consecutive_empty_pause_turns: u32 = 0;
         for index in cursor.index..u32::MAX {
+            if let Some(guard) = state.loop_guard.as_deref() {
+                let invocation = nanocode_agent_core::loop_guard::GuardInvocation {
+                    session_id: state.session_id.clone(),
+                    root_session_id: state.lineage.root_session_id.clone(),
+                    turn_id: cursor
+                        .operation
+                        .clone()
+                        .unwrap_or_else(|| cursor.lifecycle_turn_id.clone()),
+                    event: nanocode_agent_core::loop_guard::GuardEvent::Resume,
+                };
+                nanocode_sync::select! {
+                    _ = cancel.cancelled() => return Err(cancel.interruption(false)),
+                    decision = nanocode_agent_core::loop_guard::check(Some(guard), &invocation) => decision?.admitted()?,
+                };
+            }
             let replaying_boundary = cursor.recovered_code_index == Some(index);
             let unsent_from = pending.len();
             if state

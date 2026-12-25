@@ -41,6 +41,11 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireParityMutation {
     None,
+    LoopGuardFailsOpen,
+    LoopGuardDropsContext,
+    LoopGuardSkipsResume,
+    LifecycleFailsOpen,
+    LifecycleRepeatsInterrupted,
     MutatePrefixByte,
     ReorderTools,
     StealImageBreakpoint,
@@ -98,6 +103,11 @@ pub enum WireParityMutation {
 
 impl WireParityMutation {
     const ALL: &[Self] = &[
+        Self::LoopGuardFailsOpen,
+        Self::LoopGuardDropsContext,
+        Self::LoopGuardSkipsResume,
+        Self::LifecycleFailsOpen,
+        Self::LifecycleRepeatsInterrupted,
         Self::MutatePrefixByte,
         Self::ReorderTools,
         Self::StealImageBreakpoint,
@@ -156,6 +166,11 @@ impl WireParityMutation {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "none" => Some(Self::None),
+            "loop_guard_fails_open" => Some(Self::LoopGuardFailsOpen),
+            "loop_guard_drops_context" => Some(Self::LoopGuardDropsContext),
+            "loop_guard_skips_resume" => Some(Self::LoopGuardSkipsResume),
+            "lifecycle_fails_open" => Some(Self::LifecycleFailsOpen),
+            "lifecycle_repeats_interrupted" => Some(Self::LifecycleRepeatsInterrupted),
             "mutate_prefix_byte" => Some(Self::MutatePrefixByte),
             "reorder_tools" => Some(Self::ReorderTools),
             "steal_image_breakpoint" => Some(Self::StealImageBreakpoint),
@@ -218,6 +233,11 @@ impl WireParityMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::LoopGuardFailsOpen => "loop_guard_fails_open",
+            Self::LoopGuardDropsContext => "loop_guard_drops_context",
+            Self::LoopGuardSkipsResume => "loop_guard_skips_resume",
+            Self::LifecycleFailsOpen => "lifecycle_fails_open",
+            Self::LifecycleRepeatsInterrupted => "lifecycle_repeats_interrupted",
             Self::MutatePrefixByte => "mutate_prefix_byte",
             Self::ReorderTools => "reorder_tools",
             Self::StealImageBreakpoint => "steal_image_breakpoint",
@@ -958,7 +978,28 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
     };
     let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
 
-    let wrong = check_claude(seed, &mut rng, mutation, &mut stats, &mut digest)
+    let lifecycle_mutation = match mutation {
+        WireParityMutation::LifecycleFailsOpen => claude_sim::Mutation::LifecycleFailsOpen,
+        WireParityMutation::LifecycleRepeatsInterrupted => {
+            claude_sim::Mutation::LifecycleRepeatsInterrupted
+        }
+        _ => claude_sim::Mutation::None,
+    };
+    let guard_mutation = match mutation {
+        WireParityMutation::LoopGuardFailsOpen => {
+            nanocode_agent_core::loop_guard::sim::Mutation::FailsOpen
+        }
+        WireParityMutation::LoopGuardDropsContext => {
+            nanocode_agent_core::loop_guard::sim::Mutation::DropsContext
+        }
+        WireParityMutation::LoopGuardSkipsResume => {
+            nanocode_agent_core::loop_guard::sim::Mutation::SkipsResume
+        }
+        _ => nanocode_agent_core::loop_guard::sim::Mutation::None,
+    };
+    let wrong = crate::loop_guard::check(seed, guard_mutation)
+        .and_then(|()| crate::lifecycle::check(seed, lifecycle_mutation))
+        .and_then(|()| check_claude(seed, &mut rng, mutation, &mut stats, &mut digest))
         .and_then(|()| check_codex(seed, &mut rng, mutation, &mut stats, &mut digest))
         .and_then(|()| check_extended_parity(seed, &mut rng, mutation, &mut stats, &mut digest))
         .and_then(|()| check_codex_harness_parity(seed, mutation, &mut stats, &mut digest))

@@ -115,6 +115,8 @@ pub(crate) struct ModelRun {
     execution_steps: Option<ExecutionSteps>,
     before_compaction: Option<Arc<dyn crate::execution::BeforeCompaction>>,
     before_tool_call: Option<Arc<dyn crate::execution::BeforeToolCall>>,
+    loop_guard: Option<Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>>,
+    guard_root: String,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
     finish_check: bool,
     root: bool,
@@ -400,6 +402,8 @@ impl ModelRun {
             execution_steps: None,
             before_compaction: None,
             before_tool_call: None,
+            loop_guard: None,
+            guard_root: String::new(),
             deadline: None,
             finish_check: false,
             root: false,
@@ -491,6 +495,8 @@ impl ModelRun {
             execution_steps: None,
             before_compaction: None,
             before_tool_call: None,
+            loop_guard: None,
+            guard_root: String::new(),
             deadline: None,
             finish_check: false,
             root: false,
@@ -498,6 +504,46 @@ impl ModelRun {
             compaction_thinking: None,
             defaults: None,
         }
+    }
+
+    fn guard_turn_id(&self) -> String {
+        self.execution_steps
+            .as_ref()
+            .map(|steps| steps.operation_id().to_owned())
+            .unwrap_or_else(|| {
+                self.events
+                    .turn_id()
+                    .unwrap_or(self.events.request_id())
+                    .to_owned()
+            })
+    }
+
+    async fn guard(
+        &mut self,
+        event: nanocode_agent_core::loop_guard::GuardEvent,
+    ) -> Result<nanocode_agent_core::loop_guard::GuardDecision> {
+        let Some(guard) = self.loop_guard.as_deref() else {
+            return Ok(nanocode_agent_core::loop_guard::GuardDecision::allow());
+        };
+        nanocode_agent_core::loop_guard::check(
+            Some(guard),
+            &nanocode_agent_core::loop_guard::GuardInvocation {
+                session_id: self.events.request_id().to_owned(),
+                root_session_id: self.guard_root.clone(),
+                turn_id: self.guard_turn_id(),
+                event,
+            },
+        )
+        .await
+    }
+
+    pub(crate) fn set_loop_guard(
+        &mut self,
+        guard: Option<Arc<dyn nanocode_agent_core::loop_guard::LoopGuard>>,
+        root: String,
+    ) {
+        self.loop_guard = guard;
+        self.guard_root = root;
     }
 
     pub(crate) fn set_before_tool_call(
