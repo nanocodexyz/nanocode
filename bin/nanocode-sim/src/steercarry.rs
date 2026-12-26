@@ -128,11 +128,12 @@ pub enum CarryMutation {
     GatesTurnOutputSkipped,
     GatesCancelLeavesExecuting,
     ClaudeCancelLeavesToolUnsettled,
+    ClaudeCompactionSkippedOnResume,
     CodexCancelLeavesToolUnsettled,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 64] = [
+    const ALL: [Self; 65] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -196,6 +197,7 @@ impl CarryMutation {
         Self::GatesTurnOutputSkipped,
         Self::GatesCancelLeavesExecuting,
         Self::ClaudeCancelLeavesToolUnsettled,
+        Self::ClaudeCompactionSkippedOnResume,
         Self::CodexCancelLeavesToolUnsettled,
     ];
 
@@ -270,6 +272,7 @@ impl CarryMutation {
             Self::GatesTurnOutputSkipped => "gates_turn_output_skipped",
             Self::GatesCancelLeavesExecuting => "gates_cancel_leaves_executing",
             Self::ClaudeCancelLeavesToolUnsettled => "claude_cancel_leaves_tool_unsettled",
+            Self::ClaudeCompactionSkippedOnResume => "claude_compaction_skipped_on_resume",
             Self::CodexCancelLeavesToolUnsettled => "codex_cancel_leaves_tool_unsettled",
         }
     }
@@ -354,6 +357,7 @@ impl CarryMutation {
             | Self::GatesTurnOutputSkipped
             | Self::GatesCancelLeavesExecuting
             | Self::ClaudeCancelLeavesToolUnsettled
+            | Self::ClaudeCompactionSkippedOnResume
             | Self::CodexCancelLeavesToolUnsettled
             | Self::ClaudeMaxTokensKeepsThinking
             | Self::ClaudePromptImageUnbounded => nanocode_durability::sim::Mutation::None,
@@ -431,6 +435,9 @@ impl CarryMutation {
             Self::ClaudeFoldedDateRefreshed => nanocode::claude::sim::Mutation::FoldedDateRefreshed,
             Self::ClaudeMaxTokensKeepsThinking => {
                 nanocode::claude::sim::Mutation::MaxTokensKeepsThinking
+            }
+            Self::ClaudeCompactionSkippedOnResume => {
+                nanocode::claude::sim::Mutation::CompactionSkippedOnResume
             }
             Self::ClaudeCancelLeavesToolUnsettled => {
                 nanocode::claude::sim::Mutation::CancelLeavesToolUnsettled
@@ -1313,6 +1320,7 @@ async fn carry_turn(
         | CarryMutation::GatesTurnOutputSkipped
         | CarryMutation::GatesCancelLeavesExecuting
         | CarryMutation::ClaudeCancelLeavesToolUnsettled
+        | CarryMutation::ClaudeCompactionSkippedOnResume
         | CarryMutation::CodexCancelLeavesToolUnsettled
         | CarryMutation::ClaudeMaxTokensKeepsThinking
         | CarryMutation::ClaudePromptImageUnbounded => {
@@ -2296,6 +2304,17 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             digest = fnv(digest, format!("steer_order {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    nanocode::claude::sim::mutate(mutation.claude());
+    let compact_steer = crate::steerorder::compact::check(seed, &clock);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    match compact_steer {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("steer_compact {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(format!("steer_compact: {error}")),
     }
     stats.cases += 1;
     match crate::steerpreempt::check(seed, &clock) {
