@@ -3040,7 +3040,9 @@ impl FactLogs for GateFacts {
                 && let Some(extract) = self.bound(parent)
             {
                 match summary.attributes.get("origin").map(String::as_str) {
-                    Some("fork") => self.bind(&state, &extract).map_err(stored)?,
+                    Some("fork") if self.index.same_family(parent, &summary).await? => {
+                        self.bind(&state, &extract).map_err(stored)?;
+                    }
                     Some("subagent") if self.index.same_family(parent, &summary).await? => {
                         if crate::sim::mutated(crate::sim::Mutation::FamilyDescribedBypassesReplace)
                         {
