@@ -54,6 +54,7 @@ pub enum Mutation {
     FactsRoundSpliced,
     ForkIdMinted,
     FactsResultFormatted,
+    FactsResultStamped,
     FactsForkOverHistory,
     FactsForkRequestsDropped,
     FactsChildUnrecorded,
@@ -94,6 +95,7 @@ pub enum Mutation {
     UnsentCellAnyOutcome,
     ModelCallSpanMissing,
     SubscriptionHarnessResetSkipped,
+    ModelCallContextWindowMissing,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

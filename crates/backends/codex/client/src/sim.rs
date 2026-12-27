@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 #[repr(u8)]
 pub enum Mutation {
     None,
+    ExplicitLoginSymlinkFollowed,
+    LoginReloadSymlinkFollowed,
     UpstreamPromptMutated,
     TurnRateLimitUnclassified,
     AnthropicFirstPartyRetarget,
@@ -23,9 +25,16 @@ pub enum Mutation {
     FileEstimatedByLength,
     RetainedFileUncharged,
     RejectedRetried,
+    HostTokensEmptyRefreshRejected,
+    MissingRefreshSelectsHostTokens,
+    HostTokenReloadUnchecked,
+    ExpiredHostTokenSelected,
+    HostTokenAccountIgnored,
     InvalidPayloadEchoesRawEvent,
     ReasoningSummaryDropped,
     ReasoningSummaryPartIdDropped,
+    UsageLimitUnclassified,
+    LimitResetCoolsCredential,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -36,4 +45,8 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+pub fn throttled_for(error: &crate::ResponsesError) -> Option<Option<std::time::Duration>> {
+    error.throttled_for()
 }

@@ -97,6 +97,10 @@ impl ModelRun {
             ModelCallStarted {
                 call_index,
                 model: model.as_str(),
+                context_window: crate::events::ModelCallContextWindow {
+                    tokens: self.config.context_window_tokens,
+                    auto_compact_token_limit: self.auto_compact_token_limit(),
+                },
                 reasoning_mode: reasoning_mode.as_str(),
                 effort: thinking.as_str(),
                 previous_response_id,
@@ -367,8 +371,9 @@ impl ModelRun {
             record_usage(&span, usage, model, served);
         }
         self.stats.model_duration_ns += duration_ns;
+        let mut cost = crate::model::telemetry::UsageCost::default();
         if let Some(usage) = &response.usage {
-            self.stats.usage.add(usage, model, served);
+            cost = self.stats.usage.add(usage, model, served);
             if response.hedge.dispatched() {
                 let duplicate = Usage {
                     input_tokens: usage.input_tokens,
@@ -376,7 +381,7 @@ impl ModelRun {
                     total_tokens: usage.input_tokens,
                     ..Usage::default()
                 };
-                self.stats.usage.add(&duplicate, model, served);
+                cost = cost.merge(self.stats.usage.add(&duplicate, model, served));
                 self.stats.hedge_input_tokens = self
                     .stats
                     .hedge_input_tokens
@@ -390,6 +395,10 @@ impl ModelRun {
                 call_index,
                 model: model.as_str(),
                 response_id: &response.id,
+                reported_model: response.reported_model.as_deref().filter(|name| {
+                    !name.trim().is_empty()
+                        && !crate::sim::mutated(crate::sim::Mutation::ReportedModelDropped)
+                }),
                 attempt,
                 connection_generation,
                 status: &response.status,
@@ -399,6 +408,9 @@ impl ModelRun {
                 tool_calls: response.code_calls.len(),
                 usage: response.usage.as_ref(),
                 hedge: response.hedge,
+                billing: (!replayed
+                    || crate::sim::mutated(crate::sim::Mutation::CallBillingReplayed))
+                .then(|| cost.billing(served.effective_for_model(model))),
                 speed: service_tier.as_str(),
                 timing: ModelCallTiming::new(
                     replayed,

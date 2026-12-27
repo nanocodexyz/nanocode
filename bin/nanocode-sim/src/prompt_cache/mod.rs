@@ -6,12 +6,18 @@ mod runtime;
 
 use std::{ops::Range, process::ExitCode};
 
+use nanocode::{
+    AgentEvents,
+    agent::events::{AgentEventKind, ModelCallContextWindow},
+};
+
 use crate::rng::FNV_OFFSET;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PromptCacheMutation {
     #[default]
     None,
+    ModelCallContextWindowDropped,
     GatesCompactionContextNoticeDropped,
     GatelogReplyCancelLosesThinking,
     ToolHostNestedToolsUnsorted,
@@ -63,6 +69,7 @@ pub enum PromptCacheMutation {
     CodexFileEstimatedByLength,
     CodexRetainedFileUncharged,
     CodexNestedPdfHidden,
+    CodexReportedModelDropped,
     CodexCompactionUsageDropped,
     AgyResumeRebuildsPrefix,
     AgyForkPrefixDiverges,
@@ -96,6 +103,7 @@ pub enum PromptCacheMutation {
 
 impl PromptCacheMutation {
     pub const ALL: &'static [Self] = &[
+        Self::ModelCallContextWindowDropped,
         Self::GatesCompactionContextNoticeDropped,
         Self::GatelogReplyCancelLosesThinking,
         Self::ToolHostNestedToolsUnsorted,
@@ -147,6 +155,7 @@ impl PromptCacheMutation {
         Self::CodexFileEstimatedByLength,
         Self::CodexRetainedFileUncharged,
         Self::CodexNestedPdfHidden,
+        Self::CodexReportedModelDropped,
         Self::CodexCompactionUsageDropped,
         Self::AgyResumeRebuildsPrefix,
         Self::AgyForkPrefixDiverges,
@@ -188,6 +197,7 @@ impl PromptCacheMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::ModelCallContextWindowDropped => "model_call_context_window_dropped",
             Self::GatesCompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
             Self::GatelogReplyCancelLosesThinking => "gatelog_reply_cancel_loses_thinking",
             Self::ToolHostNestedToolsUnsorted => "tool_host_nested_tools_unsorted",
@@ -253,6 +263,7 @@ impl PromptCacheMutation {
             Self::CodexFileEstimatedByLength => "codex_file_estimated_by_length",
             Self::CodexRetainedFileUncharged => "codex_retained_file_uncharged",
             Self::CodexNestedPdfHidden => "codex_nested_pdf_hidden",
+            Self::CodexReportedModelDropped => "codex_reported_model_dropped",
             Self::CodexCompactionUsageDropped => "codex_compaction_usage_dropped",
             Self::AgyResumeRebuildsPrefix => "agy_resume_rebuilds_prefix",
             Self::AgyForkPrefixDiverges => "agy_fork_prefix_diverges",
@@ -291,6 +302,11 @@ impl PromptCacheMutation {
         Self::reset_all();
         match self {
             Self::None => {}
+            Self::ModelCallContextWindowDropped => {
+                nanocode_types_core::sim::mutate(
+                    nanocode_types_core::sim::Mutation::ModelCallContextWindowDropped,
+                );
+            }
             Self::GatesCompactionContextNoticeDropped => {
                 nanocode_gates::sim::mutate(
                     nanocode_gates::sim::Mutation::CompactionContextNoticeDropped,
@@ -544,6 +560,11 @@ impl PromptCacheMutation {
                     nanocode_backend_codex::sim::Mutation::NestedPdfHidden,
                 );
             }
+            Self::CodexReportedModelDropped => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::ReportedModelDropped,
+                );
+            }
             Self::CodexCompactionUsageDropped => {
                 nanocode_backend_codex::sim::mutate(
                     nanocode_backend_codex::sim::Mutation::CompactionUsageDropped,
@@ -691,6 +712,7 @@ impl PromptCacheMutation {
     }
 
     pub fn reset_all() {
+        nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
         nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
         nanocode_gatelog::sim::mutate(nanocode_gatelog::sim::Mutation::None);
         nanocode_tool_host::sim::mutate(nanocode_tool_host::sim::Mutation::None);
@@ -712,6 +734,36 @@ impl PromptCacheMutation {
         );
         nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::None);
     }
+}
+
+fn check_context_windows(
+    mut events: AgentEvents,
+    tokens: u64,
+    threshold: u64,
+    calls: u32,
+) -> Result<(), String> {
+    let window = ModelCallContextWindow {
+        tokens,
+        auto_compact_token_limit: Some(threshold),
+    };
+    let mut starts = 0;
+    while let Some(event) = events.try_recv() {
+        let actual = event
+            .model_call_context_window()
+            .map_err(|error| format!("decode call context window: {error}"))?;
+        let started = event.kind == AgentEventKind::ModelCallStarted;
+        if actual != started.then_some(window) {
+            return Err(format!(
+                "model_call_context_window_dropped: {:?} reported {actual:?}, window {window:?}",
+                event.kind
+            ));
+        }
+        starts += u32::from(started);
+    }
+    if starts != calls {
+        return Err(format!("expected {calls} generation calls, found {starts}"));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -812,9 +864,16 @@ pub fn report(
         twice,
         totals,
     );
-    if failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match mutation {
+        PromptCacheMutation::None if failed == 0 => ExitCode::SUCCESS,
+        PromptCacheMutation::None => ExitCode::FAILURE,
+        _ if failed > 0 => {
+            println!("MUTATION {} caught by {failed} seeds", mutation.name());
+            ExitCode::SUCCESS
+        }
+        _ => {
+            println!("MUTATION {} NOT caught", mutation.name());
+            ExitCode::FAILURE
+        }
     }
 }

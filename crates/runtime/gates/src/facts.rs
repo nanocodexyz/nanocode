@@ -558,6 +558,7 @@ impl GateSession {
                             continue;
                         }
                         let extracted = extract.blocks(response).map_err(GatesError::Facts)?;
+                        self.finish_rendered_round(keys)?;
                         let call = self.facts.calls;
                         self.facts.output(
                             call,
@@ -603,6 +604,26 @@ impl GateSession {
                         self.fact(seq, owned, extract, tools, keys).await?;
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_rendered_round(&mut self, keys: &AtomMap<String, Key>) -> Result<(), GatesError> {
+        let nanocode_gatelog::Turn::Executing { waiting, .. } = self.writer()?.turn() else {
+            return Ok(());
+        };
+        if crate::sim::mutated(crate::sim::Mutation::RenderedLeavesExecuting)
+            || !waiting
+                .iter()
+                .all(|call| self.facts.resulted.contains(&(call.call, call.block)))
+        {
+            return Ok(());
+        }
+        for call in waiting.clone() {
+            self.writing()?.rendered(call.call, call.block)?;
+            if let Some(id) = self.facts.id_of(call.call, call.block) {
+                keys.remove_if(id, |_| true);
             }
         }
         Ok(())
@@ -2581,6 +2602,10 @@ impl GateFactLog {
 }
 
 impl FactLog for GateFactLog {
+    fn pins_model_request(&self, turn: &str) -> bool {
+        self.pins && self.running.read(|running| running.contains(turn))
+    }
+
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(self.pinned())
     }
@@ -2658,6 +2683,10 @@ struct GateReader {
 }
 
 impl FactLog for GateReader {
+    fn pins_model_request(&self, turn: &str) -> bool {
+        self.log.pins_model_request(turn)
+    }
+
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(self.log.pinned())
     }
@@ -3040,7 +3069,9 @@ impl FactLogs for GateFacts {
                 && let Some(extract) = self.bound(parent)
             {
                 match summary.attributes.get("origin").map(String::as_str) {
-                    Some("fork") => self.bind(&state, &extract).map_err(stored)?,
+                    Some("fork") if self.index.same_family(parent, &summary).await? => {
+                        self.bind(&state, &extract).map_err(stored)?;
+                    }
                     Some("subagent") if self.index.same_family(parent, &summary).await? => {
                         if crate::sim::mutated(crate::sim::Mutation::FamilyDescribedBypassesReplace)
                         {

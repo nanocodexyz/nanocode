@@ -4,6 +4,7 @@ use crate::{
     StreamEvent, ThreadMode, ThreadRecovery, ThreadTurn, ToolDefinition, ToolResultContent, Usage,
     collect_stream,
 };
+use nanocode_agent_config::configuration::run_failure;
 use nanocode_agent_core::{
     Agent, AgentEvents, AgentHandle, AgentSessionContext, Capabilities, CostStatus,
     EstimatedUsdCost, ForkPoint, ForkRequest, HarnessFamily, Lineage, ModelSelection,
@@ -5006,6 +5007,7 @@ async fn abandon_deferred(
         AgentEventKind::RunFailed,
         json!({
             "status": if cancelled || stopped { "cancelled" } else { "failed" },
+            "failure": run_failure(&error),
             "model": state.model(),
             "effort": state.thinking().as_str(),
             "transport": "messages_sse",
@@ -5374,7 +5376,6 @@ impl From<NanocodeError> for ResponseFailure {
     }
 }
 struct ResponseOutcome {
-    hedge: HedgeOutcome,
     message: crate::MessageResponse,
     record: Option<crate::durability_rt::EncodedPayload>,
     upgrade: Option<durable::CodeOnlyUpgrade>,
@@ -5385,6 +5386,11 @@ struct ResponseOutcome {
     time_to_first_event_ns: Option<u64>,
     time_to_first_output_ns: Option<u64>,
 }
+struct CallEvents<'a> {
+    events: &'a AgentEventPublisher,
+    threshold: u64,
+}
+
 struct ResponseContext<'a> {
     origin: Option<Arc<str>>,
     disable_tools: bool,
@@ -6389,7 +6395,7 @@ impl State {
             .then_some(crate::CacheTtl::OneHour)
     }
 
-    fn outlived_cache(&self) -> bool {
+    fn outlived_cache(&self, operation: Option<&str>) -> bool {
         let outlived = self.automatic_cache
             && !self.cache_one_hour_explicit
             && self.cache_ttl().is_none()
@@ -6403,6 +6409,14 @@ impl State {
                 }
             });
         if outlived {
+            if self
+                .facts()
+                .zip(operation)
+                .is_some_and(|(facts, turn)| facts.pins_model_request(turn))
+                && !crate::sim::mutated(crate::sim::Mutation::ResumedCacheTtlUpgraded)
+            {
+                return false;
+            }
             self.cache_one_hour.store(true, Ordering::SeqCst);
         }
         outlived
@@ -6589,6 +6603,7 @@ impl State {
             kind,
             event::RunFinished {
                 status,
+                failure: result.as_ref().err().map(run_failure),
                 model: &self.model,
                 reasoning_mode,
                 effort,
@@ -7031,7 +7046,7 @@ impl State {
         messages: &'a [HistoryMessage],
         tools: Option<Vec<ClaudeToolSpec>>,
         cancel: &'a Cancellation,
-        events: Option<&'a AgentEventPublisher>,
+        events: Option<CallEvents<'a>>,
         index: u32,
         context: ResponseContext<'a>,
     ) -> AgentFuture<'a, std::result::Result<ResponseOutcome, ResponseFailure>> {
@@ -7043,56 +7058,56 @@ impl State {
         messages: &[HistoryMessage],
         tools: Option<Vec<ClaudeToolSpec>>,
         cancel: &Cancellation,
-        events: Option<&AgentEventPublisher>,
+        events: Option<CallEvents<'_>>,
         index: u32,
         context: ResponseContext<'_>,
     ) -> std::result::Result<ResponseOutcome, ResponseFailure> {
-        let template = context.template;
-        let origin = nanocode_http::layer::origin::Origin {
+        nanocode_http::layer::origin::Origin {
             context: context.origin.clone(),
             session: Some(Arc::from(self.session_id.as_str())),
-        };
-        let mut outcome = origin
-            .scope(self.observed_response(messages, tools, cancel, events, index, context))
-            .await;
-        if let Ok(outcome) = &mut outcome {
-            if outcome.hedge.dispatched() {
-                let usage = &mut outcome.message.usage;
-                usage.hedge_input_tokens = usage
-                    .input_tokens
-                    .saturating_add(usage.cache_read_input_tokens)
-                    .saturating_add(usage.cache_creation_input_tokens);
-            }
-            let usage = &outcome.message.usage;
-            let estimate = self.estimate_cost(template, usage);
-            outcome.message.usage.estimated_cost = if outcome.hedge.dispatched() {
-                let duplicate = crate::Usage {
-                    input_tokens: usage.input_tokens,
-                    cache_read_input_tokens: usage.cache_read_input_tokens,
-                    cache_creation_input_tokens: usage.cache_creation_input_tokens,
-                    cache_creation: usage.cache_creation,
-                    ..crate::Usage::default()
-                };
-                match (estimate, self.estimate_cost(template, &duplicate)) {
-                    (Some(estimate), Some(duplicate)) => Some(estimate.saturating_add(duplicate)),
-                    (estimate, _) => estimate,
-                }
-            } else {
-                estimate
-            };
         }
-        outcome
+        .scope(self.observed_response(messages, tools, cancel, events, index, context))
+        .await
     }
+
+    fn price_response(
+        &self,
+        template: Option<&MessagesRequest>,
+        usage: &mut Usage,
+        hedge: HedgeOutcome,
+    ) {
+        let estimate = self.estimate_cost(template, usage);
+        usage.estimated_cost = if hedge.dispatched() {
+            usage.hedge_input_tokens = usage
+                .input_tokens
+                .saturating_add(usage.cache_read_input_tokens)
+                .saturating_add(usage.cache_creation_input_tokens);
+            let duplicate = crate::Usage {
+                input_tokens: usage.input_tokens,
+                cache_read_input_tokens: usage.cache_read_input_tokens,
+                cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                cache_creation: usage.cache_creation,
+                ..crate::Usage::default()
+            };
+            match (estimate, self.estimate_cost(template, &duplicate)) {
+                (Some(estimate), Some(duplicate)) => Some(estimate.saturating_add(duplicate)),
+                (estimate, _) => estimate,
+            }
+        } else {
+            estimate
+        };
+    }
+
     async fn observed_response(
         &self,
         messages: &[HistoryMessage],
         tools: Option<Vec<ClaudeToolSpec>>,
         cancel: &Cancellation,
-        events: Option<&AgentEventPublisher>,
+        events: Option<CallEvents<'_>>,
         index: u32,
         context: ResponseContext<'_>,
     ) -> std::result::Result<ResponseOutcome, ResponseFailure> {
-        let Some(events) = events else {
+        let Some(CallEvents { events, threshold }) = events else {
             return self
                 .request_response(messages, tools, cancel, None, index, context)
                 .await;
@@ -7112,6 +7127,10 @@ impl State {
             event::ModelCallStarted {
                 call_index,
                 model: &model,
+                context_window: nanocode_agent_core::events::ModelCallContextWindow {
+                    tokens: self.context_window_tokens,
+                    auto_compact_token_limit: Some(threshold),
+                },
                 reasoning_mode,
                 effort: &effort,
                 cache_ttl: cache.map(|ttl| ttl.unwrap_or(crate::CacheTtl::FiveMinutes)),
@@ -8974,7 +8993,7 @@ pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), S
     .map_err(|error| error.to_string())?
     .0;
     explicit_5m.requested_at.store(recorded, Ordering::SeqCst);
-    let explicit_5m_outlived = explicit_5m.outlived_cache();
+    let explicit_5m_outlived = explicit_5m.outlived_cache(None);
 
     let auto_sub = assemble::build_inner(ClaudeBuilder::new(Claude::new(
         sub_client,
@@ -8996,7 +9015,7 @@ pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), S
         return Err("API-key Claude main session must default to 5m cache TTL".to_owned());
     }
     auto_api.requested_at.store(recorded, Ordering::SeqCst);
-    let cold_resume_outlived = auto_api.outlived_cache();
+    let cold_resume_outlived = auto_api.outlived_cache(None);
 
     Ok((explicit_5m_outlived, cold_resume_outlived))
 }
@@ -9130,7 +9149,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     api_cache_state
         .requested_at
         .store(now_secs.saturating_sub(420), Ordering::SeqCst);
-    let api_outlived_cache_upgrades = api_cache_state.outlived_cache();
+    let api_outlived_cache_upgrades = api_cache_state.outlived_cache(None);
     let opus_48_max_tokens = model_max_tokens("claude-opus-4-8");
     let mut retarget_req =
         headless_state.request_template(Some(crate::Speed::Fast), EffortPin::Unpinned);

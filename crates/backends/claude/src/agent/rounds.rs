@@ -219,7 +219,6 @@ pub(super) fn run_rounds<'a>(
                         state.estimate_cost(Some(&cursor.template), usage)
                     });
                     break Ok(ResponseOutcome {
-                        hedge: HedgeOutcome::Unneeded,
                         message,
                         record: None,
                         upgrade: None,
@@ -265,7 +264,10 @@ pub(super) fn run_rounds<'a>(
                         &pending,
                         None,
                         cancel,
-                        Some(&request.events),
+                        Some(CallEvents {
+                            events: &request.events,
+                            threshold: cursor.threshold,
+                        }),
                         index,
                         ResponseContext {
                             origin: cursor.host_context(state),
@@ -889,7 +891,7 @@ pub(super) fn run_rounds<'a>(
             if state.system_resolver.is_some() {
                 cursor.template.system = state.current_system();
             }
-            if state.outlived_cache()
+            if state.outlived_cache(cursor.operation.as_deref())
                 && let Some(control) = &mut cursor.template.cache_control
             {
                 control.ttl = state.cache_ttl();
@@ -1724,7 +1726,7 @@ fn finish_turn_round<'a>(
                 }))
         {
             let held_steered = state.hold_turn(&request.key, cancel).await?;
-            if state.outlived_cache()
+            if state.outlived_cache(cursor.operation.as_deref())
                 && let Some(control) = &mut cursor.template.cache_control
             {
                 control.ttl = state.cache_ttl();
@@ -1864,7 +1866,7 @@ fn finish_turn_round<'a>(
         }
 
         state.hold_turn(&request.key, cancel).await?;
-        if state.outlived_cache()
+        if state.outlived_cache(cursor.operation.as_deref())
             && let Some(control) = &mut cursor.template.cache_control
         {
             control.ttl = state.cache_ttl();

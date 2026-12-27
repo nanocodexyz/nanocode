@@ -47,6 +47,41 @@ pub(crate) fn may_list_models(clients: &ModelClients) -> bool {
                 })))
 }
 
+pub(crate) fn subscriptions(
+    clients: ModelClients,
+    gateway: bool,
+    home: &std::path::Path,
+) -> Result<ModelClients, String> {
+    if !home.is_absolute() || !home.is_dir() {
+        return Err("--auth-home must be an existing absolute directory".to_owned());
+    }
+    if gateway || clients.supplies_openai() || clients.supplies_claude() {
+        return Err("--auth-home cannot be combined with a gateway or supplied client".to_owned());
+    }
+    if let Some(name) = [
+        BASE_URL,
+        ANTHROPIC_BASE_URL,
+        MODELS_URL,
+        "OPENAI_BASE_URL",
+        "CODEX_AUTHAPI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+    ]
+    .into_iter()
+    .chain(OPENAI_CREDENTIALS)
+    .chain(ANTHROPIC_CREDENTIALS.map(|(name, _)| name))
+    .find(|name| env(name).is_some())
+    .or_else(|| crate::vertex_claude::enabled().then_some(crate::vertex_claude::USE_VERTEX))
+    {
+        return Err(format!(
+            "unset {name} to use --auth-home for subscription logins"
+        ));
+    }
+    let directory = home
+        .canonicalize()
+        .map_err(|error| format!("--auth-home: {error}"))?;
+    Ok(clients.subscriptions(directory))
+}
+
 pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, String> {
     let mut clients = anthropic(clients)?;
     let (endpoint, key) = openai(&clients, gateway)?;
@@ -77,12 +112,21 @@ pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, Strin
             }
         }
         OpenAiEndpoint::Custom(base) => {
+            let native = signed_in_to_chatgpt(
+                key.as_ref()
+                    .map_or("the configured endpoint", |(name, _)| name.as_str()),
+            )?;
             clients = clients
                 .unlisted_models(nanocode::HarnessFamily::Codex)
                 .custom_openai(crate::host::CustomOpenAi {
                     base_url: base.clone(),
                     api_key: key.as_ref().map(|(_, key)| key.clone()),
                 });
+            if native {
+                clients = clients.native_openai(|| {
+                    nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::chatgpt())
+                });
+            }
             let auth = match key {
                 Some((_, key)) => nanocode::codex::OpenAiAuth::api_key(key),
                 None => nanocode::codex::OpenAiAuth::gateway_managed(),
@@ -160,8 +204,11 @@ fn signed_in_to_chatgpt(key: &str) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    match nanocode::codex::auth::load_chatgpt_auth(&path) {
-        Ok(_) => Ok(true),
+    let ready = nanocode::codex::auth::load_chatgpt_auth(&path)
+        .map_err(|error| error.to_string())
+        .and_then(|auth| auth.validate().map_err(|error| error.to_string()));
+    match ready {
+        Ok(()) => Ok(true),
         Err(error) => {
             eprintln!(
                 "nanocode: the ChatGPT sign-in in {} is unusable ({error}); using {key}",
