@@ -59,6 +59,10 @@ pub enum NanocodeError {
         recovery: CompactionRecovery,
     },
 
+    CompactionStalled {
+        compactions: u8,
+    },
+
     SerializePromptPrefix(serde_json::Error),
 
     AgentStopped,
@@ -178,6 +182,10 @@ impl std::fmt::Display for NanocodeError {
             Self::CompactionFailed { detail, .. } => {
                 write!(formatter, "compaction failed: {detail}")
             }
+            Self::CompactionStalled { compactions } => write!(
+                formatter,
+                "compaction limit reached: context still at or above the auto-compact limit after {compactions} compactions"
+            ),
             Self::SerializePromptPrefix(value) => write!(
                 formatter,
                 "failed to fingerprint the immutable prompt prefix: {value}"
@@ -366,6 +374,7 @@ impl NanocodeError {
         match self {
             Self::Shutdown(source) => source.rejected(),
             Self::Response(error) => error.rejected(),
+            Self::CompactionStalled { .. } => true,
             _ => false,
         }
     }

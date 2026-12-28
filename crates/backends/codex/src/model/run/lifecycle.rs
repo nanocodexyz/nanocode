@@ -1,5 +1,7 @@
 use super::*;
 
+const MAX_STALLED_COMPACTIONS: u8 = 3;
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct WarmupExecution {
     pub(super) response_id: String,
@@ -204,6 +206,13 @@ impl ModelRun {
         if !self.force_compaction && active_context_tokens < auto_compact_token_limit {
             return Ok(false);
         }
+        if self.stalled_compactions == MAX_STALLED_COMPACTIONS
+            && !crate::sim::mutated(crate::sim::Mutation::CompactionUnbounded)
+        {
+            return Err(NanocodeError::CompactionStalled {
+                compactions: MAX_STALLED_COMPACTIONS,
+            });
+        }
         let CompactionOutcome {
             item,
             status,
@@ -262,6 +271,7 @@ impl ModelRun {
         .await?;
         self.announce_compaction(&announced, &status, usage.as_ref())?;
         self.force_compaction = false;
+        self.stalled_compactions = self.stalled_compactions.saturating_add(1);
         Ok(true)
     }
 

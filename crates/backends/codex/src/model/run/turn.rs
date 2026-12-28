@@ -289,6 +289,7 @@ impl ModelRun {
         self.service_tier = service_tier;
         self.start_timing();
         self.stats = RunStats::default();
+        self.stalled_compactions = 0;
         if let Some(tools) = &self.active_tools {
             tools.begin_turn();
         }
@@ -1242,6 +1243,12 @@ impl ModelRun {
                 previous_history.iter(),
                 session.conversation.managed.history(),
             );
+            if self
+                .auto_compact_token_limit()
+                .is_some_and(|limit| session.conversation.active_context_tokens() < limit)
+            {
+                self.stalled_compactions = 0;
+            }
             let checked_final = if code_calls.is_empty() && end_turn == Some(false) {
                 None
             } else {

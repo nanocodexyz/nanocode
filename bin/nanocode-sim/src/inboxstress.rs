@@ -45,6 +45,8 @@ const MODEL: &str = "claude-haiku-5-5";
 const CODEX_MODEL: &str = "gpt-6-luna";
 const RUNNING_MARK: &str = "Script running with cell ID ";
 const EPOCHS_MAX: u64 = 6;
+const SAMPLES_MAX: u64 = 12;
+const OVER_LIMIT_TOKENS: u64 = 10_000_000;
 const CRASH_AFTER: Duration = Duration::from_secs(600);
 const DRIVES_MAX: u64 = 400;
 const DRIVE_PAUSE: Duration = Duration::from_millis(100);
@@ -66,12 +68,13 @@ pub enum InboxStressMutation {
     EditRetrySkipsReceipt,
     RejectedTurnRetries,
     CodexRejectedRetried,
+    CodexCompactionUnbounded,
     SteerOpenUnread,
     SteerUnacked,
 }
 
 impl InboxStressMutation {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::None,
         Self::CancelSkipsSteerGuard,
         Self::EditSkipsSteerGuard,
@@ -79,6 +82,7 @@ impl InboxStressMutation {
         Self::EditRetrySkipsReceipt,
         Self::RejectedTurnRetries,
         Self::CodexRejectedRetried,
+        Self::CodexCompactionUnbounded,
         Self::SteerOpenUnread,
         Self::SteerUnacked,
     ];
@@ -98,6 +102,7 @@ impl InboxStressMutation {
             Self::EditRetrySkipsReceipt => "edit_retry_skips_receipt",
             Self::RejectedTurnRetries => "rejected_turn_retries",
             Self::CodexRejectedRetried => "codex_rejected_retried",
+            Self::CodexCompactionUnbounded => "codex_compaction_unbounded",
             Self::SteerOpenUnread => nanocode_gates::sim::Mutation::SteerOpenUnread.name(),
             Self::SteerUnacked => "steer_unacked",
         }
@@ -154,9 +159,11 @@ enum Case {
     RetryEditWhileSteering,
     FirstCallRejected,
     CodexFirstCallRejected,
+    CodexCompactionStalled,
+    CodexCompactionRelieved,
 }
 
-const CASES: [Case; 16] = [
+const CASES: [Case; 18] = [
     Case::FollowUpAtPassEnd,
     Case::FollowUpAtPassEndCrash,
     Case::CancelQueuedWhileRunning,
@@ -173,6 +180,8 @@ const CASES: [Case; 16] = [
     Case::RetryEditWhileSteering,
     Case::FirstCallRejected,
     Case::CodexFirstCallRejected,
+    Case::CodexCompactionStalled,
+    Case::CodexCompactionRelieved,
 ];
 
 #[derive(Default)]
@@ -184,6 +193,9 @@ struct Wire {
     root_answers: AtomicU64,
     hang_root: AtomicBool,
     fail_root: AtomicBool,
+    relieve: AtomicBool,
+    samples: AtomicU64,
+    compactions: AtomicU64,
 }
 
 enum Reply {
@@ -194,16 +206,68 @@ enum Reply {
 struct WireTransport(Arc<Wire>);
 
 #[derive(Clone)]
-struct CodexWire(Arc<Wire>);
+struct CodexWire(Arc<Wire>, Case);
+
+impl Wire {
+    fn over_limit(&self, body: &str) -> nanocode::http::Response {
+        let compacting = body.contains("\"type\":\"compaction_trigger\"")
+            || body.contains("CONTEXT CHECKPOINT COMPACTION");
+        let call = *self.calls.get();
+        let (item, input_tokens) = if compacting {
+            self.compactions.fetch_add(1, Ordering::AcqRel);
+            let item = if body.contains("compaction_trigger") {
+                json!({"type": "compaction", "id": format!("cmp{call}"), "encrypted_content": "summary"})
+            } else {
+                json!({"type": "message", "id": format!("msg{call}"), "role": "assistant", "content": [{"type": "output_text", "text": "summary"}]})
+            };
+            (item, 100)
+        } else {
+            let sample = self.samples.fetch_add(1, Ordering::AcqRel) + 1;
+            let relieved = self.relieve.load(Ordering::Acquire) && sample % 2 == 0;
+            let item = if sample < SAMPLES_MAX {
+                json!({"type": "function_call", "id": format!("fc{call}"), "call_id": format!("call{call}"), "name": "lookup", "arguments": "{}"})
+            } else {
+                json!({"type": "message", "id": format!("msg{call}"), "role": "assistant", "content": [{"type": "output_text", "text": "done"}]})
+            };
+            (item, if relieved { 100 } else { OVER_LIMIT_TOKENS })
+        };
+        let id = format!("resp{call}");
+        let usage = json!({"input_tokens": input_tokens, "output_tokens": 10, "total_tokens": input_tokens + 10});
+        let sse: String = [
+            json!({"type": "response.created", "response": {"id": id}}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+            json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": usage}}),
+        ]
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+        let mut headers = nanocode_http::types::HeaderMap::new();
+        headers.insert(
+            nanocode_http::types::header::CONTENT_TYPE,
+            nanocode_http::types::HeaderValue::from_static("text/event-stream"),
+        );
+        nanocode::http::Response::new(
+            nanocode_http::types::StatusCode::OK,
+            headers,
+            Box::pin(nanocode_sync::stream::once(
+                async move { Ok(sse.into_bytes()) },
+            )),
+        )
+    }
+}
 
 impl nanocode::http::Sender for CodexWire {
     fn send(
         &self,
-        _request: nanocode::http::Request,
+        request: nanocode::http::Request,
     ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>> {
         Box::pin(async move {
             nanocode_platform::sleep(Duration::from_millis(20)).await;
             self.0.calls.update(|calls| *calls += 1);
+            if self.1 != Case::CodexFirstCallRejected {
+                let body = request.body.collect().await?;
+                return Ok(self.0.over_limit(&String::from_utf8_lossy(&body)));
+            }
             let body = json!({"error": {"message": "Unsupported parameter: 'reasoning.summary' is not supported with this model.", "type": "invalid_request_error", "param": "reasoning.summary", "code": "unsupported_parameter"}}).to_string();
             let mut headers = nanocode_http::types::HeaderMap::new();
             headers.insert(
@@ -472,8 +536,11 @@ struct Process {
 }
 
 async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Host>, case: Case) -> Result<Process, String> {
-    let pins = !matches!(case, Case::FirstCallRejected | Case::CodexFirstCallRejected);
-    let codex = case == Case::CodexFirstCallRejected;
+    let codex = matches!(
+        case,
+        Case::CodexFirstCallRejected | Case::CodexCompactionStalled | Case::CodexCompactionRelieved
+    );
+    let pins = !codex && case != Case::FirstCallRejected;
     let session = if codex { CODEX_SESSION } else { SESSION };
     let tools = vec!["exec".to_owned(), "wait".to_owned()];
     let extract: Arc<dyn nanocode_gates::Extract> = if codex {
@@ -499,7 +566,7 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Hos
         let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
             .api_base_url("http://model.sim/v1")
             .transport(nanocode::codex::transport::ResponsesTransport::Https)
-            .host_transport(CodexWire(Arc::clone(wire)))
+            .host_transport(CodexWire(Arc::clone(wire), case))
             .model(nanocode::codex::Model::Luna)
             .build()
             .map_err(|error| format!("openai client: {error}"))?;
@@ -723,7 +790,10 @@ async fn direct(process: &Process, world: &World) -> Result<(), String> {
     let wire = &world.wire;
     let jitter = Duration::from_millis(world.seed % 23);
     match world.case {
-        Case::FirstCallRejected | Case::CodexFirstCallRejected => {}
+        Case::FirstCallRejected
+        | Case::CodexFirstCallRejected
+        | Case::CodexCompactionStalled
+        | Case::CodexCompactionRelieved => {}
         Case::FollowUpAtPassEnd => {
             until(|| wire.at_gate.load(Ordering::Acquire)).await;
             wire.gate.store(false, Ordering::Release);
@@ -1074,6 +1144,9 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
     };
     if matches!(case, Case::FirstCallRejected | Case::CodexFirstCallRejected) {
         world.wire.fail_root.store(true, Ordering::Release);
+    } else if matches!(case, Case::CodexCompactionStalled | Case::CodexCompactionRelieved) {
+        let relieve = case == Case::CodexCompactionRelieved;
+        world.wire.relieve.store(relieve, Ordering::Release);
     } else {
         world.wire.gate.store(true, Ordering::Release);
     }
@@ -1139,7 +1212,10 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         | Case::CancelBeforeMove
         | Case::RetryEditWhileSteering => vec![R1, F1],
         Case::CancelQueuedWhileRunning => vec![R1, QUEUED],
-        Case::FirstCallRejected | Case::CodexFirstCallRejected => vec![R1],
+        Case::FirstCallRejected
+        | Case::CodexFirstCallRejected
+        | Case::CodexCompactionStalled
+        | Case::CodexCompactionRelieved => vec![R1],
     };
     let (_, seen) = epoch(
         seed,
@@ -1229,6 +1305,27 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
                 r1.state == Some(TurnState::Failed) && calls == 1,
                 format!(
                     "a turn whose first model call the provider rejected ended {:?} after {calls} model calls",
+                    r1.state
+                ),
+            );
+        }
+        Case::CodexCompactionStalled => {
+            let samples = world.wire.samples.load(Ordering::Acquire);
+            let compactions = world.wire.compactions.load(Ordering::Acquire);
+            run.check(
+                r1.state == Some(TurnState::Failed) && samples == 4 && compactions == 3,
+                format!(
+                    "a turn that compaction never brought under the limit ended {:?} after {samples} model calls and {compactions} compactions",
+                    r1.state
+                ),
+            );
+        }
+        Case::CodexCompactionRelieved => {
+            let compactions = world.wire.compactions.load(Ordering::Acquire);
+            run.check(
+                r1.state == Some(TurnState::Completed) && compactions == SAMPLES_MAX / 2,
+                format!(
+                    "a turn that each compaction brought under the limit ended {:?} after {compactions} compactions",
                     r1.state
                 ),
             );
@@ -1430,6 +1527,11 @@ fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation) -> Out
         nanocode_backend_codex::client::sim::Mutation::RejectedRetried
     } else {
         nanocode_backend_codex::client::sim::Mutation::None
+    });
+    nanocode_backend_codex::sim::mutate(if mutation == InboxStressMutation::CodexCompactionUnbounded {
+        nanocode_backend_codex::sim::Mutation::CompactionUnbounded
+    } else {
+        nanocode_backend_codex::sim::Mutation::None
     });
     nanocode_gates::sim::mutate(if mutation == InboxStressMutation::SteerOpenUnread {
         nanocode_gates::sim::Mutation::SteerOpenUnread
