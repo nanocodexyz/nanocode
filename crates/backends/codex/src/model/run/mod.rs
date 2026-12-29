@@ -82,9 +82,10 @@ use nanocode_tool_host::{
 };
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
-struct TurnCompaction {
-    awaiting_relief: bool,
-    overflow_recoveries: u8,
+enum TurnCompaction {
+    #[default]
+    Ready,
+    AwaitingRelief,
 }
 
 impl TurnCompaction {

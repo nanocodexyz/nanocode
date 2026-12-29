@@ -163,7 +163,7 @@ enum Case {
     CodexFirstCallRejected,
     CodexCompactionStalled,
     CodexCompactionRelieved,
-    CodexOverflowAlternates,
+    CodexOverflowStopsTurn,
 }
 
 const CASES: [Case; 19] = [
@@ -185,7 +185,7 @@ const CASES: [Case; 19] = [
     Case::CodexFirstCallRejected,
     Case::CodexCompactionStalled,
     Case::CodexCompactionRelieved,
-    Case::CodexOverflowAlternates,
+    Case::CodexOverflowStopsTurn,
 ];
 
 #[derive(Default)]
@@ -235,16 +235,16 @@ impl Wire {
             (item, 100)
         } else {
             let sample = self.samples.fetch_add(1, Ordering::AcqRel) + 1;
-            if case == Case::CodexOverflowAlternates && sample < SAMPLES_MAX && sample % 2 == 1 {
+            if case == Case::CodexOverflowStopsTurn && sample == 1 {
                 return codex_rejection(json!({
                     "message": "The request exceeds the model context window.",
                     "type": "invalid_request_error",
                     "code": "context_length_exceeded",
                 }));
             }
-            let relieved = case == Case::CodexOverflowAlternates
+            let relieved = case == Case::CodexOverflowStopsTurn
                 || (case == Case::CodexCompactionRelieved && sample % 2 == 0);
-            let item = if sample < SAMPLES_MAX {
+            let item = if sample < SAMPLES_MAX && case != Case::CodexOverflowStopsTurn {
                 json!({
                     "type": "function_call",
                     "id": format!("fc{call}"),
@@ -589,7 +589,7 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Hos
         Case::CodexFirstCallRejected
             | Case::CodexCompactionStalled
             | Case::CodexCompactionRelieved
-            | Case::CodexOverflowAlternates
+            | Case::CodexOverflowStopsTurn
     );
     let pins = !codex && case != Case::FirstCallRejected;
     let session = if codex { CODEX_SESSION } else { SESSION };
@@ -847,7 +847,7 @@ async fn direct(process: &Process, world: &World) -> Result<(), String> {
         | Case::CodexFirstCallRejected
         | Case::CodexCompactionStalled
         | Case::CodexCompactionRelieved
-        | Case::CodexOverflowAlternates => {}
+        | Case::CodexOverflowStopsTurn => {}
         Case::FollowUpAtPassEnd => {
             until(|| wire.at_gate.load(Ordering::Acquire)).await;
             wire.gate.store(false, Ordering::Release);
@@ -1200,7 +1200,7 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         world.wire.fail_root.store(true, Ordering::Release);
     } else if !matches!(
         case,
-        Case::CodexCompactionStalled | Case::CodexCompactionRelieved | Case::CodexOverflowAlternates
+        Case::CodexCompactionStalled | Case::CodexCompactionRelieved | Case::CodexOverflowStopsTurn
     ) {
         world.wire.gate.store(true, Ordering::Release);
     }
@@ -1270,7 +1270,7 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         | Case::CodexFirstCallRejected
         | Case::CodexCompactionStalled
         | Case::CodexCompactionRelieved
-        | Case::CodexOverflowAlternates => vec![R1],
+        | Case::CodexOverflowStopsTurn => vec![R1],
     };
     let (_, seen) = epoch(
         seed,
@@ -1403,20 +1403,20 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
                 ),
             );
         }
-        Case::CodexOverflowAlternates => {
+        Case::CodexOverflowStopsTurn => {
             let samples = world.wire.samples.load(Ordering::Acquire);
             let compactions = world.wire.compactions.load(Ordering::Acquire);
             run.check(
-                r1.state == Some(TurnState::Failed) && samples == 5 && compactions == 2,
+                r1.state == Some(TurnState::Failed) && samples == 1 && compactions == 0,
                 format!(
-                    "alternating overflow and success ended {:?} after {samples} model calls \
+                    "context overflow ended {:?} after {samples} model calls \
                      and {compactions} compactions",
                     r1.state
                 ),
             );
             run.check(
-                pushed_error(world, R1, "context overflow recovery limit reached for this turn"),
-                "the published result did not include the compaction error",
+                pushed_error(world, R1, "Responses input exceeded the model context window"),
+                "the published result did not include the original context-window error",
             );
         }
         Case::FollowUpAtPassEnd | Case::FollowUpAtPassEndCrash => {

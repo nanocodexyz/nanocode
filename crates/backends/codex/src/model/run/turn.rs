@@ -4,8 +4,6 @@ use crate::client::events::RunFailure;
 use crate::client::transport::layer::origin;
 use nanocode_agent_config::configuration::run_failure;
 
-const OVERFLOW_RECOVERIES_PER_TURN: u8 = 2;
-
 impl ModelRun {
     fn start_timing(&mut self) {
         self.started_at = Instant::now();
@@ -1137,7 +1135,7 @@ impl ModelRun {
                 transport_continuation_valid,
                 server_reasoning_included,
                 images_omitted,
-            } = match self
+            } = self
                 .perform_model_call(
                     call_index,
                     &session.workspace,
@@ -1146,48 +1144,7 @@ impl ModelRun {
                     admitted,
                     &mut refusal_nudged,
                 )
-                .await
-            {
-                Ok(outcome) => {
-                    if self.turn_compaction.overflow_recoveries != 0
-                        && crate::sim::mutated(crate::sim::Mutation::CompactionUnbounded)
-                    {
-                        self.turn_compaction.overflow_recoveries = 0;
-                    }
-                    outcome
-                }
-                Err(error)
-                    if error
-                        .responses_error()
-                        .is_some_and(ResponsesError::is_context_window_exceeded)
-                        && self.auto_compact_token_limit().is_some() =>
-                {
-                    self.force_compaction = true;
-                    if self.turn_compaction.overflow_recoveries >= OVERFLOW_RECOVERIES_PER_TURN {
-                        return Err(crate::error::CompactionStalled::Overflow(error).into_error());
-                    }
-                    self.turn_compaction.overflow_recoveries += 1;
-                    nanocode_trace::warn!(
-                        target: "nanocode",
-                        model_call_index = call_index,
-                        attempt = self.turn_compaction.overflow_recoveries,
-                        "model call exceeded context window mid-turn; compacting and retrying"
-                    );
-                    self.maybe_compact(
-                        call_index,
-                        &mut session.conversation,
-                        &session.factory,
-                        CompactionContext {
-                            snapshot: session.context.snapshot(),
-                            phase: CompactionPhase::MidTurn,
-                            has_subagents: session.tools.contains("spawn_agent"),
-                        },
-                    )
-                    .await?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+                .await?;
             if images_omitted {
                 session.conversation.managed.repair_rejected_request(
                     crate::client::__private::RejectedRequestRepair {
@@ -1250,12 +1207,12 @@ impl ModelRun {
                 previous_history.iter(),
                 session.conversation.managed.history(),
             );
-            if self.turn_compaction.awaiting_relief
+            if self.turn_compaction == TurnCompaction::AwaitingRelief
                 && self
                     .auto_compact_token_limit()
                     .is_some_and(|limit| session.conversation.active_context_tokens() < limit)
             {
-                self.turn_compaction.awaiting_relief = false;
+                self.turn_compaction = TurnCompaction::Ready;
             }
             let checked_final = if code_calls.is_empty() && end_turn == Some(false) {
                 None

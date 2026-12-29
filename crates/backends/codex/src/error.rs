@@ -5,10 +5,7 @@ pub use nanocode_agent_core::{
 };
 
 #[derive(Debug)]
-pub(crate) enum CompactionStalled {
-    InsufficientRelief,
-    Overflow(NanocodeError),
-}
+pub(crate) struct CompactionStalled;
 
 impl CompactionStalled {
     pub(crate) fn into_error(self) -> NanocodeError {
@@ -18,28 +15,11 @@ impl CompactionStalled {
 
 impl std::fmt::Display for CompactionStalled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InsufficientRelief => {
-                f.write_str("compaction did not bring the context below the auto-compact limit")
-            }
-            Self::Overflow(error) => {
-                write!(
-                    f,
-                    "context overflow recovery limit reached for this turn: {error}"
-                )
-            }
-        }
+        f.write_str("compaction did not bring the context below the auto-compact limit")
     }
 }
 
-impl std::error::Error for CompactionStalled {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InsufficientRelief => None,
-            Self::Overflow(error) => Some(error),
-        }
-    }
-}
+impl std::error::Error for CompactionStalled {}
 
 impl nanocode_agent_core::BackendFailure for CompactionStalled {
     fn run_failure(&self) -> nanocode_types::events::RunFailure {
