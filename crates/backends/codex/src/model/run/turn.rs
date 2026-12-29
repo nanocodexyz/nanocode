@@ -4,6 +4,8 @@ use crate::client::events::RunFailure;
 use crate::client::transport::layer::origin;
 use nanocode_agent_config::configuration::run_failure;
 
+const OVERFLOW_RECOVERIES_PER_TURN: u8 = 2;
+
 impl ModelRun {
     fn start_timing(&mut self) {
         self.started_at = Instant::now();
@@ -289,6 +291,7 @@ impl ModelRun {
         self.service_tier = service_tier;
         self.start_timing();
         self.stats = RunStats::default();
+        self.turn_compaction = TurnCompaction::default();
         if let Some(tools) = &self.active_tools {
             tools.begin_turn();
         }
@@ -1088,7 +1091,6 @@ impl ModelRun {
         let mut persistence_final = None;
         let mut commentary_only_loops = 0_usize;
         let mut acted = resumed;
-        let mut mid_turn_overflow_recoveries = 0_u8;
         loop {
             let call_index = self.stats.model_calls + 1;
             if !first_batch || !resumed {
@@ -1147,24 +1149,30 @@ impl ModelRun {
                 .await
             {
                 Ok(outcome) => {
-                    mid_turn_overflow_recoveries = 0;
+                    if self.turn_compaction.overflow_recoveries != 0
+                        && crate::sim::mutated(crate::sim::Mutation::CompactionUnbounded)
+                    {
+                        self.turn_compaction.overflow_recoveries = 0;
+                    }
                     outcome
                 }
                 Err(error)
                     if error
                         .responses_error()
                         .is_some_and(ResponsesError::is_context_window_exceeded)
-                        && mid_turn_overflow_recoveries < 2
                         && self.auto_compact_token_limit().is_some() =>
                 {
-                    mid_turn_overflow_recoveries += 1;
+                    self.force_compaction = true;
+                    if self.turn_compaction.overflow_recoveries >= OVERFLOW_RECOVERIES_PER_TURN {
+                        return Err(crate::error::CompactionStalled::Overflow(error).into_error());
+                    }
+                    self.turn_compaction.overflow_recoveries += 1;
                     nanocode_trace::warn!(
                         target: "nanocode",
                         model_call_index = call_index,
-                        attempt = mid_turn_overflow_recoveries,
+                        attempt = self.turn_compaction.overflow_recoveries,
                         "model call exceeded context window mid-turn; compacting and retrying"
                     );
-                    self.force_compaction = true;
                     self.maybe_compact(
                         call_index,
                         &mut session.conversation,
@@ -1242,6 +1250,13 @@ impl ModelRun {
                 previous_history.iter(),
                 session.conversation.managed.history(),
             );
+            if self.turn_compaction.awaiting_relief
+                && self
+                    .auto_compact_token_limit()
+                    .is_some_and(|limit| session.conversation.active_context_tokens() < limit)
+            {
+                self.turn_compaction.awaiting_relief = false;
+            }
             let checked_final = if code_calls.is_empty() && end_turn == Some(false) {
                 None
             } else {

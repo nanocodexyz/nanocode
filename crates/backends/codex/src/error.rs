@@ -4,6 +4,59 @@ pub use nanocode_agent_core::{
     CompactionRecovery, ExecutionPolicyDisposition, NanocodeError, Result,
 };
 
+#[derive(Debug)]
+pub(crate) enum CompactionStalled {
+    InsufficientRelief,
+    Overflow(NanocodeError),
+}
+
+impl CompactionStalled {
+    pub(crate) fn into_error(self) -> NanocodeError {
+        NanocodeError::Response(nanocode_agent_core::BackendError(Box::new(self)))
+    }
+}
+
+impl std::fmt::Display for CompactionStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InsufficientRelief => {
+                f.write_str("compaction did not bring the context below the auto-compact limit")
+            }
+            Self::Overflow(error) => {
+                write!(
+                    f,
+                    "context overflow recovery limit reached for this turn: {error}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for CompactionStalled {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InsufficientRelief => None,
+            Self::Overflow(error) => Some(error),
+        }
+    }
+}
+
+impl nanocode_agent_core::BackendFailure for CompactionStalled {
+    fn run_failure(&self) -> nanocode_types::events::RunFailure {
+        use nanocode_types::events::{RunFailure, RunFailureKind};
+
+        RunFailure::new(RunFailureKind::ContextWindowExceeded)
+    }
+
+    fn rejected(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 pub trait ErrorExt {
     fn responses_error(&self) -> Option<&ResponsesError>;
 
