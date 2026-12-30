@@ -17,8 +17,8 @@ mod retry;
 mod steers;
 mod streak;
 mod subscription;
-mod telemetry;
 mod subscription_auth;
+mod telemetry;
 mod unsent_cell;
 mod user_rules;
 mod workspace;
@@ -132,6 +132,8 @@ pub enum AntigravityMutation {
     CompactionAdvancesOnResume,
     OverflowCompactionSkipped,
     CompactionOverflowNotRecovered,
+    CompactionSnapshotMissing,
+    CompactionContextDropped,
     CodeModeReminded,
     LocalSettlementUnlogged,
     CancelAdmissionSkipsAttempt,
@@ -141,6 +143,7 @@ pub enum AntigravityMutation {
     RoutedSessionIdDropped,
     UserRulesDropped,
     UserRulesDedupeDropped,
+    ReopenRepeatsContext,
     WebSearchUsesAgent,
     ReadImageDropped,
     ReadImageStructuredDropped,
@@ -170,7 +173,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 91] = [
+    const ALL: [Self; 94] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -227,6 +230,8 @@ impl AntigravityMutation {
         Self::CompactionAdvancesOnResume,
         Self::OverflowCompactionSkipped,
         Self::CompactionOverflowNotRecovered,
+        Self::CompactionSnapshotMissing,
+        Self::CompactionContextDropped,
         Self::CodeModeReminded,
         Self::LocalSettlementUnlogged,
         Self::CancelAdmissionSkipsAttempt,
@@ -236,6 +241,7 @@ impl AntigravityMutation {
         Self::RoutedSessionIdDropped,
         Self::UserRulesDropped,
         Self::UserRulesDedupeDropped,
+        Self::ReopenRepeatsContext,
         Self::WebSearchUsesAgent,
         Self::ReadImageDropped,
         Self::ReadImageStructuredDropped,
@@ -328,6 +334,8 @@ impl AntigravityMutation {
             Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
             Self::OverflowCompactionSkipped => "antigravity_overflow_compaction_skipped",
             Self::CompactionOverflowNotRecovered => "antigravity_compaction_overflow_not_recovered",
+            Self::CompactionSnapshotMissing => "antigravity_compaction_snapshot_missing",
+            Self::CompactionContextDropped => "antigravity_compaction_context_dropped",
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
             Self::LocalSettlementUnlogged => "antigravity_local_settlement_unlogged",
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
@@ -337,6 +345,7 @@ impl AntigravityMutation {
             Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
             Self::UserRulesDropped => "antigravity_user_rules_dropped",
             Self::UserRulesDedupeDropped => "antigravity_user_rules_dedupe_dropped",
+            Self::ReopenRepeatsContext => "antigravity_reopen_repeats_context",
             Self::WebSearchUsesAgent => "antigravity_web_search_uses_agent",
             Self::ReadImageDropped => "antigravity_read_image_dropped",
             Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
@@ -420,10 +429,13 @@ impl AntigravityMutation {
             Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
             Self::OverflowCompactionSkipped => Production::OverflowCompactionSkipped,
             Self::CompactionOverflowNotRecovered => Production::CompactionOverflowNotRecovered,
+            Self::CompactionSnapshotMissing => Production::CompactionSnapshotMissing,
+            Self::CompactionContextDropped => Production::CompactionContextDropped,
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
             Self::UserRulesDropped => Production::UserRulesDropped,
             Self::UserRulesDedupeDropped => Production::UserRulesDedupeDropped,
+            Self::ReopenRepeatsContext => Production::ReopenRepeatsContext,
             Self::ReadImageDropped => Production::ReadImageDropped,
             Self::ReadImageStructuredDropped => Production::ReadImageStructuredDropped,
             Self::ReadPdfDropped => Production::ReadPdfDropped,
@@ -611,6 +623,8 @@ impl AntigravityMutation {
             | Self::CompactionAdvancesOnResume
             | Self::OverflowCompactionSkipped
             | Self::CompactionOverflowNotRecovered
+            | Self::CompactionSnapshotMissing
+            | Self::CompactionContextDropped
             | Self::CodeModeReminded
             | Self::CancelAdmissionSkipsAttempt
             | Self::RetryHintKept
@@ -619,6 +633,7 @@ impl AntigravityMutation {
             | Self::RoutedSessionIdDropped
             | Self::UserRulesDropped
             | Self::UserRulesDedupeDropped
+            | Self::ReopenRepeatsContext
             | Self::WebSearchUsesAgent
             | Self::ReadImageDropped
             | Self::ReadImageStructuredDropped
@@ -1142,6 +1157,15 @@ fn runtime(
     tools: Tools,
     direct: bool,
 ) -> Result<Nanocode, String> {
+    runtime_with_harness(harness(sender, direct), store, facts, tools)
+}
+
+fn runtime_with_harness(
+    harness: AntigravityHarness,
+    store: SessionStore,
+    facts: Option<Arc<GateFacts>>,
+    tools: Tools,
+) -> Result<Nanocode, String> {
     let builder = Nanocode::builder()
         .tools(tools)
         .runner_management(false)
@@ -1152,7 +1176,7 @@ fn runtime(
         None => builder.durability(store),
     };
     builder
-        .google(harness(sender, direct))
+        .google(harness)
         .for_backend::<Gemini>()
         .model(MODEL)
         .build()
@@ -1793,7 +1817,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = user_rules::simulate(seed);
-    stats.cases += 6;
+    stats.cases += 11;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());

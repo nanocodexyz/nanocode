@@ -477,6 +477,8 @@ default_table='
 1 canary_antigravity_compaction_advances_on_resume canary:8 --scenario antigravity_durable --mutation antigravity_compaction_advances_on_resume
 1 canary_antigravity_overflow_compaction_skipped canary:8 --scenario antigravity_durable --mutation antigravity_overflow_compaction_skipped
 1 canary_antigravity_compaction_overflow_not_recovered canary:8 --scenario antigravity_durable --mutation antigravity_compaction_overflow_not_recovered
+1 canary_antigravity_compaction_snapshot_missing canary:8 --scenario antigravity_durable --mutation antigravity_compaction_snapshot_missing
+1 canary_antigravity_compaction_context_dropped canary:8 --scenario antigravity_durable --mutation antigravity_compaction_context_dropped
 1 canary_antigravity_code_mode_reminded canary:8 --scenario antigravity_durable --mutation antigravity_code_mode_reminded
 1 canary_antigravity_local_settlement_unlogged canary:8 --scenario antigravity_durable --mutation antigravity_local_settlement_unlogged
 1 canary_antigravity_cancel_admission_skips_attempt canary:8 --scenario antigravity_durable --mutation antigravity_cancel_admission_skips_attempt
@@ -486,6 +488,7 @@ default_table='
 1 canary_antigravity_routed_session_id_dropped canary:8 --scenario antigravity_durable --mutation antigravity_routed_session_id_dropped
 1 canary_antigravity_user_rules_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dropped
 1 canary_antigravity_user_rules_dedupe_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dedupe_dropped
+1 canary_antigravity_reopen_repeats_context canary:8 --scenario antigravity_durable --mutation antigravity_reopen_repeats_context
 1 canary_antigravity_read_image_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_dropped
 1 canary_antigravity_read_image_structured_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_structured_dropped
 1 canary_antigravity_read_pdf_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_pdf_dropped
