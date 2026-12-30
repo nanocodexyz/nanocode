@@ -486,6 +486,7 @@ default_table='
 1 canary_antigravity_routed_session_id_dropped canary:8 --scenario antigravity_durable --mutation antigravity_routed_session_id_dropped
 1 canary_antigravity_user_rules_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dropped
 1 canary_antigravity_user_rules_dedupe_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dedupe_dropped
+1 canary_antigravity_reopen_repeats_context canary:8 --scenario antigravity_durable --mutation antigravity_reopen_repeats_context
 1 canary_antigravity_read_image_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_dropped
 1 canary_antigravity_read_image_structured_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_structured_dropped
 1 canary_antigravity_read_pdf_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_pdf_dropped
@@ -1165,6 +1166,7 @@ default_table='
 1 canary_cold_resume_wire_codex_continuation_unrestored canary:4 --scenario cold_resume_wire --mutation codex_continuation_unrestored
 1 canary_cold_resume_wire_codex_resumed_delta_replayed canary:4 --scenario cold_resume_wire --mutation codex_resumed_delta_replayed
 1 canary_cold_resume_wire_codex_facts_cache_key_unrestored canary:4 --scenario cold_resume_wire --mutation codex_facts_cache_key_unrestored
+1 canary_cold_resume_wire_codex_facts_usage_unrestored canary:4 --scenario cold_resume_wire --mutation codex_facts_usage_unrestored
 1 canary_cold_resume_wire_codex_checkpoint_missing_reuses_socket canary:4 --scenario cold_resume_wire --mutation codex_checkpoint_missing_reuses_socket
 1 canary_cold_resume_wire_codex_checkpoint_missing_no_fallback canary:4 --scenario cold_resume_wire --mutation codex_checkpoint_missing_no_fallback
 1 canary_cold_resume_wire_pi_cache_state_unrestored canary:4 --scenario cold_resume_wire --mutation pi_cache_state_unrestored
