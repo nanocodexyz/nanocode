@@ -1886,9 +1886,6 @@ impl HistoryMessage {
     pub(super) fn mentions(&self, text: &str) -> bool {
         if let Some(at) = word_at(text) {
             if at == NOTICE_AT {
-                if self.0.marks.load(Ordering::Acquire) & STORED_MARK != 0 {
-                    return false;
-                }
                 if self.is_cleared() {
                     return true;
                 }
