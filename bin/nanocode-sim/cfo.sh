@@ -414,6 +414,7 @@ default_table='
 1 canary_host_interrupt_gatelog_takeover_unclaimed canary:8 --scenario host_interrupt --policy gatelog --mutation gates_takeover_unclaimed
 1 canary_host_interrupt_fenced_log_reused canary:8 --scenario host_interrupt --mutation fenced_log_reused
 1 canary_host_interrupt_resumed_before_close canary:8 --scenario host_interrupt --mutation resumed_before_close
+1 canary_host_interrupt_sqlite_forgotten_gates_kept canary --scenario host_interrupt --mutation sqlite_forgotten_gates_kept
 1 canary_host_interrupt_fork_turns_unhooked canary --scenario host_interrupt --mutation fork_turns_unhooked
 1 canary_host_interrupt_submit_drops_pending_output canary:8 --scenario host_interrupt --mutation submit_drops_pending_output
 4 antigravity_durable pass --scenario antigravity_durable
@@ -842,6 +843,7 @@ default_table='
 1 canary_write_set_codex_children_batch_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_batch_in_memory
 1 canary_write_set_codex_children_model_unrestored canary:16 --scenario write_set --subject codex_children --mutation codex_children_model_unrestored
 1 canary_write_set_codex_children_fork_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_in_memory
+1 canary_write_set_codex_children_fork_seed_skipped canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_seed_skipped
 1 canary_write_set_codex_children_deferred_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_deferred_in_memory
 1 canary_write_set_codex_children_fork_over_history canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_over_history
 1 canary_write_set_codex_children_unrecorded canary:16 --scenario write_set --subject codex_children --mutation codex_children_unrecorded
@@ -857,6 +859,7 @@ default_table='
 1 canary_write_set_antigravity_children_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_in_memory
 1 canary_write_set_antigravity_children_model_unrestored canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_model_unrestored
 1 canary_write_set_antigravity_children_fork_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_in_memory
+1 canary_write_set_antigravity_children_fork_seed_skipped canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_seed_skipped
 1 canary_write_set_antigravity_children_batch_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_batch_in_memory
 1 canary_write_set_antigravity_children_deferred_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_deferred_in_memory
 1 canary_write_set_antigravity_children_fork_based canary:64 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_based
@@ -1143,6 +1146,14 @@ default_table='
 1 canary_prompt_cache_pi_short_retention_emits_long_cache canary:8 --scenario prompt_cache --mutation pi_short_retention_emits_long_cache
 1 canary_prompt_cache_pi_subscription_uses_top_level_instructions canary:8 --scenario prompt_cache --mutation pi_subscription_uses_top_level_instructions
 1 canary_prompt_cache_pi_openai_function_call_omits_status canary:8 --scenario prompt_cache --mutation pi_openai_function_call_omits_status
+2 freehand pass --scenario freehand
+1 freehand_twice pass --scenario freehand --twice
+1 canary_freehand_transcript_edit_dropped canary:16 --scenario freehand --mutation transcript_edit_dropped
+1 canary_freehand_transcript_edit_unrecorded canary:16 --scenario freehand --mutation transcript_edit_unrecorded
+1 canary_freehand_rejected_edit_kept canary:16 --scenario freehand --mutation rejected_edit_kept
+1 canary_freehand_spend_cap_ignored canary:16 --scenario freehand --mutation spend_cap_ignored
+1 canary_freehand_status_line_omitted canary:16 --scenario freehand --mutation status_line_omitted
+1 canary_freehand_open_call_unsettled canary:16 --scenario freehand --mutation open_call_unsettled
 2 cold_resume_wire pass --scenario cold_resume_wire
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
 1 canary_cold_resume_wire_gate_initial_thinking_dropped canary:4 --scenario cold_resume_wire --mutation gate_initial_thinking_dropped
