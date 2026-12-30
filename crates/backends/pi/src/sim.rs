@@ -25,6 +25,8 @@ pub enum Mutation {
     GemmaFileSent,
     GemmaFileEstimated,
     FileEstimatedByLength,
+    CompactionUsageDropped,
+    CompactionOutputPublished,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
