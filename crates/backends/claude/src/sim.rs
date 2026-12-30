@@ -61,6 +61,7 @@ pub enum Mutation {
     SplicedPromptDropped,
     MaxTokensKeepsThinking,
     FactsForkInMemory,
+    FactsForkSeedSkipped,
     FactsDeferredChildInMemory,
     FactsAdmittedStale,
     FactsForkOverHistory,
@@ -119,7 +120,7 @@ pub enum Mutation {
     PromptImageUnbounded,
     CompactionSkippedOnResume,
     StoredNoticesIgnored,
-    FactsForkSeedSkipped,
+    PostCompactContextDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
