@@ -45,6 +45,8 @@ pub enum PromptCacheMutation {
     ClaudeCompactionDropsSteer,
     ClaudeCompactionRewritesCachedMedia,
     ClaudeCompactionDropsInstructions,
+    ClaudeCompactionSummarizesRetained,
+    ClaudeCompactionPrependsResume,
     ClaudeToolSchemaKeysUncanonicalized,
     ClaudeBlobImageSizeUsesUrlLen,
     ClaudeSubscriptionDropsDefaultOneHourCache,
@@ -132,6 +134,8 @@ impl PromptCacheMutation {
         Self::ClaudeCompactionDropsSteer,
         Self::ClaudeCompactionRewritesCachedMedia,
         Self::ClaudeCompactionDropsInstructions,
+        Self::ClaudeCompactionSummarizesRetained,
+        Self::ClaudeCompactionPrependsResume,
         Self::ClaudeToolSchemaKeysUncanonicalized,
         Self::ClaudeBlobImageSizeUsesUrlLen,
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
@@ -231,6 +235,8 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionDropsSteer => "claude_compaction_drops_steer",
             Self::ClaudeCompactionRewritesCachedMedia => "claude_compaction_rewrites_cached_media",
             Self::ClaudeCompactionDropsInstructions => "claude_compaction_drops_instructions",
+            Self::ClaudeCompactionSummarizesRetained => "claude_compaction_summarizes_retained",
+            Self::ClaudeCompactionPrependsResume => "claude_compaction_prepends_resume",
             Self::ClaudeToolSchemaKeysUncanonicalized => "claude_tool_schema_keys_uncanonicalized",
             Self::ClaudeBlobImageSizeUsesUrlLen => "claude_blob_image_size_uses_url_len",
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
@@ -438,6 +444,16 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionRewritesCachedMedia => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::CompactionRewritesCachedMedia,
+                );
+            }
+            Self::ClaudeCompactionSummarizesRetained => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionSummarizesRetained,
+                );
+            }
+            Self::ClaudeCompactionPrependsResume => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionPrependsResume,
                 );
             }
             Self::ClaudeCompactionDropsInstructions => {
