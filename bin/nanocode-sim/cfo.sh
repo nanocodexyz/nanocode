@@ -848,6 +848,7 @@ default_table='
 1 canary_write_set_claude_children_in_memory canary:16 --scenario write_set --subject claude_children --mutation claude_children_in_memory
 1 canary_write_set_claude_children_model_unrestored canary:16 --scenario write_set --subject claude_children --mutation claude_children_model_unrestored
 1 canary_write_set_claude_children_fork_in_memory canary:16 --scenario write_set --subject claude_children --mutation claude_children_fork_in_memory
+1 canary_write_set_claude_children_fork_seed_skipped canary:16 --scenario write_set --subject claude_children --mutation claude_children_fork_seed_skipped
 1 canary_write_set_claude_children_deferred_in_memory canary:16 --scenario write_set --subject claude_children --mutation claude_children_deferred_in_memory
 1 canary_write_set_claude_children_fork_over_history canary:16 --scenario write_set --subject claude_children --mutation claude_children_fork_over_history
 1 canary_write_set_claude_children_unrecorded canary:16 --scenario write_set --subject claude_children --mutation claude_children_unrecorded
@@ -1091,6 +1092,7 @@ default_table='
 1 canary_prompt_cache_claude_compaction_drops_steer canary:8 --scenario prompt_cache --mutation claude_compaction_drops_steer
 1 canary_prompt_cache_claude_compaction_rewrites_cached_media canary:8 --scenario prompt_cache --mutation claude_compaction_rewrites_cached_media
 1 canary_prompt_cache_claude_compaction_drops_instructions canary:8 --scenario prompt_cache --mutation claude_compaction_drops_instructions
+1 canary_prompt_cache_claude_post_compact_context_dropped canary:8 --scenario prompt_cache --mutation claude_post_compact_context_dropped
 1 canary_prompt_cache_claude_tool_schema_keys_uncanonicalized canary:8 --scenario prompt_cache --mutation claude_tool_schema_keys_uncanonicalized
 1 canary_prompt_cache_claude_blob_image_size_uses_url_len canary:8 --scenario prompt_cache --mutation claude_blob_image_size_uses_url_len
 1 canary_prompt_cache_codex_prompt_cache_retention_dropped canary:8 --scenario prompt_cache --mutation codex_prompt_cache_retention_dropped
@@ -1141,6 +1143,7 @@ default_table='
 1 canary_prompt_cache_pi_openai_function_call_omits_status canary:8 --scenario prompt_cache --mutation pi_openai_function_call_omits_status
 2 cold_resume_wire pass --scenario cold_resume_wire
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
+1 canary_cold_resume_wire_gate_initial_thinking_dropped canary:4 --scenario cold_resume_wire --mutation gate_initial_thinking_dropped
 1 canary_cold_resume_wire_claude_compaction_without_template canary:4 --scenario cold_resume_wire --mutation claude_compaction_without_template
 1 canary_cold_resume_wire_codex_compaction_without_template canary:4 --scenario cold_resume_wire --mutation codex_compaction_without_template
 1 canary_cold_resume_wire_claude_folded_cache_one_hour_dropped canary:4 --scenario cold_resume_wire --mutation claude_folded_cache_one_hour_dropped
