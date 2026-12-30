@@ -812,12 +812,16 @@ pub(super) async fn recorded(
     }
 }
 
+fn cold_parent_prompt() -> String {
+    format!("{PARENT_PROMPT}{}", "x".repeat(nanocode_gatelog::WHOLE_MAX))
+}
+
 async fn start_cold_fork(
     memory: Arc<MemoryGates>,
     shared: Arc<Shared>,
     interrupted: bool,
 ) -> Result<(), String> {
-    let gates = Arc::new(GateFacts::new(config(memory)));
+    let gates = Arc::new(GateFacts::new(config(Arc::clone(&memory))));
     let runtime = runtime(
         &gates,
         &shared,
@@ -826,16 +830,20 @@ async fn start_cold_fork(
     )?;
     let parent = root(&runtime).await?;
     parent
-        .prompt(PromptRequest::new(PARENT_PROMPT).request_id(PARENT_TURN))
+        .prompt(PromptRequest::new(cold_parent_prompt()).request_id(PARENT_TURN))
         .await
         .map_err(|error| error.to_string())?
         .result()
         .await
         .map_err(|error| error.to_string())?;
+    let before = memory.meter().template_bytes;
     let (fork, _) = parent
         .fork(nanocode::ForkRequest::latest())
         .await
         .map_err(|error| format!("create a cold fork: {error}"))?;
+    if memory.meter().template_bytes != before {
+        return Err("the cold fork wrote inherited messages as a template".to_owned());
+    }
     shared.spawned.set(Some(fork.session_id().to_owned()));
     if interrupted {
         fork.prompt(PromptRequest::new(prompt(0)).request_id(request_id(0)))
@@ -870,6 +878,7 @@ async fn open_cold_fork(memory: Arc<MemoryGates>, shared: Arc<Shared>) -> Result
 
 fn judge_cold_fork(run: &mut Run, plan: &Plan) -> Result<(), String> {
     let clock = Clock::new();
+    let parent_prompt = cold_parent_prompt();
     for interrupted in [false, true] {
         let memory = Arc::new(MemoryGates::new());
         let shared = plan.shared();
@@ -894,7 +903,7 @@ fn judge_cold_fork(run: &mut Run, plan: &Plan) -> Result<(), String> {
                     let mut history = messages
                         .iter()
                         .map(|message| (message["role"].as_str(), text_of(&message["content"])));
-                    history.any(|(role, text)| role == Some("user") && text.contains(PARENT_PROMPT))
+                    history.any(|(role, text)| role == Some("user") && text.contains(&parent_prompt))
                         && history
                             .any(|(role, text)| role == Some("assistant") && text == done(u64::MAX))
                 })

@@ -608,13 +608,15 @@ impl ClaudeFacts {
             return Ok(());
         }
         assert!(!messages.is_empty(), "a fork seeds a conversation");
-        let seed = Arc::new(Fact::Decision(Decision::Backend(
+        let seed = Arc::new(decided(
+            true,
+            "",
             super::ClaudeDecision::Splice {
                 from: 0,
                 to: 0,
                 messages,
             },
-        )));
+        )?);
         self.run(move |owner| {
             Box::pin(async move {
                 owner
