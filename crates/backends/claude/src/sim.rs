@@ -119,6 +119,7 @@ pub enum Mutation {
     PromptImageUnbounded,
     CompactionSkippedOnResume,
     StoredNoticesIgnored,
+    FactsForkSeedSkipped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
