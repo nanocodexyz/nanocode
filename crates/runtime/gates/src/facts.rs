@@ -2611,6 +2611,16 @@ impl GateFactLog {
         .map_err(stored)
     }
 
+    async fn sealed_initial(&self) -> Result<(), StoreError> {
+        self.ack().await.map_err(stored)?.ok_or_else(|| {
+            StoreError::NotCommitted("the initial gate holds no committed history".to_owned())
+        })?;
+        if let Some(index) = &self.index {
+            index.touch(self.session.id(), None).await?;
+        }
+        Ok(())
+    }
+
     pub async fn append_at_tip(&self, write: Append) -> Result<u64, StoreError> {
         self.appended(&self.frontier, None, write).await
     }
@@ -2652,6 +2662,10 @@ impl GateFactLog {
 }
 
 impl FactLog for GateFactLog {
+    fn seal_initial(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(self.sealed_initial())
+    }
+
     fn pins_model_request(&self, turn: &str) -> bool {
         self.pins && self.running.read(|running| running.contains(turn))
     }
@@ -2733,6 +2747,10 @@ struct GateReader {
 }
 
 impl FactLog for GateReader {
+    fn seal_initial(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        self.log.seal_initial()
+    }
+
     fn pins_model_request(&self, turn: &str) -> bool {
         self.log.pins_model_request(turn)
     }
@@ -3386,6 +3404,33 @@ impl SessionIndex {
             .await
     }
 
+    async fn forget(&self, state: &str) -> Result<bool, StoreError> {
+        let index = self.sessions().await?;
+        let deleted = self.gates.forget(&Session::new(state)).await?;
+        index.update(|sessions| {
+            sessions.known.remove(state);
+            if sessions.newest.as_ref().is_some_and(|(_, id)| id == state) {
+                sessions.newest = sessions
+                    .known
+                    .iter()
+                    .filter(|(_, known)| known.listed)
+                    .filter_map(|(id, known)| {
+                        Some((
+                            known
+                                .summary
+                                .as_ref()
+                                .filter(|summary| facing(summary))?
+                                .updated_at_ms,
+                            id,
+                        ))
+                    })
+                    .max()
+                    .map(|(at, id)| (at, id.clone()));
+            }
+        });
+        Ok(deleted)
+    }
+
     async fn same_family(&self, parent: &str, child: &StateSummary) -> Result<bool, StoreError> {
         let Some(family) = child.attributes.get("family") else {
             return Ok(false);
@@ -3655,6 +3700,29 @@ const EMPTY: StoredState = StoredState {
 };
 
 impl StateStore for GateStateStore {
+    fn delete_session<'a>(
+        &'a mut self,
+        state: &'a str,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            if !self.facts.config.store.keeps_records() {
+                return Err(StoreError::Backend(
+                    "deleting a session requires a gate store with session records".to_owned(),
+                ));
+            }
+            let deleted = self.facts.index.forget(state).await?;
+            self.facts.logs.remove_if(state, |_| true);
+            self.facts
+                .calls
+                .update(|calls| calls.retain(|_, session| session != state));
+            #[cfg(not(nanocode_gates_only))]
+            if let Some(cells) = self.facts.cell_journals() {
+                cells.evict(state);
+            }
+            Ok(deleted)
+        })
+    }
+
     fn facts(&self) -> Option<Arc<dyn FactLogs>> {
         Some(Arc::clone(&self.facts) as Arc<dyn FactLogs>)
     }

@@ -1293,6 +1293,17 @@ fn persistent_recipe(
                 )
                 .with_lineage(lineage);
                 record.provider.clone_from(&spec.options.provider);
+                if store.facts_only()
+                    && spec.model.family() == HarnessFamily::Claude
+                    && !crate::gate_log::sim::mutated(
+                        crate::gate_log::sim::Mutation::InitialThinkingDropped,
+                    )
+                {
+                    record.initial = Some(crate::durability::InitialSettings {
+                        thinking: spec.thinking,
+                        service_tier: nanocode_agent_core::ServiceTier::Standard,
+                    });
+                }
                 spec.durable_state =
                     Some(store.prepare_session(record).await.map_err(catalog_error)?);
             }
@@ -1477,6 +1488,39 @@ impl AgentRuntime {
             NanocodeError::InvalidRequest("runtime durability is not configured".into())
         })?;
         self.open(store, session_id).await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> Result<bool> {
+        let runtime = self.clone();
+        let id = session_id.to_owned();
+        let (answer, received) = nanocode_sync::oneshot::channel();
+        nanocode_platform::spawn(async move {
+            let deleted = runtime.delete_closed_session(&id).await;
+            let _ = answer.send(deleted);
+        });
+        received.await.map_err(|_| NanocodeError::AgentStopped)?
+    }
+
+    async fn delete_closed_session(&self, session_id: &str) -> Result<bool> {
+        let store = self.inner.durability.as_ref().ok_or_else(|| {
+            NanocodeError::InvalidRequest("runtime durability is not configured".into())
+        })?;
+        let ownership = &self.inner.ownership;
+        let _admission = ownership.admission()?;
+        let _opening = ownership.claim_opening(session_id).await;
+        if ownership.agent(session_id).is_some() {
+            return Err(NanocodeError::InvalidRequest(format!(
+                "session {session_id} is open"
+            )));
+        }
+        let deleted = store
+            .delete_session(session_id)
+            .await
+            .map_err(catalog_error)?;
+        if let Some(gated) = &self.inner.gated {
+            gated.turns.remove_if(session_id, |_| true);
+        }
+        Ok(deleted)
     }
 
     #[cfg(not(nanocode_gates_only))]
@@ -2044,6 +2088,10 @@ impl<B> SpawnBuilder<'_, B> {
             .selected_harness_model()
             .unwrap_or_else(|| runtime.model.clone());
         let thinking = resolved.selected_thinking().unwrap_or(runtime.thinking);
+        let _opening = match &self.session_id {
+            Some(id) => Some(runtime.ownership.claim_opening(id).await),
+            None => None,
+        };
         self.runtime
             .construct(AgentSpec {
                 parent: None,
@@ -2775,6 +2823,12 @@ impl<D: RuntimeDefaults> Runtime<D> {
         session_id: &'a str,
     ) -> nanocode_tool_host::embedded::HostFuture<'a, AgentResult> {
         Box::pin(self.inner.open_session(session_id))
+    }
+    pub fn delete_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> nanocode_tool_host::embedded::HostFuture<'a, Result<bool>> {
+        Box::pin(self.inner.delete_session(session_id))
     }
     pub fn open<'a>(
         &'a self,

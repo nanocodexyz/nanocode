@@ -29,21 +29,25 @@ pub(super) fn prepare<'a>(
         let saved = defaults::load(&home).await?;
         let saved_harness = saved.harness()?;
         let saved_model = saved.model.clone().filter(|_| {
-            args.model.is_none()
+            !clients.has_session_endpoint()
+                && args.model.is_none()
                 && args
                     .harness
                     .is_none_or(|harness| Some(harness) == saved_harness)
         });
         let requested_model = args.model.clone().or_else(|| saved_model.clone());
-        let requested_harness = args
-            .harness
-            .or_else(|| saved_harness.filter(|_| args.model.is_none()));
+        let requested_harness = args.harness.or_else(|| {
+            saved_harness.filter(|_| !clients.has_session_endpoint() && args.model.is_none())
+        });
         let pi = requested_harness == Some(crate::HarnessArg::Pi);
         let antigravity = match requested_harness {
             Some(harness) => harness == crate::HarnessArg::Antigravity,
-            None => requested_model
-                .as_deref()
-                .is_some_and(|model| model.starts_with("gemini-")),
+            None => {
+                !clients.has_session_endpoint()
+                    && requested_model
+                        .as_deref()
+                        .is_some_and(|model| model.starts_with("gemini-"))
+            }
         };
         if !antigravity
             && !pi
@@ -81,7 +85,9 @@ pub(super) fn prepare<'a>(
                         None => error,
                     })?;
                 let model = match harness {
-                    Some(harness) if host::follows_harness(route, &model, &family(harness)) => {
+                    Some(harness)
+                        if host::follows_harness(&clients, route, &model, &family(harness)) =>
+                    {
                         host::on_harness(&model, &family(harness))
                     }
                     _ => model,
@@ -89,12 +95,7 @@ pub(super) fn prepare<'a>(
                 if let Some(harness) = harness
                     && family(harness) != model.family()
                 {
-                    return Err(format!(
-                        "model {} does not belong to the {} harness",
-                        route.label(&model),
-                        family(harness)
-                    )
-                    .into());
+                    return Err(host::harness_mismatch(route, &model, &family(harness)).into());
                 }
                 (route, model)
             }
@@ -189,6 +190,7 @@ pub(super) fn prepare<'a>(
                 .map(u32::try_from)
                 .transpose()
                 .map_err(|error| format!("--max-output-tokens: {error}"))?,
+            spend_cap: host::spend_cap(args.spend_cap.as_deref(), &model)?,
             compact_instructions: args.compact_instructions,
             codex_direct: match args.codex_orchestration {
                 Some(cli::CodexOrchestrationArg::Direct) => true,

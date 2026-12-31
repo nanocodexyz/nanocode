@@ -17,6 +17,13 @@ pub const DEFAULT_MODEL: &str = "gemini-4-neon";
 
 type Direct = Arc<dyn Fn(&HarnessRequest) -> bool + Send + Sync>;
 type ResolveGoogle = Arc<dyn Fn() -> BackendFuture<Result<GoogleConfig>> + Send + Sync>;
+type CompactionHook<T> = Arc<dyn Fn(String) -> BackendFuture<T> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub(crate) struct CompactionHooks {
+    pub(crate) before: Option<CompactionHook<()>>,
+    pub(crate) after: Option<CompactionHook<Option<String>>>,
+}
 
 #[derive(Clone)]
 enum Google {
@@ -55,6 +62,7 @@ pub struct AntigravityHarness {
     steer_preempts_model: bool,
     tool_result_clearing: Option<(u32, u64)>,
     connection: Arc<ConnectionCell>,
+    compaction_hooks: CompactionHooks,
 }
 
 struct ConnectionCell {
@@ -184,6 +192,24 @@ impl AntigravityHarness {
     #[must_use]
     pub const fn tool_result_clearing(mut self, keep: u32, at_least_tokens: u64) -> Self {
         self.tool_result_clearing = Some((keep, at_least_tokens));
+        self
+    }
+
+    #[must_use]
+    pub fn before_compaction(
+        mut self,
+        hook: impl Fn(String) -> BackendFuture<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.compaction_hooks.before = Some(Arc::new(hook));
+        self
+    }
+
+    #[must_use]
+    pub fn after_compaction(
+        mut self,
+        hook: impl Fn(String) -> BackendFuture<Option<String>> + Send + Sync + 'static,
+    ) -> Self {
+        self.compaction_hooks.after = Some(Arc::new(hook));
         self
     }
 
@@ -638,7 +664,7 @@ impl AntigravityHarness {
         let (pinned_template, tool_result_clearing, pending_system_notice) =
             if let Some(pinned) = resumed_pinned.or(fork_pinned) {
                 let notice = (system != pinned.system)
-                    .then(|| template_drift_notice(&pinned.system, &system));
+                    .then(|| crate::prompts::template_drift_notice(&pinned.system, &system));
                 let clearing = pinned.clearing;
                 (pinned, clearing, notice)
             } else {
@@ -696,6 +722,7 @@ impl AntigravityHarness {
             images,
             pinned_template,
             pending_system_notice,
+            compaction_hooks: self.compaction_hooks.clone(),
         });
         driver.inner.set_fast_mode(fast_mode)?;
         factory.bind(&driver.inner);
@@ -712,6 +739,9 @@ impl AntigravityHarness {
             (None, Some(imported)) => {
                 let driver = driver.restore_payload(&imported)?;
                 driver.import().await?;
+                if forked && is_fork {
+                    driver.inner.seed_fork().await?;
+                }
                 driver
             }
             (None, None) => driver,
@@ -773,23 +803,6 @@ impl Folded {
             resumed: fold.resumed(),
             template: fold.template().cloned(),
         }
-    }
-}
-
-fn template_drift_notice(pinned: &str, live: &str) -> String {
-    let pinned_lines: Vec<&str> = pinned.lines().collect();
-    let live_lines: Vec<&str> = live.lines().collect();
-    let common = pinned_lines
-        .iter()
-        .zip(live_lines.iter())
-        .take_while(|(left, right)| left == right)
-        .count();
-    let delta = live_lines[common..].join("\n");
-    let trimmed = delta.trim();
-    if trimmed.is_empty() {
-        "Session context updated; preserving original cached system prefix.".to_owned()
-    } else {
-        format!("Updated session context (preserving cached system prefix):\n{trimmed}")
     }
 }
 

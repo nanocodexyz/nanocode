@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use nanocode::codex::transport::ApiFormat;
 use nanocode_arguments::{self as arguments, Alias, Argument, Choice, Group, Matches, Parser};
 use nanocode_observability::ObservabilityOutputArgs;
 
@@ -125,10 +126,17 @@ pub enum HarnessArg {
     Claude,
     Antigravity,
     Pi,
+    Freehand,
 }
 
 impl HarnessArg {
-    const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Antigravity, Self::Pi];
+    const ALL: [Self; 5] = [
+        Self::Codex,
+        Self::Claude,
+        Self::Antigravity,
+        Self::Pi,
+        Self::Freehand,
+    ];
 
     pub fn named(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -136,6 +144,7 @@ impl HarnessArg {
             "claude" | "anthropic" => Some(Self::Claude),
             "antigravity" | "google" | "gemini" => Some(Self::Antigravity),
             "pi" => Some(Self::Pi),
+            "freehand" => Some(Self::Freehand),
             _ => None,
         }
     }
@@ -146,9 +155,10 @@ impl HarnessArg {
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
             Self::Pi => "pi",
+            Self::Freehand => "freehand",
         }
     }
-    const CHOICES: [Choice; 4] = [
+    const CHOICES: [Choice; 5] = [
         Choice::new("codex").help("OpenAI Codex models (ChatGPT login)"),
         Choice::new("claude").help("Anthropic Claude models (Claude Code login)"),
         Choice::new("antigravity").help(
@@ -156,6 +166,9 @@ impl HarnessArg {
         ),
         Choice::new("pi").help(
             "Pi 1.8.0 prompt and tool harness running on Claude or OpenAI/GPT models",
+        ),
+        Choice::new("freehand").help(
+            "Freehand 0.2.2 on tempo/ models: one bash tool, a transcript the model edits, and a meter",
         ),
     ];
 }
@@ -245,6 +258,12 @@ pub enum GatewayArg {
     Cloudflare,
     CloudflareGateway,
 }
+
+const API_FORMATS: [Choice; 3] = [
+    Choice::new("openai-chat").help("OpenAI Chat Completions, at /v1/chat/completions"),
+    Choice::new("openai-responses").help("OpenAI Responses, at /v1/responses"),
+    Choice::new("anthropic").help("Anthropic Messages, at /v1/messages"),
+];
 
 impl GatewayArg {
     const ALL: [Self; 4] = [
@@ -369,6 +388,12 @@ const SESSION: Group = Group::new(&[
         .env("NANOCODE_MAX_OUTPUT_TOKENS")
         .help(
             "Longest reply in tokens the Claude harness asks for (max_tokens); Codex requests carry no reply limit, as Codex's do not",
+        ),
+    Argument::value("spend_cap", "USD", Parser::NonEmptyText)
+        .long("spend-cap")
+        .env("NANOCODE_SPEND_CAP")
+        .help(
+            "Freehand harness: stop the session before the step that would take its spend past this many US dollars, such as 2.50",
         ),
     Argument::flag("compact_instructions")
         .long("compact-instructions")
@@ -556,6 +581,18 @@ const GATEWAY: Group = Group::named(
             .long("gateway-base-url")
             .requires("gateway")
             .help("Override the gateway base URL, for example a Cloudflare custom domain"),
+        Argument::value("base_url", "URL", Parser::Text)
+            .long("base-url")
+            .conflicts(&["gateway", "gateway_base_url", "auth_home"])
+            .help(
+                "Run this process's models on a custom endpoint; an OpenAI URL without a path gets /v1; needs --api-format, reads keys from the environment (NANOCODE_OPENAI_API_KEY or OPENAI_API_KEY; NANOCODE_ANTHROPIC_API_KEY, NANOCODE_ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN), sends none when none is set, and saves neither the URL nor a key",
+            ),
+        Argument::value("api_format", "FORMAT", Parser::Choice(&API_FORMATS))
+            .long("api-format")
+            .conflicts(&["auth_home"])
+            .help(
+                "API a custom endpoint speaks, from --base-url or the NANOCODE_OPENAI_BASE_URL, OPENAI_BASE_URL, NANOCODE_ANTHROPIC_BASE_URL and ANTHROPIC_BASE_URL variables; NANOCODE_API_FORMAT sets it too, and an OpenAI base URL variable alone means openai-responses",
+            ),
         Argument::value("tempo_currency", "TOKEN", Parser::Text)
             .long("tempo-currency")
             .env("NANOCODE_TEMPO_CURRENCY")
@@ -1030,6 +1067,7 @@ pub struct SessionArgs {
     pub tier: Option<String>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u64>,
+    pub spend_cap: Option<String>,
     pub compact_instructions: bool,
     pub working_state_budget: Option<u64>,
     pub working_state_retain: Option<u64>,
@@ -1171,6 +1209,8 @@ pub struct GatewayArgs {
     pub cloudflare_account: Option<String>,
     pub cloudflare_gateway: Option<String>,
     pub gateway_base_url: Option<String>,
+    pub base_url: Option<String>,
+    pub api_format: Option<ApiFormat>,
     pub tempo_currency: Option<String>,
     pub tempo_fee_token: Option<String>,
     pub tempo_session: Option<String>,
@@ -1204,6 +1244,7 @@ impl SessionArgs {
             tier: matches.text("tier"),
             context_window: matches.u64("context_window"),
             max_output_tokens: matches.u64("max_output_tokens"),
+            spend_cap: matches.text("spend_cap"),
             compact_instructions: matches.flag("compact_instructions"),
             working_state_budget: matches.u64("working_state_budget"),
             working_state_retain: matches.u64("working_state_retain"),
@@ -1259,6 +1300,7 @@ impl SessionArgs {
             tier: self.tier.or(root.tier),
             context_window: self.context_window.or(root.context_window),
             max_output_tokens: self.max_output_tokens.or(root.max_output_tokens),
+            spend_cap: self.spend_cap.or(root.spend_cap),
             compact_instructions: self.compact_instructions || root.compact_instructions,
             working_state_budget: self.working_state_budget.or(root.working_state_budget),
             working_state_retain: self.working_state_retain.or(root.working_state_retain),
@@ -1305,6 +1347,8 @@ impl SessionArgs {
                     .gateway
                     .gateway_base_url
                     .or(root.gateway.gateway_base_url),
+                base_url: self.gateway.base_url.or(root.gateway.base_url),
+                api_format: self.gateway.api_format.or(root.gateway.api_format),
                 tempo_currency: self.gateway.tempo_currency.or(root.gateway.tempo_currency),
                 tempo_fee_token: self
                     .gateway
@@ -1365,6 +1409,10 @@ impl GatewayArgs {
             cloudflare_account: matches.text("cloudflare_account"),
             cloudflare_gateway: matches.text("cloudflare_gateway"),
             gateway_base_url: matches.text("gateway_base_url"),
+            base_url: matches.text("base_url"),
+            api_format: matches
+                .choice("api_format")
+                .map(|index| ApiFormat::ALL[index]),
             tempo_currency: matches.text("tempo_currency"),
             tempo_fee_token: matches.text("tempo_fee_token"),
             tempo_session: matches.text("tempo_session"),

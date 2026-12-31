@@ -1,3 +1,5 @@
+mod web_search;
+
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -71,8 +73,10 @@ pub enum CrossProviderParityMutation {
     CodexServedTierIgnored,
     CallBillingLost,
     ClaudeReportedCallPriceIgnored,
+    ClaudeTerminalUsageLost,
     UnknownCostStatusRefused,
     ClaudeServedSpeedIgnored,
+    WebSearchIncompleteAsSuccess,
 }
 
 impl CrossProviderParityMutation {
@@ -89,9 +93,11 @@ impl CrossProviderParityMutation {
             "unpriced_as_zero" => Some(Self::UnpricedAsZero),
             "call_billing_lost" => Some(Self::CallBillingLost),
             "claude_reported_call_price_ignored" => Some(Self::ClaudeReportedCallPriceIgnored),
+            "claude_terminal_usage_lost" => Some(Self::ClaudeTerminalUsageLost),
             "unknown_cost_status_refused" => Some(Self::UnknownCostStatusRefused),
             "codex_served_tier_ignored" => Some(Self::CodexServedTierIgnored),
             "claude_served_speed_ignored" => Some(Self::ClaudeServedSpeedIgnored),
+            "web_search_incomplete_as_success" => Some(Self::WebSearchIncompleteAsSuccess),
             _ => None,
         }
     }
@@ -109,9 +115,11 @@ impl CrossProviderParityMutation {
             Self::UnpricedAsZero => "unpriced_as_zero",
             Self::CallBillingLost => "call_billing_lost",
             Self::ClaudeReportedCallPriceIgnored => "claude_reported_call_price_ignored",
+            Self::ClaudeTerminalUsageLost => "claude_terminal_usage_lost",
             Self::UnknownCostStatusRefused => "unknown_cost_status_refused",
             Self::CodexServedTierIgnored => "codex_served_tier_ignored",
             Self::ClaudeServedSpeedIgnored => "claude_served_speed_ignored",
+            Self::WebSearchIncompleteAsSuccess => "web_search_incomplete_as_success",
         }
     }
 
@@ -128,8 +136,10 @@ impl CrossProviderParityMutation {
             "codex_served_tier_ignored",
             "call_billing_lost",
             "claude_reported_call_price_ignored",
+            "claude_terminal_usage_lost",
             "unknown_cost_status_refused",
             "claude_served_speed_ignored",
+            "web_search_incomplete_as_success",
         ]
         .join("|")
     }
@@ -3014,7 +3024,11 @@ async fn check_codex_pricing(seed: u64, clock: &Arc<Clock>) -> Result<(), String
     Ok(())
 }
 
-async fn check_claude_mixed_pricing(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+async fn check_claude_mixed_pricing(
+    seed: u64,
+    clock: &Arc<Clock>,
+    mutation: CrossProviderParityMutation,
+) -> Result<(), String> {
     use nanocode_types_core::events::{AgentEventKind, ModelCallCost};
 
     let model = "claude-haiku-5-5";
@@ -3076,6 +3090,24 @@ async fn check_claude_mixed_pricing(seed: u64, clock: &Arc<Clock>) -> Result<(),
     {
         return Err(format!(
             "claude_reported_call_price_ignored: {calls:?}, turn {usage:?}, event {terminal}"
+        ));
+    }
+    check_claude_terminal_usage(terminal, usage, mutation)
+}
+
+fn check_claude_terminal_usage(
+    mut terminal: Value,
+    usage: &nanocode::TurnUsage,
+    mutation: CrossProviderParityMutation,
+) -> Result<(), String> {
+    if mutation == CrossProviderParityMutation::ClaudeTerminalUsageLost
+        && let Some(payload) = terminal.as_object_mut()
+    {
+        payload.remove("usage");
+    }
+    if terminal["usage"] != json!(usage) {
+        return Err(format!(
+            "claude_terminal_usage_lost: turn {usage:?}, event {terminal}"
         ));
     }
     Ok(())
@@ -3406,6 +3438,9 @@ fn run_checks(
     if mutation == CrossProviderParityMutation::ClaudeReportedCallPriceIgnored {
         nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::ReportedCallPriceIgnored);
     }
+    if mutation == CrossProviderParityMutation::WebSearchIncompleteAsSuccess {
+        sim::mutate(Mutation::WebSearchIncompleteAsSuccess);
+    }
     let checked = run_checks_mutated(seed, mutation);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
@@ -3438,8 +3473,9 @@ fn run_checks_mutated(
         let task: Task<'_> = Box::pin(async {
             let outcome = async {
                 let mut inner_digest = 0xcbf29ce484222325_u64;
+                web_search::check().await?;
                 check_codex_pricing(seed, &clock).await?;
-                check_claude_mixed_pricing(seed, &clock).await?;
+                check_claude_mixed_pricing(seed, &clock, mutation).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;
                 inner_digest = fnv(inner_digest, &d1.to_le_bytes());
 

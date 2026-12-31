@@ -2,8 +2,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
 use crate::durability_rt::facts::{
-    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, PackSource,
-    commit_fact_with, fold_facts,
+    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, Intent, IntentTarget, OwnedFact,
+    PackSource, commit_fact_with, fold_facts,
 };
 use nanocode_sync::{future, mpsc, oneshot};
 
@@ -603,6 +603,40 @@ impl ClaudeFacts {
         self.log.pins_model_request(turn)
     }
 
+    pub(crate) async fn seed_fork(&self, messages: Vec<crate::Message>) -> Result<()> {
+        if crate::sim::mutated(crate::sim::Mutation::FactsForkSeedSkipped) {
+            return Ok(());
+        }
+        assert!(!messages.is_empty(), "a fork seeds a conversation");
+        let seed = Arc::new(decided(
+            true,
+            "",
+            super::ClaudeDecision::Splice {
+                from: 0,
+                to: 0,
+                messages,
+            },
+        )?);
+        self.run(move |owner| {
+            Box::pin(async move {
+                owner
+                    .commit_with(move |fold| {
+                        if fold.messages_len() != 0
+                            && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
+                        {
+                            return Err(FoldError::Encode(
+                                "a fork opened on a session that already holds history".to_owned(),
+                            ));
+                        }
+                        Ok(Some(seed))
+                    })
+                    .await?;
+                owner.log.seal_initial().await.map_err(store_error)
+            })
+        })
+        .await?
+    }
+
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
         self.commit(decided(self.facts_only, turn, decision)?).await
     }
@@ -694,6 +728,28 @@ impl ClaudeFacts {
             })
         })
         .await?
+    }
+
+    pub(crate) async fn intend(&self, turn: Option<&str>, id: &str, cell: bool) -> Result<()> {
+        let (turn, id) = (turn.map(str::to_owned), id.to_owned());
+        let decide = move |fold: &ClaudeFold| {
+            let call = fold
+                .open_call(&id)
+                .filter(|call| !call.intended)
+                .ok_or_else(|| {
+                    FoldError::Encode("no open Claude call for a tool about to run".to_owned())
+                })?;
+            Ok(Some(Fact::Intent(Intent {
+                turn: turn.clone(),
+                call_id: id.clone(),
+                tool: call.name.to_owned(),
+                target: IntentTarget::ToolUse(call.block),
+                cell,
+            })))
+        };
+        self.run(move |owner| Box::pin(owner.commit_with(decide)))
+            .await?
+            .map(drop)
     }
 
     #[doc(hidden)]

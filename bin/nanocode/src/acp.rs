@@ -161,21 +161,25 @@ impl CliAcpBackend {
         let saved = defaults::load(&home).await?;
         let saved_harness = saved.harness()?;
         let saved_model = saved.model.clone().filter(|_| {
-            args.model.is_none()
+            !clients.has_session_endpoint()
+                && args.model.is_none()
                 && args
                     .harness
                     .is_none_or(|harness| Some(harness) == saved_harness)
         });
         let requested_model = args.model.clone().or_else(|| saved_model.clone());
-        let requested_harness = args
-            .harness
-            .or_else(|| saved_harness.filter(|_| args.model.is_none()));
+        let requested_harness = args.harness.or_else(|| {
+            saved_harness.filter(|_| !clients.has_session_endpoint() && args.model.is_none())
+        });
         let pi = requested_harness == Some(HarnessArg::Pi);
         let antigravity = match requested_harness {
             Some(harness) => harness == HarnessArg::Antigravity,
-            None => requested_model
-                .as_deref()
-                .is_some_and(|model| model.starts_with("gemini-")),
+            None => {
+                !clients.has_session_endpoint()
+                    && requested_model
+                        .as_deref()
+                        .is_some_and(|model| model.starts_with("gemini-"))
+            }
         };
         if !antigravity
             && !pi
@@ -296,6 +300,8 @@ impl CliAcpBackend {
             cyber_access_program: self.args.cyber_access_program.map(Into::into),
             context_window: self.args.context_window,
             max_output_tokens,
+            spend_cap: host::spend_cap(self.args.spend_cap.as_deref(), model)
+                .map_err(|error| RpcError::invalid_params(error.to_string()))?,
             compact_instructions: self.args.compact_instructions,
             codex_direct: self.args.codex_orchestration == Some(CodexOrchestrationArg::Direct),
             direct_tools: self
@@ -474,7 +480,7 @@ impl CliAcpBackend {
                         *route = Route::Native;
                         *model = next_model;
                         clamp_model_settings(model, thinking, tier);
-                    } else if host::follows_harness(*route, model, &next_family) {
+                    } else if host::follows_harness(&self.clients, *route, model, &next_family) {
                         let next_model = host::on_harness(model, &next_family);
                         if self.gateway_allows(*route, &next_model) {
                             *model = next_model;
@@ -536,9 +542,11 @@ impl CliAcpBackend {
     }
 
     fn gateway_allows(&self, route: Route, model: &ModelSelection) -> bool {
-        self.gateway
-            .as_ref()
-            .is_none_or(|gateway| route != Route::Native || gateway.check(model).is_ok())
+        self.clients.check_auth_model(route, model).is_ok()
+            && self
+                .gateway
+                .as_ref()
+                .is_none_or(|gateway| route != Route::Native || gateway.check(model).is_ok())
     }
 
     fn default_model_for_harness(&self, harness: HarnessArg) -> Result<ModelSelection> {
@@ -549,7 +557,7 @@ impl CliAcpBackend {
             HarnessArg::Antigravity => Ok(nanocode::antigravity::AntigravityHarness::selection(
                 nanocode::antigravity::DEFAULT_MODEL.to_owned(),
             )),
-            HarnessArg::Codex | HarnessArg::Claude => self
+            HarnessArg::Codex | HarnessArg::Claude | HarnessArg::Freehand => self
                 .clients
                 .default_model(Some(&family(harness)))
                 .map_err(Into::into),
@@ -1069,25 +1077,28 @@ fn resolve_selection(
     let pi = requested_harness == Some(HarnessArg::Pi);
     let antigravity = match requested_harness {
         Some(harness) => harness == HarnessArg::Antigravity,
-        None => requested_model.is_some_and(|model| model.starts_with("gemini-")),
+        None => {
+            !clients.has_session_endpoint()
+                && requested_model.is_some_and(|model| model.starts_with("gemini-"))
+        }
     };
-    match (requested_model, requested_harness) {
-        (model, _) if pi => Ok((
+    let (route, model) = match (requested_model, requested_harness) {
+        (model, _) if pi => (
             Route::Native,
             nanocode::pi::PiHarness::selection(
                 model
                     .map(str::to_owned)
                     .unwrap_or_else(|| nanocode::pi::DEFAULT_MODEL.to_owned()),
             ),
-        )),
-        (model, _) if antigravity => Ok((
+        ),
+        (model, _) if antigravity => (
             Route::Native,
             nanocode::antigravity::AntigravityHarness::selection(
                 model
                     .map(str::to_owned)
                     .unwrap_or_else(|| nanocode::antigravity::DEFAULT_MODEL.to_owned()),
             ),
-        )),
+        ),
         (Some(model), harness) => {
             let (route, model) = clients.resolve(model).map_err(|error| match from_saved {
                 true => format!(
@@ -1098,7 +1109,9 @@ fn resolve_selection(
                 false => error,
             })?;
             let model = match harness {
-                Some(harness) if host::follows_harness(route, &model, &family(harness)) => {
+                Some(harness)
+                    if host::follows_harness(clients, route, &model, &family(harness)) =>
+                {
                     host::on_harness(&model, &family(harness))
                 }
                 _ => model,
@@ -1113,13 +1126,15 @@ fn resolve_selection(
                 )
                 .into());
             }
-            Ok((route, model))
+            (route, model)
         }
         (None, harness) => {
             let requested = harness.map(family);
-            Ok((Route::Native, clients.default_model(requested.as_ref())?))
+            (Route::Native, clients.default_model(requested.as_ref())?)
         }
-    }
+    };
+    clients.check_auth_model(route, &model)?;
+    Ok((route, model))
 }
 
 async fn resolve_directory(cwd: &Path) -> std::result::Result<PathBuf, RpcError> {
@@ -1230,6 +1245,8 @@ fn harness_config_option(current: &HarnessFamily) -> ConfigOption {
         "antigravity"
     } else if current.as_str() == nanocode::pi::FAMILY {
         "pi"
+    } else if current.as_str() == nanocode::freehand::FAMILY {
+        "freehand"
     } else {
         "codex"
     };
@@ -1259,6 +1276,11 @@ fn harness_config_option(current: &HarnessFamily) -> ConfigOption {
             SelectOption {
                 value: "pi".to_owned(),
                 name: "Pi".to_owned(),
+                description: None,
+            },
+            SelectOption {
+                value: "freehand".to_owned(),
+                name: "Freehand".to_owned(),
                 description: None,
             },
         ],

@@ -2330,6 +2330,128 @@ fn check_subscription_compaction_effort(
     Ok(())
 }
 
+fn check_compaction_places_system_notes(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    const MODEL: &str = "claude-haiku-5-5";
+    let clock = Clock::new();
+
+    let wires = run_sync(seed, "claude_compaction_system_note", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let calls = Arc::new(AtomicU64::new(0));
+            let transport = MockTransport::dynamic(&clock, move |idx, req| {
+                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if parsed.get("compaction").is_some() {
+                    return ScriptedReply::Sse {
+                        status: 400,
+                        body: json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "compaction parameter is not supported"
+                            }
+                        })
+                        .to_string(),
+                    };
+                }
+                let body = match calls.fetch_add(1, Ordering::AcqRel) {
+                    0 => sse_tool_use("msg_cn_1", MODEL, None, "toolu_cn", "note", &json!({}))
+                        .replace("\"input_tokens\":180", "\"input_tokens\":18500"),
+                    1 => sse_text(
+                        "msg_cn_compact",
+                        MODEL,
+                        "<summary>compacted history</summary>",
+                        18_600,
+                        40,
+                    ),
+                    _ => sse_text(&format!("msg_cn_{idx}"), MODEL, "cn_ok", 600, 20),
+                };
+                ScriptedReply::Sse { status: 200, body }
+            });
+
+            let def = ToolDefinition {
+                name: "note".into(),
+                description: "returns a note".into(),
+                input_schema: json!({ "type": "object" }).into(),
+                strict: None,
+                defer_loading: false,
+                cache_control: None,
+            };
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL,
+            )
+            .thinking(Thinking::High)
+            .map_err(|err| format!("thinking high: {err}"))?
+            .upstream_context()
+            .context_window_tokens(20_000)
+            .auto_compact_window_tokens(10_000)
+            .tools_factory(move |_| {
+                Ok(ClaudeTools::new().tool_with_context(
+                    def.clone(),
+                    move |_input: Value, _inv| async move {
+                        Ok(ClaudeToolReply::success(ToolResultContent::Text(
+                            "noted".to_owned(),
+                        )))
+                    },
+                ))
+            })
+            .build()
+            .map_err(|err| format!("build compaction system note agent: {err}"))?;
+
+            run_prompt(&agent, PromptRequest::new(format!("cn1-{seed}"))).await?;
+            Ok(transport.captured())
+        }
+    })?;
+
+    let mut covered = false;
+    for wire in &wires {
+        let request = parse_wire(&wire.body, "cn_req")?;
+        let messages = request
+            .get("messages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "claude_compaction_system_note: missing messages".to_owned())?;
+        let role = |message: &Value| {
+            message
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let is_note = |message: &Value| {
+            role(message).as_deref() == Some("system") && message.get("output_config").is_none()
+        };
+        for (at, _) in messages.iter().enumerate().filter(|(_, m)| is_note(m)) {
+            let next = messages[at + 1..]
+                .iter()
+                .find(|next| role(next).as_deref() != Some("system"));
+            if next.is_some_and(|next| role(next).as_deref() == Some("user")) {
+                return Err(format!(
+                    "claude_system_note_stops_at_effort_update: messages.{at} is a system note before a user message"
+                ));
+            }
+        }
+        covered |= request.get("compaction").is_none()
+            && messages
+                .iter()
+                .any(|m| m.pointer("/output_config/effort").and_then(Value::as_str) == Some("low"))
+            && messages.last().is_some_and(is_note);
+    }
+    if !covered {
+        return Err(format!(
+            "claude_compaction_system_note: no prompt-based compaction request carried a trailing system note and an effort update (captured {} requests)",
+            wires.len()
+        ));
+    }
+
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
 // 13b. claude_compaction_drops_steer (CompactionDropsSteer)
 fn check_compaction_keeps_steer(
     seed: u64,
@@ -2948,12 +3070,18 @@ fn check_direct_fallback_wire(seed: u64) -> Result<(), String> {
     Ok(())
 }
 
+const POST_COMPACT_CONTEXT: &str = "PostCompact milestone context";
+const POST_COMPACT_DIAGNOSTIC: &str = "PostCompact milestone diagnostic";
+
 #[derive(Default)]
 struct CompactHook(Atom<Option<String>>);
 
 impl ClaudeToolHooks for CompactHook {
     fn handles_lifecycle(&self, event: &ClaudeLifecycleEvent) -> bool {
-        matches!(event, ClaudeLifecycleEvent::PreCompact { .. })
+        matches!(
+            event,
+            ClaudeLifecycleEvent::PreCompact { .. } | ClaudeLifecycleEvent::PostCompact { .. }
+        )
     }
 
     fn lifecycle<'a>(
@@ -2961,14 +3089,25 @@ impl ClaudeToolHooks for CompactHook {
         invocation: &'a ClaudeLifecycleInvocation,
     ) -> ClaudeHookFuture<'a, Result<ClaudeLifecycleOutcome, String>> {
         Box::pin(async move {
-            if let ClaudeLifecycleEvent::PreCompact {
-                custom_instructions,
-                ..
-            } = &invocation.event
-            {
-                self.0.set(Some(custom_instructions.clone()));
+            let mut outcome = ClaudeLifecycleOutcome::default();
+            match &invocation.event {
+                ClaudeLifecycleEvent::PreCompact {
+                    custom_instructions,
+                    ..
+                } => {
+                    self.0.set(Some(custom_instructions.clone()));
+                }
+                ClaudeLifecycleEvent::PostCompact { trigger, .. } => {
+                    if trigger == "manual" {
+                        outcome.diagnostics.push(POST_COMPACT_DIAGNOSTIC.to_owned());
+                    }
+                    outcome
+                        .additional_context
+                        .push(POST_COMPACT_CONTEXT.to_owned());
+                }
+                _ => {}
             }
-            Ok(ClaudeLifecycleOutcome::default())
+            Ok(outcome)
         })
     }
 
@@ -2980,6 +3119,219 @@ impl ClaudeToolHooks for CompactHook {
     ) -> ClaudeHookFuture<'a, Result<ClaudeToolDecision, String>> {
         Box::pin(async { Ok(ClaudeToolDecision::Allow) })
     }
+}
+
+fn sse_compaction_blocks(id: &str, stop: &str, input_tokens: u64, blocks: &[Value]) -> String {
+    let start = json!({
+        "type": "message_start",
+        "message": {
+            "id": id, "type": "message", "role": "assistant", "model": MODEL_OPUS,
+            "content": [], "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+        }
+    });
+    let mut body = format!("event: message_start\ndata: {start}\n\n");
+    for (index, block) in blocks.iter().enumerate() {
+        let start = json!({"type": "content_block_start", "index": index, "content_block": block});
+        let end = json!({"type": "content_block_stop", "index": index});
+        body.push_str(&format!(
+            "event: content_block_start\ndata: {start}\n\n\
+             event: content_block_stop\ndata: {end}\n\n"
+        ));
+    }
+    let delta = json!({
+        "type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 32},
+    });
+    body.push_str(&format!(
+        "event: message_delta\ndata: {delta}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    ));
+    body
+}
+
+fn check_post_compact_server_turn(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    run_sync(seed, "claude_post_compact_server_turn", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let tool = json!({
+                "type": "server_tool_use", "id": "srvtoolu_search",
+                "name": "web_search", "input": {"query": "milestones"},
+            });
+            let summary = json!({
+                "type": "compaction", "content": "A summary", "signature": "summary-signature",
+            });
+            let result = json!({
+                "type": "web_search_tool_result", "tool_use_id": "srvtoolu_search", "content": [],
+            });
+            let transport = MockTransport::scripted(
+                &clock,
+                vec![
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_compaction_blocks("msg_pause", "pause_turn", 18_500, &[tool]),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_compaction_blocks(
+                            "msg_compact",
+                            "compaction",
+                            18_600,
+                            &[summary],
+                        ),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_compaction_blocks(
+                            "msg_resume",
+                            "end_turn",
+                            600,
+                            &[result, json!({"type": "text", "text": "Search complete."})],
+                        ),
+                    },
+                ],
+            );
+            let (agent, _) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+            )
+            .context_window_tokens(20_000)
+            .auto_compact_window_tokens(10_000)
+            .tool_hooks(Arc::new(CompactHook::default()))
+            .build()
+            .map_err(|err| err.to_string())?;
+            run_prompt(&agent, PromptRequest::new("Find the project milestones.")).await?;
+            check_post_compact_server_wire(&transport.captured())
+        }
+    })
+}
+
+fn check_post_compact_server_wire(captured: &[CapturedRequest]) -> Result<(), String> {
+    let [_, compact, next] = captured else {
+        return Err(format!(
+            "expected three paused-turn requests, got {}",
+            captured.len()
+        ));
+    };
+    if parse_wire(&compact.body, "server compaction")?
+        .get("compaction")
+        .is_none()
+    {
+        return Err("paused turn did not compact on the server".to_owned());
+    }
+    let next = parse_wire(&next.body, "first request after paused-turn compaction")?;
+    let blocks = next["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .collect::<Vec<_>>();
+    let summary = blocks
+        .iter()
+        .position(|block| block["type"] == "compaction");
+    let context = blocks
+        .iter()
+        .position(|block| block["type"] == "text" && block["text"] == POST_COMPACT_CONTEXT);
+    let tool = blocks
+        .iter()
+        .position(|block| block["id"] == "srvtoolu_search");
+    if !matches!((summary, context, tool), (Some(summary), Some(context), Some(tool))
+        if summary < context && context < tool)
+    {
+        return Err(
+            "expected PostCompact context between the summary and open server tool".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn check_post_compact_kept_turn(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    run_sync(seed, "claude_post_compact_kept_turn", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let summary = json!({
+                "type": "compaction", "content": "A summary", "signature": "summary-signature",
+            });
+            let mut replies = [
+                ("msg_old_1", "First answer.", 600),
+                ("msg_old_2", "Second answer.", 600),
+                ("msg_kept", "Kept answer.", 18_500),
+            ]
+            .into_iter()
+            .map(|(id, text, tokens)| ScriptedReply::Sse {
+                status: 200,
+                body: sse_text(id, MODEL_OPUS, text, tokens, 32),
+            })
+            .collect::<Vec<_>>();
+            replies.extend([
+                ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_compaction_blocks("msg_compact", "compaction", 18_600, &[summary]),
+                },
+                ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text("msg_next", MODEL_OPUS, "Next answer.", 600, 32),
+                },
+            ]);
+            let transport = MockTransport::scripted(&clock, replies);
+            let (agent, _) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+            )
+            .context_window_tokens(20_000)
+            .auto_compact_window_tokens(10_000)
+            .tool_hooks(Arc::new(CompactHook::default()))
+            .build()
+            .map_err(|err| err.to_string())?;
+            for prompt in [
+                "First prompt.",
+                "Second prompt.",
+                "Kept prompt.",
+                "Next prompt.",
+            ] {
+                run_prompt(&agent, PromptRequest::new(prompt)).await?;
+            }
+            check_post_compact_kept_wire(&transport.captured())
+        }
+    })
+}
+
+fn check_post_compact_kept_wire(captured: &[CapturedRequest]) -> Result<(), String> {
+    let [_, _, _, _, next] = captured else {
+        return Err(format!(
+            "expected five retained-turn requests, got {}",
+            captured.len()
+        ));
+    };
+    let next = parse_wire(&next.body, "first request after retained-turn compaction")?;
+    let blocks = next["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .collect::<Vec<_>>();
+    let summary = blocks
+        .iter()
+        .position(|block| block["type"] == "compaction");
+    let text = |value: &str| blocks.iter().position(|block| block["text"] == value);
+    let positions = [
+        summary,
+        text("Kept prompt."),
+        text("Kept answer."),
+        text(POST_COMPACT_CONTEXT),
+        text("Next prompt."),
+    ];
+    if !matches!(
+        positions,
+        [Some(summary), Some(prompt), Some(answer), Some(context), Some(next)]
+            if summary < prompt && prompt < answer && answer < context && context < next
+    ) {
+        return Err(format!(
+            "expected summary, retained prompt and answer, PostCompact context, then next prompt; \
+             positions: {positions:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn check_manual_compaction_instructions(seed: u64) -> Result<(), String> {
@@ -3060,6 +3412,22 @@ fn check_manual_compaction_wire(
         return Err("fallback compaction did not receive the summary instructions".to_owned());
     }
     let next = parse_wire(&next.body, "first turn after manual compaction")?;
+    let has_context = next["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "user")
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .any(|block| block["type"] == "text" && block["text"] == POST_COMPACT_CONTEXT);
+    if !has_context {
+        return Err("Claude dropped PostCompact additional context".to_owned());
+    }
+    if !messages_contain_text(
+        &next,
+        &format!("Lifecycle hook diagnostic: {POST_COMPACT_DIAGNOSTIC}"),
+    ) {
+        return Err("Claude dropped the PostCompact diagnostic".to_owned());
+    }
     if messages_contain_text(&next, instructions) {
         return Err("summary instructions leaked into a subsequent turn".to_owned());
     }
@@ -3077,8 +3445,10 @@ pub fn run(
     stats.claude_checks += 2;
     stats.compactions += 2;
     check_manual_compaction_instructions(seed)?;
-    stats.claude_checks += 1;
-    stats.compactions += 1;
+    check_post_compact_server_turn(seed)?;
+    check_post_compact_kept_turn(seed)?;
+    stats.claude_checks += 3;
+    stats.compactions += 3;
     check_direct_fallback_wire(seed)?;
     check_folded_cache_ttl(seed, stats, digest)?;
     check_folded_requested_at(seed, stats, digest)?;
@@ -3094,6 +3464,7 @@ pub fn run(
     check_openai_fork_cache_key(seed, stats, digest)?;
     check_compaction_effort_updates(seed, stats, digest)?;
     check_subscription_compaction_effort(seed, stats, digest)?;
+    check_compaction_places_system_notes(seed, stats, digest)?;
     check_compaction_keeps_steer(seed, stats, digest)?;
     check_compaction_cached_media(seed, stats, digest)?;
     check_tool_schema_canonicalization(seed, stats, digest)?;
