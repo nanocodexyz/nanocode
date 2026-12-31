@@ -34,8 +34,10 @@ pub enum Mutation {
     FactsForkInMemory,
     FactsDeferredChildInMemory,
     FactsForkOverHistory,
+    FactsForkSeedSkipped,
     FactsChildUnrecorded,
     FactsCacheKeyUnrestored,
+    FactsUsageUnrestored,
     FactsContextUnreinjected,
     SharedPrefixCacheKey,
     TurnEnvelopeDropped,
@@ -62,6 +64,8 @@ pub enum Mutation {
     ResumedDeltaReplayed,
     CompactionUnbounded,
     TitleThinkingIgnored,
+    PreCompactionSnapshotStale,
+    PostCompactionContextDropped,
     WebSearchIncompleteAsSuccess,
 }
 

@@ -197,6 +197,8 @@ default_table='
 1 canary_child_drop_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-drop-unlogged
 1 canary_child_cut_rerun canary:400 --scenario runtime --store log --children remote --mutation child-cut-rerun
 1 canary_child_cut_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-cut-unlogged
+1 canary_child_reattach_always canary:400 --scenario runtime --store log --children remote --mutation child-reattach-always
+1 canary_child_reattach_ignored canary:400 --scenario runtime --store log --children remote --mutation child-reattach-ignored
 1 canary_child_last_output_dropped canary:1024 --scenario runtime --store log --children remote --mutation child-last-output-dropped
 # child-settles-lazily: OneLog-only: turned off settle_durably, which only the OneLog and OneLog thread-scope stores have; remote children run on the gate log since a25c776b1.
 4 workspace_host pass --scenario workspace_host
@@ -414,6 +416,7 @@ default_table='
 1 canary_host_interrupt_gatelog_takeover_unclaimed canary:8 --scenario host_interrupt --policy gatelog --mutation gates_takeover_unclaimed
 1 canary_host_interrupt_fenced_log_reused canary:8 --scenario host_interrupt --mutation fenced_log_reused
 1 canary_host_interrupt_resumed_before_close canary:8 --scenario host_interrupt --mutation resumed_before_close
+1 canary_host_interrupt_sqlite_forgotten_gates_kept canary --scenario host_interrupt --mutation sqlite_forgotten_gates_kept
 1 canary_host_interrupt_fork_turns_unhooked canary --scenario host_interrupt --mutation fork_turns_unhooked
 1 canary_host_interrupt_submit_drops_pending_output canary:8 --scenario host_interrupt --mutation submit_drops_pending_output
 4 antigravity_durable pass --scenario antigravity_durable
@@ -476,6 +479,8 @@ default_table='
 1 canary_antigravity_compaction_advances_on_resume canary:8 --scenario antigravity_durable --mutation antigravity_compaction_advances_on_resume
 1 canary_antigravity_overflow_compaction_skipped canary:8 --scenario antigravity_durable --mutation antigravity_overflow_compaction_skipped
 1 canary_antigravity_compaction_overflow_not_recovered canary:8 --scenario antigravity_durable --mutation antigravity_compaction_overflow_not_recovered
+1 canary_antigravity_compaction_snapshot_missing canary:8 --scenario antigravity_durable --mutation antigravity_compaction_snapshot_missing
+1 canary_antigravity_compaction_context_dropped canary:8 --scenario antigravity_durable --mutation antigravity_compaction_context_dropped
 1 canary_antigravity_code_mode_reminded canary:8 --scenario antigravity_durable --mutation antigravity_code_mode_reminded
 1 canary_antigravity_local_settlement_unlogged canary:8 --scenario antigravity_durable --mutation antigravity_local_settlement_unlogged
 1 canary_antigravity_cancel_admission_skips_attempt canary:8 --scenario antigravity_durable --mutation antigravity_cancel_admission_skips_attempt
@@ -485,6 +490,7 @@ default_table='
 1 canary_antigravity_routed_session_id_dropped canary:8 --scenario antigravity_durable --mutation antigravity_routed_session_id_dropped
 1 canary_antigravity_user_rules_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dropped
 1 canary_antigravity_user_rules_dedupe_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dedupe_dropped
+1 canary_antigravity_reopen_repeats_context canary:8 --scenario antigravity_durable --mutation antigravity_reopen_repeats_context
 1 canary_antigravity_read_image_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_dropped
 1 canary_antigravity_read_image_structured_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_structured_dropped
 1 canary_antigravity_read_pdf_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_pdf_dropped
@@ -842,6 +848,7 @@ default_table='
 1 canary_write_set_codex_children_batch_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_batch_in_memory
 1 canary_write_set_codex_children_model_unrestored canary:16 --scenario write_set --subject codex_children --mutation codex_children_model_unrestored
 1 canary_write_set_codex_children_fork_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_in_memory
+1 canary_write_set_codex_children_fork_seed_skipped canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_seed_skipped
 1 canary_write_set_codex_children_deferred_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_deferred_in_memory
 1 canary_write_set_codex_children_fork_over_history canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_over_history
 1 canary_write_set_codex_children_unrecorded canary:16 --scenario write_set --subject codex_children --mutation codex_children_unrecorded
@@ -857,6 +864,7 @@ default_table='
 1 canary_write_set_antigravity_children_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_in_memory
 1 canary_write_set_antigravity_children_model_unrestored canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_model_unrestored
 1 canary_write_set_antigravity_children_fork_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_in_memory
+1 canary_write_set_antigravity_children_fork_seed_skipped canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_seed_skipped
 1 canary_write_set_antigravity_children_batch_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_batch_in_memory
 1 canary_write_set_antigravity_children_deferred_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_deferred_in_memory
 1 canary_write_set_antigravity_children_fork_based canary:64 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_based
@@ -972,6 +980,7 @@ default_table='
 1 canary_pi_compaction_usage_dropped canary --scenario pi_parity --mutation compaction_usage_dropped
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice
 1 canary_claude_reported_call_price_ignored canary:8 --scenario cross_provider_parity --mutation claude_reported_call_price_ignored
+1 canary_claude_terminal_usage_lost canary:8 --scenario cross_provider_parity --mutation claude_terminal_usage_lost
 1 canary_cross_provider_parity_call_billing_lost canary --scenario cross_provider_parity --mutation call_billing_lost
 1 canary_cross_provider_parity_unknown_cost_status_refused canary:8 --scenario cross_provider_parity --mutation unknown_cost_status_refused
 1 canary_cross_provider_parity_unpriced_as_zero canary --scenario cross_provider_parity --mutation unpriced_as_zero
@@ -1094,6 +1103,7 @@ default_table='
 1 canary_prompt_cache_claude_openai_fork_changes_cache_key canary:8 --scenario prompt_cache --mutation claude_openai_fork_changes_cache_key
 1 canary_prompt_cache_claude_compaction_drops_effort_updates canary:8 --scenario prompt_cache --mutation claude_compaction_drops_effort_updates
 1 canary_prompt_cache_claude_compaction_lowers_top_level_effort canary:8 --scenario prompt_cache --mutation claude_compaction_lowers_top_level_effort
+1 canary_prompt_cache_claude_system_note_stops_at_effort_update canary:8 --scenario prompt_cache --mutation claude_system_note_stops_at_effort_update
 1 canary_prompt_cache_claude_compaction_drops_steer canary:8 --scenario prompt_cache --mutation claude_compaction_drops_steer
 1 canary_prompt_cache_claude_compaction_rewrites_cached_media canary:8 --scenario prompt_cache --mutation claude_compaction_rewrites_cached_media
 1 canary_prompt_cache_claude_compaction_drops_instructions canary:8 --scenario prompt_cache --mutation claude_compaction_drops_instructions
@@ -1122,6 +1132,8 @@ default_table='
 1 canary_prompt_cache_codex_nested_pdf_hidden canary:8 --scenario prompt_cache --mutation codex_nested_pdf_hidden
 1 canary_prompt_cache_codex_reported_model_dropped canary:8 --scenario prompt_cache --mutation codex_reported_model_dropped
 1 canary_prompt_cache_codex_compaction_usage_dropped canary:8 --scenario prompt_cache --mutation codex_compaction_usage_dropped
+1 canary_prompt_cache_codex_pre_compaction_snapshot_stale canary:8 --scenario prompt_cache --mutation codex_pre_compaction_snapshot_stale
+1 canary_prompt_cache_codex_post_compaction_context_dropped canary:8 --scenario prompt_cache --mutation codex_post_compaction_context_dropped
 1 canary_prompt_cache_agy_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation agy_resume_rebuilds_prefix
 1 canary_prompt_cache_agy_fork_prefix_diverges canary:8 --scenario prompt_cache --mutation agy_fork_prefix_diverges
 1 canary_prompt_cache_agy_subscription_session_constant canary:8 --scenario prompt_cache --mutation agy_subscription_session_constant
@@ -1147,6 +1159,14 @@ default_table='
 1 canary_prompt_cache_pi_short_retention_emits_long_cache canary:8 --scenario prompt_cache --mutation pi_short_retention_emits_long_cache
 1 canary_prompt_cache_pi_subscription_uses_top_level_instructions canary:8 --scenario prompt_cache --mutation pi_subscription_uses_top_level_instructions
 1 canary_prompt_cache_pi_openai_function_call_omits_status canary:8 --scenario prompt_cache --mutation pi_openai_function_call_omits_status
+2 freehand pass --scenario freehand
+1 freehand_twice pass --scenario freehand --twice
+1 canary_freehand_transcript_edit_dropped canary:16 --scenario freehand --mutation transcript_edit_dropped
+1 canary_freehand_transcript_edit_unrecorded canary:16 --scenario freehand --mutation transcript_edit_unrecorded
+1 canary_freehand_rejected_edit_kept canary:16 --scenario freehand --mutation rejected_edit_kept
+1 canary_freehand_spend_cap_ignored canary:16 --scenario freehand --mutation spend_cap_ignored
+1 canary_freehand_status_line_omitted canary:16 --scenario freehand --mutation status_line_omitted
+1 canary_freehand_open_call_unsettled canary:16 --scenario freehand --mutation open_call_unsettled
 2 cold_resume_wire pass --scenario cold_resume_wire
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
 1 canary_cold_resume_wire_gate_initial_thinking_dropped canary:4 --scenario cold_resume_wire --mutation gate_initial_thinking_dropped
@@ -1158,6 +1178,7 @@ default_table='
 1 canary_cold_resume_wire_codex_continuation_unrestored canary:4 --scenario cold_resume_wire --mutation codex_continuation_unrestored
 1 canary_cold_resume_wire_codex_resumed_delta_replayed canary:4 --scenario cold_resume_wire --mutation codex_resumed_delta_replayed
 1 canary_cold_resume_wire_codex_facts_cache_key_unrestored canary:4 --scenario cold_resume_wire --mutation codex_facts_cache_key_unrestored
+1 canary_cold_resume_wire_codex_facts_usage_unrestored canary:4 --scenario cold_resume_wire --mutation codex_facts_usage_unrestored
 1 canary_cold_resume_wire_codex_checkpoint_missing_reuses_socket canary:4 --scenario cold_resume_wire --mutation codex_checkpoint_missing_reuses_socket
 1 canary_cold_resume_wire_codex_checkpoint_missing_no_fallback canary:4 --scenario cold_resume_wire --mutation codex_checkpoint_missing_no_fallback
 1 canary_cold_resume_wire_pi_cache_state_unrestored canary:4 --scenario cold_resume_wire --mutation pi_cache_state_unrestored

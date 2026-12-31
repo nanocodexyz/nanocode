@@ -3800,9 +3800,14 @@ fn wire_messages_into(
     }
     let changes =
         |message: &HistoryMessage| message.role() == Role::System && !message.is_effort_update();
+    let passes = |message: &HistoryMessage| {
+        message.role() == Role::User
+            || (message.is_effort_update()
+                && !crate::sim::mutated(crate::sim::Mutation::SystemNoteStopsAtEffortUpdate))
+    };
     for index in (0..sent.len().saturating_sub(1)).rev() {
         let mut at = index;
-        while at + 1 < sent.len() && changes(&sent[at]) && sent[at + 1].role() == Role::User {
+        while at + 1 < sent.len() && changes(&sent[at]) && passes(&sent[at + 1]) {
             sent.swap(at, at + 1);
             at += 1;
         }
@@ -3810,7 +3815,10 @@ fn wire_messages_into(
 }
 
 fn place_appended(sent: &mut history::History, message: HistoryMessage) -> usize {
-    let run = if message.role() == Role::User {
+    let run = if message.role() == Role::User
+        || (message.is_effort_update()
+            && !crate::sim::mutated(crate::sim::Mutation::SystemNoteStopsAtEffortUpdate))
+    {
         sent.iter()
             .rev()
             .take_while(|sent| sent.role() == Role::System && !sent.is_effort_update())
@@ -6611,6 +6619,7 @@ impl State {
                 orchestration: "claude",
                 duration_ms: ns / 1_000_000,
                 duration_ns: ns,
+                usage,
                 estimated_cost: cost,
                 cost_usd: cost.map(|cost| cost.amount().as_f64()),
                 cost_status: usage.map_or(CostStatus::Other, TurnUsage::cost_status),
