@@ -1035,6 +1035,8 @@ default_table='
 1 canary_wire_parity_short_nested_bash_timeout canary:8 --scenario wire_parity --mutation short_nested_bash_timeout
 1 canary_wire_parity_block_sleep_without_bg_jobs canary:8 --scenario wire_parity --mutation block_sleep_without_bg_jobs
 1 canary_wire_parity_drop_images_on_frame_cut canary:8 --scenario wire_parity --mutation drop_images_on_frame_cut
+1 canary_wire_parity_claude_refused_pdf canary:4 --scenario wire_parity --mutation claude_refused_pdf_recovery_skipped
+1 canary_wire_parity_antigravity_refused_pdf canary:4 --scenario wire_parity --mutation antigravity_refused_pdf_recovery_skipped
 1 canary_wire_parity_subagent_inherits_fast_mode canary:8 --scenario wire_parity --mutation subagent_inherits_fast_mode
 1 canary_wire_parity_subagent_inherits_one_hour_cache canary:8 --scenario wire_parity --mutation subagent_inherits_one_hour_cache
 1 canary_wire_parity_custom_endpoint_path_doubled canary:4 --scenario wire_parity --mutation custom_endpoint_path_doubled
@@ -1187,6 +1189,7 @@ default_table='
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
 1 canary_cold_resume_wire_gate_initial_thinking_dropped canary:4 --scenario cold_resume_wire --mutation gate_initial_thinking_dropped
 1 canary_cold_resume_wire_claude_compaction_without_template canary:4 --scenario cold_resume_wire --mutation claude_compaction_without_template
+1 canary_cold_resume_wire_claude_context_overflow_ignored canary:4 --scenario cold_resume_wire --mutation claude_context_overflow_ignored
 1 canary_cold_resume_wire_codex_compaction_without_template canary:4 --scenario cold_resume_wire --mutation codex_compaction_without_template
 1 canary_cold_resume_wire_claude_folded_cache_one_hour_dropped canary:4 --scenario cold_resume_wire --mutation claude_folded_cache_one_hour_dropped
 1 canary_cold_resume_wire_claude_folded_date_refreshed canary:4 --scenario cold_resume_wire --mutation claude_folded_date_refreshed
@@ -1195,6 +1198,7 @@ default_table='
 1 canary_cold_resume_wire_codex_resumed_delta_replayed canary:4 --scenario cold_resume_wire --mutation codex_resumed_delta_replayed
 1 canary_cold_resume_wire_codex_facts_cache_key_unrestored canary:4 --scenario cold_resume_wire --mutation codex_facts_cache_key_unrestored
 1 canary_cold_resume_wire_codex_facts_usage_unrestored canary:4 --scenario cold_resume_wire --mutation codex_facts_usage_unrestored
+1 canary_cold_resume_wire_codex_facts_overflow_unrestored canary:4 --scenario cold_resume_wire --mutation codex_facts_overflow_unrestored
 1 canary_cold_resume_wire_codex_checkpoint_missing_reuses_socket canary:4 --scenario cold_resume_wire --mutation codex_checkpoint_missing_reuses_socket
 1 canary_cold_resume_wire_codex_checkpoint_missing_no_fallback canary:4 --scenario cold_resume_wire --mutation codex_checkpoint_missing_no_fallback
 1 canary_cold_resume_wire_pi_cache_state_unrestored canary:4 --scenario cold_resume_wire --mutation pi_cache_state_unrestored

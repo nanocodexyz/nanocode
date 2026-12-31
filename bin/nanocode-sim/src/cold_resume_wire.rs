@@ -1,3 +1,4 @@
+use nanocode_backend_codex::ErrorExt;
 use nanocode_backend_pi::CacheRetention;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -66,11 +67,13 @@ pub enum ColdResumeWireMutation {
     CodexResumedDeltaReplayed,
     CodexFactsCacheKeyUnrestored,
     CodexFactsUsageUnrestored,
+    CodexFactsOverflowUnrestored,
     CodexCheckpointMissingNoFallback,
     CodexCheckpointMissingReusesSocket,
     PiCacheStateUnrestored,
     PreloadedToolsUnbound,
     ClaudeCompactionWithoutTemplate,
+    ClaudeContextOverflowIgnored,
     CodexCompactionWithoutTemplate,
 }
 
@@ -80,6 +83,7 @@ impl ColdResumeWireMutation {
             "none" => Some(Self::None),
             "gate_initial_thinking_dropped" => Some(Self::GateInitialThinkingDropped),
             "claude_compaction_without_template" => Some(Self::ClaudeCompactionWithoutTemplate),
+            "claude_context_overflow_ignored" => Some(Self::ClaudeContextOverflowIgnored),
             "codex_compaction_without_template" => Some(Self::CodexCompactionWithoutTemplate),
             "claude_folded_cache_one_hour_dropped" => Some(Self::ClaudeFoldedCacheOneHourDropped),
             "claude_folded_date_refreshed" => Some(Self::ClaudeFoldedDateRefreshed),
@@ -89,6 +93,7 @@ impl ColdResumeWireMutation {
             "codex_resumed_delta_replayed" => Some(Self::CodexResumedDeltaReplayed),
             "codex_facts_cache_key_unrestored" => Some(Self::CodexFactsCacheKeyUnrestored),
             "codex_facts_usage_unrestored" => Some(Self::CodexFactsUsageUnrestored),
+            "codex_facts_overflow_unrestored" => Some(Self::CodexFactsOverflowUnrestored),
             "codex_checkpoint_missing_no_fallback" => Some(Self::CodexCheckpointMissingNoFallback),
             "codex_checkpoint_missing_reuses_socket" => {
                 Some(Self::CodexCheckpointMissingReusesSocket)
@@ -104,6 +109,7 @@ impl ColdResumeWireMutation {
             Self::None => "none",
             Self::GateInitialThinkingDropped => "gate_initial_thinking_dropped",
             Self::ClaudeCompactionWithoutTemplate => "claude_compaction_without_template",
+            Self::ClaudeContextOverflowIgnored => "claude_context_overflow_ignored",
             Self::CodexCompactionWithoutTemplate => "codex_compaction_without_template",
             Self::ClaudeFoldedCacheOneHourDropped => "claude_folded_cache_one_hour_dropped",
             Self::ClaudeFoldedDateRefreshed => "claude_folded_date_refreshed",
@@ -113,6 +119,7 @@ impl ColdResumeWireMutation {
             Self::CodexResumedDeltaReplayed => "codex_resumed_delta_replayed",
             Self::CodexFactsCacheKeyUnrestored => "codex_facts_cache_key_unrestored",
             Self::CodexFactsUsageUnrestored => "codex_facts_usage_unrestored",
+            Self::CodexFactsOverflowUnrestored => "codex_facts_overflow_unrestored",
             Self::CodexCheckpointMissingNoFallback => "codex_checkpoint_missing_no_fallback",
             Self::CodexCheckpointMissingReusesSocket => "codex_checkpoint_missing_reuses_socket",
             Self::PiCacheStateUnrestored => "pi_cache_state_unrestored",
@@ -128,10 +135,12 @@ impl ColdResumeWireMutation {
             "codex_store_false_keeps_continuation|codex_continuation_unrestored|",
             "codex_resumed_delta_replayed|",
             "codex_facts_cache_key_unrestored|codex_facts_usage_unrestored|",
+            "codex_facts_overflow_unrestored|",
             "codex_checkpoint_missing_no_fallback|",
             "codex_checkpoint_missing_reuses_socket|pi_cache_state_unrestored|",
             "gates_preloaded_tools_unbound|",
-            "claude_compaction_without_template|codex_compaction_without_template"
+            "claude_compaction_without_template|codex_compaction_without_template|",
+            "claude_context_overflow_ignored"
         )
         .to_owned()
     }
@@ -186,6 +195,9 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
         ColdResumeWireMutation::ClaudeCompactionWithoutTemplate => {
             nanocode::claude::sim::Mutation::CompactionWithoutTemplate
         }
+        ColdResumeWireMutation::ClaudeContextOverflowIgnored => {
+            nanocode::claude::sim::Mutation::ContextOverflowIgnored
+        }
         _ => nanocode::claude::sim::Mutation::None,
     });
     nanocode_backend_codex::sim::mutate(match mutation {
@@ -203,6 +215,9 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
         }
         ColdResumeWireMutation::CodexCompactionWithoutTemplate => {
             nanocode_backend_codex::sim::Mutation::CompactionWithoutTemplate
+        }
+        ColdResumeWireMutation::CodexFactsOverflowUnrestored => {
+            nanocode_backend_codex::sim::Mutation::FactsOverflowUnrestored
         }
         _ => nanocode_backend_codex::sim::Mutation::None,
     });
@@ -575,6 +590,7 @@ struct ClaudeMock {
     calls: AtomicU64,
     tool_on_call: AtomicU64,
     high_usage_on_call: AtomicU64,
+    reject_long_prompt: AtomicBool,
     compaction_summary: String,
 }
 
@@ -585,6 +601,7 @@ impl ClaudeMock {
             calls: AtomicU64::new(0),
             tool_on_call: AtomicU64::new(tool_on_call),
             high_usage_on_call: AtomicU64::new(high_usage_on_call),
+            reject_long_prompt: AtomicBool::new(false),
             compaction_summary,
         })
     }
@@ -607,6 +624,26 @@ impl HttpTransport for ClaudeTransport {
             let is_compaction = raw_str.contains(CLAUDE_COMPACTION_CUE)
                 || raw_str.contains(COMPACTION_TRIGGER)
                 || raw_str.contains("compact this conversation");
+            if call > 1
+                && self.0.reject_long_prompt.load(Ordering::Acquire)
+                && !is_compaction
+                && !raw_str.contains(&self.0.compaction_summary)
+            {
+                let body = json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "prompt is too long: 1000012 tokens > 1000000 maximum",
+                    },
+                })
+                .to_string()
+                .into_bytes();
+                return Ok(HttpResponse::new(
+                    StatusCode::BAD_REQUEST,
+                    json_headers(),
+                    Box::pin(nanocode_sync::stream::once(async move { Ok(body) })),
+                ));
+            }
             let input_tokens = if self.0.high_usage_on_call.load(Ordering::Acquire) == call {
                 180_000_u64
             } else {
@@ -1195,6 +1232,38 @@ async fn check_claude(seed: u64, stats: &mut ColdResumeWireStats) -> Result<u64,
     Ok(digest)
 }
 
+async fn check_claude_long_prompt_recovery(seed: u64) -> Result<(), String> {
+    let session = format!("0190f5a2-7c1e-7000-8011-{seed:012x}");
+    let gates = MeteredGates::new();
+    let summary = format!("long-prompt-summary-{seed}");
+    let mock = ClaudeMock::new(0, 0, summary.clone());
+    mock.reject_long_prompt.store(true, Ordering::Release);
+    let agent = build_claude_agent(
+        seed, &session, true, true, &gates, &mock, false, false, None,
+    )
+    .await?;
+    run_prompt(&agent, "long-first", "start the conversation").await?;
+    let answer = run_prompt(&agent, "long-second", "continue the conversation").await?;
+    let later = run_prompt(&agent, "long-third", "ask a follow-up").await?;
+    let bodies = mock.bodies();
+    let [_, refused, compaction, retry, follow_up] = bodies.as_slice() else {
+        return Err(format!(
+            "Claude recovery sent {} requests, expected five",
+            bodies.len()
+        ));
+    };
+    if refused.to_string().contains(&summary)
+        || !compaction.to_string().contains(CLAUDE_COMPACTION_CUE)
+        || !retry.to_string().contains(&summary)
+        || !follow_up.to_string().contains(&summary)
+        || answer != "claude-ok-4"
+        || later != "claude-ok-5"
+    {
+        return Err("Claude did not compact the rejected prompt, retry, and continue".to_owned());
+    }
+    Ok(())
+}
+
 async fn check_claude_resumed_compaction(seed: u64) -> Result<u64, String> {
     let session = format!("0190f5a2-7c1e-7000-8004-{seed:012x}");
     let gates = MeteredGates::new();
@@ -1276,6 +1345,7 @@ struct CodexMock {
     hang: Option<(u64, Arc<Signal>)>,
     reject_next_previous_id: AtomicBool,
     first_input_tokens: AtomicU64,
+    reject_overflow: AtomicBool,
     seed: u64,
 }
 
@@ -1288,6 +1358,7 @@ impl CodexMock {
             hang,
             reject_next_previous_id: AtomicBool::new(false),
             first_input_tokens: AtomicU64::new(CODEX_MOCK_INPUT_TOKENS),
+            reject_overflow: AtomicBool::new(false),
             seed,
         })
     }
@@ -1329,7 +1400,8 @@ impl nanocode::http::Layer for CodexLayer {
             let compacting = body.contains(COMPACTION_TRIGGER);
             let first_input_tokens = self.0.first_input_tokens.load(Ordering::Acquire);
             if call > 1
-                && first_input_tokens > CODEX_MOCK_INPUT_TOKENS
+                && (first_input_tokens > CODEX_MOCK_INPUT_TOKENS
+                    || self.0.reject_overflow.load(Ordering::Acquire))
                 && !compacting
                 && !body.contains("CODEX_COMPACTED_")
             {
@@ -1696,6 +1768,57 @@ async fn check_codex_resumed_compaction(seed: u64) -> Result<(), String> {
         .all(|request| canonical_json(request).contains(&summary))
     {
         return Err("Codex cold resume did not retain the compacted context".to_owned());
+    }
+    Ok(())
+}
+
+async fn check_codex_resumed_overflow(seed: u64) -> Result<(), String> {
+    let session = format!("0190f5a2-7c1e-7000-8010-{seed:012x}");
+    let gates = MeteredGates::new();
+    let mock = CodexMock::new(seed, 0, None);
+    mock.reject_overflow.store(true, Ordering::Release);
+    let fresh = build_codex_agent(seed, &session, true, &gates, &mock, false).await?;
+    run_prompt(&fresh, "cx-first", "start the session").await?;
+    let turn = fresh
+        .prompt(PromptRequest::new("exceed the context window").request_id("cx-overflow"))
+        .await
+        .map_err(|error| format!("Codex overflow admission: {error}"))?;
+    match turn.result().await {
+        Err(error)
+            if error
+                .responses_error()
+                .is_some_and(|source| source.is_context_window_exceeded()) => {}
+        Err(error) => return Err(format!("expected Codex context overflow, got {error}")),
+        Ok(_) => return Err("expected Codex context overflow, but the turn completed".into()),
+    }
+    drop(fresh);
+
+    let resumed = build_codex_agent(seed, &session, false, &gates, &mock, false).await?;
+    run_prompt(&resumed, "cx-recover", "continue after overflow").await?;
+    drop(resumed);
+    let reopened = build_codex_agent(seed, &session, false, &gates, &mock, false).await?;
+    run_prompt(&reopened, "cx-after", "continue after recovery").await?;
+
+    let requests = mock.bodies();
+    let [initial, rejected, compaction, next, later] = requests.as_slice() else {
+        return Err(format!(
+            "Codex overflow recovery expected five requests, got {}",
+            requests.len()
+        ));
+    };
+    if !canonical_json(compaction).contains(COMPACTION_TRIGGER)
+        || [initial, rejected, next, later]
+            .into_iter()
+            .any(|request| canonical_json(request).contains(COMPACTION_TRIGGER))
+    {
+        return Err("Codex cold resume must compact exactly once after an overflow".to_owned());
+    }
+    let summary = format!("CODEX_COMPACTED_{seed}_3");
+    if ![next, later]
+        .into_iter()
+        .all(|request| canonical_json(request).contains(&summary))
+    {
+        return Err("Codex cold resume lost the overflow compaction summary".to_owned());
     }
     Ok(())
 }
@@ -2689,6 +2812,8 @@ fn run_seed(
             let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
             let run: Result<(), String> = async {
                 nanocode_platform::sleep(Duration::from_secs(seed % 86_400)).await;
+                check_claude_long_prompt_recovery(seed).await?;
+                check_codex_resumed_overflow(seed).await?;
                 check_codex_resumed_compaction(seed).await?;
                 check_claude_reopened_thinking(seed).await?;
                 let claude = check_inherited_compaction(seed, false).await;
