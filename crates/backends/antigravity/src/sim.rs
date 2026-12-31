@@ -105,6 +105,7 @@ pub enum Mutation {
     SubscriptionHarnessResetSkipped,
     ModelCallContextWindowMissing,
     RefusedPdfRecoverySkipped,
+    CodeOutputUnbounded,
     FinishRecoverySkipped,
 }
 
