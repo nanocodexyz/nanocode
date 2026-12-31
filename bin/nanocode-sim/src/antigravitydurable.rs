@@ -144,6 +144,7 @@ pub enum AntigravityMutation {
     CancelAdmissionSkipsAttempt,
     CellsOutliveTurn,
     RetryHintKept,
+    PartialStreamFatal,
     ModelRetriesKeepsStale,
     NeonAliasUnresolved,
     RoutedSessionIdDropped,
@@ -246,6 +247,7 @@ impl AntigravityMutation {
         Self::CancelAdmissionSkipsAttempt,
         Self::CellsOutliveTurn,
         Self::RetryHintKept,
+        Self::PartialStreamFatal,
         Self::ModelRetriesKeepsStale,
         Self::NeonAliasUnresolved,
         Self::RoutedSessionIdDropped,
@@ -355,6 +357,7 @@ impl AntigravityMutation {
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
             Self::CellsOutliveTurn => "antigravity_cells_outlive_turn",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
+            Self::PartialStreamFatal => "antigravity_partial_stream_fatal",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
             Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
@@ -484,6 +487,7 @@ impl AntigravityMutation {
             | Self::RoutedSessionIdDropped
             | Self::NeonAliasUnresolved
             | Self::RetryHintKept
+            | Self::PartialStreamFatal
             | Self::ModelRetriesKeepsStale
             | Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
@@ -538,6 +542,9 @@ impl AntigravityMutation {
         match self {
             Self::RetryHintKept => {
                 nanocode_backend_antigravity_client::sim::Mutation::RetryHintKept
+            }
+            Self::PartialStreamFatal => {
+                nanocode_backend_antigravity_client::sim::Mutation::PartialStreamFatal
             }
             Self::NeonAliasUnresolved => {
                 nanocode_backend_antigravity_client::sim::Mutation::NeonAliasUnresolved
@@ -651,6 +658,7 @@ impl AntigravityMutation {
             | Self::CancelAdmissionSkipsAttempt
             | Self::CellsOutliveTurn
             | Self::RetryHintKept
+            | Self::PartialStreamFatal
             | Self::ModelRetriesKeepsStale
             | Self::NeonAliasUnresolved
             | Self::RoutedSessionIdDropped
