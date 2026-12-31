@@ -146,6 +146,7 @@ pub enum AntigravityMutation {
     UserRulesDropped,
     UserRulesDedupeDropped,
     ReopenRepeatsContext,
+    ReopenDropsRestoredContext,
     WebSearchUsesAgent,
     ReadImageDropped,
     ReadImageStructuredDropped,
@@ -175,7 +176,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 95] = [
+    const ALL: [Self; 96] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -245,6 +246,7 @@ impl AntigravityMutation {
         Self::UserRulesDropped,
         Self::UserRulesDedupeDropped,
         Self::ReopenRepeatsContext,
+        Self::ReopenDropsRestoredContext,
         Self::WebSearchUsesAgent,
         Self::ReadImageDropped,
         Self::ReadImageStructuredDropped,
@@ -350,6 +352,7 @@ impl AntigravityMutation {
             Self::UserRulesDropped => "antigravity_user_rules_dropped",
             Self::UserRulesDedupeDropped => "antigravity_user_rules_dedupe_dropped",
             Self::ReopenRepeatsContext => "antigravity_reopen_repeats_context",
+            Self::ReopenDropsRestoredContext => "antigravity_reopen_drops_restored_context",
             Self::WebSearchUsesAgent => "antigravity_web_search_uses_agent",
             Self::ReadImageDropped => "antigravity_read_image_dropped",
             Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
@@ -441,6 +444,7 @@ impl AntigravityMutation {
             Self::UserRulesDropped => Production::UserRulesDropped,
             Self::UserRulesDedupeDropped => Production::UserRulesDedupeDropped,
             Self::ReopenRepeatsContext => Production::ReopenRepeatsContext,
+            Self::ReopenDropsRestoredContext => Production::ReopenDropsRestoredContext,
             Self::ReadImageDropped => Production::ReadImageDropped,
             Self::ReadImageStructuredDropped => Production::ReadImageStructuredDropped,
             Self::ReadPdfDropped => Production::ReadPdfDropped,
@@ -640,6 +644,7 @@ impl AntigravityMutation {
             | Self::UserRulesDropped
             | Self::UserRulesDedupeDropped
             | Self::ReopenRepeatsContext
+            | Self::ReopenDropsRestoredContext
             | Self::WebSearchUsesAgent
             | Self::ReadImageDropped
             | Self::ReadImageStructuredDropped
