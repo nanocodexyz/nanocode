@@ -1,3 +1,4 @@
+use nanocode_backend_codex::ErrorExt;
 use nanocode_backend_pi::CacheRetention;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -66,6 +67,7 @@ pub enum ColdResumeWireMutation {
     CodexResumedDeltaReplayed,
     CodexFactsCacheKeyUnrestored,
     CodexFactsUsageUnrestored,
+    CodexFactsOverflowUnrestored,
     CodexCheckpointMissingNoFallback,
     CodexCheckpointMissingReusesSocket,
     PiCacheStateUnrestored,
@@ -89,6 +91,7 @@ impl ColdResumeWireMutation {
             "codex_resumed_delta_replayed" => Some(Self::CodexResumedDeltaReplayed),
             "codex_facts_cache_key_unrestored" => Some(Self::CodexFactsCacheKeyUnrestored),
             "codex_facts_usage_unrestored" => Some(Self::CodexFactsUsageUnrestored),
+            "codex_facts_overflow_unrestored" => Some(Self::CodexFactsOverflowUnrestored),
             "codex_checkpoint_missing_no_fallback" => Some(Self::CodexCheckpointMissingNoFallback),
             "codex_checkpoint_missing_reuses_socket" => {
                 Some(Self::CodexCheckpointMissingReusesSocket)
@@ -113,6 +116,7 @@ impl ColdResumeWireMutation {
             Self::CodexResumedDeltaReplayed => "codex_resumed_delta_replayed",
             Self::CodexFactsCacheKeyUnrestored => "codex_facts_cache_key_unrestored",
             Self::CodexFactsUsageUnrestored => "codex_facts_usage_unrestored",
+            Self::CodexFactsOverflowUnrestored => "codex_facts_overflow_unrestored",
             Self::CodexCheckpointMissingNoFallback => "codex_checkpoint_missing_no_fallback",
             Self::CodexCheckpointMissingReusesSocket => "codex_checkpoint_missing_reuses_socket",
             Self::PiCacheStateUnrestored => "pi_cache_state_unrestored",
@@ -128,6 +132,7 @@ impl ColdResumeWireMutation {
             "codex_store_false_keeps_continuation|codex_continuation_unrestored|",
             "codex_resumed_delta_replayed|",
             "codex_facts_cache_key_unrestored|codex_facts_usage_unrestored|",
+            "codex_facts_overflow_unrestored|",
             "codex_checkpoint_missing_no_fallback|",
             "codex_checkpoint_missing_reuses_socket|pi_cache_state_unrestored|",
             "gates_preloaded_tools_unbound|",
@@ -203,6 +208,9 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
         }
         ColdResumeWireMutation::CodexCompactionWithoutTemplate => {
             nanocode_backend_codex::sim::Mutation::CompactionWithoutTemplate
+        }
+        ColdResumeWireMutation::CodexFactsOverflowUnrestored => {
+            nanocode_backend_codex::sim::Mutation::FactsOverflowUnrestored
         }
         _ => nanocode_backend_codex::sim::Mutation::None,
     });
@@ -1276,6 +1284,7 @@ struct CodexMock {
     hang: Option<(u64, Arc<Signal>)>,
     reject_next_previous_id: AtomicBool,
     first_input_tokens: AtomicU64,
+    reject_overflow: AtomicBool,
     seed: u64,
 }
 
@@ -1288,6 +1297,7 @@ impl CodexMock {
             hang,
             reject_next_previous_id: AtomicBool::new(false),
             first_input_tokens: AtomicU64::new(CODEX_MOCK_INPUT_TOKENS),
+            reject_overflow: AtomicBool::new(false),
             seed,
         })
     }
@@ -1329,7 +1339,8 @@ impl nanocode::http::Layer for CodexLayer {
             let compacting = body.contains(COMPACTION_TRIGGER);
             let first_input_tokens = self.0.first_input_tokens.load(Ordering::Acquire);
             if call > 1
-                && first_input_tokens > CODEX_MOCK_INPUT_TOKENS
+                && (first_input_tokens > CODEX_MOCK_INPUT_TOKENS
+                    || self.0.reject_overflow.load(Ordering::Acquire))
                 && !compacting
                 && !body.contains("CODEX_COMPACTED_")
             {
@@ -1696,6 +1707,57 @@ async fn check_codex_resumed_compaction(seed: u64) -> Result<(), String> {
         .all(|request| canonical_json(request).contains(&summary))
     {
         return Err("Codex cold resume did not retain the compacted context".to_owned());
+    }
+    Ok(())
+}
+
+async fn check_codex_resumed_overflow(seed: u64) -> Result<(), String> {
+    let session = format!("0190f5a2-7c1e-7000-8010-{seed:012x}");
+    let gates = MeteredGates::new();
+    let mock = CodexMock::new(seed, 0, None);
+    mock.reject_overflow.store(true, Ordering::Release);
+    let fresh = build_codex_agent(seed, &session, true, &gates, &mock, false).await?;
+    run_prompt(&fresh, "cx-first", "start the session").await?;
+    let turn = fresh
+        .prompt(PromptRequest::new("exceed the context window").request_id("cx-overflow"))
+        .await
+        .map_err(|error| format!("Codex overflow admission: {error}"))?;
+    match turn.result().await {
+        Err(error)
+            if error
+                .responses_error()
+                .is_some_and(|source| source.is_context_window_exceeded()) => {}
+        Err(error) => return Err(format!("expected Codex context overflow, got {error}")),
+        Ok(_) => return Err("expected Codex context overflow, but the turn completed".into()),
+    }
+    drop(fresh);
+
+    let resumed = build_codex_agent(seed, &session, false, &gates, &mock, false).await?;
+    run_prompt(&resumed, "cx-recover", "continue after overflow").await?;
+    drop(resumed);
+    let reopened = build_codex_agent(seed, &session, false, &gates, &mock, false).await?;
+    run_prompt(&reopened, "cx-after", "continue after recovery").await?;
+
+    let requests = mock.bodies();
+    let [initial, rejected, compaction, next, later] = requests.as_slice() else {
+        return Err(format!(
+            "Codex overflow recovery expected five requests, got {}",
+            requests.len()
+        ));
+    };
+    if !canonical_json(compaction).contains(COMPACTION_TRIGGER)
+        || [initial, rejected, next, later]
+            .into_iter()
+            .any(|request| canonical_json(request).contains(COMPACTION_TRIGGER))
+    {
+        return Err("Codex cold resume must compact exactly once after an overflow".to_owned());
+    }
+    let summary = format!("CODEX_COMPACTED_{seed}_3");
+    if ![next, later]
+        .into_iter()
+        .all(|request| canonical_json(request).contains(&summary))
+    {
+        return Err("Codex cold resume lost the overflow compaction summary".to_owned());
     }
     Ok(())
 }
@@ -2689,6 +2751,7 @@ fn run_seed(
             let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
             let run: Result<(), String> = async {
                 nanocode_platform::sleep(Duration::from_secs(seed % 86_400)).await;
+                check_codex_resumed_overflow(seed).await?;
                 check_codex_resumed_compaction(seed).await?;
                 check_claude_reopened_thinking(seed).await?;
                 let claude = check_inherited_compaction(seed, false).await;
