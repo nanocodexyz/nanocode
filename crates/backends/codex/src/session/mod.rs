@@ -11,7 +11,7 @@ use crate::{
         ContentItem, FunctionOutputBody, FunctionOutputContent, Model,
         responses::{MessageRole, ResponseHistory, ResponseItem, Usage},
     },
-    model::run::ModelCheckpoint,
+    model::run::{ModelCheckpoint, ResumeHistory},
 };
 pub use nanocode_agent_core::session::{
     Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin, Persistence,
@@ -598,13 +598,13 @@ impl SessionSnapshot {
         let prompt_cache_key = Arc::<str>::from(self.prompt_cache_key);
         let (checkpoint, history) = match self.request_prefix {
             Some(request_prefix) => {
-                let mut checkpoint = ModelCheckpoint::resume_history(
+                let mut checkpoint = ModelCheckpoint::resume(
                     self.workspace.clone(),
                     Arc::clone(&lineage_id),
                     request_prefix,
                     Arc::clone(&prompt_cache_key),
                     self.canonical_context.clone(),
-                    self.history,
+                    ResumeHistory::Shared(self.history),
                     self.client_authored.clone(),
                     None,
                     self.context_snapshot.clone(),

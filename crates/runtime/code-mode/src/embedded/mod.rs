@@ -348,6 +348,8 @@ impl fmt::Display for CodeModeHostError {
 
 impl Error for CodeModeHostError {}
 
+pub(crate) type HostCall<'a, T = ()> = HostFuture<'a, Result<T, CodeModeHostError>>;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum EmbeddedToolMode {
     #[default]
@@ -469,7 +471,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
         _input: &'a str,
         _context: ToolContext<'a>,
         _observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         Box::pin(async {
             Err(CodeModeHostError::new(
                 "embedded host does not support resumable cells",
@@ -484,13 +486,13 @@ pub trait CodeModeHost: Send + Sync + 'static {
         &'a self,
         source: &'a str,
         context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>>;
+    ) -> HostCall<'a, CodeModeExecution>;
     fn execute_with_updates<'a>(
         &'a self,
         source: &'a str,
         context: ToolContext<'a>,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         Box::pin(async move {
             let execution = self.execute(source, context).await?;
             for call in &execution.nested_calls {
@@ -510,7 +512,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
         context: ToolContext<'a>,
         tools: Vec<Arc<dyn crate::Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         Box::pin(async move {
             if !tools.is_empty() {
                 return Err(CodeModeHostError::new(
@@ -528,7 +530,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
         name: &'a str,
         _input: ToolInput,
         _context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<ToolOutput, CodeModeHostError>> {
+    ) -> HostCall<'a, ToolOutput> {
         Box::pin(async move {
             Err(CodeModeHostError::new(format!(
                 "direct embedded tool `{name}` is unavailable"
@@ -540,23 +542,17 @@ pub trait CodeModeHost: Send + Sync + 'static {
         name: &'a str,
         _input: Value,
         _context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<ToolOutput, CodeModeHostError>> {
+    ) -> HostCall<'a, ToolOutput> {
         Box::pin(async move {
             Err(CodeModeHostError::new(format!(
                 "this host cannot run `{name}` for another hand"
             )))
         })
     }
-    fn recover<'a>(
-        &'a self,
-        _context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+    fn recover<'a>(&'a self, _context: ToolContext<'a>) -> HostCall<'a, Option<CodeModeExecution>> {
         Box::pin(async { Ok(None) })
     }
-    fn recover_call<'a>(
-        &'a self,
-        _context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<Option<ToolOutput>, CodeModeHostError>> {
+    fn recover_call<'a>(&'a self, _context: ToolContext<'a>) -> HostCall<'a, Option<ToolOutput>> {
         Box::pin(async { Ok(None) })
     }
     fn adopt<'a>(
@@ -570,7 +566,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
         &'a self,
         context: ToolContext<'a>,
         tools: Vec<Arc<dyn crate::Tool>>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+    ) -> HostCall<'a, Option<CodeModeExecution>> {
         Box::pin(async move {
             self.adopt(context, tools).await;
             self.recover(context).await
@@ -604,7 +600,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
         &'a self,
         _session_id: &'a str,
         _wait: std::time::Duration,
-    ) -> HostFuture<'a, Result<JobNotices, CodeModeHostError>> {
+    ) -> HostCall<'a, JobNotices> {
         Box::pin(async { Ok(JobNotices::default()) })
     }
     fn host_info(
@@ -623,10 +619,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
             )))
         })
     }
-    fn peer(
-        &self,
-        _operation: crate::remote::PeerOperation,
-    ) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+    fn peer(&self, _operation: crate::remote::PeerOperation) -> HostCall<'_, Value> {
         Box::pin(async {
             Err(CodeModeHostError::new(
                 "this host does not support peer file transfer",
@@ -642,34 +635,28 @@ pub trait CodeModeHost: Send + Sync + 'static {
         _observer: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
     ) {
     }
-    fn preempt_turn<'a>(
-        &'a self,
-        _session_id: &'a str,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn preempt_turn<'a>(&'a self, _session_id: &'a str) -> HostCall<'a> {
         Box::pin(async { Ok(()) })
     }
     fn settle_preempt(&self, _session_id: &str) {}
-    fn cancel_turn<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn cancel_turn<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         self.cancel(session_id)
     }
     fn cancel_turn_with_updates<'a>(
         &'a self,
         session_id: &'a str,
         _observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    ) -> HostCall<'a> {
         self.cancel_turn(session_id)
     }
     fn cancel_with_updates<'a>(
         &'a self,
         session_id: &'a str,
         _observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    ) -> HostCall<'a> {
         self.cancel(session_id)
     }
-    fn cancel<'a>(&'a self, _session_id: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn cancel<'a>(&'a self, _session_id: &'a str) -> HostCall<'a> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -697,7 +684,7 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for Arc<T> {
         &'a self,
         source: &'a str,
         context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         (**self).execute(source, context)
     }
     fn execute_with_updates<'a>(
@@ -705,7 +692,7 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for Arc<T> {
         source: &'a str,
         context: ToolContext<'a>,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         (**self).execute_with_updates(source, context, observer)
     }
     fn execute_with_local_tools<'a>(
@@ -714,7 +701,7 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for Arc<T> {
         context: ToolContext<'a>,
         tools: Vec<Arc<dyn crate::Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         (**self).execute_with_local_tools(source, context, tools, observer)
     }
     fn wait_with_updates<'a>(
@@ -722,7 +709,7 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for Arc<T> {
         input: &'a str,
         context: ToolContext<'a>,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         (**self).wait_with_updates(input, context, observer)
     }
     fn execute_tool<'a>(
@@ -730,7 +717,7 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for Arc<T> {
         name: &'a str,
         input: ToolInput,
         context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<ToolOutput, CodeModeHostError>> {
+    ) -> HostCall<'a, ToolOutput> {
         (**self).execute_tool(name, input, context)
     }
     fn call<'a>(
@@ -738,19 +725,13 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for Arc<T> {
         name: &'a str,
         input: Value,
         context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<ToolOutput, CodeModeHostError>> {
+    ) -> HostCall<'a, ToolOutput> {
         (**self).call(name, input, context)
     }
-    fn recover<'a>(
-        &'a self,
-        context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+    fn recover<'a>(&'a self, context: ToolContext<'a>) -> HostCall<'a, Option<CodeModeExecution>> {
         (**self).recover(context)
     }
-    fn recover_call<'a>(
-        &'a self,
-        context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<Option<ToolOutput>, CodeModeHostError>> {
+    fn recover_call<'a>(&'a self, context: ToolContext<'a>) -> HostCall<'a, Option<ToolOutput>> {
         (**self).recover_call(context)
     }
     fn adopt<'a>(
@@ -764,7 +745,7 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for Arc<T> {
         &'a self,
         context: ToolContext<'a>,
         tools: Vec<Arc<dyn crate::Tool>>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+    ) -> HostCall<'a, Option<CodeModeExecution>> {
         (**self).recover_with_local_tools(context, tools)
     }
     fn route_hands(&self, name: &str, hands: Arc<dyn HandCalls>) {
@@ -794,7 +775,7 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for Arc<T> {
         &'a self,
         session_id: &'a str,
         wait: std::time::Duration,
-    ) -> HostFuture<'a, Result<JobNotices, CodeModeHostError>> {
+    ) -> HostCall<'a, JobNotices> {
         (**self).notices(session_id, wait)
     }
     fn host_info(
@@ -809,10 +790,7 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for Arc<T> {
     ) -> HostFuture<'a, Result<crate::remote::HandPermission, CodeModeHostError>> {
         (**self).request_capability(name, reason)
     }
-    fn peer(
-        &self,
-        operation: crate::remote::PeerOperation,
-    ) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+    fn peer(&self, operation: crate::remote::PeerOperation) -> HostCall<'_, Value> {
         (**self).peer(operation)
     }
     fn bind_session(&self, session_id: &str, backend: &str) {
@@ -831,36 +809,30 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for Arc<T> {
     ) {
         (**self).detach_turn(session_id, observer);
     }
-    fn preempt_turn<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn preempt_turn<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         (**self).preempt_turn(session_id)
     }
     fn settle_preempt(&self, session_id: &str) {
         (**self).settle_preempt(session_id);
     }
-    fn cancel_turn<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn cancel_turn<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         (**self).cancel_turn(session_id)
     }
     fn cancel_turn_with_updates<'a>(
         &'a self,
         session_id: &'a str,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    ) -> HostCall<'a> {
         (**self).cancel_turn_with_updates(session_id, observer)
     }
     fn cancel_with_updates<'a>(
         &'a self,
         session_id: &'a str,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    ) -> HostCall<'a> {
         (**self).cancel_with_updates(session_id, observer)
     }
-    fn cancel<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn cancel<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         (**self).cancel(session_id)
     }
 }

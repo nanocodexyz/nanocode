@@ -226,6 +226,7 @@ pub(super) fn call_tool<'a>(
             }
         }
         let lim = state
+            .rounds
             .tool_result_tokens
             .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
         let (content, orig) = match name {

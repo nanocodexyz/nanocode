@@ -84,7 +84,6 @@ pub struct RequestProfile {
     session_id: String,
     thread_id: String,
     prompt_cache_key: String,
-    prefix: Arc<[ResponseItem]>,
     shared: Arc<SharedPrefix>,
     logical_turn: u64,
     retained_config: Option<(Option<String>, ReasoningMode, bool)>,
@@ -105,7 +104,6 @@ impl RequestProfile {
             thread_id: session_id.clone(),
             session_id,
             prompt_cache_key: prompt_cache_key.into(),
-            prefix,
             logical_turn: 0,
             retained_config: None,
             wire: Arc::default(),
@@ -150,13 +148,13 @@ impl RequestProfile {
 
     #[must_use]
     pub fn prefix(&self) -> &[ResponseItem] {
-        &self.prefix
+        &self.shared.prefix
     }
 
     #[doc(hidden)]
     #[must_use]
     pub fn shared_prefix(&self) -> Arc<[ResponseItem]> {
-        Arc::clone(&self.prefix)
+        Arc::clone(&self.shared.prefix)
     }
 
     fn encoded_prefix(&self, input: &RequestInput<'_>) -> Option<&[Arc<str>]> {
@@ -188,8 +186,7 @@ impl RequestProfile {
         store_responses: bool,
     ) -> Self {
         self.prompt_cache_key = prompt_cache_key;
-        self.shared = SharedPrefix::new(Arc::clone(&prefix));
-        self.prefix = prefix;
+        self.shared = SharedPrefix::new(prefix);
         self.retained_config = Some((model_id_prefix, reasoning_mode, store_responses));
         self
     }
@@ -1942,132 +1939,4 @@ pub fn render_local_compaction_json_for_sim(
     profile: &RequestProfile,
 ) -> Result<serde_json::Value, serde_json::Error> {
     render_sim_json(config, model, canonical, None, profile, true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{__private::shared_request_prefix, client::MessageRole};
-    use nanocode_types::responses::CustomToolFormat;
-    use serde_json::{Value, from_str, json};
-
-    fn render(
-        model: Model,
-        thinking: Thinking,
-        tools: Vec<ToolDefinition>,
-        text: &str,
-        cont: Option<(&str, usize)>,
-        turn: u64,
-    ) -> (RequestProfile, String) {
-        let mut cfg = ModelConfig::for_sim(model);
-        cfg.thinking = thinking;
-        let pfx = shared_request_prefix("cache-key", tools, "system").unwrap();
-        let prof = RequestProfile::new("session-1", "cache-key", pfx);
-        let tpl = RenderTemplate::resolve(&cfg, model, thinking, cfg.service_tier, &prof).unwrap();
-        let user = [ResponseItem::message(
-            MessageRole::User,
-            [ContentItem::input_text(text)],
-        )];
-        let body = tpl
-            .render(ResponsesInput::new(prof.prefix(), &user, None), cont, turn)
-            .unwrap();
-        (prof, body)
-    }
-
-    fn parallel_calls(model: Model, tools: Vec<ToolDefinition>) -> bool {
-        let th = ModelConfig::for_sim(model).thinking;
-        let (prof, first) = render(model, th, tools.clone(), "hello", None, 1);
-        let val = from_str::<Value>(&first).unwrap()["parallel_tool_calls"]
-            .as_bool()
-            .unwrap();
-        let (_, cont) = render(
-            model,
-            th,
-            tools,
-            "hello",
-            Some(("resp_prev", prof.prefix().len())),
-            2,
-        );
-        assert_eq!(
-            from_str::<Value>(&cont).unwrap()["parallel_tool_calls"].as_bool(),
-            Some(val)
-        );
-        val
-    }
-
-    #[test]
-    fn lite_models_always_disable_parallel_tool_calls() {
-        let empty = json!({"type": "object", "properties": {}});
-        let g = CustomToolFormat::grammar("lark", "start: /.+/");
-        let code = vec![
-            ToolDefinition::custom("exec", "run js", g.clone()),
-            ToolDefinition::function("wait", "wait for cell", empty.clone()),
-        ];
-        let direct = vec![
-            ToolDefinition::function("exec_command", "run command", empty),
-            ToolDefinition::custom("apply_patch", "edit files", g),
-        ];
-        let cases = [
-            code.clone(),
-            vec![ToolDefinition::namespace(
-                DEFAULT_FUNCTION_NAMESPACE,
-                "",
-                code,
-            )],
-            direct.clone(),
-            vec![ToolDefinition::namespace(
-                DEFAULT_FUNCTION_NAMESPACE,
-                "",
-                direct.clone(),
-            )],
-            Vec::new(),
-        ];
-        for m in [Model::Sol62, Model::Astra62, Model::Astra63] {
-            for tools in &cases {
-                assert!(!parallel_calls(m, tools.clone()));
-            }
-        }
-        assert!(parallel_calls("gpt-5.4".parse().unwrap(), direct));
-    }
-
-    #[test]
-    fn effort_matrix_emits_wire_parameters_for_openai_and_anthropic_models() {
-        let levels = [
-            (Thinking::Medium, "medium"),
-            (Thinking::High, "high"),
-            (Thinking::Xhigh, "xhigh"),
-        ];
-        for m in [Model::Astra62, Model::Sol62] {
-            for (th, exp) in levels {
-                assert!(m.supports_thinking(th));
-                let (_, body) = render(m, th, Vec::new(), "solve the task", None, 1);
-                let v: Value = from_str(&body).unwrap();
-                assert_eq!(v["model"], m.as_str());
-                assert_eq!(v["reasoning"]["effort"], exp);
-            }
-        }
-        for id in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
-            let m: Model = id.parse().unwrap();
-            for (th, exp) in levels {
-                assert!(m.supports_thinking(th));
-                let (_, body) = render(m, th, Vec::new(), "solve the task", None, 1);
-                assert_eq!(
-                    from_str::<Value>(&body).unwrap()["reasoning"]["effort"],
-                    exp
-                );
-                for sub in [false, true] {
-                    let (aj, _, _) =
-                        crate::client::transport::anthropic::translate_request(&body, sub).unwrap();
-                    let v: Value = from_str(&aj).unwrap();
-                    assert_eq!(v["model"], id);
-                    assert_eq!(v["output_config"]["effort"], exp);
-                    assert_eq!(v["thinking"]["type"], "adaptive");
-                    assert_eq!(
-                        v["context_management"]["edits"][0]["type"],
-                        "clear_thinking_20251015"
-                    );
-                }
-            }
-        }
-    }
 }

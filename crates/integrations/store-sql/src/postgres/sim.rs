@@ -65,8 +65,6 @@ pub fn mutated(mutation: Mutation) -> bool {
 
 static ROWS_BUFFERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Reads every data row through the connection's read buffer, growing it to the largest row, as
-/// connections did before they read large rows column by column: for measuring what that costs.
 pub fn buffer_rows(buffered: bool) {
     ROWS_BUFFERED.store(buffered, Ordering::SeqCst);
 }

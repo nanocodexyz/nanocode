@@ -428,6 +428,11 @@ pub(crate) struct HistoryCheckpoint {
     pub(crate) force_compaction: bool,
 }
 
+pub(crate) enum ResumeHistory {
+    Items(Vec<ResponseItem>),
+    Shared(ResponseHistory),
+}
+
 impl ModelCheckpoint {
     pub(crate) fn adopt_provider_session(&mut self, id: Arc<str>) {
         self.provider_session_id = id;
@@ -491,58 +496,29 @@ impl ModelCheckpoint {
         request_prefix: Arc<[ResponseItem]>,
         prompt_cache_key: Arc<str>,
         canonical_context: ResponseItem,
-        history: Vec<ResponseItem>,
-        loaded: Option<ResponseHistory>,
+        history: ResumeHistory,
         client_authored: BTreeSet<String>,
         global_instructions: Option<Arc<str>>,
         context_baseline: Option<ContextBaseline>,
         continuation: Option<(&str, usize)>,
         continuation_policy: Option<ContinuationPolicy>,
     ) -> Result<Self> {
-        let context_baseline =
-            context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct(&history));
+        let context_baseline = context_baseline.unwrap_or_else(|| match &history {
+            ResumeHistory::Items(items) => ContextBaseline::reconstruct(items),
+            ResumeHistory::Shared(loaded) => ContextBaseline::reconstruct_iter(loaded),
+        });
         let mut conversation = ConversationState::finish_resume(
             canonical_context,
             continuation,
             continuation_policy,
-            |init| ManagedSessionState::resume_loaded_with_continuation(history, loaded, init),
-        )?;
-        conversation
-            .managed
-            .restore_client_authored(client_authored);
-        Ok(Self {
-            workspace,
-            provider_session_id,
-            conversation,
-            request_prefix,
-            prompt_cache_key,
-            preserve_inherited_delta: false,
-            global_instructions,
-            context_baseline,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resume_history(
-        workspace: String,
-        provider_session_id: Arc<str>,
-        request_prefix: Arc<[ResponseItem]>,
-        prompt_cache_key: Arc<str>,
-        canonical_context: ResponseItem,
-        loaded: ResponseHistory,
-        client_authored: BTreeSet<String>,
-        global_instructions: Option<Arc<str>>,
-        context_baseline: Option<ContextBaseline>,
-        continuation: Option<(&str, usize)>,
-        continuation_policy: Option<ContinuationPolicy>,
-    ) -> Result<Self> {
-        let context_baseline =
-            context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct_iter(&loaded));
-        let mut conversation = ConversationState::finish_resume(
-            canonical_context,
-            continuation,
-            continuation_policy,
-            |init| ManagedSessionState::resume_history_with_continuation(loaded, init),
+            |init| match history {
+                ResumeHistory::Items(items) => {
+                    ManagedSessionState::resume_loaded_with_continuation(items, None, init)
+                }
+                ResumeHistory::Shared(loaded) => {
+                    ManagedSessionState::resume_history_with_continuation(loaded, init)
+                }
+            },
         )?;
         conversation
             .managed
@@ -1087,8 +1063,7 @@ pub(crate) fn prepare_history_checkpoint(
         prefix,
         resume.prompt_cache_key,
         resume.canonical_context,
-        resume.history,
-        None,
+        ResumeHistory::Items(resume.history),
         resume.client_authored,
         context_source.global_instructions(),
         resume.context_baseline,

@@ -91,21 +91,62 @@ pub struct OpenAiBuilder<F = StandardServiceFactory> {
     factory: F,
 }
 
+macro_rules! config_setters {
+    ($($field:ident: $ty:ty),+ $(,)?) => {
+        $(
+            #[must_use]
+            pub const fn $field(mut self, value: $ty) -> Self {
+                self.config.$field = value;
+                self
+            }
+        )+
+    };
+    (optional; $($field:ident: $ty:ty),+ $(,)?) => {
+        $(
+            #[must_use]
+            pub const fn $field(mut self, value: $ty) -> Self {
+                self.config.$field = Some(value);
+                self
+            }
+        )+
+    };
+}
+pub(crate) use config_setters;
+
+pub(crate) fn retarget(config: &mut ModelConfig, model: Model) {
+    config.retarget(model);
+    if !config.thinking_explicit {
+        config.thinking = model.default_thinking();
+    }
+    if let Some(maximum) = model.context_window_limit() {
+        config.context_window_tokens = config.context_window_tokens.min(maximum);
+    }
+}
+
 impl<F> OpenAiBuilder<F> {
+    config_setters! {
+        websocket_warmup: bool,
+        raw_api_events: bool,
+        tool_input_deltas: bool,
+        reasoning_mode: ReasoningMode,
+        service_tier: ServiceTier,
+        cyber_access_program: Option<CyberAccessProgram>,
+    }
+    config_setters! { optional;
+        websocket_message_bytes_max: u64,
+        max_output_tokens: u64,
+        working_state: crate::client::session::working_state::WorkingStatePolicy,
+        auto_compact_token_limit: u64,
+    }
+
     #[must_use]
     pub fn model(mut self, model: Model) -> Self {
-        self.config.retarget(model);
+        crate::client::retarget(&mut self.config, model);
         if matches!(
             model,
             Model::Glm53 | Model::Kimi | Model::Mimo | Model::Custom(_)
         ) {
             set_stateless_https(&mut self.config);
-        }
-        if !self.config.thinking_explicit {
-            self.config.thinking = model.default_thinking();
-        }
-        if let Some(maximum) = model.context_window_limit() {
-            self.config.context_window_tokens = self.config.context_window_tokens.min(maximum);
         }
         self
     }
@@ -126,32 +167,8 @@ impl<F> OpenAiBuilder<F> {
     }
 
     #[must_use]
-    pub const fn websocket_warmup(mut self, enabled: bool) -> Self {
-        self.config.websocket_warmup = enabled;
-        self
-    }
-
-    #[must_use]
-    pub const fn websocket_message_bytes_max(mut self, bytes: u64) -> Self {
-        self.config.websocket_message_bytes_max = Some(bytes);
-        self
-    }
-
-    #[must_use]
     pub fn memory_budget(mut self, budget: nanocode_sync::Budget) -> Self {
         self.config.memory_budget = budget;
-        self
-    }
-
-    #[must_use]
-    pub const fn raw_api_events(mut self, enabled: bool) -> Self {
-        self.config.raw_api_events = enabled;
-        self
-    }
-
-    #[must_use]
-    pub const fn tool_input_deltas(mut self, enabled: bool) -> Self {
-        self.config.tool_input_deltas = enabled;
         self
     }
 
@@ -209,12 +226,6 @@ impl<F> OpenAiBuilder<F> {
     }
 
     #[must_use]
-    pub const fn reasoning_mode(mut self, reasoning_mode: ReasoningMode) -> Self {
-        self.config.reasoning_mode = reasoning_mode;
-        self
-    }
-
-    #[must_use]
     pub fn reasoning_summary(mut self, summary: impl Into<Option<ReasoningSummary>>) -> Self {
         self.config.reasoning_summary = summary.into();
         self
@@ -226,37 +237,10 @@ impl<F> OpenAiBuilder<F> {
     }
 
     #[must_use]
-    pub const fn service_tier(mut self, service_tier: ServiceTier) -> Self {
-        self.config.service_tier = service_tier;
-        self
-    }
-
-    #[must_use]
-    pub const fn cyber_access_program(mut self, program: Option<CyberAccessProgram>) -> Self {
-        self.config.cyber_access_program = program;
-        self
-    }
-
-    #[must_use]
     pub fn model_cyber_access_program(mut self, model: Model, program: CyberAccessProgram) -> Self {
         let configured = &mut self.config.model_cyber_access_programs;
         configured.retain(|(existing, _)| *existing != model);
         configured.push((model, program));
-        self
-    }
-
-    #[must_use]
-    pub const fn max_output_tokens(mut self, tokens: u64) -> Self {
-        self.config.max_output_tokens = Some(tokens);
-        self
-    }
-
-    #[must_use]
-    pub const fn working_state(
-        mut self,
-        policy: crate::client::session::working_state::WorkingStatePolicy,
-    ) -> Self {
-        self.config.working_state = Some(policy);
         self
     }
 
@@ -267,12 +251,6 @@ impl<F> OpenAiBuilder<F> {
             _ => tokens,
         };
         self.config.context_window_explicit = true;
-        self
-    }
-
-    #[must_use]
-    pub const fn auto_compact_token_limit(mut self, tokens: u64) -> Self {
-        self.config.auto_compact_token_limit = Some(tokens);
         self
     }
 

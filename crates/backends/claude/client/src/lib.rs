@@ -628,6 +628,53 @@ pub enum ToolResultContent {
     Blocks(Vec<Value>),
 }
 
+macro_rules! block_accessors {
+    ($($variant:ident => $kind:literal),+ $(,)?) => {
+        impl ContentBlock {
+            const fn extra(&self) -> &BTreeMap<String, Value> {
+                match self {
+                    $(Self::$variant { extra, .. } => extra,)+
+                }
+            }
+
+            const fn extra_mut(&mut self) -> &mut BTreeMap<String, Value> {
+                match self {
+                    $(Self::$variant { extra, .. } => extra,)+
+                }
+            }
+
+            const fn kind_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant { .. } => $kind,)+
+                }
+            }
+        }
+    };
+}
+
+block_accessors! {
+    Image => "image",
+    Document => "document",
+    Text => "text",
+    ToolUse => "tool_use",
+    ServerToolUse => "server_tool_use",
+    WebSearchToolResult => "web_search_tool_result",
+    WebFetchToolResult => "web_fetch_tool_result",
+    ToolSearchToolResult => "tool_search_tool_result",
+    CodeExecutionToolResult => "code_execution_tool_result",
+    BashCodeExecutionToolResult => "bash_code_execution_tool_result",
+    TextEditorCodeExecutionToolResult => "text_editor_code_execution_tool_result",
+    McpToolUse => "mcp_tool_use",
+    McpToolResult => "mcp_tool_result",
+    McpToolListing => "mcp_tool_listing",
+    ToolResult => "tool_result",
+    Thinking => "thinking",
+    RedactedThinking => "redacted_thinking",
+    Compaction => "compaction",
+    ToolAddition => "tool_addition",
+    ToolRemoval => "tool_removal",
+}
+
 impl ContentBlock {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text {
@@ -704,80 +751,6 @@ impl ContentBlock {
             _ => true,
         };
         (self.extra().get("cache_control"), eligible)
-    }
-    const fn extra(&self) -> &BTreeMap<String, Value> {
-        match self {
-            Self::Image { extra, .. }
-            | Self::Document { extra, .. }
-            | Self::Text { extra, .. }
-            | Self::ToolUse { extra, .. }
-            | Self::ServerToolUse { extra, .. }
-            | Self::WebSearchToolResult { extra, .. }
-            | Self::WebFetchToolResult { extra, .. }
-            | Self::ToolSearchToolResult { extra, .. }
-            | Self::CodeExecutionToolResult { extra, .. }
-            | Self::BashCodeExecutionToolResult { extra, .. }
-            | Self::TextEditorCodeExecutionToolResult { extra, .. }
-            | Self::McpToolUse { extra, .. }
-            | Self::McpToolResult { extra, .. }
-            | Self::McpToolListing { extra, .. }
-            | Self::ToolResult { extra, .. }
-            | Self::Thinking { extra, .. }
-            | Self::RedactedThinking { extra, .. }
-            | Self::Compaction { extra, .. }
-            | Self::ToolAddition { extra, .. }
-            | Self::ToolRemoval { extra, .. } => extra,
-        }
-    }
-    const fn extra_mut(&mut self) -> &mut BTreeMap<String, Value> {
-        match self {
-            Self::Image { extra, .. }
-            | Self::Document { extra, .. }
-            | Self::Text { extra, .. }
-            | Self::ToolUse { extra, .. }
-            | Self::ServerToolUse { extra, .. }
-            | Self::WebSearchToolResult { extra, .. }
-            | Self::WebFetchToolResult { extra, .. }
-            | Self::ToolSearchToolResult { extra, .. }
-            | Self::CodeExecutionToolResult { extra, .. }
-            | Self::BashCodeExecutionToolResult { extra, .. }
-            | Self::TextEditorCodeExecutionToolResult { extra, .. }
-            | Self::McpToolUse { extra, .. }
-            | Self::McpToolResult { extra, .. }
-            | Self::McpToolListing { extra, .. }
-            | Self::ToolResult { extra, .. }
-            | Self::Thinking { extra, .. }
-            | Self::RedactedThinking { extra, .. }
-            | Self::Compaction { extra, .. }
-            | Self::ToolAddition { extra, .. }
-            | Self::ToolRemoval { extra, .. } => extra,
-        }
-    }
-    const fn kind_str(&self) -> &'static str {
-        match self {
-            Self::Image { .. } => "image",
-            Self::Document { .. } => "document",
-            Self::Text { .. } => "text",
-            Self::ToolUse { .. } => "tool_use",
-            Self::ServerToolUse { .. } => "server_tool_use",
-            Self::WebSearchToolResult { .. } => "web_search_tool_result",
-            Self::WebFetchToolResult { .. } => "web_fetch_tool_result",
-            Self::ToolSearchToolResult { .. } => "tool_search_tool_result",
-            Self::CodeExecutionToolResult { .. } => "code_execution_tool_result",
-            Self::BashCodeExecutionToolResult { .. } => "bash_code_execution_tool_result",
-            Self::TextEditorCodeExecutionToolResult { .. } => {
-                "text_editor_code_execution_tool_result"
-            }
-            Self::McpToolUse { .. } => "mcp_tool_use",
-            Self::McpToolResult { .. } => "mcp_tool_result",
-            Self::McpToolListing { .. } => "mcp_tool_listing",
-            Self::ToolResult { .. } => "tool_result",
-            Self::Thinking { .. } => "thinking",
-            Self::RedactedThinking { .. } => "redacted_thinking",
-            Self::Compaction { .. } => "compaction",
-            Self::ToolAddition { .. } => "tool_addition",
-            Self::ToolRemoval { .. } => "tool_removal",
-        }
     }
 }
 
@@ -2782,13 +2755,6 @@ impl ClaudeClient {
         );
         Ok(())
     }
-    const fn decode_block(&self, block: &mut ContentBlock) {
-        if self.subscription_compatibility
-            && let ContentBlock::ToolUse { name, .. } = block
-        {
-            subscription_wire::strip(name);
-        }
-    }
     async fn post(&self, wire: &PreparedWire) -> Result<(HttpResponse, Vec<String>), ClaudeError> {
         let permit = self.admission.admit().await;
         self.post_with_permit(wire, permit, false).await
@@ -2971,7 +2937,7 @@ impl ClaudeClient {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|id| id.starts_with("req_"))
                     || resp.headers().contains_key("cf-ray");
-                let mut body = resp.text().await?;
+                let body = resp.text().await?;
                 if gzip && rejects_gzip(status, from_anthropic, &body) {
                     self.gzip_rejected.store(true, Ordering::Relaxed);
                     nanocode_trace::warn!(
@@ -2983,12 +2949,9 @@ impl ClaudeClient {
                     continue;
                 }
                 nanocode_sync::sort::insertion_by(&mut credentials, |a, b| b.len().cmp(&a.len()));
-                for cred in &credentials {
-                    body = body.replace(cred, "[redacted]");
-                }
                 return Err(ClaudeError::Http {
                     status,
-                    body,
+                    body: scrub_credentials(body, &credentials),
                     retry_after,
                     should_retry,
                 });
@@ -3029,22 +2992,24 @@ impl ClaudeClient {
         &self,
         wire: &PreparedWire,
     ) -> Result<MessageResponse, ClaudeError> {
-        if self.speaks_responses(wire) {
-            let (resp, creds) = self.post(wire).await?;
-            let mut stream = openai_responses::stream_response(resp, creds, wire.model.clone())?;
+        let (response, credentials) = self.post(wire).await?;
+        let mut resp = if self.speaks_responses(wire) {
+            let mut stream =
+                openai_responses::stream_response(response, credentials, wire.model.clone())?;
             let first = stream
                 .next()
                 .await
                 .transpose()?
                 .ok_or(ClaudeError::IncompleteStream)?;
-            let mut msg = collect_stream(first, stream).await?;
-            msg.usage.count_iterations();
-            return Ok(msg);
-        }
-        let mut resp: MessageResponse = self.post(wire).await?.0.json().await?;
-        for blk in &mut resp.content {
-            self.decode_block(blk);
-        }
+            collect_stream(first, stream).await?
+        } else {
+            let mut message: MessageResponse = response.json().await?;
+            MessagesDecoder {
+                subscription: self.subscription_compatibility,
+            }
+            .decode_message(&mut message);
+            message
+        };
         resp.usage.count_iterations();
         Ok(resp)
     }
@@ -3083,73 +3048,10 @@ impl ClaudeClient {
         if !is_sse {
             return Err(proto("expected text/event-stream response"));
         }
-        let decode_sub = self.subscription_compatibility;
         let sse = SseState::new(resp.bytes_stream(), creds, events);
-        Ok(Box::pin(stream::unfold(Some(sse), move |st| async move {
-            let mut st = st?;
-            loop {
-                let frame = match st.pop_frame() {
-                    Ok(f) => f,
-                    Err(e) => return Some((Err(redact_error(e, &st.credentials)), None)),
-                };
-                if let Some(frame) = frame {
-                    match st.handled_event(&frame) {
-                        Ok(Some(fut)) => {
-                            if let Err(e) = fut.await {
-                                return Some((Err(ClaudeError::Transport(e.into())), None));
-                            }
-                            continue;
-                        }
-                        Ok(None) => {}
-                        Err(e) => return Some((Err(redact_error(e, &st.credentials)), None)),
-                    }
-                    let ev = match st.decode(&frame) {
-                        Ok(StreamEvent::Error { error }) => Err(ClaudeError::StreamError {
-                            kind: error.kind,
-                            message: error.message,
-                        }),
-                        other => other,
-                    };
-                    match ev {
-                        Ok(StreamEvent::Other | StreamEvent::Ping) => continue,
-                        Ok(StreamEvent::MessageStop) => {
-                            let mut r = st.response;
-                            nanocode_platform::spawn(async move {
-                                while let Some(Ok(_)) = r.next().await {}
-                            });
-                            return Some((Ok(StreamEvent::MessageStop), None));
-                        }
-                        Err(e) => return Some((Err(redact_error(e, &st.credentials)), None)),
-                        Ok(mut ev) => {
-                            if decode_sub {
-                                match &mut ev {
-                                    StreamEvent::ContentBlockStart {
-                                        content_block: ContentBlock::ToolUse { name, .. },
-                                        ..
-                                    } => {
-                                        subscription_wire::strip(name);
-                                    }
-                                    StreamEvent::MessageStart { message } => {
-                                        for blk in &mut message.content {
-                                            if let ContentBlock::ToolUse { name, .. } = blk {
-                                                subscription_wire::strip(name);
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            return Some((Ok(ev), Some(st)));
-                        }
-                    }
-                }
-                match st.response.next().await {
-                    Some(Ok(chunk)) => st.push(&chunk),
-                    None => return Some((Err(ClaudeError::IncompleteStream), None)),
-                    Some(Err(e)) => return Some((Err(ClaudeError::Transport(e)), None)),
-                }
-            }
-        })))
+        Ok(sse.stream(MessagesDecoder {
+            subscription: self.subscription_compatibility,
+        }))
     }
 }
 
@@ -4237,13 +4139,15 @@ pub type ClaudeStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ClaudeErro
 pub trait ToolFuture: Future + nanocode_platform::MaybeSend {}
 impl<T: Future + nanocode_platform::MaybeSend> ToolFuture for T {}
 
-pub(crate) fn redact_error(error: ClaudeError, credentials: &[String]) -> ClaudeError {
-    let scrub = |mut t: String| {
-        for c in credentials {
-            t = t.replace(c, "[redacted]");
-        }
-        t
-    };
+fn scrub_credentials(mut text: String, credentials: &[String]) -> String {
+    for credential in credentials {
+        text = text.replace(credential, "[redacted]");
+    }
+    text
+}
+
+fn redact_error(error: ClaudeError, credentials: &[String]) -> ClaudeError {
+    let scrub = |text| scrub_credentials(text, credentials);
     match error {
         ClaudeError::StreamError { kind, message } => ClaudeError::StreamError {
             kind: scrub(kind),
@@ -4263,11 +4167,75 @@ pub(crate) fn redact_error(error: ClaudeError, credentials: &[String]) -> Claude
     }
 }
 
-pub(crate) enum FrameData {
+trait EventDecoder {
+    const FLUSH_EOF: bool = false;
+
+    fn pending(&mut self) -> Option<StreamEvent> {
+        None
+    }
+
+    fn empty_error() -> ClaudeError {
+        ClaudeError::IncompleteStream
+    }
+
+    fn decode(&mut self, sse: &SseState, frame: &Frame)
+    -> Result<Option<StreamEvent>, ClaudeError>;
+}
+
+struct MessagesDecoder {
+    subscription: bool,
+}
+
+impl MessagesDecoder {
+    fn decode_message(&self, message: &mut MessageResponse) {
+        if self.subscription {
+            for block in &mut message.content {
+                self.decode_block(block);
+            }
+        }
+    }
+
+    fn decode_block(&self, block: &mut ContentBlock) {
+        if self.subscription
+            && let ContentBlock::ToolUse { name, .. } = block
+        {
+            subscription_wire::strip(name);
+        }
+    }
+}
+
+impl EventDecoder for MessagesDecoder {
+    fn decode(
+        &mut self,
+        sse: &SseState,
+        frame: &Frame,
+    ) -> Result<Option<StreamEvent>, ClaudeError> {
+        let mut event = match sse.decode(frame)? {
+            StreamEvent::Other | StreamEvent::Ping => return Ok(None),
+            StreamEvent::Error { error } => {
+                return Err(ClaudeError::StreamError {
+                    kind: error.kind,
+                    message: error.message,
+                });
+            }
+            event => event,
+        };
+        match &mut event {
+            StreamEvent::ContentBlockStart { content_block, .. } => {
+                self.decode_block(content_block)
+            }
+            StreamEvent::MessageStart { message } => self.decode_message(message),
+            _ => {}
+        }
+        Ok(Some(event))
+    }
+}
+
+enum FrameData {
     Line(Range<usize>),
     Joined(String),
 }
-pub(crate) struct Frame {
+struct Frame {
     event_name: Option<Range<usize>>,
     data: FrameData,
 }
@@ -4283,17 +4251,85 @@ struct SseBuf {
     scan_start: usize,
     cursor: usize,
 }
-pub(crate) struct SseState {
-    pub(crate) credentials: Vec<String>,
-    pub(crate) response: transport::HttpBody,
+enum SseInput {
+    Empty,
+    Reading,
+    Flushed,
+}
+
+struct SseState {
+    credentials: Vec<String>,
+    response: transport::HttpBody,
     events: Option<Box<dyn layer::EventHook>>,
     buf: SseBuf,
+    input: SseInput,
 }
 fn sse_utf8(bytes: &[u8], range: Range<usize>) -> Result<&str, ClaudeError> {
     std::str::from_utf8(&bytes[range]).map_err(|_| proto("invalid UTF-8 SSE line"))
 }
 impl SseState {
-    pub(crate) fn new(
+    fn stream<D: EventDecoder + Send + 'static>(self, decoder: D) -> ClaudeStream {
+        Box::pin(stream::unfold(Some((self, decoder)), |state| async move {
+            let (mut sse, mut decoder) = state?;
+            let event = match sse.next_event(&mut decoder).await {
+                Err(ClaudeError::IncompleteStream) if matches!(sse.input, SseInput::Empty) => {
+                    Err(D::empty_error())
+                }
+                Err(e) => Err(redact_error(e, &sse.credentials)),
+                ok => ok,
+            };
+            let next = match &event {
+                Ok(StreamEvent::MessageStop) => {
+                    let mut body = sse.response;
+                    nanocode_platform::spawn(async move {
+                        while let Some(Ok(_)) = body.next().await {}
+                    });
+                    None
+                }
+                Err(_) => None,
+                Ok(_) => Some((sse, decoder)),
+            };
+            Some((event, next))
+        }))
+    }
+
+    async fn next_event<D: EventDecoder>(
+        &mut self,
+        decoder: &mut D,
+    ) -> Result<StreamEvent, ClaudeError> {
+        loop {
+            if let Some(event) = decoder.pending() {
+                return Ok(event);
+            }
+            if let Some(frame) = self.pop_frame()? {
+                if let Some(hook) = self.handled_event(&frame)? {
+                    hook.await.map_err(|e| ClaudeError::Transport(e.into()))?;
+                } else if let Some(event) = decoder.decode(self, &frame)? {
+                    return Ok(event);
+                }
+                continue;
+            }
+            if matches!(self.input, SseInput::Flushed) {
+                return Err(ClaudeError::IncompleteStream);
+            }
+            match self.response.next().await {
+                Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        self.input = SseInput::Reading;
+                    }
+                    self.push(&chunk);
+                }
+                Some(Err(e)) => return Err(ClaudeError::Transport(e)),
+                None if D::FLUSH_EOF && matches!(self.input, SseInput::Reading) => {
+                    self.input = SseInput::Flushed;
+                    self.push(b"\n\n");
+                }
+                None => return Err(ClaudeError::IncompleteStream),
+            }
+        }
+    }
+
+    fn new(
         response: transport::HttpBody,
         credentials: Vec<String>,
         events: Option<Box<dyn layer::EventHook>>,
@@ -4302,19 +4338,20 @@ impl SseState {
             credentials,
             response,
             events,
+            input: SseInput::Empty,
             buf: SseBuf {
                 first_line: true,
                 ..SseBuf::default()
             },
         }
     }
-    pub(crate) fn frame_data<'a>(&'a self, frame: &'a Frame) -> Result<&'a str, ClaudeError> {
+    fn frame_data<'a>(&'a self, frame: &'a Frame) -> Result<&'a str, ClaudeError> {
         match &frame.data {
             FrameData::Line(r) => sse_utf8(&self.buf.bytes, r.clone()),
             FrameData::Joined(s) => Ok(s),
         }
     }
-    pub(crate) fn handled_event(
+    fn handled_event(
         &mut self,
         frame: &Frame,
     ) -> Result<Option<layer::BoxFuture<'static, Result<(), layer::Error>>>, ClaudeError> {
@@ -4341,7 +4378,7 @@ impl SseState {
             .filter(|n| *n != "message");
         decode_stream_event(self.frame_data(frame)?, name)
     }
-    pub(crate) fn pop_frame(&mut self) -> Result<Option<Frame>, ClaudeError> {
+    fn pop_frame(&mut self) -> Result<Option<Frame>, ClaudeError> {
         let b = &mut self.buf;
         loop {
             if b.skip_lf {
@@ -4413,7 +4450,7 @@ impl SseState {
             }
         }
     }
-    pub(crate) fn push(&mut self, chunk: &[u8]) {
+    fn push(&mut self, chunk: &[u8]) {
         let b = &mut self.buf;
         let shift = b.frame_start;
         if shift > 0 {

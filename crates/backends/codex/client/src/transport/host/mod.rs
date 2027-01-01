@@ -2,7 +2,7 @@ use std::{future::Future, pin::Pin, time::Duration};
 
 use nanocode_http::{
     layer::{self, retry},
-    types::{HeaderMap, HeaderName, HeaderValue, header},
+    types::{HeaderMap, HeaderName, HeaderValue},
 };
 use nanocode_sync::StreamExt;
 
@@ -232,14 +232,7 @@ impl<'a> HostConnectRequest<'a> {
         } else {
             self.common_headers()?
         };
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        headers.insert(
-            header::ACCEPT,
-            HeaderValue::from_static("text/event-stream"),
-        );
+        super::wire::set_sse_headers(&mut headers);
         for g in self.headers {
             let mut val = HeaderValue::from_str(g.value())
                 .map_err(|e| HostError::new(format!("invalid {} header: {e}", g.name())))?;

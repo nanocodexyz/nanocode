@@ -201,6 +201,7 @@ impl State {
                 None
             };
             let tokens = self
+                .rounds
                 .tool_result_tokens
                 .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
             let policy = self.render_policy();
@@ -527,23 +528,15 @@ impl State {
         let orig = message
             .paged_original()
             .expect("a message that reaches the wire uncleared is paged");
-        let loaded = match policy
-            .load_records(vec![EncodedPayload::from_key(&orig)])
-            .await
-        {
-            Ok(loaded) => loaded,
-            Err(e) if missing_record(&e) => {
+        match durable::paged_record(policy, EncodedPayload::from_key(&orig)).await? {
+            Some(rec) => Ok(MessageDigests::of(rec.json().map_err(provider_error)?)),
+            None => {
                 let (_, cleared) = message
                     .paged_parts()
                     .expect("a paged message holds its cleared form");
-                return Ok(MessageDigests::of(&cleared));
+                Ok(MessageDigests::of(&cleared))
             }
-            Err(e) => return Err(e.into()),
-        };
-        let [rec] = <[EncodedPayload; 1]>::try_from(loaded).map_err(|l| {
-            durable::recovery_error(format!("loading a paged message returned {}", l.len()))
-        })?;
-        Ok(MessageDigests::of(rec.json().map_err(provider_error)?))
+        }
     }
 
     async fn splice_indexed(

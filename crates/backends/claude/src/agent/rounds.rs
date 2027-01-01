@@ -17,13 +17,6 @@ const RETRY_SCOPES: [&str; 6] = [
     "no-refused-pdf",
 ];
 
-fn usage_tokens(u: &crate::Usage) -> u64 {
-    u.input_tokens
-        .saturating_add(u.cache_read_input_tokens)
-        .saturating_add(u.cache_creation_input_tokens)
-        .saturating_add(u.output_tokens)
-}
-
 fn msg_text(role: Role, text: impl Into<String>) -> HistoryMessage {
     Message::text(role, text).into()
 }
@@ -334,14 +327,14 @@ impl<'a> RoundCtx<'a> {
         if self.is_headless_root()
             && let Some(m) = prompt.last_mut()
         {
-            if s.fold_finish {
+            if s.rounds.fold_finish {
                 m.content
                     .push(CB::text(dl::folded_finish_notice_with(s.finish_checks())));
             }
             for (on, txt) in [
-                (s.brief_final, dl::BRIEF_FINAL),
-                (s.stop_at_target, dl::STOP_AT_TARGET),
-                (s.lean_cells, dl::LEAN_CELLS),
+                (s.rounds.brief_final, dl::BRIEF_FINAL),
+                (s.rounds.stop_at_target, dl::STOP_AT_TARGET),
+                (s.rounds.lean_cells, dl::LEAN_CELLS),
             ] {
                 if on {
                     m.content.push(CB::text(txt));
@@ -351,9 +344,10 @@ impl<'a> RoundCtx<'a> {
         self.pend
             .extend(prompt.into_iter().map(HistoryMessage::from));
         if first {
-            let e = env::upstream_environment(&s.workspace(), &s.model(), s.codesign, s.hand());
+            let e =
+                env::upstream_environment(&s.workspace(), &s.model(), s.rounds.codesign, s.hand());
             self.pend.push(msg_text(Role::System, e));
-        } else if s.upstream_context && env::total_tokens_reminder(&s.model(), s.codesign) {
+        } else if s.upstream_context && env::total_tokens_reminder(&s.model(), s.rounds.codesign) {
             self.conv.tokens_anchor = self.conv.active_context_tokens;
             self.pend.push(msg_text(
                 Role::System,
@@ -515,6 +509,7 @@ impl<'a> RoundCtx<'a> {
             return Ok(None);
         }
         let fresh_left = s
+            .rounds
             .finish_retries
             .is_some_and(|r| self.cur.fresh_attempts < r.get());
         if self.is_headless_root()
@@ -566,8 +561,9 @@ impl<'a> RoundCtx<'a> {
         let can_check = self.is_headless_root()
             && !self.cur.finish_checked
             && ((!rem.is_some_and(crate::deadline::Reminders::last_passed)
-                && (!s.fold_finish || rem.is_some_and(|d| !d.first_passed())))
-                || s.late_finish_check
+                && (!s.rounds.fold_finish || rem.is_some_and(|d| !d.first_passed())))
+                || s.rounds
+                    .late_finish_check
                     .is_some_and(|min| rem.is_some_and(|d| d.left() >= min)));
         if can_check {
             let held_steered = s.hold_turn(&self.req.key, self.cancel).await?;
@@ -576,21 +572,22 @@ impl<'a> RoundCtx<'a> {
                 return self.resume_steered(index).await;
             }
             if s.finish_check
-                && s.finish_check_min_requests
+                && s.rounds
+                    .finish_check_min_requests
                     .is_none_or(|m| index.saturating_add(1) >= m.get())
             {
                 self.cur.finish_checked = true;
                 let notice = if fresh_left {
-                    dl::fresh_finish_notice_with(rem, s.brief_finish, s.finish_checks())
+                    dl::fresh_finish_notice_with(rem, s.rounds.brief_finish, s.finish_checks())
                 } else {
-                    dl::finish_notice_with(rem, s.brief_finish, s.finish_checks())
+                    dl::finish_notice_with(rem, s.rounds.brief_finish, s.finish_checks())
                 };
                 return self.nudge(index, &notice).await;
             }
         }
         if self.is_headless_root()
             && !self.cur.persistence_nudged
-            && s.persistence_nudge.matches(&text)
+            && s.rounds.persistence_nudge.matches(&text)
         {
             self.cur.persistence_nudged = true;
             return self.nudge(index, dl::PERSISTENCE_NUDGE).await;
@@ -1249,7 +1246,7 @@ impl<'a> RoundCtx<'a> {
         let s = self.st;
         let mut results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
         super::async_tools::expand(&mut results);
-        if s.escalation.is_some() && !self.conv.escalated && !skips {
+        if s.rounds.escalation.is_some() && !self.conv.escalated && !skips {
             for r in &results {
                 let inc = matches!(
                     r,
@@ -1278,7 +1275,7 @@ impl<'a> RoundCtx<'a> {
                     .as_ref()
                     .and_then(env::WorkingDirectory::update),
             );
-            if env::total_tokens_reminder(&s.model(), s.codesign) {
+            if env::total_tokens_reminder(&s.model(), s.rounds.codesign) {
                 let used = usage_tokens(&response.usage).saturating_sub(self.conv.tokens_anchor);
                 let left = TOKEN_BUDGET.saturating_sub(used);
                 parts.push(format!("<total_tokens>{left} tokens left</total_tokens>"));
@@ -1309,7 +1306,7 @@ impl<'a> RoundCtx<'a> {
             .map(|m| m.with_json(estimate_text_tokens).unwrap_or(0))
             .fold(0u64, u64::saturating_add);
         self.checkpoint(usage_tokens(&response.usage).saturating_add(app_tok));
-        if let Some(esc) = &s.escalation
+        if let Some(esc) = &s.rounds.escalation
             && !self.conv.escalated
             && !skips
             && self.is_root()
@@ -1409,7 +1406,7 @@ impl<'a> RoundCtx<'a> {
                 self.prev_id = self.conv.previous_message_id.clone();
                 self.defer().await?;
             }
-            if (s.low_effort_rounds || s.result_effort.is_some())
+            if (s.rounds.low_effort_rounds || s.rounds.result_effort.is_some())
                 && self.cur.template.effort_updates
             {
                 round_effort(s, &mut self.pend, &self.cur.template);
@@ -1701,7 +1698,7 @@ fn round_effort(st: &State, pend: &mut history::History, tpl: &MessagesRequest) 
         return;
     };
     let input = round_input(pend);
-    let quiet = st.low_effort_rounds && input.is_some_and(|at| quiet_round(pend, at));
+    let quiet = st.rounds.low_effort_rounds && input.is_some_and(|at| quiet_round(pend, at));
     let wanted = if quiet {
         claude_selection(&st.model())
             .capabilities(ModelTransport::Native)
@@ -1709,6 +1706,7 @@ fn round_effort(st: &State, pend: &mut history::History, tpl: &MessagesRequest) 
             .find_map(thinking_effort)
             .unwrap_or(cfg)
     } else if let Some(e) = st
+        .rounds
         .result_effort
         .filter(|_| input.is_some_and(|at| result_round(pend, at)))
     {

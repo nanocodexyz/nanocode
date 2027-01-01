@@ -6,6 +6,48 @@ use std::collections::HashMap;
 
 pub(super) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SendMessageTask {
+    pub agent_id: AgentId,
+    pub message: String,
+    #[serde(default)]
+    pub priority: MessagePriority,
+    #[serde(default)]
+    pub purpose: MessagePurpose,
+    #[serde(default)]
+    pub in_reply_to: Option<MessageId>,
+}
+
+impl SendMessageTask {
+    pub(super) fn coordinate(
+        agent_id: AgentId,
+        priority: MessagePriority,
+        message: String,
+    ) -> Self {
+        Self {
+            agent_id,
+            priority,
+            message,
+            purpose: MessagePurpose::Coordinate,
+            in_reply_to: None,
+        }
+    }
+
+    fn addressed(self, from: MessageSender, id: MessageId, thread_id: ThreadId) -> AgentMessage {
+        AgentMessage {
+            id,
+            thread_id,
+            from,
+            to: self.agent_id,
+            priority: self.priority,
+            purpose: self.purpose,
+            in_reply_to: self.in_reply_to,
+            body: self.message,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MessageThreads {
     next_message_id: u64,
@@ -161,15 +203,11 @@ impl MessageThreads {
     pub(super) fn prepare(
         &mut self,
         from: MessageSender,
-        to: AgentId,
-        priority: MessagePriority,
-        purpose: MessagePurpose,
-        in_reply_to: Option<MessageId>,
-        body: String,
+        task: SendMessageTask,
         minted: Option<MessageId>,
     ) -> std::io::Result<AgentMessage> {
-        validate_body(&body)?;
-        validate_reply(purpose, in_reply_to)?;
+        validate_body(&task.message)?;
+        validate_reply(task.purpose, task.in_reply_to)?;
         let id = match minted {
             Some(id) => {
                 self.reserve(id.value());
@@ -177,20 +215,13 @@ impl MessageThreads {
             }
             None => MessageId::next(&mut self.next_message_id),
         };
-        let thread_id = match in_reply_to {
-            Some(previous_id) => self.reference_thread(previous_id, from, to, purpose)?,
+        let thread_id = match task.in_reply_to {
+            Some(previous_id) => {
+                self.reference_thread(previous_id, from, task.agent_id, task.purpose)?
+            }
             None => ThreadId::for_message(id),
         };
-        Ok(AgentMessage {
-            id,
-            thread_id,
-            from,
-            to,
-            priority,
-            purpose,
-            in_reply_to,
-            body,
-        })
+        Ok(task.addressed(from, id, thread_id))
     }
 
     pub(super) fn commit(&mut self, message: AgentMessage) -> AgentThread {
@@ -234,17 +265,12 @@ impl MessageThreads {
         self.remove_pending(id);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn restore_fact_message(
         &mut self,
         id: MessageId,
         thread_id: Option<ThreadId>,
         from: MessageSender,
-        to: AgentId,
-        priority: MessagePriority,
-        purpose: MessagePurpose,
-        in_reply_to: Option<MessageId>,
-        body: String,
+        task: SendMessageTask,
     ) {
         self.reserve(id.value());
         if self.thread_by_message.contains_key(&id) {
@@ -252,19 +278,11 @@ impl MessageThreads {
         }
         let thread_id = thread_id
             .or_else(|| {
-                in_reply_to.and_then(|previous| self.thread_by_message.get(&previous).copied())
+                task.in_reply_to
+                    .and_then(|previous| self.thread_by_message.get(&previous).copied())
             })
             .unwrap_or_else(|| ThreadId::for_message(id));
-        let _ = self.commit(AgentMessage {
-            id,
-            thread_id,
-            from,
-            to,
-            priority,
-            purpose,
-            in_reply_to,
-            body,
-        });
+        let _ = self.commit(task.addressed(from, id, thread_id));
         self.mark_terminal(id);
     }
 

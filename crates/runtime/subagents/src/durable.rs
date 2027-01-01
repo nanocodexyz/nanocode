@@ -23,7 +23,8 @@ use super::{
     model::{AgentDescriptor, AgentId, AgentMessage, AgentStatus, MessageDisposition, MessageId},
     platform::spread,
     runtime::{
-        ChildSession, Completion, ListedAgent, OutputContract, StoredRuntime, bounded_summary,
+        AgentSummary, ChildSession, Completion, ListedAgent, OutputContract, StoredRuntime,
+        bounded_summary,
     },
 };
 
@@ -1007,10 +1008,62 @@ pub(super) struct AgentStub {
     pub(super) spawned: Option<Spawned>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct AgentRecord {
-    profile: Arc<str>,
+macro_rules! agent_record {
+    ($($(# $attr:tt)* $field:ident: $ty:ty,)+) => {
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub(super) struct AgentRecord {
+            profile: Arc<str>,
+            $($(# $attr)* $field: $ty,)+
+        }
+
+        impl AgentRecord {
+            fn split(
+                agent: PersistedAgent,
+                stored: Option<Arc<str>>,
+                unchanged: bool,
+                records: &mut Vec<Record>,
+            ) -> IoResult<Self> {
+                let profile = match stored {
+                    Some(key) if unchanged => key,
+                    previous => AgentProfile {
+                        descriptor: agent.descriptor,
+                        binding_task: agent.binding_task,
+                        output_schema: agent.output_schema,
+                        host_context: agent.host_context,
+                    }.store(previous, records)?,
+                };
+                Ok(Self { profile, $($field: agent.$field,)+ })
+            }
+
+            fn join(_: AgentId, record: Self, profile: AgentProfile) -> PersistedAgent {
+                let mut agent = PersistedAgent {
+                    descriptor: profile.descriptor,
+                    binding_task: profile.binding_task,
+                    output_schema: profile.output_schema,
+                    host_context: profile.host_context,
+                    checkpoint: None,
+                    native_checkpoint: None,
+                    $($field: record.$field,)+
+                };
+                agent.expand();
+                agent
+            }
+        }
+    };
+}
+
+impl AgentProfile {
+    fn store(&self, previous: Option<Arc<str>>, records: &mut Vec<Record>) -> IoResult<Arc<str>> {
+        let (key, json) = encoded(self)?;
+        if previous.as_ref() != Some(&key) {
+            records.push((Arc::clone(&key), json));
+        }
+        Ok(key)
+    }
+}
+
+agent_record! {
     status: AgentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_output: Option<Value>,
@@ -1058,56 +1111,6 @@ pub(super) struct AgentRecord {
     unstarted: Option<Unstarted>,
 }
 
-fn agent_record(
-    a: PersistedAgent,
-    stored: Option<Arc<str>>,
-    unchanged: bool,
-    recs: &mut Vec<Record>,
-) -> IoResult<AgentRecord> {
-    let profile = match stored {
-        Some(p) if unchanged => p,
-        stored => {
-            let prof = AgentProfile {
-                descriptor: a.descriptor,
-                binding_task: a.binding_task,
-                output_schema: a.output_schema,
-                host_context: a.host_context,
-            };
-            let (p, json) = encoded(&prof)?;
-            if stored.as_ref() != Some(&p) {
-                recs.push((Arc::clone(&p), json));
-            }
-            p
-        }
-    };
-    Ok(AgentRecord {
-        profile,
-        status: a.status,
-        last_output: a.last_output,
-        output_in_status: a.output_in_status,
-        next_instruction_revision: a.next_instruction_revision,
-        turn_in_flight: a.turn_in_flight,
-        resume_attempts: a.resume_attempts,
-        checkpoint_ref: a.checkpoint_ref,
-        in_flight_calls: a.in_flight_calls,
-        in_flight_omitted: a.in_flight_omitted,
-        accepted_output: a.accepted_output,
-        accepted_revision: a.accepted_revision,
-        pending_completion: a.pending_completion,
-        settled_revision: a.settled_revision,
-        usage: a.usage,
-        completion_attempt: a.completion_attempt,
-        completion_parked: a.completion_parked,
-        cancelled_revision: a.cancelled_revision,
-        conversation: a.conversation,
-        keeps_result: a.keeps_result,
-        waited: a.waited,
-        sent: a.sent,
-        spawned: a.spawned,
-        unstarted: a.unstarted,
-    })
-}
-
 async fn load_spread<T: Send + 'static, O: Send + 'static>(
     store: &dyn SubagentStore,
     root: &str,
@@ -1143,7 +1146,7 @@ pub(super) async fn load_agents(
             ))
         })
         .collect::<IoResult<Vec<_>>>()?;
-    load_with_profiles(store, root, records, agent_from).await
+    load_with_profiles(store, root, records, AgentRecord::join).await
 }
 
 #[inline(never)]
@@ -1284,7 +1287,7 @@ pub(super) fn load_leaves<'a>(
             }
             records = latest.into_iter().map(|(id, (k, r))| (id, k, r)).collect();
         }
-        let mut agents = load_with_profiles(store, root, records, agent_from).await?;
+        let mut agents = load_with_profiles(store, root, records, AgentRecord::join).await?;
         let mut parents: Vec<_> = agents.iter().filter_map(|a| a.descriptor.parent).collect();
         loop {
             let above: Vec<_> = parents
@@ -1298,7 +1301,7 @@ pub(super) fn load_leaves<'a>(
                 break;
             }
             let recs = ingest_leaves(store, root, above, stored).await?;
-            let loaded = load_with_profiles(store, root, recs, agent_from).await?;
+            let loaded = load_with_profiles(store, root, recs, AgentRecord::join).await?;
             parents.extend(loaded.iter().filter_map(|a| a.descriptor.parent));
             agents.extend(loaded);
         }
@@ -1327,7 +1330,7 @@ pub(super) fn load_cold<'a>(
                 records.push((id, key, rec));
             }
         }
-        Ok(load_with_profiles(store, root, records, agent_from)
+        Ok(load_with_profiles(store, root, records, AgentRecord::join)
             .await?
             .into_iter()
             .zip(cached)
@@ -1354,7 +1357,10 @@ pub(super) async fn list_cold(
     }
     let mut by_leaf = BTreeMap::<u64, Vec<ListedAgent>>::new();
     for a in load_with_profiles(store, root, records, listed_from).await? {
-        by_leaf.entry(leaf_of(a.id)).or_default().push(a);
+        by_leaf
+            .entry(leaf_of(a.summary.agent_id))
+            .or_default()
+            .push(a);
     }
     by_leaf
         .into_iter()
@@ -1424,56 +1430,22 @@ fn verified<'a>(
 fn listed_from(id: AgentId, r: AgentRecord, p: AgentProfile) -> ListedAgent {
     let completed = matches!(r.status, AgentStatus::Completed { .. });
     ListedAgent {
-        budget_usd: p.descriptor.budget_usd,
-        completion_revision: completed.then_some(r.settled_revision).flatten(),
-        id,
-        last_output: if completed { None } else { r.last_output },
-        model: p.descriptor.model,
-        parent: p.descriptor.parent,
-        reasoning_mode: p.descriptor.reasoning_mode,
         recoverable: r.checkpoint_ref.is_some(),
-        role: bounded_summary(&p.descriptor.role),
-        status: r.status,
-        task: bounded_summary(&p.descriptor.task),
-        thinking: p.descriptor.thinking,
-        usage: r.usage,
+        summary: AgentSummary {
+            budget_usd: p.descriptor.budget_usd,
+            completion_revision: completed.then_some(r.settled_revision).flatten(),
+            agent_id: id,
+            last_output: if completed { None } else { r.last_output },
+            model: p.descriptor.model,
+            parent_agent_id: p.descriptor.parent,
+            reasoning_mode: p.descriptor.reasoning_mode,
+            role: bounded_summary(&p.descriptor.role),
+            status: r.status,
+            task: bounded_summary(&p.descriptor.task),
+            thinking: p.descriptor.thinking,
+            usage: r.usage,
+        },
     }
-}
-
-fn agent_from(_id: AgentId, r: AgentRecord, p: AgentProfile) -> PersistedAgent {
-    let mut agent = PersistedAgent {
-        descriptor: p.descriptor,
-        binding_task: p.binding_task,
-        status: r.status,
-        output_schema: p.output_schema,
-        host_context: p.host_context,
-        last_output: r.last_output,
-        output_in_status: r.output_in_status,
-        next_instruction_revision: r.next_instruction_revision,
-        turn_in_flight: r.turn_in_flight,
-        resume_attempts: r.resume_attempts,
-        checkpoint: None,
-        native_checkpoint: None,
-        checkpoint_ref: r.checkpoint_ref,
-        in_flight_calls: r.in_flight_calls,
-        in_flight_omitted: r.in_flight_omitted,
-        accepted_output: r.accepted_output,
-        accepted_revision: r.accepted_revision,
-        pending_completion: r.pending_completion,
-        settled_revision: r.settled_revision,
-        usage: r.usage,
-        completion_attempt: r.completion_attempt,
-        completion_parked: r.completion_parked,
-        cancelled_revision: r.cancelled_revision,
-        conversation: r.conversation,
-        keeps_result: r.keeps_result,
-        waited: r.waited,
-        sent: r.sent,
-        spawned: r.spawned,
-        unstarted: r.unstarted,
-    };
-    agent.expand();
-    agent
 }
 
 pub(super) struct EncodedJournal {
@@ -1665,7 +1637,7 @@ impl JournalSnapshot {
                         spawned: entry.agent.spawned.clone(),
                     });
                 }
-                let rec = agent_record(entry.agent, stored, entry.unchanged, &mut records)?;
+                let rec = AgentRecord::split(entry.agent, stored, entry.unchanged, &mut records)?;
                 if settled && !rec.settled() {
                     if stubs_pending && rec.queued() {
                         pending.unstarted.push(id);
@@ -2481,7 +2453,7 @@ impl PersistedAgent {
     }
     const fn running(&self) -> bool {
         use AgentStatus as S;
-        !matches!(self.status, S::Closing | S::Closed)
+        !self.status.closing_or_closed()
             && (self.turn_in_flight
                 || matches!(self.status, S::Running | S::Pending)
                 || (matches!(self.status, S::Interrupted) && self.resume_attempts > 0))
@@ -2587,7 +2559,7 @@ pub(super) fn restored_session(
     let root_child = a.descriptor.parent.is_none();
     let journaled = snap.is_none() && a.checkpoint_ref.is_some();
     let recoverable = snap.is_some() || journaled;
-    let terminal = matches!(a.status, AgentStatus::Closing | AgentStatus::Closed);
+    let terminal = a.status.closing_or_closed();
     let running = a.running();
     let accepted = running.then_some(a.accepted_output).flatten();
     let in_flight = running && accepted.is_none();

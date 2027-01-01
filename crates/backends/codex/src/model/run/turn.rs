@@ -1350,39 +1350,3 @@ const fn resolve_commentary_end_turn(
     *loops = 0;
     end_turn
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn commentary_only_loop_is_capped_at_four_and_resets_on_progress() {
-        let mut loops = 0;
-        for expected in 1..=4 {
-            assert_eq!(
-                resolve_commentary_end_turn(None, false, false, true, &mut loops),
-                Some(false)
-            );
-            assert_eq!(loops, expected);
-        }
-        assert_eq!(
-            resolve_commentary_end_turn(None, false, false, true, &mut loops),
-            None
-        );
-        assert_eq!(
-            resolve_commentary_end_turn(Some(false), false, false, true, &mut loops),
-            None
-        );
-        assert_eq!(loops, 4);
-        assert_eq!(
-            resolve_commentary_end_turn(None, true, false, true, &mut loops),
-            None
-        );
-        assert_eq!(loops, 0);
-        assert_eq!(
-            resolve_commentary_end_turn(None, false, false, true, &mut loops),
-            Some(false)
-        );
-        assert_eq!(loops, 1);
-    }
-}

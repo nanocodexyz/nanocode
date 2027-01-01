@@ -3,13 +3,9 @@ use crate::{ClaudeModel, EstimatedUsdCost, ServiceTier, UsdAmount};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ClaudeTokens {
     pub input_tokens: u64,
-
     pub cache_read_input_tokens: u64,
-
     pub cache_write_5m_input_tokens: u64,
-
     pub cache_write_1h_input_tokens: u64,
-
     pub output_tokens: u64,
 }
 
@@ -109,9 +105,7 @@ impl ClaudeModel {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GeminiTokens {
     pub input_tokens: u64,
-
     pub cached_input_tokens: u64,
-
     pub output_tokens: u64,
 }
 

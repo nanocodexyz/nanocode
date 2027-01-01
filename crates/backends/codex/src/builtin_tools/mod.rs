@@ -227,14 +227,7 @@ pub(super) async fn send_authorized_json<R: Serialize + ?Sized>(
         message: e.to_string(),
         retryable: false,
     };
-    async fn send_once<R: Serialize + ?Sized>(
-        client: &nanocode_http::Client,
-        http_layer: Option<&dyn nanocode_http::layer::Layer>,
-        endpoint: &str,
-        body: &R,
-        label: &str,
-        snap: &OpenAiAuthSnapshot,
-    ) -> Result<nanocode_http::Response, HttpRequestFailure> {
+    let send_once = async |snap: &OpenAiAuthSnapshot| {
         let mut req = client
             .post(endpoint)
             .header(USER_AGENT, concat!("nanocode/", env!("CARGO_PKG_VERSION")))
@@ -255,18 +248,15 @@ pub(super) async fn send_authorized_json<R: Serialize + ?Sized>(
                 message: format!("{label}: {e}"),
                 retryable: e.is_retryable() || e.is_unsent(),
             })
-    }
+    };
     let snap = auth.snapshot().await.map_err(auth_err)?;
-    let resp = send_once(client, http_layer, endpoint, body, label, &snap).await?;
+    let resp = send_once(&snap).await?;
     if resp.status() == nanocode_http::StatusCode::UNAUTHORIZED
         && snap.mode() == OpenAiAuthMode::ChatGpt
     {
         auth.recover_unauthorized(&snap).await.map_err(auth_err)?;
         let refreshed = auth.snapshot().await.map_err(auth_err)?;
-        return Ok((
-            send_once(client, http_layer, endpoint, body, label, &refreshed).await?,
-            vec![snap, refreshed],
-        ));
+        return Ok((send_once(&refreshed).await?, vec![snap, refreshed]));
     }
     Ok((resp, vec![snap]))
 }

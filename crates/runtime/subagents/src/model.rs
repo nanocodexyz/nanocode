@@ -303,6 +303,10 @@ impl AgentStatus {
         matches!(self, Self::Pending | Self::Running | Self::Closing)
     }
 
+    pub(super) const fn closing_or_closed(&self) -> bool {
+        matches!(self, Self::Closing | Self::Closed)
+    }
+
     pub(super) const fn wakes_parent(&self) -> bool {
         matches!(
             self,

@@ -83,7 +83,7 @@ fn no_op<'a, T: Send + 'a>(op: &'static str) -> PolicyFuture<'a, T> {
 fn no_cap<'a, T: Send + 'a>(capability: &'static str) -> PolicyFuture<'a, T> {
     ready(Err(NanocodeError::UnsupportedCapability { capability }))
 }
-fn decode_state<'a, T: Send + 'a>(
+pub(crate) fn decode_state<'a, T: Send + 'a>(
     raw: &RawValue,
     next: impl FnOnce(Value) -> PolicyFuture<'a, T>,
 ) -> PolicyFuture<'a, T> {

@@ -659,6 +659,11 @@ impl Parser<'_> {
         self.insert(name, attrs, Space::Html)
     }
 
+    fn void_element(&mut self, name: &str, attrs: Attrs) {
+        self.html(name, attrs);
+        self.stack.pop();
+    }
+
     fn raw_element(&mut self, name: &str, attrs: Attrs, state: State) {
         self.html(name, attrs);
         (self.state, self.until, self.original, self.mode) =
@@ -1004,8 +1009,7 @@ impl Parser<'_> {
         match token {
             Token::Start(name, attrs, _) => match name.as_str() {
                 "meta" | "base" | "basefont" | "bgsound" | "link" => {
-                    self.html(&name, attrs);
-                    self.stack.pop();
+                    self.void_element(&name, attrs);
                 }
                 "title" => self.raw_element(&name, attrs, State::Rcdata),
                 "noscript" | "noframes" | "style" | "script" => {
@@ -1126,8 +1130,7 @@ impl Parser<'_> {
             }
             Token::Start(ref n, ..) if n == "html" => self.body(token),
             Token::Start(n, attrs, _) if n == "col" => {
-                self.html(&n, attrs);
-                self.stack.pop();
+                self.void_element(&n, attrs);
             }
             Token::Start(ref n, ..) | Token::End(ref n) if n == "template" => self.head(token),
             Token::End(ref n) if n == "colgroup" => leave(self, None),
@@ -1176,16 +1179,7 @@ impl Parser<'_> {
                 self.mode_token(Token::Start("tr".into(), Vec::new(), false));
                 self.mode_token(token);
             }
-            Token::Start(ref n, ..)
-                if has(
-                    if is_row {
-                        "caption col colgroup tbody tfoot thead tr"
-                    } else {
-                        "caption col colgroup tbody tfoot thead"
-                    },
-                    n,
-                ) =>
-            {
+            Token::Start(ref n, ..) if has("caption col colgroup tbody tfoot thead tr", n) => {
                 if in_self(self) {
                     pop(self, Some(token));
                 }
@@ -1205,15 +1199,7 @@ impl Parser<'_> {
                     pop(self, is_row.then_some(token));
                 }
             }
-            Token::End(ref n)
-                if has(
-                    if is_row {
-                        "body caption col colgroup html td th"
-                    } else {
-                        "body caption col colgroup html td th tr"
-                    },
-                    n,
-                ) => {}
+            Token::End(ref n) if has("body caption col colgroup html td th tr", n) => {}
             token => self.table(token),
         }
     }
@@ -1350,8 +1336,7 @@ impl Parser<'_> {
                 } else if !matches!(t, "param" | "source" | "track") {
                     self.reconstruct();
                 }
-                self.html(&name, attrs);
-                self.stack.pop();
+                self.void_element(&name, attrs);
             }
             "image" => self.body_start("img".into(), attrs, closing),
             "textarea" | "xmp" | "iframe" | "noembed" | "noscript" => {
@@ -1535,8 +1520,7 @@ impl Parser<'_> {
                         .find(|(k, _)| k == "type")
                         .is_some_and(|(_, v)| v.eq_ignore_ascii_case("hidden")) =>
                 {
-                    self.html(&name, attrs);
-                    self.stack.pop();
+                    self.void_element(&name, attrs);
                 }
                 "form" => {
                     if self.form.is_none() && !self.contains("template") {
@@ -1564,21 +1548,20 @@ impl Parser<'_> {
 
     fn select(&mut self, token: Token) {
         if self.mode == Mode::SelectInTable {
-            match &token {
-                Token::Start(n, ..) if has(SELECT_TABLE, n) => {
-                    self.mode = Mode::Select;
-                    self.select(Token::End("select".into()));
-                    return self.mode_token(token);
-                }
+            let interrupt = match &token {
+                Token::Start(n, ..) => has(SELECT_TABLE, n),
                 Token::End(n) if has(SELECT_TABLE, n) => {
-                    if self.in_table_scope(n) {
-                        self.mode = Mode::Select;
-                        self.select(Token::End("select".into()));
-                        self.mode_token(token);
+                    if !self.in_table_scope(n) {
+                        return;
                     }
-                    return;
+                    true
                 }
-                _ => {}
+                _ => false,
+            };
+            if interrupt {
+                self.mode = Mode::Select;
+                self.select(Token::End("select".into()));
+                return self.mode_token(token);
             }
         }
         let in_select = |p: &Self| {
@@ -1616,20 +1599,15 @@ impl Parser<'_> {
             Token::Start(ref n, ..) if matches!(n.as_str(), "script" | "template") => {
                 self.head(token)
             }
-            Token::End(ref n) if n == "optgroup" => {
-                let len = self.stack.len();
-                if self.tree.is(self.top(), "option")
-                    && len > 1
-                    && self.tree.is(self.stack[len - 2], "optgroup")
+            Token::End(n) if matches!(n.as_str(), "option" | "optgroup") => {
+                if n == "optgroup"
+                    && let [.., parent, child] = self.stack.as_slice()
+                    && self.tree.is(*child, "option")
+                    && self.tree.is(*parent, "optgroup")
                 {
-                    self.select(Token::End("option".into()));
-                }
-                if self.tree.is(self.top(), "optgroup") {
                     self.stack.pop();
                 }
-            }
-            Token::End(ref n) if n == "option" => {
-                if self.tree.is(self.top(), "option") {
+                if self.tree.is(self.top(), &n) {
                     self.stack.pop();
                 }
             }

@@ -519,19 +519,34 @@ fn call_span<S>(
     )
 }
 
-fn finish_span(
-    span: &nanocode_trace::Span,
-    started: Instant,
-    meta: Option<(
-        Option<usize>,
-        Option<bool>,
-        Option<&Usage>,
-        CostStatus,
-        Option<&EstimatedUsdCost>,
-    )>,
-    error: Option<&ResponseError>,
-) {
-    if let Some((output_count, end_turn, usage, cost_status, cost)) = meta {
+struct CallDetails<'a> {
+    output_count: Option<usize>,
+    end_turn: Option<bool>,
+    usage: Option<&'a Usage>,
+    cost_status: CostStatus,
+    cost: Option<&'a EstimatedUsdCost>,
+}
+
+async fn traced_call<T>(
+    span: nanocode_trace::Span,
+    call: impl Future<Output = Result<T, ResponseError>>,
+    details: impl FnOnce(&T) -> CallDetails<'_>,
+) -> Result<T, ResponseError> {
+    let mut guard = SpanCancel {
+        span: span.clone(),
+        started: Instant::now(),
+        completed: false,
+    };
+    let result = call.instrument(span.clone()).await;
+    guard.completed = true;
+    if let Ok(value) = &result {
+        let CallDetails {
+            output_count,
+            end_turn,
+            usage,
+            cost_status,
+            cost,
+        } = details(value);
         if let Some(n) = output_count {
             span.record("model.output.item_count", n);
         }
@@ -569,9 +584,9 @@ fn finish_span(
     }
     span.record(
         "duration_ns",
-        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        u64::try_from(guard.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
     );
-    if let Some(error) = error {
+    if let Err(error) = &result {
         let error_class = match error.kind() {
             ResponseErrorKind::ContextWindowExceeded => "context_window_exceeded",
             ResponseErrorKind::Service => "service",
@@ -582,7 +597,7 @@ fn finish_span(
         span.record("otel.status_code", "ERROR");
         nanocode_trace::error!(
             target: "nanocode_codex",
-            parent: span,
+            parent: &span,
             error = %error,
             error.class = error_class,
             "Responses call failed"
@@ -591,6 +606,7 @@ fn finish_span(
         span.record("status", "completed");
         span.record("otel.status_code", "OK");
     }
+    result
 }
 
 pub(super) async fn run_create<S>(
@@ -609,13 +625,7 @@ where
         "response.create",
         input.items.len(),
     );
-    let started = Instant::now();
-    let mut cancel = SpanCancel {
-        span: span.clone(),
-        started,
-        completed: false,
-    };
-    let res = async {
+    let call = async {
         if input.items.is_empty() {
             return Err(ResponseError::protocol(
                 "response.create input must contain at least one item",
@@ -693,26 +703,15 @@ where
             cost_status,
             end_turn: resp.end_turn,
         })
-    }
-    .instrument(span.clone())
-    .await;
-    cancel.completed = true;
-    match &res {
-        Ok(r) => finish_span(
-            &span,
-            started,
-            Some((
-                Some(r.output.len()),
-                r.end_turn,
-                r.usage.as_ref(),
-                r.cost_status,
-                r.estimated_cost.as_ref(),
-            )),
-            None,
-        ),
-        Err(e) => finish_span(&span, started, None, Some(e)),
-    }
-    res
+    };
+    traced_call(span, call, |r| CallDetails {
+        output_count: Some(r.output.len()),
+        end_turn: r.end_turn,
+        usage: r.usage.as_ref(),
+        cost_status: r.cost_status,
+        cost: r.estimated_cost.as_ref(),
+    })
+    .await
 }
 
 pub(super) async fn run_compact<S>(
@@ -728,13 +727,7 @@ where
         "response.compact",
         turn.session.history_len(),
     );
-    let started = Instant::now();
-    let mut cancel = SpanCancel {
-        span: span.clone(),
-        started,
-        completed: false,
-    };
-    let res = async {
+    let call = async {
         let session = &mut *turn.session;
         let call_index = session.next_call_index;
         session.next_call_index = session.next_call_index.saturating_add(1);
@@ -784,26 +777,15 @@ where
             estimated_cost,
             cost_status,
         })
-    }
-    .instrument(span.clone())
-    .await;
-    cancel.completed = true;
-    match &res {
-        Ok(r) => finish_span(
-            &span,
-            started,
-            Some((
-                None,
-                None,
-                r.usage.as_ref(),
-                r.cost_status,
-                r.estimated_cost.as_ref(),
-            )),
-            None,
-        ),
-        Err(e) => finish_span(&span, started, None, Some(e)),
-    }
-    res
+    };
+    traced_call(span, call, |r| CallDetails {
+        output_count: None,
+        end_turn: None,
+        usage: r.usage.as_ref(),
+        cost_status: r.cost_status,
+        cost: r.estimated_cost.as_ref(),
+    })
+    .await
 }
 
 async fn execute<S>(

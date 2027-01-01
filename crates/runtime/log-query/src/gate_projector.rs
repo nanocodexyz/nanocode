@@ -27,7 +27,6 @@ struct CarryState {
     current_at_ms: i64,
 }
 
-/// In-memory source of sessions with newly appended gates (e.g. `NotifyingGates`).
 pub trait DirtySessions: Send + Sync {
     fn take_dirty(&self) -> Vec<String>;
 }
@@ -38,18 +37,6 @@ impl<S: Send + Sync> DirtySessions for NotifyingGates<S> {
     }
 }
 
-/// Canonical async search projector that tails compressed binary `GateStore` (`gatelog_log` /
-/// `mws_gate`) directly into the lean search tables without touching the hot turn loop.
-///
-/// Key properties:
-/// - Gap-free across compactions via `GateStore::gates_after` (ignores `head.root`).
-/// - Zero duplicate `payload` and zero duplicate prompt/response event rows (`turns` owns
-///   prompt+response; `events` indexes tool calls, tool results, and compaction summaries).
-/// - Prefix-only chunk resolution for giant tool outputs: stops reading `mws_log_chunk` once
-///   `max_text_bytes` (default 8 KiB) is reached, avoiding multi-MiB allocations on bursts.
-/// - Single-transaction atomic batch + per-session cursor commit via `LogSink::commit`.
-/// - `O(dirty_sessions)` steady-state tailing via `DirtySessions` + 1-query crash recovery via
-///   `GateStore::session_tips`.
 pub struct GateLogProjector<S, K = SqlLogSink, C = DefaultClassifier> {
     store: Arc<S>,
     sink: Arc<K>,
@@ -321,7 +308,6 @@ where
         Ok(carry)
     }
 
-    /// Project up to `batch_size` newly committed gates for `session_id`.
     pub async fn project_session_once(
         &self,
         session_id: &str,
@@ -504,7 +490,6 @@ where
         })
     }
 
-    /// Drain all un-projected gates for `session_id` up to its latest committed `seq`.
     pub async fn project_session(&self, session_id: &str) -> Result<ProjectedStats, LogQueryError> {
         let mut total = ProjectedStats::default();
         loop {
@@ -519,7 +504,6 @@ where
         }
     }
 
-    /// Drain only sessions marked dirty in the attached `DirtySessions` tracker (`O(dirty_sessions)`).
     pub async fn drain_dirty(&self) -> Result<ProjectedStats, LogQueryError> {
         let Some(dirty) = &self.dirty else {
             return self.reconcile_all().await;
@@ -536,7 +520,6 @@ where
         Ok(total)
     }
 
-    /// 1-query cold startup / crash-recovery catch-up across all sessions in the store.
     pub async fn reconcile_all(&self) -> Result<ProjectedStats, LogQueryError> {
         let Some(tips) = self
             .store
@@ -841,8 +824,6 @@ impl SessionFoldState<'_> {
                     ordinal += 1;
                 }
                 Entry::Close(outcome) => {
-                    // Only close an active turn; compaction gates carry forward the previous
-                    // turn's Close entry when no turn is open and must not fabricate phantom turns.
                     if let Some(turn_id) = self.current_turn.take() {
                         let turn = self.ensure_turn(batch, &turn_id, seq_i, gate_at);
                         turn.status = "finished".to_owned();

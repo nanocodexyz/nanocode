@@ -6,9 +6,7 @@ use nanocode_types_core::events::{RunFailure, RunFailureKind};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecutionPolicyDisposition {
     Retry,
-
     Reopen,
-
     Fatal,
 }
 
@@ -16,127 +14,83 @@ pub enum ExecutionPolicyDisposition {
 pub enum CompactionRecovery {
     #[default]
     None,
-
     ReplaceRejectedImages,
 }
 
 #[derive(Debug)]
 pub enum NanocodeError {
     InvalidRequest(String),
-
     ResolveWorkspace {
         path: PathBuf,
-
         source: io::Error,
     },
-
     WorkspaceNotDirectory {
         path: PathBuf,
     },
-
     WorkspaceNotUtf8 {
         path: PathBuf,
     },
-
     WorkspaceChanged {
         current: String,
         requested: String,
     },
-
     MalformedResponse {
         detail: &'static str,
     },
-
     InvalidAttemptState {
         detail: &'static str,
     },
-
     CompactionFailed {
         detail: String,
-
         requires_session_stop: bool,
-
         recovery: CompactionRecovery,
     },
-
     SerializePromptPrefix(serde_json::Error),
-
     AgentStopped,
-
     ExecutionPolicyOwnerStopped,
-
     TurnStopped,
-
     Shutdown(Arc<Self>),
-
     TurnNotSteerable,
-
     SteerQueueFull,
-
     TurnNotCancellable,
-
     TurnCancelled,
-
     ForkBeforeCompletedTurn,
-
     CheckpointLineageMismatch,
-
     InvalidCheckpoint(String),
-
     ExecutionPolicy {
         layer: &'static str,
-
         disposition: ExecutionPolicyDisposition,
-
         source: Arc<dyn std::error::Error + Send + Sync>,
     },
-
     ExecutionPolicyNotConfigured,
-
     InvalidExecutionPolicy(String),
-
     BeforeCompactionFailed(String),
-
     ExecutionPolicyCapabilityUnsupported {
         capability: &'static str,
     },
-
     ExecutionPolicyBranchUnsupported {
         operation: &'static str,
     },
-
     ExecutionPayload(serde_json::Error),
-
     ReplayedCheckpointUnavailable,
-
     CheckpointFamilyMismatch {
         expected: crate::HarnessFamily,
-
         found: crate::HarnessFamily,
     },
-
     UnsupportedCapability {
         capability: &'static str,
     },
-
     BackendContract {
         detail: &'static str,
     },
-
     Backend {
         backend: &'static str,
-
         source: Arc<dyn std::error::Error + Send + Sync>,
     },
-
     ReplayedExecutionFailed(String),
-
     TokioRuntimeUnavailable,
-
     Event(nanocode_types_core::events::EventError),
-
     Response(BackendError),
-
     Tools(nanocode_tool_contracts::ToolsBuildError),
 }
 
@@ -395,16 +349,19 @@ pub trait BackendFailure: std::error::Error + Send + Sync + 'static {
 
 #[derive(Debug)]
 pub struct BackendError(pub Box<dyn BackendFailure>);
+
 impl std::fmt::Display for BackendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
 }
+
 impl std::error::Error for BackendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.0.as_ref())
     }
 }
+
 impl std::ops::Deref for BackendError {
     type Target = dyn BackendFailure;
     fn deref(&self) -> &Self::Target {

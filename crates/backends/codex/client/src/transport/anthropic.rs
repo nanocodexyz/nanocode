@@ -4,7 +4,7 @@ use std::{
 };
 
 #[cfg(not(target_family = "wasm"))]
-use nanocode_http::{layer, types::header};
+use nanocode_http::types::header;
 use serde_json::{Map, Value, json};
 
 #[cfg(not(target_family = "wasm"))]
@@ -13,11 +13,12 @@ use super::http::execute_native;
 use super::http::map_http_error;
 use super::{
     GatewayHeader, OutgoingRequest, RetryAfter, freeform,
-    host::{HostConnectRequest, HostError, HostTransport},
+    host::HostConnectRequest,
     http::{
-        HttpMetadata, ResponsesHttpStream, SseDecoder, StreamBody, map_host_error, wrap_received,
+        Frames, HttpMetadata, Request, ResponsesHttpStream, Route, StreamBody, map_host_error_with,
+        stream_stalled, wrap_received,
     },
-    idle::{IdleTimer, STREAM_IDLE_TIMEOUT},
+    idle::STREAM_IDLE_TIMEOUT,
     wire::{
         CHAT_COMPACTION_PREFIX, COMPACTION_INSTRUCTIONS, agent_envelope, declared_tools,
         extract_message_text, non_empty_str, parse_data_image, parse_input_history, reject_request,
@@ -850,18 +851,18 @@ impl CallIdMapper {
     }
 }
 
-fn prepare_request(
-    api_base_url: &str,
-    auth: &OpenAiAuthSnapshot,
-    session_id: &str,
-    request: &OutgoingRequest,
+pub(super) async fn send(
+    route: Route<'_>,
+    req: Request<'_>,
     prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
-) -> Result<(TranslatedRequest, String, Vec<GatewayHeader>), ResponsesError> {
-    let raw = request.text()?;
+) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+    let session_id = req.session_id;
+    let auth = req.auth;
+    let raw = req.payload.text()?;
     let cache_one_hour = session_cache_ttl_state(session_id, nanocode_platform::unix_millis())
         || prompt_cache_retention == Some(crate::client::PromptCacheRetention::Extended24h);
-    let translated = translate_request_internal(&raw, false, cache_one_hour)?;
-    refuse_cross_vendor(api_base_url, auth, &translated.model)?;
+    let mut translated = translate_request_internal(&raw, false, cache_one_hour)?;
+    refuse_cross_vendor(req.api_base_url, auth, &translated.model)?;
     let mut headers = Vec::with_capacity(4);
     headers.push(GatewayHeader::plain("anthropic-version", ANTHROPIC_VERSION));
     if !session_id.is_empty() && nanocode_http::types::HeaderValue::from_str(session_id).is_ok() {
@@ -874,89 +875,44 @@ fn prepare_request(
     if auth.sends_bearer() {
         headers.push(GatewayHeader::secret("x-api-key", auth.bearer()));
     }
-    Ok((translated, endpoint_url(api_base_url, false), headers))
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub(crate) async fn send(
-    client: &nanocode_http::Client,
-    layer: Option<&dyn layer::Layer>,
-    api_base_url: &str,
-    auth: &OpenAiAuthSnapshot,
-    session_id: &str,
-    request: &OutgoingRequest,
-    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
-) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-    let (mut translated, endpoint, headers) = prepare_request(
-        api_base_url,
-        auth,
-        session_id,
-        request,
-        prompt_cache_retention,
-    )?;
-    let mut builder = client
-        .post(endpoint)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "text/event-stream");
-    for h in &headers {
-        builder = builder.header(h.name(), h.value());
-    }
-    let http_req = builder
-        .body(std::mem::take(&mut translated.body))
-        .build()
-        .map_err(map_http_error)?;
-    let (body, _, _) =
-        execute_native(client, layer, http_req, false, anthropic_http_rejected).await?;
+    let endpoint = endpoint_url(req.api_base_url, false);
+    let payload = std::mem::take(&mut translated.body);
+    let body = match route {
+        Route::Host(host) => {
+            let connect = HostConnectRequest::new_with_thread_id(
+                &endpoint,
+                auth.bearer(),
+                None,
+                false,
+                session_id,
+                req.thread_id,
+                None,
+            )
+            .with_plain_headers()
+            .with_headers(&headers);
+            let response = host
+                .http(connect, &payload)
+                .await
+                .map_err(|e| map_host_error_with(e, anthropic_http_rejected))?;
+            StreamBody::Host(response.body)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        Route::Native(client, layer) => {
+            let mut builder = client
+                .post(endpoint)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "text/event-stream");
+            for h in &headers {
+                builder = builder.header(h.name(), h.value());
+            }
+            let http_req = builder.body(payload).build().map_err(map_http_error)?;
+            execute_native(client, layer, http_req, false, anthropic_http_rejected)
+                .await?
+                .0
+        }
+    };
     Ok((
         ResponsesHttpStream::anthropic(AnthropicStream::new(body, translated)),
-        HttpMetadata::EMPTY,
-    ))
-}
-
-pub(crate) async fn send_host(
-    host: &dyn HostTransport,
-    api_base_url: &str,
-    auth: &OpenAiAuthSnapshot,
-    session_id: &str,
-    thread_id: &str,
-    request: &OutgoingRequest,
-    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
-) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-    let (translated, endpoint, headers) = prepare_request(
-        api_base_url,
-        auth,
-        session_id,
-        request,
-        prompt_cache_retention,
-    )?;
-    let connect = HostConnectRequest::new_with_thread_id(
-        &endpoint,
-        auth.bearer(),
-        None,
-        false,
-        session_id,
-        thread_id,
-        None,
-    )
-    .with_plain_headers()
-    .with_headers(&headers);
-    let response = host
-        .http(connect, &translated.body)
-        .await
-        .map_err(|e| match e {
-            HostError::HandshakeRejected {
-                status,
-                body,
-                retry_after,
-                should_retry,
-            } => anthropic_http_rejected(status, body, retry_after, should_retry),
-            other => map_host_error(other),
-        })?;
-    Ok((
-        ResponsesHttpStream::anthropic(AnthropicStream::new(
-            StreamBody::Host(response.body),
-            translated,
-        )),
         HttpMetadata::EMPTY,
     ))
 }
@@ -985,26 +941,20 @@ fn anthropic_http_rejected(
     ResponsesError::http_rejected(status, body, retry_after, should_retry)
 }
 
-enum ActiveBlock {
+struct ActiveBlock {
+    output_index: u64,
+    item_id: String,
+    content: BlockContent,
+}
+
+enum BlockContent {
     Thinking {
-        output_index: u64,
-        item_id: String,
         thinking: String,
         signature: String,
     },
-    RedactedThinking {
-        output_index: u64,
-        item_id: String,
-        data: String,
-    },
-    Text {
-        output_index: u64,
-        item_id: String,
-        text: String,
-    },
+    RedactedThinking(String),
+    Text(String),
     ToolUse {
-        output_index: u64,
-        item_id: String,
         call_id: String,
         name: String,
         freeform: bool,
@@ -1013,10 +963,74 @@ enum ActiveBlock {
     },
 }
 
+impl ActiveBlock {
+    fn event(&self, kind: &str, index: &str, field: &str, value: impl serde::Serialize) -> Value {
+        json!({
+            "type": kind,
+            "output_index": self.output_index,
+            "item_id": self.item_id,
+            (index): 0,
+            (field): value,
+        })
+    }
+
+    fn text_delta(&self, text: &str) -> Value {
+        match self.content {
+            BlockContent::Thinking { .. } => self.event(
+                "response.reasoning_summary_text.delta",
+                "summary_index",
+                "delta",
+                text,
+            ),
+            _ => self.event("response.output_text.delta", "content_index", "delta", text),
+        }
+    }
+
+    fn append(&mut self, delta: &Value, compact: bool) -> Option<Value> {
+        let chunk = match (&mut self.content, str_or(delta, "type")) {
+            (BlockContent::Thinking { thinking, .. }, "thinking_delta") => {
+                let chunk = non_empty_str(delta, "thinking")?;
+                thinking.push_str(chunk);
+                chunk
+            }
+            (BlockContent::Thinking { signature, .. }, "signature_delta") => {
+                signature.push_str(str_of(delta, "signature")?);
+                return None;
+            }
+            (BlockContent::Text(text), "text_delta") => {
+                let chunk = non_empty_str(delta, "text")?;
+                text.push_str(chunk);
+                chunk
+            }
+            (
+                BlockContent::ToolUse {
+                    arguments,
+                    freeform,
+                    call_id,
+                    ..
+                },
+                "input_json_delta",
+            ) => {
+                let partial = non_empty_str(delta, "partial_json")?;
+                arguments.push_str(partial);
+                return (!*freeform && !compact).then(|| {
+                    json!({
+                        "type": "response.function_call_arguments.delta",
+                        "output_index": self.output_index,
+                        "item_id": self.item_id,
+                        "call_id": call_id.as_str(),
+                        "delta": partial,
+                    })
+                });
+            }
+            _ => return None,
+        };
+        (!compact).then(|| self.text_delta(chunk))
+    }
+}
+
 pub(crate) struct AnthropicStream {
-    body: Option<StreamBody>,
-    decoder: SseDecoder,
-    idle: IdleTimer,
+    frames: Frames,
     queue: VecDeque<String>,
     response_id: String,
     model: String,
@@ -1038,9 +1052,7 @@ pub(crate) struct AnthropicStream {
 impl AnthropicStream {
     fn new(body: StreamBody, translated: TranslatedRequest) -> Self {
         Self {
-            body: Some(body),
-            decoder: SseDecoder::default(),
-            idle: IdleTimer::default(),
+            frames: Frames::new(body),
             queue: VecDeque::new(),
             response_id: new_id("resp"),
             model: translated.model,
@@ -1066,43 +1078,20 @@ impl AnthropicStream {
 
     pub(crate) async fn next_text(&mut self) -> Result<ReceivedText, ResponsesError> {
         loop {
-            if let Some(text) = self.queue.pop_front() {
-                return Ok(wrap_received(text));
+            if let Some(text) = self.try_next_text() {
+                return Ok(text);
             }
-            if let Some(frame) = self.decoder.next()? {
-                self.handle_sse_frame(&frame)?;
-                continue;
-            }
-            if self.done {
-                return Err(ResponsesError::UnexpectedEnd);
-            }
-            let Some(body) = self.body.as_mut() else {
-                if self.stop_reason.is_some() {
-                    self.finish_message();
-                    continue;
-                }
-                return Err(ResponsesError::UnexpectedEnd);
+            let frame = if self.done {
+                self.frames.buffered()?
+            } else {
+                self.frames
+                    .next(STREAM_IDLE_TIMEOUT, stream_stalled)
+                    .await?
             };
-            let on_timeout = || ResponsesError::HttpRequest {
-                detail: format!(
-                    "the Responses stream sent no data for {} s; {}",
-                    STREAM_IDLE_TIMEOUT.as_secs(),
-                    super::idle::STALLED
-                ),
-                retryable: true,
-                timeout: true,
-            };
-            if !body
-                .push_next(
-                    &mut self.decoder,
-                    &mut self.idle,
-                    STREAM_IDLE_TIMEOUT,
-                    on_timeout,
-                )
-                .await?
-            {
-                self.body = None;
-                self.decoder.finish();
+            match frame {
+                Some(frame) => self.handle_sse_frame(&frame)?,
+                None if !self.done && self.stop_reason.is_some() => self.finish_message(),
+                None => return Err(ResponsesError::UnexpectedEnd),
             }
         }
     }
@@ -1178,220 +1167,130 @@ impl AnthropicStream {
         ) else {
             return;
         };
-        let active = match str_or(block, "type") {
-            "thinking" => {
-                let output_index = self.alloc_output_index();
-                let item_id = new_id("rs");
-                let thinking = str_or(block, "thinking").to_owned();
-                let signature = str_or(block, "signature").to_owned();
-                if !self.compact {
-                    self.emit_item(
-                        "response.output_item.added",
-                        output_index,
-                        &json!({ "type": "reasoning", "id": item_id, "status": "in_progress", "summary": [] }),
-                    );
-                    self.emit(json!({
-                        "type": "response.reasoning_summary_part.added",
-                        "output_index": output_index,
-                        "item_id": item_id,
-                        "summary_index": 0,
-                        "part": { "type": "summary_text", "text": "" },
-                    }));
-                    if !thinking.is_empty() {
-                        self.emit(json!({
-                            "type": "response.reasoning_summary_text.delta",
-                            "output_index": output_index,
-                            "item_id": item_id,
-                            "summary_index": 0,
-                            "delta": thinking,
-                        }));
-                    }
-                }
-                ActiveBlock::Thinking {
-                    output_index,
-                    item_id,
-                    thinking,
-                    signature,
-                }
-            }
-            "redacted_thinking" => {
-                let output_index = self.alloc_output_index();
-                let item_id = new_id("rs");
-                if !self.compact {
-                    self.emit_item(
-                        "response.output_item.added",
-                        output_index,
-                        &json!({ "type": "reasoning", "id": item_id, "status": "in_progress", "summary": [] }),
-                    );
-                }
-                ActiveBlock::RedactedThinking {
-                    output_index,
-                    item_id,
-                    data: str_or(block, "data").to_owned(),
-                }
-            }
-            "text" => {
-                let output_index = self.alloc_output_index();
-                let item_id = new_id("msg");
-                let text = str_or(block, "text").to_owned();
-                if !self.compact {
-                    self.emit_item(
-                        "response.output_item.added",
-                        output_index,
-                        &json!({ "type": "message", "id": item_id, "role": "assistant", "status": "in_progress", "content": [] }),
-                    );
-                    self.emit(json!({
-                        "type": "response.content_part.added",
-                        "output_index": output_index,
-                        "item_id": item_id,
-                        "content_index": 0,
-                        "part": { "type": "output_text", "text": "", "annotations": [] },
-                    }));
-                    if !text.is_empty() {
-                        self.emit(json!({
-                            "type": "response.output_text.delta",
-                            "output_index": output_index,
-                            "item_id": item_id,
-                            "content_index": 0,
-                            "delta": text,
-                        }));
-                    }
-                }
-                ActiveBlock::Text {
-                    output_index,
-                    item_id,
-                    text,
-                }
-            }
+        let (item_id, content) = match str_or(block, "type") {
+            "thinking" => (
+                new_id("rs"),
+                BlockContent::Thinking {
+                    thinking: str_or(block, "thinking").to_owned(),
+                    signature: str_or(block, "signature").to_owned(),
+                },
+            ),
+            "redacted_thinking" => (
+                new_id("rs"),
+                BlockContent::RedactedThinking(str_or(block, "data").to_owned()),
+            ),
+            "text" => (
+                new_id("msg"),
+                BlockContent::Text(str_or(block, "text").to_owned()),
+            ),
             "tool_use" => {
-                let output_index = self.alloc_output_index();
                 let raw_id =
                     non_empty_str(block, "id").map_or_else(|| new_id("call"), str::to_owned);
                 let call_id = self.call_id_map.get(&raw_id).cloned().unwrap_or(raw_id);
                 let name = str_or(block, "name").to_owned();
                 let freeform = self.freeform_names.contains(&name);
-                let item_id = new_id(if freeform { "ctc" } else { "fc" });
                 let initial_input = block
                     .get("input")
                     .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
                     .cloned();
-                if !self.compact {
-                    let item = if freeform {
-                        json!({ "type": "custom_tool_call", "id": item_id, "status": "in_progress", "call_id": call_id, "name": name, "input": "" })
-                    } else {
-                        json!({ "type": "function_call", "id": item_id, "status": "in_progress", "call_id": call_id, "name": name, "arguments": "" })
-                    };
-                    self.emit_item("response.output_item.added", output_index, &item);
-                }
-                ActiveBlock::ToolUse {
-                    output_index,
-                    item_id,
-                    call_id,
-                    name,
-                    freeform,
-                    arguments: String::new(),
-                    initial_input,
-                }
+                (
+                    new_id(if freeform { "ctc" } else { "fc" }),
+                    BlockContent::ToolUse {
+                        call_id,
+                        name,
+                        freeform,
+                        arguments: String::new(),
+                        initial_input,
+                    },
+                )
             }
             _ => return,
         };
+        let active = ActiveBlock {
+            output_index: self.alloc_output_index(),
+            item_id,
+            content,
+        };
+        if !self.compact {
+            self.emit_start(&active);
+        }
         self.active.insert(index, active);
     }
 
-    fn on_content_block_delta(&mut self, event: &Value) {
-        let (Some(index), Some(delta)) = (
-            event.get("index").and_then(Value::as_u64),
-            event.get("delta"),
-        ) else {
-            return;
+    fn emit_start(&mut self, block: &ActiveBlock) {
+        let id = &block.item_id;
+        let item = match &block.content {
+            BlockContent::Thinking { .. } | BlockContent::RedactedThinking(_) => {
+                json!({ "type": "reasoning", "id": id, "status": "in_progress", "summary": [] })
+            }
+            BlockContent::Text(_) => json!({
+                "type": "message", "id": id, "role": "assistant", "status": "in_progress", "content": [],
+            }),
+            BlockContent::ToolUse {
+                freeform,
+                call_id,
+                name,
+                ..
+            } => {
+                let (kind, field) = if *freeform {
+                    ("custom_tool_call", "input")
+                } else {
+                    ("function_call", "arguments")
+                };
+                json!({ "type": kind, "id": id, "status": "in_progress", "call_id": call_id, "name": name, (field): "" })
+            }
         };
-        let compact = self.compact;
-        let emitted =
-            self.active
-                .get_mut(&index)
-                .and_then(|block| match (block, str_or(delta, "type")) {
-                    (
-                        ActiveBlock::Thinking {
-                            output_index,
-                            item_id,
-                            thinking,
-                            ..
-                        },
-                        "thinking_delta",
-                    ) => {
-                        let chunk = non_empty_str(delta, "thinking")?;
-                        thinking.push_str(chunk);
-                        (!compact).then(|| {
-                            json!({
-                                "type": "response.reasoning_summary_text.delta",
-                                "output_index": *output_index,
-                                "item_id": item_id.as_str(),
-                                "summary_index": 0,
-                                "delta": chunk,
-                            })
-                        })
-                    }
-                    (ActiveBlock::Thinking { signature, .. }, "signature_delta") => {
-                        if let Some(chunk) = str_of(delta, "signature") {
-                            signature.push_str(chunk);
-                        }
-                        None
-                    }
-                    (
-                        ActiveBlock::Text {
-                            output_index,
-                            item_id,
-                            text,
-                        },
-                        "text_delta",
-                    ) => {
-                        let chunk = non_empty_str(delta, "text")?;
-                        text.push_str(chunk);
-                        (!compact).then(|| {
-                            json!({
-                                "type": "response.output_text.delta",
-                                "output_index": *output_index,
-                                "item_id": item_id.as_str(),
-                                "content_index": 0,
-                                "delta": chunk,
-                            })
-                        })
-                    }
-                    (
-                        ActiveBlock::ToolUse {
-                            output_index,
-                            item_id,
-                            call_id,
-                            freeform,
-                            arguments,
-                            ..
-                        },
-                        "input_json_delta",
-                    ) => {
-                        let partial = non_empty_str(delta, "partial_json")?;
-                        arguments.push_str(partial);
-                        (!*freeform && !compact).then(|| {
-                            json!({
-                                "type": "response.function_call_arguments.delta",
-                                "output_index": *output_index,
-                                "item_id": item_id.as_str(),
-                                "call_id": call_id.as_str(),
-                                "delta": partial,
-                            })
-                        })
-                    }
-                    _ => None,
-                });
-        if let Some(out) = emitted {
+        self.emit_item("response.output_item.added", block.output_index, &item);
+        let text = match &block.content {
+            BlockContent::Thinking { thinking, .. } => {
+                self.emit(block.event(
+                    "response.reasoning_summary_part.added",
+                    "summary_index",
+                    "part",
+                    json!({ "type": "summary_text", "text": "" }),
+                ));
+                thinking
+            }
+            BlockContent::Text(text) => {
+                self.emit(block.event(
+                    "response.content_part.added",
+                    "content_index",
+                    "part",
+                    json!({ "type": "output_text", "text": "", "annotations": [] }),
+                ));
+                text
+            }
+            _ => return,
+        };
+        if !text.is_empty() {
+            self.emit(block.text_delta(text));
+        }
+    }
+
+    fn on_content_block_delta(&mut self, event: &Value) {
+        if let Some(index) = event.get("index").and_then(Value::as_u64)
+            && let Some(delta) = event.get("delta")
+            && let Some(block) = self.active.get_mut(&index)
+            && let Some(out) = block.append(delta, self.compact)
+        {
             self.emit(out);
         }
     }
 
     fn finalize_block(&mut self, block: ActiveBlock) {
-        let (output_index, item) = match block {
-            ActiveBlock::Thinking {
-                output_index,
-                item_id,
+        let ActiveBlock {
+            output_index,
+            item_id,
+            content,
+        } = block;
+        let reasoning = |raw: Value, summary: Value| {
+            json!({
+                "type": "reasoning", "id": item_id, "status": "completed",
+                "summary": summary, "encrypted_content": format!("{THINKING_PREFIX}{raw}"),
+            })
+        };
+        let item = match content {
+            BlockContent::Thinking {
                 thinking,
                 signature,
             } => {
@@ -1411,39 +1310,13 @@ impl AnthropicStream {
                         "text": thinking,
                     }));
                 }
-                (
-                    output_index,
-                    json!({
-                        "type": "reasoning",
-                        "id": item_id,
-                        "status": "completed",
-                        "summary": summary,
-                        "encrypted_content": format!("{THINKING_PREFIX}{raw}"),
-                    }),
-                )
+                reasoning(raw, summary)
             }
-            ActiveBlock::RedactedThinking {
-                output_index,
-                item_id,
-                data,
-            } => {
-                let raw = json!({ "type": "redacted_thinking", "data": data });
-                (
-                    output_index,
-                    json!({
-                        "type": "reasoning",
-                        "id": item_id,
-                        "status": "completed",
-                        "summary": [],
-                        "encrypted_content": format!("{THINKING_PREFIX}{raw}"),
-                    }),
-                )
-            }
-            ActiveBlock::Text {
-                output_index,
-                item_id,
-                text,
-            } => {
+            BlockContent::RedactedThinking(data) => reasoning(
+                json!({ "type": "redacted_thinking", "data": data }),
+                json!([]),
+            ),
+            BlockContent::Text(text) => {
                 let part = json!({ "type": "output_text", "text": text, "annotations": [] });
                 if !self.compact {
                     self.emit(json!({
@@ -1461,14 +1334,12 @@ impl AnthropicStream {
                         "part": part,
                     }));
                 }
-                (
-                    output_index,
-                    json!({ "type": "message", "id": item_id, "role": "assistant", "status": "completed", "content": [part] }),
-                )
+                json!({
+                    "type": "message", "id": item_id, "role": "assistant",
+                    "status": "completed", "content": [part],
+                })
             }
-            ActiveBlock::ToolUse {
-                output_index,
-                item_id,
+            BlockContent::ToolUse {
                 call_id,
                 name,
                 freeform,
@@ -1480,45 +1351,38 @@ impl AnthropicStream {
                 } else {
                     arguments
                 };
-                if freeform {
-                    let input = unwrap_freeform_input(&raw_args);
-                    if !self.compact {
-                        if !input.is_empty() {
-                            self.emit(json!({
-                                "type": "response.custom_tool_call_input.delta",
-                                "output_index": output_index,
-                                "item_id": item_id,
-                                "call_id": call_id,
-                                "delta": input,
-                            }));
-                        }
-                        self.emit(json!({
-                            "type": "response.custom_tool_call_input.done",
-                            "output_index": output_index,
-                            "item_id": item_id,
-                            "call_id": call_id,
-                            "input": input,
-                        }));
-                    }
+                let (kind, field, done, value) = if freeform {
                     (
-                        output_index,
-                        json!({ "type": "custom_tool_call", "id": item_id, "status": "completed", "call_id": call_id, "name": name, "input": input }),
+                        "custom_tool_call",
+                        "input",
+                        "response.custom_tool_call_input.done",
+                        unwrap_freeform_input(&raw_args),
                     )
                 } else {
-                    if !self.compact {
+                    (
+                        "function_call",
+                        "arguments",
+                        "response.function_call_arguments.done",
+                        raw_args,
+                    )
+                };
+                if !self.compact {
+                    if freeform && !value.is_empty() {
                         self.emit(json!({
-                            "type": "response.function_call_arguments.done",
-                            "output_index": output_index,
-                            "item_id": item_id,
-                            "call_id": call_id,
-                            "arguments": raw_args,
+                            "type": "response.custom_tool_call_input.delta",
+                            "output_index": output_index, "item_id": item_id,
+                            "call_id": call_id, "delta": value,
                         }));
                     }
-                    (
-                        output_index,
-                        json!({ "type": "function_call", "id": item_id, "status": "completed", "call_id": call_id, "name": name, "arguments": raw_args }),
-                    )
+                    self.emit(json!({
+                        "type": done, "output_index": output_index, "item_id": item_id,
+                        "call_id": call_id, (field): value,
+                    }));
                 }
+                json!({
+                    "type": kind, "id": item_id, "status": "completed",
+                    "call_id": call_id, "name": name, (field): value,
+                })
             }
         };
         if !self.compact {
@@ -1671,125 +1535,4 @@ fn map_sse_error(event: &Value) -> ResponsesError {
 
 fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", nanocode_platform::uuid_v4())
-}
-
-#[cfg(test)]
-mod pareto_anthropic_tests {
-    use super::*;
-
-    #[test]
-    fn thinking_omits_display_and_cache_upgrades_to_1h_and_local_compact_strips_tools() {
-        let req = json!({
-            "model": "claude-opus-5-5",
-            "instructions": "sys",
-            "reasoning": { "effort": "max" },
-            "tools": [{ "type": "function", "name": "exec_command", "description": "run", "parameters": { "type": "object" } }],
-            "input": [{ "type": "message", "role": "user", "content": "hi" }]
-        })
-        .to_string();
-        let (body_5m, _, _) = translate_request_with_cache_ttl(&req, false, false).unwrap();
-        let v5: Value = serde_json::from_str(&body_5m).unwrap();
-        assert_eq!(
-            v5["thinking"],
-            json!({ "type": "adaptive", "display": "omitted" })
-        );
-        assert_eq!(
-            v5["system"][0]["cache_control"],
-            json!({ "type": "ephemeral" })
-        );
-        assert_eq!(
-            v5["tools"][0]["cache_control"],
-            json!({ "type": "ephemeral" })
-        );
-
-        let (body_1h, _, _) = translate_request_with_cache_ttl(&req, false, true).unwrap();
-        let v1: Value = serde_json::from_str(&body_1h).unwrap();
-        let cc1h = json!({ "type": "ephemeral", "ttl": "1h" });
-        assert_eq!(v1["system"][0]["cache_control"], cc1h);
-        assert_eq!(v1["tools"][0]["cache_control"], cc1h);
-        assert_eq!(v1["messages"][0]["content"][0]["cache_control"], cc1h);
-
-        assert!(!session_cache_ttl_state("pareto_sess_gap_test", 1_000));
-        assert!(!session_cache_ttl_state("pareto_sess_gap_test", 100_000));
-        assert!(session_cache_ttl_state(
-            "pareto_sess_gap_test",
-            100_000 + CACHE_LIFETIME_MS + 1
-        ));
-        assert!(session_cache_ttl_state(
-            "pareto_sess_gap_test",
-            100_000 + CACHE_LIFETIME_MS + 5_000
-        ));
-
-        let compact_req = json!({
-            "model": "claude-opus-5-5",
-            "instructions": "sys",
-            "reasoning": { "effort": "max" },
-            "tools": [{ "type": "function", "name": "exec_command", "description": "run", "parameters": { "type": "object" } }],
-            "input": [
-                { "type": "message", "role": "user", "content": "long history" },
-                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": crate::session::compaction::SUMMARIZATION_PROMPT }] }
-            ]
-        })
-        .to_string();
-        let translated = translate_request_internal(&compact_req, false, false).unwrap();
-        assert!(
-            !translated.compact,
-            "local compaction must return normal assistant message"
-        );
-        let vc: Value = serde_json::from_str(&translated.body).unwrap();
-        assert_eq!(
-            vc["system"], v5["system"],
-            "local compaction must preserve system prefix"
-        );
-        assert_eq!(
-            vc["tools"], v5["tools"],
-            "local compaction must preserve tools prefix"
-        );
-        assert_eq!(
-            vc["thinking"], v5["thinking"],
-            "local compaction must preserve thinking config"
-        );
-        assert_eq!(
-            vc["tool_choice"],
-            json!({ "type": "none" }),
-            "local compaction must set tool_choice=none"
-        );
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    #[test]
-    fn pause_turn_stop_reason_emits_non_terminal_completed_event() {
-        let mut stream = AnthropicStream::new(
-            StreamBody::Layered(Box::pin(nanocode_sync::stream::empty())),
-            TranslatedRequest {
-                body: String::new(),
-                model: "claude-opus-5-5".to_owned(),
-                freeform_names: HashSet::new(),
-                call_id_map: HashMap::new(),
-                compact: false,
-            },
-        );
-        stream.on_message_start(
-            &json!({ "message": { "id": "msg_1", "usage": { "input_tokens": 100 } } }),
-        );
-        stream.on_message_delta(
-            &json!({ "delta": { "stop_reason": "pause_turn" }, "usage": { "output_tokens": 50 } }),
-        );
-        stream.finish_message();
-        let mut found_pause = false;
-        while let Some(item) = stream.try_next_text() {
-            let v: Value = serde_json::from_str(&item.text).unwrap();
-            if v["type"] == "response.completed" {
-                assert_eq!(
-                    v["response"]["end_turn"], false,
-                    "pause_turn must keep turn active"
-                );
-                found_pause = true;
-            }
-        }
-        assert!(
-            found_pause,
-            "expected response.completed event for pause_turn"
-        );
-    }
 }

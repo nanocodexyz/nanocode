@@ -414,6 +414,13 @@ fn watch_tools(
             async move { schedule_wakeup(&w, &input) }
         })
 }
+fn structured_text(text: String, result: Value) -> ClaudeToolReply {
+    ClaudeToolReply {
+        structured_result: Some(result),
+        ..ClaudeToolReply::success(ToolResultContent::Text(text))
+    }
+}
+
 async fn start_monitor(
     runtime: &ToolRuntime,
     watches: &Watches,
@@ -482,15 +489,13 @@ async fn start_monitor(
         timeout_ms,
     };
     watches.monitors.update(|ms| ms.push(monitor.clone()));
-    Ok(ClaudeToolReply {
-        content: ToolResultContent::Text(format!(
+    Ok(structured_text(
+        format!(
             "Monitor started (task {id}, expires in {} unless the source ends first; you get one notice at expiry \u{2014} re-arm if you still need the watch). You will be notified on each event. Keep working \u{2014} do not poll or sleep. An event that arrives after your reply is not the user's reply.",
             whole_time(timeout_ms)
-        )),
-        is_error: false,
-        metadata: None,
-        structured_result: Some(json!({"taskId": id, "timeoutMs": timeout_ms})),
-    })
+        ),
+        json!({"taskId": id, "timeoutMs": timeout_ms}),
+    ))
 }
 async fn monitor_events(
     runtime: &ToolRuntime,
@@ -592,18 +597,16 @@ fn schedule_wakeup(
                 "Loop stopped \u{2014} any dynamic loop in this session is ended; there was no pending wakeup to cancel. If you armed a Monitor for this loop, TaskStop it now. {outcome}"
             )
         };
-        return Ok(ClaudeToolReply {
-            content: ToolResultContent::Text(text),
-            is_error: false,
-            metadata: None,
-            structured_result: Some(json!({
+        return Ok(structured_text(
+            text,
+            json!({
                 "cancelledWakeups": u8::from(cancelled),
                 "clampedDelaySeconds": 0,
                 "scheduledFor": 0,
                 "stopped": true,
                 "wasClamped": false,
-            })),
-        });
+            }),
+        ));
     }
     let (Some(delay), Some(_)) = (
         input.get("delaySeconds").and_then(Value::as_f64),
@@ -631,20 +634,16 @@ fn schedule_wakeup(
         .unwrap_or_default();
     let day = (unix.as_secs() as i64 + i64::from(nanocode_platform::utc_offset_seconds(at)))
         .rem_euclid(86_400);
-    Ok(ClaudeToolReply {
-        content: ToolResultContent::Text(format!(
+    Ok(structured_text(
+        format!(
             "Next wakeup scheduled for {:02}:{:02}:{:02} (in {}s){note}. If you owe the user a status update this tick, write it now as ordinary response text; then end the turn \u{2014} the harness re-invokes you when the wakeup fires or a task-notification arrives.",
             day / 3600,
             day / 60 % 60,
             day % 60,
             clamped.round()
-        )),
-        is_error: false,
-        metadata: None,
-        structured_result: Some(
-            json!({"clampedDelaySeconds": clamped, "scheduledFor": unix.as_millis() as u64, "wasClamped": clamped != delay}),
         ),
-    })
+        json!({"clampedDelaySeconds": clamped, "scheduledFor": unix.as_millis() as u64, "wasClamped": clamped != delay}),
+    ))
 }
 fn catalog(
     mut native: ClaudeTools,

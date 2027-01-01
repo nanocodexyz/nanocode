@@ -564,6 +564,20 @@ fn canonical_json(json: &str) -> AgentResult<String> {
     serde_json::to_string(&value).map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
 }
 
+impl ClaudeExecution {
+    fn settle(&self, id: String, status: Option<OpStatus>) -> PolicyFuture<'_, ()> {
+        Box::pin(async move {
+            if status.is_some() {
+                self.kept.forget(&id);
+            }
+            let mark_read = matches!(status, Some(OpStatus::Completed { .. }));
+            self.scratch
+                .modify(|s| s.settle(&id, status.clone(), mark_read))
+                .map_err(agent_error)
+        })
+    }
+}
+
 impl ClaudeExecutionPolicy for ClaudeExecution {
     fn state_id(&self) -> &str {
         &self.state_id
@@ -853,51 +867,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         Box::pin(ready(self.kept.complete_value(&id, step_id, &output)))
     }
     fn complete(&self, id: String, _: Value, output: Value) -> PolicyFuture<'_, ()> {
-        Box::pin(async move {
-            self.kept.forget(&id);
-            self.scratch
-                .modify(|s| {
-                    s.settle(
-                        &id,
-                        Some(OpStatus::Completed {
-                            output: output.clone(),
-                        }),
-                        true,
-                    )
-                })
-                .map_err(agent_error)
-        })
+        self.settle(id, Some(OpStatus::Completed { output }))
     }
     fn fail(&self, id: String, _: Value, error: String) -> PolicyFuture<'_, ()> {
-        Box::pin(async move {
-            self.kept.forget(&id);
-            self.scratch
-                .modify(|s| {
-                    s.settle(
-                        &id,
-                        Some(OpStatus::Failed {
-                            error: error.clone(),
-                        }),
-                        false,
-                    )
-                })
-                .map_err(agent_error)
-        })
+        self.settle(id, Some(OpStatus::Failed { error }))
     }
     fn fail_attempt(&self, id: String, _: Value, _: String) -> PolicyFuture<'_, ()> {
-        Box::pin(async move {
-            self.scratch
-                .modify(|s| s.settle(&id, None, false))
-                .map_err(agent_error)
-        })
+        self.settle(id, None)
     }
     fn cancel(&self, id: String, _: Value) -> PolicyFuture<'_, ()> {
-        Box::pin(async move {
-            self.kept.forget(&id);
-            self.scratch
-                .modify(|s| s.settle(&id, Some(OpStatus::Cancelled), false))
-                .map_err(agent_error)
-        })
+        self.settle(id, Some(OpStatus::Cancelled))
     }
     fn settle_encoded(
         &self,

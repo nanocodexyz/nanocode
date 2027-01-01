@@ -203,13 +203,35 @@ impl<H: Sql + ?Sized> SqlMcpStore<H> {
     }
 }
 
+impl<H: Sql + Send + Sync + ?Sized + 'static> SqlMcpStore<H> {
+    async fn query(
+        &self,
+        access: SqlAccess,
+        label: &'static str,
+        sql: &'static Dialects,
+        params: Vec<&str>,
+    ) -> Result<Vec<SqlRow>, McpStoreError> {
+        let mut results = self
+            .host
+            .run(
+                access,
+                label,
+                &[SqlStatement {
+                    sql: self.host.dialect().pick(sql),
+                    params,
+                }],
+            )
+            .await?;
+        Ok(results.pop().unwrap_or_default())
+    }
+}
+
 impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
     fn upsert_subscription<'a>(
         &'a self,
         record: &'a SubscriptionRecord,
     ) -> McpFuture<'a, Result<(), McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
             let arguments_json = serde_json::to_string(&record.arguments)
                 .map_err(|error| McpStoreError::Decode(error.to_string()))?;
             let next_poll = record.next_poll_ms.to_string();
@@ -222,34 +244,31 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
             let secret_ref = record.secret_ref.as_deref().unwrap_or("");
             let cursor = record.cursor.as_deref().unwrap_or("");
             let lease_holder = record.lease_holder.as_deref().unwrap_or("");
-            self.host
-                .run(
-                    SqlAccess::Write,
-                    "mcp_sub_upsert",
-                    &[SqlStatement {
-                        sql: dialect.pick(&UPSERT_SUBSCRIPTION),
-                        params: vec![
-                            &record.sub_key,
-                            &record.server,
-                            &record.principal,
-                            &record.event_name,
-                            &arguments_json,
-                            record.mode.as_str(),
-                            webhook_id,
-                            webhook_url,
-                            secret_ref,
-                            cursor,
-                            record.status.as_str(),
-                            &next_poll,
-                            &refresh_before,
-                            &heartbeat,
-                            lease_holder,
-                            &lease_until,
-                            &updated_at,
-                        ],
-                    }],
-                )
-                .await?;
+            self.query(
+                SqlAccess::Write,
+                "mcp_sub_upsert",
+                &UPSERT_SUBSCRIPTION,
+                vec![
+                    &record.sub_key,
+                    &record.server,
+                    &record.principal,
+                    &record.event_name,
+                    &arguments_json,
+                    record.mode.as_str(),
+                    webhook_id,
+                    webhook_url,
+                    secret_ref,
+                    cursor,
+                    record.status.as_str(),
+                    &next_poll,
+                    &refresh_before,
+                    &heartbeat,
+                    lease_holder,
+                    &lease_until,
+                    &updated_at,
+                ],
+            )
+            .await?;
             Ok(())
         })
     }
@@ -259,19 +278,14 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         sub_key: &'a str,
     ) -> McpFuture<'a, Result<Option<SubscriptionRecord>, McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
-            let mut results = self
-                .host
-                .run(
+            let rows = self
+                .query(
                     SqlAccess::Read,
                     "mcp_sub_get",
-                    &[SqlStatement {
-                        sql: dialect.pick(&SELECT_SUB_BY_KEY),
-                        params: vec![sub_key],
-                    }],
+                    &SELECT_SUB_BY_KEY,
+                    vec![sub_key],
                 )
                 .await?;
-            let rows = results.pop().unwrap_or_default();
             rows.first().map(decode_subscription).transpose()
         })
     }
@@ -281,19 +295,14 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         webhook_id: &'a str,
     ) -> McpFuture<'a, Result<Option<SubscriptionRecord>, McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
-            let mut results = self
-                .host
-                .run(
+            let rows = self
+                .query(
                     SqlAccess::Read,
                     "mcp_sub_by_webhook",
-                    &[SqlStatement {
-                        sql: dialect.pick(&SELECT_SUB_BY_WEBHOOK),
-                        params: vec![webhook_id],
-                    }],
+                    &SELECT_SUB_BY_WEBHOOK,
+                    vec![webhook_id],
                 )
                 .await?;
-            let rows = results.pop().unwrap_or_default();
             rows.first().map(decode_subscription).transpose()
         })
     }
@@ -303,20 +312,10 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         status: Option<SubscriptionStatus>,
     ) -> McpFuture<'a, Result<Vec<SubscriptionRecord>, McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
             let filter = status.map_or("", SubscriptionStatus::as_str);
-            let mut results = self
-                .host
-                .run(
-                    SqlAccess::Read,
-                    "mcp_sub_list",
-                    &[SqlStatement {
-                        sql: dialect.pick(&LIST_SUBS),
-                        params: vec![filter],
-                    }],
-                )
+            let rows = self
+                .query(SqlAccess::Read, "mcp_sub_list", &LIST_SUBS, vec![filter])
                 .await?;
-            let rows = results.pop().unwrap_or_default();
             rows.iter().map(decode_subscription).collect()
         })
     }
@@ -330,22 +329,17 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         now_ms: u64,
     ) -> McpFuture<'a, Result<(), McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
             let next_poll = next_poll_ms.to_string();
             let refresh = opt_u64(refresh_before_ms);
             let now = now_ms.to_string();
-            let mut results = self
-                .host
-                .run(
+            let rows = self
+                .query(
                     SqlAccess::Write,
                     "mcp_sub_advance",
-                    &[SqlStatement {
-                        sql: dialect.pick(&ADVANCE_SUB_CURSOR),
-                        params: vec![sub_key, cursor.unwrap_or(""), &next_poll, &refresh, &now],
-                    }],
+                    &ADVANCE_SUB_CURSOR,
+                    vec![sub_key, cursor.unwrap_or(""), &next_poll, &refresh, &now],
                 )
                 .await?;
-            let rows = results.pop().unwrap_or_default();
             if rows.is_empty() {
                 return Err(McpStoreError::NotFound(sub_key.to_owned()));
             }
@@ -359,18 +353,14 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         now_ms: u64,
     ) -> McpFuture<'a, Result<(), McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
             let now = now_ms.to_string();
-            self.host
-                .run(
-                    SqlAccess::Write,
-                    "mcp_sub_terminate",
-                    &[SqlStatement {
-                        sql: dialect.pick(&TERMINATE_SUB),
-                        params: vec![sub_key, &now],
-                    }],
-                )
-                .await?;
+            self.query(
+                SqlAccess::Write,
+                "mcp_sub_terminate",
+                &TERMINATE_SUB,
+                vec![sub_key, &now],
+            )
+            .await?;
             Ok(())
         })
     }
@@ -380,17 +370,13 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         sub_key: &'a str,
     ) -> McpFuture<'a, Result<(), McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
-            self.host
-                .run(
-                    SqlAccess::Write,
-                    "mcp_sub_delete",
-                    &[SqlStatement {
-                        sql: dialect.pick(&DELETE_SUB),
-                        params: vec![sub_key],
-                    }],
-                )
-                .await?;
+            self.query(
+                SqlAccess::Write,
+                "mcp_sub_delete",
+                &DELETE_SUB,
+                vec![sub_key],
+            )
+            .await?;
             Ok(())
         })
     }
@@ -403,21 +389,16 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         lease_ms: u64,
     ) -> McpFuture<'a, Result<bool, McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
             let until = now_ms.saturating_add(lease_ms).to_string();
             let now = now_ms.to_string();
-            let mut results = self
-                .host
-                .run(
+            let rows = self
+                .query(
                     SqlAccess::Write,
                     "mcp_sub_lease",
-                    &[SqlStatement {
-                        sql: dialect.pick(&CLAIM_SUB_LEASE),
-                        params: vec![sub_key, holder, &until, &now],
-                    }],
+                    &CLAIM_SUB_LEASE,
+                    vec![sub_key, holder, &until, &now],
                 )
                 .await?;
-            let rows = results.pop().unwrap_or_default();
             Ok(!rows.is_empty())
         })
     }
@@ -427,7 +408,6 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         event: &'a IncomingEvent,
     ) -> McpFuture<'a, Result<EventInsertOutcome, McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
             let event_id_owned;
             let event_id = if mutated(Mutation::SkipEventDedupe) {
                 event_id_owned = format!("{}:{}", event.event_id, nanocode_platform::uuid_v4());
@@ -440,28 +420,24 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
             let payload_json = serde_json::to_string(&event.payload)
                 .map_err(|error| McpStoreError::Decode(error.to_string()))?;
             let cursor = event.cursor.as_deref().unwrap_or("");
-            let mut results = self
-                .host
-                .run(
+            let rows = self
+                .query(
                     SqlAccess::Write,
                     "mcp_event_insert",
-                    &[SqlStatement {
-                        sql: dialect.pick(&INSERT_EVENT),
-                        params: vec![
-                            event.kind.as_str(),
-                            &event.subscription_key,
-                            event_id,
-                            &event.server,
-                            &event.name,
-                            &occurred,
-                            &received,
-                            &payload_json,
-                            cursor,
-                        ],
-                    }],
+                    &INSERT_EVENT,
+                    vec![
+                        event.kind.as_str(),
+                        &event.subscription_key,
+                        event_id,
+                        &event.server,
+                        &event.name,
+                        &occurred,
+                        &received,
+                        &payload_json,
+                        cursor,
+                    ],
                 )
                 .await?;
-            let rows = results.pop().unwrap_or_default();
             let Some(row) = rows.first() else {
                 return Ok(EventInsertOutcome::Duplicate);
             };
@@ -483,40 +459,30 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         limit: u32,
     ) -> McpFuture<'a, Result<Vec<StoredMcpEvent>, McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
             let after = after_seq.to_string();
             let limit_text = limit.to_string();
-            let mut results = self
-                .host
-                .run(
+            let rows = self
+                .query(
                     SqlAccess::Read,
                     "mcp_event_tail",
-                    &[SqlStatement {
-                        sql: dialect.pick(&TAIL_EVENTS),
-                        params: vec![&after, &limit_text],
-                    }],
+                    &TAIL_EVENTS,
+                    vec![&after, &limit_text],
                 )
                 .await?;
-            let rows = results.pop().unwrap_or_default();
             rows.iter().map(decode_event).collect()
         })
     }
 
     fn read_cursor<'a>(&'a self, reader: &'a str) -> McpFuture<'a, Result<u64, McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
-            let mut results = self
-                .host
-                .run(
+            let rows = self
+                .query(
                     SqlAccess::Read,
                     "mcp_cursor_read",
-                    &[SqlStatement {
-                        sql: dialect.pick(&READ_CURSOR),
-                        params: vec![reader],
-                    }],
+                    &READ_CURSOR,
+                    vec![reader],
                 )
                 .await?;
-            let rows = results.pop().unwrap_or_default();
             match rows.first() {
                 Some(row) => col_u64(row, 0, "seq"),
                 None => Ok(0),
@@ -531,19 +497,15 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         now_ms: u64,
     ) -> McpFuture<'a, Result<(), McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
             let seq_text = seq.to_string();
             let now_text = now_ms.to_string();
-            self.host
-                .run(
-                    SqlAccess::Write,
-                    "mcp_cursor_commit",
-                    &[SqlStatement {
-                        sql: dialect.pick(&COMMIT_CURSOR),
-                        params: vec![reader, &seq_text, &now_text],
-                    }],
-                )
-                .await?;
+            self.query(
+                SqlAccess::Write,
+                "mcp_cursor_commit",
+                &COMMIT_CURSOR,
+                vec![reader, &seq_text, &now_text],
+            )
+            .await?;
             Ok(())
         })
     }
@@ -553,7 +515,6 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         record: &'a TaskRecord,
     ) -> McpFuture<'a, Result<(), McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
             let state_json = serde_json::to_string(&record.task)
                 .map_err(|error| McpStoreError::Decode(error.to_string()))?;
             let answered_json = serde_json::to_string(&record.answered_keys)
@@ -561,28 +522,25 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
             let next_poll = opt_u64(record.next_poll_ms);
             let ttl_deadline = opt_u64(record.ttl_deadline_ms);
             let updated_at = record.updated_at_ms.to_string();
-            self.host
-                .run(
-                    SqlAccess::Write,
-                    "mcp_task_upsert",
-                    &[SqlStatement {
-                        sql: dialect.pick(&UPSERT_TASK),
-                        params: vec![
-                            &record.task_id,
-                            &record.scope,
-                            &record.call_id,
-                            &record.server,
-                            &record.tool_name,
-                            record.task.status().as_str(),
-                            &state_json,
-                            &answered_json,
-                            &next_poll,
-                            &ttl_deadline,
-                            &updated_at,
-                        ],
-                    }],
-                )
-                .await?;
+            self.query(
+                SqlAccess::Write,
+                "mcp_task_upsert",
+                &UPSERT_TASK,
+                vec![
+                    &record.task_id,
+                    &record.scope,
+                    &record.call_id,
+                    &record.server,
+                    &record.tool_name,
+                    record.task.status().as_str(),
+                    &state_json,
+                    &answered_json,
+                    &next_poll,
+                    &ttl_deadline,
+                    &updated_at,
+                ],
+            )
+            .await?;
             Ok(())
         })
     }
@@ -592,19 +550,9 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         task_id: &'a str,
     ) -> McpFuture<'a, Result<Option<TaskRecord>, McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
-            let mut results = self
-                .host
-                .run(
-                    SqlAccess::Read,
-                    "mcp_task_get",
-                    &[SqlStatement {
-                        sql: dialect.pick(&SELECT_TASK),
-                        params: vec![task_id],
-                    }],
-                )
+            let rows = self
+                .query(SqlAccess::Read, "mcp_task_get", &SELECT_TASK, vec![task_id])
                 .await?;
-            let rows = results.pop().unwrap_or_default();
             rows.first().map(decode_task).transpose()
         })
     }
@@ -614,20 +562,15 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
         due_before_ms: Option<u64>,
     ) -> McpFuture<'a, Result<Vec<TaskRecord>, McpStoreError>> {
         Box::pin(async move {
-            let dialect = self.host.dialect();
             let cutoff = opt_u64(due_before_ms);
-            let mut results = self
-                .host
-                .run(
+            let rows = self
+                .query(
                     SqlAccess::Read,
                     "mcp_task_list_active",
-                    &[SqlStatement {
-                        sql: dialect.pick(&LIST_ACTIVE_TASKS),
-                        params: vec![&cutoff],
-                    }],
+                    &LIST_ACTIVE_TASKS,
+                    vec![&cutoff],
                 )
                 .await?;
-            let rows = results.pop().unwrap_or_default();
             rows.iter().map(decode_task).collect()
         })
     }

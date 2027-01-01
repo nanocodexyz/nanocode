@@ -469,7 +469,7 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
             default_system_blocks(
                 b.code_only,
                 &b.claude.model,
-                b.codesign,
+                b.rounds.codesign,
                 b.upstream_context,
                 b.headless,
             )
@@ -477,20 +477,20 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
     });
     let kept_context = restored.context.clone();
     let mn = &b.claude.model;
-    let skip_codesign = b.codesign
+    let skip_codesign = b.rounds.codesign
         && (mn.starts_with("claude-opus-")
             || mn.starts_with("claude-sonnet-")
             || mn.starts_with("claude-fable-")
             || is_openai_model(mn))
-        && b.late_finish_check.is_none()
-        && b.finish_check_min_requests.is_none();
+        && b.rounds.late_finish_check.is_none()
+        && b.rounds.finish_check_min_requests.is_none();
     let finish_check = b.finish_check
-        || b.finish_ambiguity
-        || b.finish_tool_truth
-        || b.finish_held_out
-        || b.finish_adversarial
-        || b.finish_margin
-        || b.finish_retries.is_some()
+        || b.rounds.finish_ambiguity
+        || b.rounds.finish_tool_truth
+        || b.rounds.finish_held_out
+        || b.rounds.finish_adversarial
+        || b.rounds.finish_margin
+        || b.rounds.finish_retries.is_some()
         || !(b.skip_finish_check || skip_codesign);
     let p_ref = b.policy.as_deref();
     let memory_budget = p_ref
@@ -556,7 +556,7 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
     } else {
         0
     };
-    let rem = if b.stop_at_target {
+    let rem = if b.rounds.stop_at_target {
         Reminders::stopping_at_target
     } else {
         Reminders::new
@@ -630,27 +630,8 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
         round_notices: tc.round_notices,
         deadline: b.deadline.map(rem),
         headless: b.headless,
-        brief_final: b.brief_final,
-        brief_finish: b.brief_finish,
-        escalation: b.escalation,
-        fold_finish: b.fold_finish,
-        lean_cells: b.lean_cells,
-        low_effort_rounds: b.low_effort_rounds,
-        persist_finish: b.persist_finish,
-        persistence_nudge: b.persistence_nudge,
-        codesign: b.codesign,
-        finish_ambiguity: b.finish_ambiguity,
-        finish_tool_truth: b.finish_tool_truth,
-        finish_held_out: b.finish_held_out,
-        finish_adversarial: b.finish_adversarial,
-        finish_margin: b.finish_margin,
+        rounds: b.rounds,
         finish_check,
-        late_finish_check: b.late_finish_check,
-        finish_check_min_requests: b.finish_check_min_requests,
-        finish_retries: b.finish_retries,
-        result_effort: b.result_effort,
-        stop_at_target: b.stop_at_target,
-        tool_result_tokens: b.tool_result_tokens,
         working_directory: tc.working_directory.map(WorkingDirectory::new),
         nested_tools: tc.nested_tools,
         recovery: tc.recovery,

@@ -278,28 +278,30 @@ fn waiter(written: bool) -> (Waiter, RepliesRx) {
     )
 }
 
-fn works(op: &Op) -> Option<&str> {
+fn work_context(op: &Op) -> Option<&RemoteContext> {
     match op {
         Op::Execute { context, .. } | Op::Wait { context, .. } | Op::Call { context, .. } => {
-            Some(&context.session_id)
+            Some(context)
         }
         _ => None,
     }
 }
 
 fn scoped(op: &Op) -> Option<&str> {
-    works(op).or(match op {
-        Op::DetachTurn { session_id }
-        | Op::CancelTurn { session_id, .. }
-        | Op::Cancel { session_id }
-        | Op::CancelCall { session_id, .. }
-        | Op::BeginTurn { session_id }
-        | Op::Preempt { session_id }
-        | Op::SettlePreempt { session_id }
-        | Op::EndTurn { session_id, .. }
-        | Op::Notices { session_id, .. } => Some(session_id),
-        _ => None,
-    })
+    work_context(op)
+        .map(|c| c.session_id.as_str())
+        .or(match op {
+            Op::DetachTurn { session_id }
+            | Op::CancelTurn { session_id, .. }
+            | Op::Cancel { session_id }
+            | Op::CancelCall { session_id, .. }
+            | Op::BeginTurn { session_id }
+            | Op::Preempt { session_id }
+            | Op::SettlePreempt { session_id }
+            | Op::EndTurn { session_id, .. }
+            | Op::Notices { session_id, .. } => Some(session_id),
+            _ => None,
+        })
 }
 
 const fn boundary(op: &Op) -> bool {
@@ -648,28 +650,57 @@ fn fallback_bash_extend_ms(update: &Value) -> Option<u64> {
     }
 }
 
-fn extend_deadline(deadline: &mut Option<Instant>, timeout: Option<Duration>, extra: Duration) {
-    if let Some(t) = timeout
-        && let Some(cand) = now().checked_add(t.saturating_add(extra))
-    {
-        *deadline = Some(deadline.map_or(cand, |cur| cur.max(cand)));
-    }
+struct ReplyDeadline {
+    until: Option<Instant>,
+    timeout: Option<Duration>,
+    elapsed: &'static str,
 }
 
-async fn recv_within(
-    replies: &mut RepliesRx,
-    deadline: Option<Instant>,
-    elapsed: &str,
-) -> Result<Option<(Inbound, bool)>, HostError> {
-    let Some(until) = deadline else {
-        return Ok(replies.recv().await);
-    };
-    let Some(rem) = until.checked_duration_since(now()) else {
-        return Err(error(elapsed));
-    };
-    match select(pin!(replies.recv()), pin!(sleep(rem))).await {
-        Either::Left((f, _)) => Ok(f),
-        Either::Right(_) => Err(error(elapsed)),
+impl ReplyDeadline {
+    fn new(timeout: Option<Duration>, requested: Duration, elapsed: &'static str) -> Self {
+        let until = timeout.and_then(|t| now().checked_add(t.saturating_add(requested)));
+        Self {
+            until,
+            timeout,
+            elapsed,
+        }
+    }
+
+    async fn next(&mut self, replies: &mut RepliesRx) -> Result<(Inbound, bool), HostError> {
+        loop {
+            let received = if let Some(until) = self.until {
+                let rem = until
+                    .checked_duration_since(now())
+                    .ok_or_else(|| error(self.elapsed))?;
+                match select(pin!(replies.recv()), pin!(sleep(rem))).await {
+                    Either::Left((frame, _)) => frame,
+                    Either::Right(_) => return Err(error(self.elapsed)),
+                }
+            } else {
+                replies.recv().await
+            };
+            let reply = received
+                .ok_or_else(|| error("remote reply channel closed; operation outcome unknown"))?;
+            if let Inbound::Frame(Frame::Update { update, .. }) = &reply.0
+                && let Some(ms) = update.get("await_ms").and_then(Value::as_u64)
+            {
+                self.extend(ms.min(MAX_AWAIT_EXTEND_MS));
+                continue;
+            }
+            return Ok(reply);
+        }
+    }
+
+    fn extend(&mut self, ms: u64) {
+        if let Some(timeout) = self.timeout
+            && let Some(candidate) =
+                now().checked_add(timeout.saturating_add(Duration::from_millis(ms)))
+        {
+            self.until = Some(
+                self.until
+                    .map_or(candidate, |current| current.max(candidate)),
+            );
+        }
     }
 }
 
@@ -841,7 +872,7 @@ impl RemoteClient {
         }
         let (mut frames, mut waiters, mut replies) = (Vec::new(), Vec::new(), Vec::new());
         for (id, op) in calls {
-            match prepare_call(&self.client, id, op, None) {
+            match prepare_call(&self.client, id, op, None, Ok, None) {
                 Ok((frame, waiter, reply)) => {
                     frames.push(frame);
                     waiters.push(waiter);
@@ -883,46 +914,46 @@ async fn recv_call_inbound(
     replies: &mut RepliesRx,
     requested: Duration,
 ) -> Result<(Inbound, bool), HostError> {
-    let mut deadline = client
-        .operation_timeout
-        .and_then(|t| now().checked_add(t.saturating_add(requested)));
+    let mut deadline = ReplyDeadline::new(
+        client.operation_timeout,
+        requested,
+        "remote operation deadline elapsed; outcome unknown; no retry",
+    );
     loop {
-        let Some((inbound, from_hand)) = recv_within(
-            replies,
-            deadline,
-            "remote operation deadline elapsed; outcome unknown; no retry",
-        )
-        .await?
-        else {
-            return Err(error(
-                "remote reply channel closed; operation outcome unknown",
-            ));
-        };
-        if let Inbound::Frame(Frame::Update { update, .. }) = inbound {
-            if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
-                extend_deadline(
-                    &mut deadline,
-                    client.operation_timeout,
-                    Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
-                );
-            }
+        let (inbound, from_hand) = deadline.next(replies).await?;
+        if matches!(inbound, Inbound::Frame(Frame::Update { .. })) {
             continue;
         }
         return Ok((inbound, from_hand));
     }
 }
 
-fn prepare_call_frame(
+type PreparedCall<T> = (
+    Encoded,
+    (u64, Waiter),
+    HostFuture<'static, Result<T, HostError>>,
+);
+
+fn tool_result<T>(result: Result<Option<T>, String>) -> Result<T, HostError> {
+    result
+        .map_err(replied)?
+        .ok_or_else(|| error("hand omitted the tool result"))
+}
+
+fn prepare_call<T: 'static>(
     client: &Arc<Client>,
     id: u64,
     op: Op,
-) -> Result<(Encoded, (u64, Waiter), RepliesRx, Pending, Duration), HostError> {
+    barrier: Option<Arc<dyn RemoteBarrier>>,
+    decode: fn(Value) -> Result<T, HostError>,
+    raw: Option<fn(&str) -> Result<T, HostError>>,
+) -> Result<PreparedCall<T>, HostError> {
     client.not_dispatched()?;
     let requested = requested_yield(&op).0;
     let frame = client.request_frame(id, op);
     let text = fits(&frame, client.max_frame_bytes)
         .map_err(|e| HostError::unsent(format!("{e}; the operation was not dispatched")))?;
-    let (reg, replies) = waiter(false);
+    let (reg, mut replies) = waiter(false);
     let guard = Pending {
         client: Arc::clone(client),
         id,
@@ -930,49 +961,40 @@ fn prepare_call_frame(
         origin: None,
         complete: false,
     };
-    Ok(((frame, text), (id, reg), replies, guard, requested))
-}
-
-fn prepare_call(
-    client: &Arc<Client>,
-    id: u64,
-    op: Op,
-    barrier: Option<Arc<dyn RemoteBarrier>>,
-) -> Result<(Encoded, (u64, Waiter), CallReply), HostError> {
-    let (frame, reg, mut replies, guard, requested) = prepare_call_frame(client, id, op)?;
     let reply = Box::pin(async move {
-        let (inbound, from_hand) =
-            recv_call_inbound(&guard.client, &mut replies, requested).await?;
-        let Some(result) = inbound.into_reply() else {
-            return Err(error("unexpected operation reply"));
+        let client = &guard.client;
+        let (inbound, from_hand) = recv_call_inbound(client, &mut replies, requested).await?;
+        let settle = |result: &RemoteReply| {
+            if from_hand {
+                client.settle_reply_behind(id, result, barrier.as_deref());
+            }
         };
-        let result = result?;
-        if from_hand {
-            guard
-                .client
-                .settle_reply_behind(id, &result, barrier.as_deref());
+        if let Some(raw) = raw
+            && !(from_hand && client.ledger.is_some())
+            && let Inbound::RawReply(_, result) = inbound
+        {
+            settle(&Ok(None));
+            return raw(tool_result(result)?.get());
         }
-        result
-            .map_err(replied)?
-            .ok_or_else(|| error("hand omitted the tool result"))
+        let result = inbound
+            .into_reply()
+            .ok_or_else(|| error("unexpected operation reply"))??;
+        settle(&result);
+        decode(tool_result(result)?)
     });
-    Ok((frame, reg, reply))
+    Ok(((frame, text), (id, reg), reply))
 }
 
 fn recorded(op: &Op) -> Option<(String, String, Option<String>)> {
-    match op {
-        Op::Execute { context, .. } | Op::Wait { context, .. } | Op::Call { context, .. } => {
-            Some((
-                context.session_id.clone(),
-                context.call_id.clone(),
-                context.turn_id.clone(),
-            ))
-        }
-        _ => None,
-    }
+    work_context(op).map(|c| (c.session_id.clone(), c.call_id.clone(), c.turn_id.clone()))
 }
 
 impl Client {
+    fn generation(&self, session: &str) -> u64 {
+        self.turns
+            .read(|turns| turns.get(session).copied().unwrap_or_default())
+    }
+
     async fn record(
         &self,
         id: u64,
@@ -1823,8 +1845,8 @@ async fn drive(
                                     let Frame::Request { id, operation, .. } = frame else {
                                         continue;
                                     };
-                                    if let Some(s) = works(operation) {
-                                        ds.dispatched.insert(*id, s.to_owned());
+                                    if let Some(context) = work_context(operation) {
+                                        ds.dispatched.insert(*id, context.session_id.clone());
                                     } else {
                                         ds.controls.insert(*id);
                                         if let Some(s) = stops(operation)
@@ -1989,16 +2011,24 @@ impl RemoteClient {
         let delivery = delivery(&op);
         let recorded = recorded(&op);
         let (op, mut full) = client.elide_local_tools(op);
-        let id = client.next.fetch_add(1, Ordering::Relaxed);
-        let frame = client.request_frame(id, op);
-        let text = fits(&frame, client.max_frame_bytes)
-            .map_err(|e| error(format!("{e}; the operation was not dispatched")))?;
-        client.record(id, recorded.as_ref(), barrier).await?;
+        let prepare = async |op| {
+            let id = client.next.fetch_add(1, Ordering::Relaxed);
+            let frame = client.request_frame(id, op);
+            let text = fits(&frame, client.max_frame_bytes)
+                .map_err(|e| error(format!("{e}; the operation was not dispatched")))?;
+            client.record(id, recorded.as_ref(), barrier).await?;
+            Ok::<_, HostError>((id, (frame, text)))
+        };
+        let dispatch = |id, frame| {
+            let (reg, replies) = waiter(false);
+            client
+                .dispatch(frame, delivery, Some((id, reg)))
+                .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
+            Ok::<_, HostError>(replies)
+        };
+        let (id, frame) = prepare(op).await?;
         if let Some(context) = executed {
-            let generation = client
-                .turns
-                .read(|t| t.get(&context.session_id).copied())
-                .unwrap_or(0);
+            let generation = client.generation(&context.session_id);
             let key = (context.session_id.clone(), context.call_id.clone());
             let state = CallbackState {
                 tools,
@@ -2014,7 +2044,6 @@ impl RemoteClient {
                 Ok(())
             })?;
         }
-        let (reg, mut replies) = waiter(false);
         let mut guard = Pending {
             client: Arc::clone(client),
             id,
@@ -2022,23 +2051,18 @@ impl RemoteClient {
             origin: session_id.clone().zip(origin_call_id.clone()),
             complete: false,
         };
-        client
-            .dispatch((frame, text), delivery, Some((id, reg)))
-            .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
+        let mut replies = dispatch(id, frame)?;
         let elapsed =
             "remote operation deadline elapsed; outcome unknown; cancellation requested; no retry";
-        let mut deadline = client
-            .operation_timeout
-            .and_then(|t| now().checked_add(t.saturating_add(requested)));
+        let mut deadline = ReplyDeadline::new(client.operation_timeout, requested, elapsed);
         let result: Result<Option<CodeModeExecution>, HostError> = async {
             let mut received = match &session_id {
                 Some(sid) => ReceivedCalls::default().answered(Arc::clone(&client.answers), sid),
                 None => ReceivedCalls::default(),
             };
             let mut undelivered = None;
-            while let Some((inbound, from_hand)) =
-                recv_within(&mut replies, deadline, elapsed).await?
-            {
+            loop {
+                let (inbound, from_hand) = deadline.next(&mut replies).await?;
                 let frame = match inbound {
                     Inbound::Frame(f) => f,
                     Inbound::RawReply(id, res) => Frame::Reply {
@@ -2054,35 +2078,17 @@ impl RemoteClient {
                             continue;
                         };
                         if from_hand && client.ledger.is_some() {
-                            let _ = client.outgoing.send(Outgoing::frames(
-                                vec![Frame::Ack {
-                                    ids: vec![guard.id],
-                                }],
-                                Delivery::Immediate,
-                            ));
+                            let _ = self.ack(vec![guard.id]);
                         }
-                        let id = client.next.fetch_add(1, Ordering::Relaxed);
-                        let frame = client.request_frame(id, op);
-                        let text = fits(&frame, client.max_frame_bytes)
-                            .map_err(|e| error(format!("{e}; the operation was not dispatched")))?;
-                        client.record(id, recorded.as_ref(), barrier).await?;
-                        let reg;
-                        (reg, replies) = waiter(false);
+                        let (id, frame) = prepare(op).await?;
                         guard.id = id;
-                        client
-                            .dispatch((frame, text), delivery, Some((id, reg)))
-                            .map_err(|_| {
-                                error("remote connection closed; the operation was not dispatched")
-                            })?;
+                        replies = dispatch(id, frame)?;
                     }
                     Frame::Reply { result, .. } => {
-                        let result = match result {
-                            Ok(Some(mut v)) => {
-                                received.execution(&mut v)?;
-                                Ok(Some(v))
-                            }
-                            other => other,
-                        };
+                        let mut result = result;
+                        if let Ok(Some(value)) = &mut result {
+                            received.execution(value)?;
+                        }
                         if from_hand {
                             client.settle_reply_behind(guard.id, &result, barrier);
                         }
@@ -2095,20 +2101,8 @@ impl RemoteClient {
                             .transpose();
                     }
                     Frame::Update { update, .. } => {
-                        if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
-                            extend_deadline(
-                                &mut deadline,
-                                client.operation_timeout,
-                                Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
-                            );
-                            continue;
-                        }
                         if default_yield && let Some(ms) = fallback_bash_extend_ms(&update) {
-                            extend_deadline(
-                                &mut deadline,
-                                client.operation_timeout,
-                                Duration::from_millis(ms),
-                            );
+                            deadline.extend(ms);
                         }
                         if undelivered.is_none()
                             && let Err(issue) = received.deliver(observer.as_deref_mut(), update)
@@ -2119,19 +2113,13 @@ impl RemoteClient {
                     _ => return Err(error("unexpected operation reply")),
                 }
             }
-            Err(error(
-                "remote reply channel closed; operation outcome unknown",
-            ))
         }
         .await;
         if let Some(session_id) = session_id {
             if let Ok(Some(exec)) = &result
                 && let Some(cell) = exec.cell.as_ref().filter(|c| c.running)
             {
-                let generation = client
-                    .turns
-                    .read(|t| t.get(&session_id).copied())
-                    .unwrap_or(0);
+                let generation = client.generation(&session_id);
                 let key = (session_id.clone(), cell.origin_call_id.clone());
                 client.callbacks.update(|cb| {
                     if let Some(s) = cb.get_mut(&key) {
@@ -2165,15 +2153,17 @@ impl RemoteClient {
         result
     }
 
-    async fn called(
+    async fn called<T: 'static>(
         &self,
         op: Op,
         barrier: Option<Arc<dyn RemoteBarrier>>,
-    ) -> Result<Value, HostError> {
+        decode: fn(Value) -> Result<T, HostError>,
+        raw: Option<fn(&str) -> Result<T, HostError>>,
+    ) -> Result<T, HostError> {
         let client = &self.client;
         let id = client.next.fetch_add(1, Ordering::Relaxed);
         let rec = recorded(&op);
-        let (frame, reg, reply) = prepare_call(client, id, op, barrier.clone())?;
+        let (frame, reg, reply) = prepare_call(client, id, op, barrier.clone(), decode, raw)?;
         client.record(id, rec.as_ref(), barrier.as_deref()).await?;
         client
             .dispatch(frame, Delivery::Immediate, Some(reg))
@@ -2233,61 +2223,21 @@ impl RemoteTransport for RemoteClient {
         Box::pin(async move { self.requested(op, tools, observer, Some(&*barrier)).await })
     }
     fn call(&self, op: Op) -> HostFuture<'_, Result<Value, HostError>> {
-        Box::pin(self.called(op, None))
+        Box::pin(self.called(op, None, Ok, None))
     }
     fn call_after(
         &self,
         op: Op,
         barrier: Arc<dyn RemoteBarrier>,
     ) -> HostFuture<'_, Result<Value, HostError>> {
-        Box::pin(async move { self.called(op, Some(barrier)).await })
+        Box::pin(self.called(op, Some(barrier), Ok, None))
     }
     fn call_output(
         &self,
         op: Op,
         barrier: Option<Arc<dyn RemoteBarrier>>,
     ) -> HostFuture<'_, Result<ToolOutput, HostError>> {
-        Box::pin(async move {
-            let client = &self.client;
-            let id = client.next.fetch_add(1, Ordering::Relaxed);
-            let rec = recorded(&op);
-            let (frame, reg, mut replies, guard, requested) = prepare_call_frame(client, id, op)?;
-            client.record(id, rec.as_ref(), barrier.as_deref()).await?;
-            client
-                .dispatch(frame, Delivery::Immediate, Some(reg))
-                .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
-            let (inbound, from_hand) =
-                recv_call_inbound(&guard.client, &mut replies, requested).await?;
-            match inbound {
-                Inbound::RawReply(_, result) if !(from_hand && guard.client.ledger.is_some()) => {
-                    if from_hand {
-                        guard
-                            .client
-                            .settle_reply_behind(id, &Ok(None), barrier.as_deref());
-                    }
-                    let raw = result
-                        .map_err(replied)?
-                        .ok_or_else(|| error("hand omitted the tool result"))?;
-                    output_from_raw(raw.get())
-                }
-                other => {
-                    let Some(result) = other.into_reply() else {
-                        return Err(error("unexpected operation reply"));
-                    };
-                    let result = result?;
-                    if from_hand {
-                        guard
-                            .client
-                            .settle_reply_behind(id, &result, barrier.as_deref());
-                    }
-                    output_from_wire(
-                        result
-                            .map_err(replied)?
-                            .ok_or_else(|| error("hand omitted the tool result"))?,
-                    )
-                }
-            }
-        })
+        Box::pin(self.called(op, barrier, output_from_wire, Some(output_from_raw)))
     }
     fn route_hands(&self, hands: Arc<dyn HandCalls>) {
         self.client.hands.set(Some(hands));
@@ -2319,11 +2269,7 @@ impl RemoteTransport for RemoteClient {
         session_id: &str,
         factory: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
     ) -> Result<(), HostError> {
-        let generation = self
-            .client
-            .turns
-            .read(|t| t.get(session_id).copied())
-            .unwrap_or(0);
+        let generation = self.client.generation(session_id);
         for ((sid, origin), state) in self.client.callbacks.get().iter() {
             if sid == session_id && state.generation == generation {
                 state.observer.attach(factory(origin));

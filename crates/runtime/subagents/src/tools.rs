@@ -1,14 +1,11 @@
 use super::{
     capacity::TurnCapacity,
-    message::MAX_MESSAGE_BYTES,
-    model::{
-        AgentDescriptor, AgentId, AgentStatus, AgentUpdate, MessageId, MessagePriority,
-        MessagePurpose, agent_prompt,
-    },
+    message::{MAX_MESSAGE_BYTES, SendMessageTask},
+    model::{AgentDescriptor, AgentId, AgentStatus, AgentUpdate, agent_prompt},
     policy::{SpawnParent, SpawnPolicy, SpawnPolicyError, SpawnProvider},
     runtime::{
         AgentDirectoryEntry, AgentSummary, OutputContract, Registry, RegistryFuture,
-        SubmissionOutcome, UnstartedState, WaitCall, forward_events,
+        SubmissionOutcome, UnstartedState, WaitCall,
     },
 };
 use nanocode_agent_core::usage::{UsdAmount, usd_number};
@@ -16,7 +13,7 @@ use nanocode_agent_core::{
     Agent, AgentEvents, AgentHandle, ClaudeModel, ForkRequest, HarnessFamily, Model,
     ModelSelection, ReasoningMode, SpawnOptions, Thinking,
 };
-use nanocode_sync::{Atom, oneshot};
+use nanocode_sync::Atom;
 use nanocode_tool_contracts::{
     Tool, ToolCallFuture, ToolCollection, ToolContext, ToolDefinition, ToolInput, ToolOutput,
     ToolResult,
@@ -480,19 +477,6 @@ struct AgentDirectory {
     next_after_agent_id: Option<AgentId>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SendMessageTask {
-    agent_id: AgentId,
-    message: String,
-    #[serde(default)]
-    priority: MessagePriority,
-    #[serde(default)]
-    purpose: MessagePurpose,
-    #[serde(default)]
-    in_reply_to: Option<MessageId>,
-}
-
 fn agent_reports(
     agents: Vec<AgentSummary>,
     delivered: &HashSet<AgentId>,
@@ -706,27 +690,18 @@ pub async fn start_agents_observed(
             reasoning_mode: mode,
             budget_usd: None,
         };
-        let (start_events, events_ready) = oneshot::channel();
-        let event_task = forward_events(
-            res.root_session_id.clone(),
-            id,
-            res.parent,
-            events,
-            events_ready,
-            Arc::downgrade(registry),
-            registry.updates.clone(),
-        );
         let spawned = ledger.as_ref().map(|l| super::durable::Spawned {
             session: session_id.to_owned(),
             call: l.call(index as u64),
         });
-        let marks = match registry
+        reports.push(AgentStartReport::running(&descriptor));
+        let announce = match registry
             .insert(
                 res.root_session_id.clone(),
-                descriptor.clone(),
+                descriptor,
                 host_context.clone(),
                 child,
-                event_task,
+                events,
                 contract,
                 spawned,
             )
@@ -736,8 +711,7 @@ pub async fn start_agents_observed(
             Err(error) => return Err(startup.fail(error).await.into()),
         };
         startup.track(&res.root_session_id, id);
-        reports.push(AgentStartReport::running(&descriptor));
-        additions.push((res.root_session_id.clone(), descriptor, start_events, marks));
+        additions.push(announce);
         launches.push((
             res.root_session_id,
             id,
@@ -746,9 +720,8 @@ pub async fn start_agents_observed(
         ));
     }
 
-    for (root, descriptor, start_events, marks) in additions {
-        registry.send(&root, AgentUpdate::Added(descriptor));
-        let _ = start_events.send((0, marks));
+    for announce in additions {
+        announce(registry);
     }
 
     let launches = launches
@@ -845,6 +818,17 @@ struct StartArgs<'a> {
     called: Option<Called<'a>>,
 }
 
+async fn start_direct(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    session_id: &str,
+    task: AgentTask,
+    mut args: StartArgs<'_>,
+) -> AgentToolResult<AgentStartReport> {
+    args.host_context = registry.host_context_for_session(session_id).await;
+    start_child(parent, registry, session_id, task, args).await
+}
+
 pub async fn start_agent_with(
     parent: &AgentHandle,
     registry: &Arc<Registry>,
@@ -852,19 +836,11 @@ pub async fn start_agent_with(
     task: AgentTask,
     options: SpawnOptions,
 ) -> AgentToolResult<AgentStartReport> {
-    let host_context = registry.host_context_for_session(session_id).await;
-    start_child(
-        parent,
-        registry,
-        session_id,
-        task,
-        StartArgs {
-            options,
-            host_context,
-            ..Default::default()
-        },
-    )
-    .await
+    let args = StartArgs {
+        options,
+        ..Default::default()
+    };
+    start_direct(parent, registry, session_id, task, args).await
 }
 
 #[doc(hidden)]
@@ -875,19 +851,11 @@ pub async fn start_agent_called(
     task: AgentTask,
     call_id: &str,
 ) -> AgentToolResult<AgentStartReport> {
-    let host_context = registry.host_context_for_session(session_id).await;
-    start_child(
-        parent,
-        registry,
-        session_id,
-        task,
-        StartArgs {
-            host_context,
-            called: Some(Called::Direct(call_id)),
-            ..Default::default()
-        },
-    )
-    .await
+    let args = StartArgs {
+        called: Some(Called::Direct(call_id)),
+        ..Default::default()
+    };
+    start_direct(parent, registry, session_id, task, args).await
 }
 
 pub async fn start_fork_agent(
@@ -896,19 +864,11 @@ pub async fn start_fork_agent(
     session_id: &str,
     task: AgentTask,
 ) -> AgentToolResult<AgentStartReport> {
-    let host_context = registry.host_context_for_session(session_id).await;
-    start_child(
-        parent,
-        registry,
-        session_id,
-        task,
-        StartArgs {
-            host_context,
-            fork: true,
-            ..Default::default()
-        },
-    )
-    .await
+    let args = StartArgs {
+        fork: true,
+        ..Default::default()
+    };
+    start_direct(parent, registry, session_id, task, args).await
 }
 
 #[doc(hidden)]
@@ -1123,16 +1083,7 @@ pub(crate) async fn reopened_facts(
                 && let Ok(msg) = serde_json::from_slice::<SendMessageTask>(&sent.input)
             {
                 registry
-                    .restore_fact_message(
-                        &sent.parent,
-                        id,
-                        sent.thread_id,
-                        msg.agent_id,
-                        msg.priority,
-                        msg.purpose,
-                        msg.in_reply_to,
-                        msg.message,
-                    )
+                    .restore_fact_message(&sent.parent, id, sent.thread_id, msg)
                     .await;
             }
             continue;
@@ -1142,17 +1093,14 @@ pub(crate) async fn reopened_facts(
         }
         let msg: SendMessageTask = serde_json::from_slice(&sent.input)?;
         registry
-            .resend_message(
+            .deliver_message(
                 &sent.parent,
-                &sent.call,
+                Some(&sent.call),
+                msg,
+                false,
                 sent.id.filter(|_| {
                     !crate::sim::mutated(crate::sim::Mutation::FactsRedeliveryRenumbered)
                 }),
-                msg.agent_id,
-                msg.priority,
-                msg.purpose,
-                msg.in_reply_to,
-                msg.message,
             )
             .await?;
     }
@@ -1340,30 +1288,19 @@ fn start_child<'a>(
             budget_usd: budget,
         };
         let report = AgentStartReport::running(&descriptor);
-        let (start_events, events_ready) = oneshot::channel();
-        let event_task = forward_events(
-            res.root_session_id.clone(),
-            id,
-            res.parent,
-            events,
-            events_ready,
-            Arc::downgrade(registry),
-            registry.updates.clone(),
-        );
-        let marks = registry
+        let announce = registry
             .insert(
                 res.root_session_id.clone(),
-                descriptor.clone(),
+                descriptor,
                 host_context,
                 child,
-                event_task,
+                events,
                 contract,
                 spawned,
             )
             .await?;
         startup.track(&res.root_session_id, id);
-        registry.send(&res.root_session_id, AgentUpdate::Added(descriptor));
-        let _ = start_events.send((0, marks));
+        announce(registry);
         let brief = match registry.briefed(&child_session, &task).await {
             Ok(brief) => brief,
             Err(error) => return Err(startup.fail(error).await.into()),
@@ -1645,25 +1582,18 @@ async fn admit_budget(
     Ok(())
 }
 
-struct SpawnAgent {
-    parent: AgentHandle,
-    registry: Weak<Registry>,
-    code_mode: bool,
-}
-
-impl Tool for SpawnAgent {
-    fn definition(&self) -> ToolDefinition {
+impl RegistryTool {
+    fn spawn_definition(&self, code_mode: bool) -> ToolDefinition {
         static LATEST: LazyLock<Atom<Option<Offered>>> = LazyLock::new(Atom::default);
         let Some(registry) = self.registry.upgrade() else {
-            return spawn_agent_definition(SpawnPolicy::default(), self.code_mode);
+            return spawn_agent_definition(SpawnPolicy::default(), code_mode);
         };
         let cached = registry.spawn_policy.read(|policy| {
             LATEST.read(|latest| {
                 latest
                     .as_ref()
                     .filter(|l| {
-                        std::ptr::eq(Arc::as_ptr(&l.policy), policy)
-                            && l.code_mode == self.code_mode
+                        std::ptr::eq(Arc::as_ptr(&l.policy), policy) && l.code_mode == code_mode
                     })
                     .map(|l| l.definition.clone())
             })
@@ -1672,41 +1602,13 @@ impl Tool for SpawnAgent {
             return definition;
         }
         let policy = registry.spawn_policy.get();
-        let definition = spawn_agent_definition(SpawnPolicy::clone(&policy), self.code_mode);
+        let definition = spawn_agent_definition(SpawnPolicy::clone(&policy), code_mode);
         LATEST.set(Some(Offered {
             policy,
-            code_mode: self.code_mode,
+            code_mode,
             definition: definition.clone(),
         }));
         definition
-    }
-
-    fn execute<'a, 'b, 'c>(
-        &'a self,
-        input: ToolInput,
-        context: ToolContext<'b>,
-    ) -> ToolCallFuture<'c, ToolResult>
-    where
-        'a: 'c,
-        'b: 'c,
-        Self: 'c,
-    {
-        Box::pin(self.spawn(input, context, false))
-    }
-
-    fn recover<'a, 'b, 'c>(
-        &'a self,
-        input: ToolInput,
-        context: ToolContext<'b>,
-    ) -> Option<ToolCallFuture<'c, Option<ToolOutput>>>
-    where
-        'a: 'c,
-        'b: 'c,
-        Self: 'c,
-    {
-        Some(Box::pin(async move {
-            Some(answered(self.spawn(input, context, true).await))
-        }))
     }
 }
 
@@ -1755,8 +1657,14 @@ fn spawn_agent_definition(mut policy: SpawnPolicy, code_mode: bool) -> ToolDefin
     definition
 }
 
-impl SpawnAgent {
-    async fn spawn(&self, input: ToolInput, context: ToolContext<'_>, resumed: bool) -> ToolResult {
+impl RegistryTool {
+    async fn spawn(
+        &self,
+        parent: &AgentHandle,
+        input: ToolInput,
+        context: ToolContext<'_>,
+        resumed: bool,
+    ) -> ToolResult {
         let registry = live_registry(&self.registry)?;
         if resumed
             && let Some(descriptor) = registry
@@ -1772,11 +1680,11 @@ impl SpawnAgent {
         let policy = registry.spawn_policy();
         let (task, options, budget) = input
             .decode_json::<SpawnAgentTask>()?
-            .into_parts_with_parent(Some(self.parent.harness_family()), &policy)?;
+            .into_parts_with_parent(Some(parent.harness_family()), &policy)?;
         let host_context = context.host_context().map(Arc::<str>::from);
         let report = if registry.queues_spawns() {
             enqueue_child(
-                &self.parent,
+                parent,
                 &registry,
                 context.session_id(),
                 task,
@@ -1789,7 +1697,7 @@ impl SpawnAgent {
             .await?
         } else {
             let capacity = registry.reserve_turn().await?;
-            let parent = self.parent.clone();
+            let parent = parent.clone();
             let reg = Arc::clone(&registry);
             let session_id = context.session_id().to_owned();
             let call_id = context.call_id().to_owned();
@@ -1920,8 +1828,11 @@ fn spawn_agent_parameters() -> Value {
     )
 }
 
-#[derive(Clone, Copy)]
 enum ToolKind {
+    Spawn {
+        parent: AgentHandle,
+        code_mode: bool,
+    },
     SubmitResult,
     SendAgentMessage,
     ListModels,
@@ -1935,6 +1846,7 @@ enum ToolKind {
 struct RegistryTool {
     registry: Weak<Registry>,
     kind: ToolKind,
+    turn_authority: bool,
 }
 
 #[derive(Deserialize)]
@@ -1956,7 +1868,8 @@ struct EmptyArgs {}
 
 impl Tool for RegistryTool {
     fn definition(&self) -> ToolDefinition {
-        match self.kind {
+        match &self.kind {
+            ToolKind::Spawn { code_mode, .. } => self.spawn_definition(*code_mode),
             ToolKind::SubmitResult => memoized(SUBMIT_RESULT_TOOL, || {
                 ToolDefinition::function(
                     SUBMIT_RESULT_TOOL,
@@ -2080,7 +1993,13 @@ fn lifecycle_definition(name: &str, description: &str) -> ToolDefinition {
 
 impl RegistryTool {
     async fn run(&self, input: ToolInput, context: ToolContext<'_>, resumed: bool) -> ToolResult {
-        match self.kind {
+        let context = if self.turn_authority {
+            context.with_host_context(context.host_context().or(context.turn_id()))
+        } else {
+            context
+        };
+        match &self.kind {
+            ToolKind::Spawn { parent, .. } => self.spawn(parent, input, context, resumed).await,
             ToolKind::SubmitResult => {
                 let SubmitResultArgs { output } = input.decode_json()?;
                 let registry = live_registry(&self.registry)?;
@@ -2174,13 +2093,8 @@ impl RegistryTool {
     }
 
     async fn send(&self, input: ToolInput, context: ToolContext<'_>, resumed: bool) -> ToolResult {
-        let SendMessageTask {
-            agent_id,
-            message,
-            priority,
-            purpose,
-            in_reply_to,
-        } = input.decode_json()?;
+        let task: SendMessageTask = input.decode_json()?;
+        let agent_id = task.agent_id;
         let registry = live_registry(&self.registry)?;
         if resumed {
             if let Some(receipt) = registry
@@ -2202,32 +2116,14 @@ impl RegistryTool {
         }
         #[cfg(not(target_family = "wasm"))]
         let receipt = registry
-            .send_message(
-                context.session_id(),
-                Some(context.call_id()),
-                agent_id,
-                priority,
-                purpose,
-                in_reply_to,
-                message,
-            )
+            .send_task(context.session_id(), Some(context.call_id()), task)
             .await?;
         #[cfg(target_family = "wasm")]
         let receipt = {
             let session_id = context.session_id().to_owned();
             let call_id = context.call_id().to_owned();
             let pending = super::platform::spawn(async move {
-                registry
-                    .send_message(
-                        &session_id,
-                        Some(&call_id),
-                        agent_id,
-                        priority,
-                        purpose,
-                        in_reply_to,
-                        message,
-                    )
-                    .await
+                registry.send_task(&session_id, Some(&call_id), task).await
             });
             let _cancel = pending.abort_on_drop();
             pending
@@ -2392,19 +2288,20 @@ fn shared_tools(
     parent: AgentHandle,
     registry: &Arc<Registry>,
     code_mode: bool,
+    turn_authority: bool,
 ) -> Vec<Arc<dyn Tool>> {
     registry.register_handle(parent.clone());
     let reg_tool = |kind| -> Arc<dyn Tool> {
         Arc::new(RegistryTool {
             registry: Arc::downgrade(registry),
             kind,
+            turn_authority,
         })
     };
     let mut tools: Vec<Arc<dyn Tool>> = vec![
         reg_tool(ToolKind::SubmitResult),
-        Arc::new(SpawnAgent {
+        reg_tool(ToolKind::Spawn {
             parent: parent.clone(),
-            registry: Arc::downgrade(registry),
             code_mode,
         }),
         reg_tool(ToolKind::SendAgentMessage),
@@ -2427,7 +2324,7 @@ pub fn install_tools<T: ToolCollection>(
     parent: AgentHandle,
     registry: Arc<Registry>,
 ) -> Result<T, T::Error> {
-    tools.add_shared_tools(shared_tools(parent, &registry, true))
+    tools.add_shared_tools(shared_tools(parent, &registry, true, false))
 }
 
 pub fn install_direct_tools<T: ToolCollection>(
@@ -2435,20 +2332,7 @@ pub fn install_direct_tools<T: ToolCollection>(
     parent: AgentHandle,
     registry: Arc<Registry>,
 ) -> Result<T, T::Error> {
-    tools.add_shared_tools(shared_tools(parent, &registry, false))
-}
-
-fn install_claude<T: ToolCollection>(
-    tools: T,
-    parent: AgentHandle,
-    registry: Arc<Registry>,
-    code_mode: bool,
-) -> Result<T, T::Error> {
-    tools.add_shared_tools(
-        shared_tools(parent, &registry, code_mode)
-            .into_iter()
-            .map(|tool| Arc::new(TurnAuthority(tool)) as Arc<dyn Tool>),
-    )
+    tools.add_shared_tools(shared_tools(parent, &registry, false, false))
 }
 
 pub fn install_claude_tools<T: ToolCollection>(
@@ -2456,7 +2340,7 @@ pub fn install_claude_tools<T: ToolCollection>(
     parent: AgentHandle,
     registry: Arc<Registry>,
 ) -> Result<T, T::Error> {
-    install_claude(tools, parent, registry, true)
+    tools.add_shared_tools(shared_tools(parent, &registry, true, true))
 }
 
 pub fn install_direct_claude_tools<T: ToolCollection>(
@@ -2464,45 +2348,7 @@ pub fn install_direct_claude_tools<T: ToolCollection>(
     parent: AgentHandle,
     registry: Arc<Registry>,
 ) -> Result<T, T::Error> {
-    install_claude(tools, parent, registry, false)
-}
-
-struct TurnAuthority(Arc<dyn Tool>);
-
-impl Tool for TurnAuthority {
-    fn definition(&self) -> ToolDefinition {
-        self.0.definition()
-    }
-
-    fn execute<'a, 'b, 'c>(
-        &'a self,
-        input: ToolInput,
-        context: ToolContext<'b>,
-    ) -> ToolCallFuture<'c, ToolResult>
-    where
-        'a: 'c,
-        'b: 'c,
-        Self: 'c,
-    {
-        let host_context = context.host_context().or(context.turn_id());
-        self.0
-            .execute(input, context.with_host_context(host_context))
-    }
-
-    fn recover<'a, 'b, 'c>(
-        &'a self,
-        input: ToolInput,
-        context: ToolContext<'b>,
-    ) -> Option<ToolCallFuture<'c, Option<ToolOutput>>>
-    where
-        'a: 'c,
-        'b: 'c,
-        Self: 'c,
-    {
-        let host_context = context.host_context().or(context.turn_id());
-        self.0
-            .recover(input, context.with_host_context(host_context))
-    }
+    tools.add_shared_tools(shared_tools(parent, &registry, false, true))
 }
 
 fn spawn_agent_output_schema() -> Value {

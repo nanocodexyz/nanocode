@@ -456,15 +456,11 @@ pub(crate) async fn connect(
     };
     span.record(
         "status",
-        if result.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        },
+        result.is_ok().then_some("completed").unwrap_or("failed"),
     );
     span.record(
         "otel.status_code",
-        if result.is_ok() { "OK" } else { "ERROR" },
+        result.is_ok().then_some("OK").unwrap_or("ERROR"),
     );
     result
 }
@@ -597,15 +593,14 @@ async fn connect_stored_oauth(
         .await;
     load_span.record(
         "status",
-        if credentials.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        },
+        credentials
+            .is_ok()
+            .then_some("completed")
+            .unwrap_or("failed"),
     );
     load_span.record(
         "otel.status_code",
-        if credentials.is_ok() { "OK" } else { "ERROR" },
+        credentials.is_ok().then_some("OK").unwrap_or("ERROR"),
     );
     if let Ok(credentials) = &credentials {
         load_span.record("credential.found", credentials.is_some());
@@ -685,15 +680,11 @@ async fn connect_session(
         };
     span.record(
         "status",
-        if result.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        },
+        result.is_ok().then_some("completed").unwrap_or("failed"),
     );
     span.record(
         "otel.status_code",
-        if result.is_ok() { "OK" } else { "ERROR" },
+        result.is_ok().then_some("OK").unwrap_or("ERROR"),
     );
     result
 }

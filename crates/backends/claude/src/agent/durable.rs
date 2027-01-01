@@ -35,6 +35,25 @@ fn peek_slot<T, R>(slot: &Slot<T>, f: impl FnOnce(&T) -> Option<R>) -> Option<R>
     slot.put(v);
     out
 }
+pub(super) async fn paged_record(
+    policy: &dyn ClaudeExecutionPolicy,
+    key: EncodedPayload,
+) -> Result<Option<EncodedPayload>> {
+    match policy.load_records(vec![key]).await {
+        Ok(records) => {
+            let [record] = records.try_into().map_err(|records: Vec<_>| {
+                recovery_error(format!(
+                    "loading a paged message returned {}",
+                    records.len()
+                ))
+            })?;
+            Ok(Some(record))
+        }
+        Err(error) if facts::missing_record(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 async fn load_exact(
     policy: &dyn ClaudeExecutionPolicy,
     keys: Vec<EncodedPayload>,
@@ -1327,7 +1346,7 @@ impl State {
             conv.fallback_latch = FallbackLatch::Main;
         }
         if conv.escalated
-            && let Some(esc) = &self.escalation
+            && let Some(esc) = &self.rounds.escalation
         {
             self.retarget_template_model(&mut template, &esc.model);
         }
@@ -2148,13 +2167,7 @@ mod legacy_paging {
     fn proto_err(e: impl std::fmt::Display) -> ClaudeError {
         ClaudeError::Protocol(e.to_string())
     }
-    fn json_bytes(payloads: &[EncodedPayload]) -> u64 {
-        payloads
-            .iter()
-            .filter_map(|p| p.json().ok())
-            .map(|j| j.len() as u64)
-            .sum()
-    }
+    use crate::durability::json_bytes;
     fn known_record(
         item: &impl Paged,
         stored: Option<&HashSet<String>>,
@@ -2375,19 +2388,10 @@ mod legacy_paging {
             Err(e) if super::facts::missing_record(&e) => {
                 let mut kept = Vec::with_capacity(messages.len());
                 for (msg, rec) in messages.iter().zip(recs) {
-                    match policy.load_records(vec![rec]).await {
-                        Ok(loaded) => {
-                            let [rec] = <[EncodedPayload; 1]>::try_from(loaded).map_err(|l| {
-                                recovery_error(format!(
-                                    "loading a paged message returned {}",
-                                    l.len()
-                                ))
-                            })?;
-                            kept.push(decode_loaded(&rec)?);
-                        }
-                        Err(e) if super::facts::missing_record(&e) => kept.push(msg.cleared()),
-                        Err(e) => return Err(e),
-                    }
+                    kept.push(match paged_record(policy, rec).await? {
+                        Some(record) => decode_loaded(&record)?,
+                        None => msg.cleared(),
+                    });
                 }
                 Ok(kept)
             }

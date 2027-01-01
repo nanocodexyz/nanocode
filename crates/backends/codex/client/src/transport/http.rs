@@ -4,18 +4,15 @@ use nanocode_http::types::header;
 #[cfg(not(target_family = "wasm"))]
 use nanocode_http::{
     layer::{self, retry},
-    types::{HeaderMap, HeaderValue},
+    types::HeaderMap,
 };
 
+#[cfg(not(target_family = "wasm"))]
+use super::wire::{CommonHeaders, TURN_STATE_HEADER, header_str, write_common_headers};
 use super::{
-    OutgoingRequest, RetryReceipt,
+    OutgoingRequest, RetryAfter, RetryReceipt,
     host::{HostConnectRequest, HostError, HostHttpBody, HostTransport},
     idle::{IdleTimer, STREAM_IDLE_TIMEOUT},
-};
-#[cfg(not(target_family = "wasm"))]
-use super::{
-    RetryAfter,
-    wire::{CommonHeaders, TURN_STATE_HEADER, header_str, write_common_headers},
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::client::OpenAiAuthMode;
@@ -32,7 +29,7 @@ pub(super) fn wrap_received(text: String) -> ReceivedText {
     }
 }
 
-fn stream_stalled() -> ResponsesError {
+pub(super) fn stream_stalled() -> ResponsesError {
     ResponsesError::HttpRequest {
         detail: format!(
             "the Responses stream sent no data for {} s; {}",
@@ -177,6 +174,39 @@ pub(crate) struct ResponsesHttp {
     prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
 }
 
+pub(super) enum Route<'a> {
+    Host(&'a dyn HostTransport),
+    #[cfg(not(target_family = "wasm"))]
+    Native(&'a nanocode_http::Client, Option<&'a dyn layer::Layer>),
+}
+
+pub(super) struct Request<'a> {
+    pub(super) api_base_url: &'a str,
+    pub(super) auth: &'a OpenAiAuthSnapshot,
+    pub(super) session_id: &'a str,
+    pub(super) thread_id: &'a str,
+    pub(super) turn_state: Option<&'a str>,
+    pub(super) payload: &'a OutgoingRequest,
+}
+
+impl Request<'_> {
+    pub(super) fn connect<'a>(
+        &'a self,
+        endpoint: &'a str,
+        turn_state: Option<&'a str>,
+    ) -> HostConnectRequest<'a> {
+        HostConnectRequest::new_with_thread_id(
+            endpoint,
+            self.auth.bearer(),
+            self.auth.account_id(),
+            self.auth.is_fedramp(),
+            self.session_id,
+            self.thread_id,
+            turn_state,
+        )
+    }
+}
+
 pub(crate) enum ResponsesHttpStream {
     Anthropic(Box<super::anthropic::AnthropicStream>),
     Chat(Box<super::chat::ChatStream>),
@@ -184,14 +214,54 @@ pub(crate) enum ResponsesHttpStream {
 }
 
 pub(crate) struct SseStream {
-    body: Option<StreamBody>,
+    frames: Frames,
     #[cfg(not(target_family = "wasm"))]
     hook: Option<(
         Box<dyn layer::EventHook>,
         Option<layer::BoxFuture<'static, Result<(), layer::Error>>>,
     )>,
+}
+
+pub(super) struct Frames {
+    body: Option<StreamBody>,
     decoder: SseDecoder,
     idle: IdleTimer,
+}
+
+impl Frames {
+    pub(super) fn buffered(&mut self) -> Result<Option<String>, ResponsesError> {
+        self.decoder.next()
+    }
+
+    pub(super) fn new(body: StreamBody) -> Self {
+        Self {
+            body: Some(body),
+            decoder: SseDecoder::default(),
+            idle: IdleTimer::default(),
+        }
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        timeout: Duration,
+        stalled: impl Fn() -> ResponsesError,
+    ) -> Result<Option<String>, ResponsesError> {
+        loop {
+            if let Some(frame) = self.decoder.next()? {
+                return Ok(Some(frame));
+            }
+            let Some(body) = &mut self.body else {
+                return Ok(None);
+            };
+            if !body
+                .push_next(&mut self.decoder, &mut self.idle, timeout, &stalled)
+                .await?
+            {
+                self.body = None;
+                self.decoder.finish();
+            }
+        }
+    }
 }
 
 pub(crate) struct HttpMetadata {
@@ -273,12 +343,18 @@ impl ResponsesHttp {
         turn_state: Option<&str>,
         request: &OutgoingRequest,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+        let req = Request {
+            api_base_url,
+            auth,
+            session_id,
+            thread_id,
+            turn_state,
+            payload: request,
+        };
         if let Some(gw) = &self.chat_gateway {
             let text = request.text()?;
             if let Some(host) = self.host.as_deref() {
-                return gw
-                    .send_host(host, api_base_url, auth, session_id, thread_id, &text)
-                    .await;
+                return gw.send_host(host, req, &text).await;
             }
             #[cfg(not(target_family = "wasm"))]
             if let Some(client) = &self.chat_client {
@@ -286,107 +362,60 @@ impl ResponsesHttp {
             }
             return Err(ResponsesError::HostUnavailable);
         }
-        if super::anthropic::is_anthropic_request(request) {
-            let ret = (!crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped))
-                .then_some(self.prompt_cache_retention)
-                .flatten();
-            if let Some(host) = self.host.as_deref() {
-                return super::anthropic::send_host(
-                    host,
-                    api_base_url,
-                    auth,
-                    session_id,
-                    thread_id,
-                    request,
-                    ret,
-                )
-                .await;
-            }
+        let anthropic = super::anthropic::is_anthropic_request(request);
+        let retention = if anthropic
+            && !crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped)
+        {
+            self.prompt_cache_retention
+        } else {
+            None
+        };
+        let route = match self.host.as_deref() {
+            Some(host) => Route::Host(host),
             #[cfg(not(target_family = "wasm"))]
-            return super::anthropic::send(
-                &self.client,
-                self.layer.as_deref(),
-                api_base_url,
-                auth,
-                session_id,
-                request,
-                ret,
-            )
-            .await;
+            None => Route::Native(&self.client, self.layer.as_deref()),
             #[cfg(target_family = "wasm")]
-            return Err(ResponsesError::HostUnavailable);
+            None => return Err(ResponsesError::HostUnavailable),
+        };
+        if anthropic {
+            return super::anthropic::send(route, req, retention).await;
         }
-        if self.host.is_some() || cfg!(target_family = "wasm") {
-            return self
-                .send_host(
-                    api_base_url,
-                    auth,
-                    session_id,
-                    thread_id,
-                    turn_state,
-                    request,
-                )
-                .await;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.send_native(
-                api_base_url,
-                auth,
-                session_id,
-                thread_id,
-                turn_state,
-                request,
-            )
-            .await
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            Err(ResponsesError::HostUnavailable)
+        match route {
+            Route::Host(host) => self.send_host(host, req).await,
+            #[cfg(not(target_family = "wasm"))]
+            Route::Native(..) => self.send_native(req).await,
         }
     }
 
     #[cfg(not(target_family = "wasm"))]
     async fn send_native(
         &self,
-        api_base_url: &str,
-        auth: &OpenAiAuthSnapshot,
-        session_id: &str,
-        thread_id: &str,
-        turn_state: Option<&str>,
-        request: &OutgoingRequest,
+        req: Request<'_>,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         let mut headers = HeaderMap::new();
         let cfg = CommonHeaders {
-            bearer: auth.sends_bearer().then(|| auth.bearer()),
-            account_id: auth.account_id(),
-            fedramp: auth.is_fedramp(),
-            session_id,
-            thread_id,
-            turn_state,
-            responses_lite: request.responses_lite(),
+            bearer: req.auth.sends_bearer().then(|| req.auth.bearer()),
+            account_id: req.auth.account_id(),
+            fedramp: req.auth.is_fedramp(),
+            session_id: req.session_id,
+            thread_id: req.thread_id,
+            turn_state: req.turn_state,
+            responses_lite: req.payload.responses_lite(),
         };
         write_common_headers(&mut headers, &cfg).map_err(|(_, e)| ResponsesError::HttpRequest {
             retryable: false,
             timeout: false,
             detail: e.to_string(),
         })?;
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        headers.insert(
-            header::ACCEPT,
-            HeaderValue::from_static("text/event-stream"),
-        );
+        super::wire::set_sse_headers(&mut headers);
         let mut builder = self
             .client
-            .post(super::endpoint::responses_url(api_base_url))
+            .post(super::endpoint::responses_url(req.api_base_url))
             .headers(headers);
         if let Some(s) = self
             .gateway
             .as_deref()
-            .and_then(|g| g.session_header(session_id))
+            .and_then(|g| g.session_header(req.session_id))
         {
             builder = builder.header(s.name(), s.value());
         }
@@ -397,8 +426,8 @@ impl ResponsesHttp {
         {
             builder = builder.header(h.name(), h.value());
         }
-        builder = if auth.mode() == OpenAiAuthMode::ChatGpt && self.gateway.is_none() {
-            let body = request.text()?.into_owned();
+        builder = if req.auth.mode() == OpenAiAuthMode::ChatGpt && self.gateway.is_none() {
+            let body = req.payload.text()?.into_owned();
             let err = |e: &dyn std::error::Error| ResponsesError::HttpRequest {
                 retryable: false,
                 timeout: false,
@@ -415,7 +444,7 @@ impl ResponsesHttp {
                 .header(header::CONTENT_ENCODING, "zstd")
                 .body(encoded)
         } else {
-            builder.body(request.request_body())
+            builder.body(req.payload.request_body())
         };
         let req = builder.build().map_err(map_http_error)?;
         let (body, resp_headers, events) = execute_native(
@@ -430,56 +459,37 @@ impl ResponsesHttp {
             reasoning_included: resp_headers.contains_key("x-reasoning-included"),
             turn_state: header_str(&resp_headers, TURN_STATE_HEADER),
         };
+        let mut frames = Frames::new(body);
+        frames.decoder.track_events = events.is_some();
         let stream = SseStream {
-            body: Some(body),
-            decoder: SseDecoder {
-                track_events: events.is_some(),
-                ..SseDecoder::default()
-            },
+            frames,
             hook: events.map(|e| (e, None)),
-            idle: IdleTimer::default(),
         };
         Ok((ResponsesHttpStream::Sse(stream), meta))
     }
 
     async fn send_host(
         &self,
-        api_base_url: &str,
-        auth: &OpenAiAuthSnapshot,
-        session_id: &str,
-        thread_id: &str,
-        turn_state: Option<&str>,
-        request: &OutgoingRequest,
+        host: &dyn HostTransport,
+        req: Request<'_>,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-        let host = self
-            .host
-            .as_deref()
-            .ok_or(ResponsesError::HostUnavailable)?;
-        let endpoint = super::endpoint::responses_url(api_base_url);
-        let turn_state =
-            turn_state.filter(|v| header::HeaderValue::from_bytes(v.as_bytes()).is_ok());
+        let endpoint = super::endpoint::responses_url(req.api_base_url);
+        let turn_state = req
+            .turn_state
+            .filter(|v| header::HeaderValue::from_bytes(v.as_bytes()).is_ok());
         let headers: Vec<_> = self.gateway.as_deref().map_or_else(Vec::new, |g| {
             g.headers()
                 .iter()
                 .cloned()
-                .chain(g.session_header(session_id))
+                .chain(g.session_header(req.session_id))
                 .collect()
         });
-        let mut connect = HostConnectRequest::new_with_thread_id(
-            &endpoint,
-            auth.bearer(),
-            auth.account_id(),
-            auth.is_fedramp(),
-            session_id,
-            thread_id,
-            turn_state,
-        )
-        .with_headers(&headers);
-        if !request.responses_lite() {
+        let mut connect = req.connect(&endpoint, turn_state).with_headers(&headers);
+        if !req.payload.responses_lite() {
             connect = connect.without_responses_lite();
         }
         let resp = host
-            .http_body(connect, request.request_body())
+            .http_body(connect, req.payload.request_body())
             .await
             .map_err(map_host_error)?;
         let meta = HttpMetadata {
@@ -487,11 +497,9 @@ impl ResponsesHttp {
             turn_state: resp.metadata.turn_state().map(str::to_owned),
         };
         let stream = SseStream {
-            body: Some(StreamBody::Host(resp.body)),
+            frames: Frames::new(StreamBody::Host(resp.body)),
             #[cfg(not(target_family = "wasm"))]
             hook: None,
-            decoder: SseDecoder::default(),
-            idle: IdleTimer::default(),
         };
         Ok((ResponsesHttpStream::Sse(stream), meta))
     }
@@ -525,63 +533,52 @@ impl SseStream {
         loop {
             #[cfg(not(target_family = "wasm"))]
             if let Some(pending) = self.hook.as_mut().and_then(|(_, p)| p.take()) {
-                self.idle
+                self.frames
+                    .idle
                     .within(STREAM_IDLE_TIMEOUT, pending)
                     .await
                     .ok_or_else(stream_stalled)?
                     .map_err(map_layer_error)?;
             }
-            if let Some(text) = self.buffered_text()? {
-                return Ok(text);
-            }
-            #[cfg(not(target_family = "wasm"))]
-            if self.hook.as_ref().is_some_and(|(_, p)| p.is_some()) {
-                continue;
-            }
-            let Some(body) = self.body.as_mut() else {
-                return Err(ResponsesError::UnexpectedEnd);
-            };
-            if !body
-                .push_next(
-                    &mut self.decoder,
-                    &mut self.idle,
-                    STREAM_IDLE_TIMEOUT,
-                    stream_stalled,
-                )
+            let text = self
+                .frames
+                .next(STREAM_IDLE_TIMEOUT, stream_stalled)
                 .await?
-            {
-                self.body = None;
-                self.decoder.finish();
+                .ok_or(ResponsesError::UnexpectedEnd)?;
+            if let Some(received) = self.dispatch(text) {
+                return Ok(received);
             }
         }
     }
 
     fn buffered_text(&mut self) -> Result<Option<ReceivedText>, ResponsesError> {
-        let Some(text) = self.decoder.next()? else {
-            return Ok(None);
-        };
+        Ok(self.frames.buffered()?.and_then(|text| self.dispatch(text)))
+    }
+
+    fn dispatch(&mut self, text: String) -> Option<ReceivedText> {
         #[cfg(not(target_family = "wasm"))]
         if let Some((events, pending)) = self.hook.as_mut()
             && let Some(fut) = events.event(layer::Event {
-                name: self.decoder.dispatched_event.as_deref(),
+                name: self.frames.decoder.dispatched_event.as_deref(),
                 data: &text,
             })
         {
             *pending = Some(fut);
-            return Ok(None);
+            return None;
         }
         let (received_ns, retry_receipt) = self
+            .frames
             .decoder
             .received
             .unwrap_or_else(|| (monotonic_now_ns(), RetryReceipt::now()));
-        Ok(Some(ReceivedText {
+        Some(ReceivedText {
             #[cfg(not(target_family = "wasm"))]
             text: text.into(),
             #[cfg(target_family = "wasm")]
             text,
             received_ns,
             retry_receipt,
-        }))
+        })
     }
 }
 
@@ -696,13 +693,20 @@ pub(super) fn map_http_error(e: nanocode_http::Error) -> ResponsesError {
 }
 
 pub(crate) fn map_host_error(error: HostError) -> ResponsesError {
+    map_host_error_with(error, ResponsesError::http_rejected)
+}
+
+pub(super) fn map_host_error_with(
+    error: HostError,
+    rejected: impl FnOnce(u16, String, Option<RetryAfter>, Option<bool>) -> ResponsesError,
+) -> ResponsesError {
     match error {
         HostError::HandshakeRejected {
             status,
             body,
             retry_after,
             should_retry,
-        } => ResponsesError::http_rejected(status, body, retry_after, should_retry),
+        } => rejected(status, body, retry_after, should_retry),
         HostError::Interrupted { detail } => ResponsesError::Interrupted { detail },
         HostError::Transport {
             detail,

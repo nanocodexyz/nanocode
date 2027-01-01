@@ -786,6 +786,42 @@ impl LazyExecution {
 }
 
 impl Policy {
+    fn with_owner<'a, T, F>(
+        &'a self,
+        operation: impl FnOnce(&'a DurableOwner) -> F + MaybeSend + 'a,
+    ) -> Fut<'a, T>
+    where
+        F: Future<Output = nanocode_durability::Result<T>> + MaybeSend + 'a,
+    {
+        Box::pin(async move {
+            operation(&self.durable().await?.owner)
+                .await
+                .map_err(agent_error)
+        })
+    }
+
+    fn finish_step<'a>(
+        &'a self,
+        op: String,
+        step: String,
+        json: String,
+        deferred: bool,
+    ) -> Fut<'a, ()> {
+        Box::pin(async move {
+            if matches!(self, Self::Facts(_)) {
+                return Ok(());
+            }
+            let owner = &self.durable().await?.owner;
+            let output = raw(json)?;
+            if deferred {
+                owner.complete_step_deferred(op, step, &output).await
+            } else {
+                owner.complete_step(op, step, &output).await
+            }
+            .map_err(agent_error)
+        })
+    }
+
     fn ready_durable(&self) -> Option<&DurableExecution> {
         match self {
             Self::Ready(d) => Some(d),
@@ -1036,14 +1072,7 @@ impl ExecutionPolicy for Policy {
     }
 
     fn unfinished_operation<'a>(&'a self, id: String) -> Fut<'a, bool> {
-        Box::pin(async move {
-            self.durable()
-                .await?
-                .owner
-                .unfinished_operation(id)
-                .await
-                .map_err(agent_error)
-        })
+        self.with_owner(move |owner| owner.unfinished_operation(id))
     }
 
     fn steer_receipt<'a>(&'a self, id: String, json: String) -> Fut<'a, SteerReceiptStatus> {
@@ -1150,14 +1179,7 @@ impl ExecutionPolicy for Policy {
     }
 
     fn withdraw_steer<'a>(&'a self, op: String, idx: u32) -> Fut<'a, ()> {
-        Box::pin(async move {
-            self.durable()
-                .await?
-                .owner
-                .withdraw_steer(op, idx)
-                .await
-                .map_err(agent_error)
-        })
+        self.with_owner(move |owner| owner.withdraw_steer(op, idx))
     }
 
     fn bind_steer<'a>(&'a self, op: String, idx: u32, call_idx: u32) -> Fut<'a, ()> {
@@ -1248,17 +1270,7 @@ impl ExecutionPolicy for Policy {
     }
 
     fn complete_step<'a>(&'a self, op: String, step: String, json: String) -> Fut<'a, ()> {
-        Box::pin(async move {
-            if matches!(self, Self::Facts(_)) {
-                return Ok(());
-            }
-            self.durable()
-                .await?
-                .owner
-                .complete_step(op, step, &raw(json)?)
-                .await
-                .map_err(agent_error)
-        })
+        self.finish_step(op, step, json, false)
     }
 
     fn complete_model_step<'a>(&'a self, op: String, step: String, json: String) -> Fut<'a, ()> {
@@ -1282,17 +1294,7 @@ impl ExecutionPolicy for Policy {
     }
 
     fn complete_step_deferred<'a>(&'a self, op: String, step: String, json: String) -> Fut<'a, ()> {
-        Box::pin(async move {
-            if matches!(self, Self::Facts(_)) {
-                return Ok(());
-            }
-            self.durable()
-                .await?
-                .owner
-                .complete_step_deferred(op, step, &raw(json)?)
-                .await
-                .map_err(agent_error)
-        })
+        self.finish_step(op, step, json, true)
     }
 
     fn advance_history_deferred<'a>(
@@ -1341,14 +1343,7 @@ impl ExecutionPolicy for Policy {
     }
 
     fn fail_attempt<'a>(&'a self, op: String, err: String) -> Fut<'a, ()> {
-        Box::pin(async move {
-            self.durable()
-                .await?
-                .owner
-                .fail_attempt(op, err)
-                .await
-                .map_err(agent_error)
-        })
+        self.with_owner(move |owner| owner.fail_attempt(op, err))
     }
 
     fn fail<'a>(&'a self, op: String, snap: SessionSnapshot, err: String) -> Fut<'a, ()> {

@@ -45,7 +45,6 @@ const SIM: Simulator = Simulator {
     aliases: &[("runtime", "whole"), ("executor", "tasks")],
 };
 const TABLE: &str = "bin/nanocode-sim/cfo.sh";
-/// Backend/mode combos that must hold the memory invariant (docs/memory-invariant.md), one per line.
 const MEMORY_GATE: &str = "bin/nanocode-sim/memory-gate.txt";
 const EVERYTHING_PREFIXES: [&str; 5] = [
     "vendor/",
@@ -62,9 +61,6 @@ const WASM_ALWAYS: [&str; 4] = [
     "nanocode-partitions",
     "nanocode-turnlog",
 ];
-/// Crates whose unit tests --full runs. Most set `[lib] test = false`, so a bare `cargo test -p`
-/// runs nothing for them: the step names the targets, --lib for the libraries and --bins for
-/// nc-build, a bin-only crate. rustls and serde_core are the patched crates under crates/patches.
 const FULL_TESTS: [&str; 8] = [
     "nc-build",
     "nanocode-tool-host",
@@ -236,8 +232,6 @@ impl Ui {
         }
     }
 
-    /// Never fails the check: says when crates/core/sys/text.order, the hot-function layout of dist builds, may no
-    /// longer match the code (scripts/text-order --check measures it, scripts/text-order regenerates it).
     fn text_order(&self, root: &Path) {
         let started = Instant::now();
         let detail = Command::new("python3")
@@ -451,9 +445,6 @@ fn modules(src: &str) -> Result<Modules, String> {
 
 enum Selection {
     Workspace,
-    /// Every reached crate, checked natively with --lib --bins --examples so a bin-only crate
-    /// (nc-board, nanocode-fuzz, ...) and examples are checked too, and the libraries among them,
-    /// checked for wasm32.
     Crates {
         reached: BTreeSet<String>,
         libraries: BTreeSet<String>,
@@ -463,7 +454,6 @@ enum Selection {
 struct Planned {
     selection: Selection,
     scenarios: Vec<String>,
-    /// The change reaches nanocode-sim, so its memory gate runs even when no scenario does.
     simulator: bool,
 }
 
@@ -802,7 +792,6 @@ fn worktree_target(root: &Path, reported: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
-/// Runs the gate and returns its exit status: 0 GREEN, 1 RED, 2 when it could not run.
 pub fn main(args: &[String]) -> u8 {
     let options = match parse(args) {
         Ok(Parsed::Run(options)) => options,
@@ -934,9 +923,6 @@ pub fn main(args: &[String]) -> u8 {
         wasm.push("--lib".to_owned());
         wasm
     };
-    // Native: --lib --bins --examples (--bins --examples alone when no reached crate has a library,
-    // since cargo refuses --lib then); wasm32: the libraries plus the crates nanocode-ts links.
-    // Empty means skipped.
     let (native_args, wasm_args, detail): (Vec<String>, Vec<String>, String) =
         match &planned.selection {
             Selection::Workspace => (

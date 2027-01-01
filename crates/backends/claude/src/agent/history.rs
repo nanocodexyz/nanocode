@@ -2810,6 +2810,12 @@ impl WireMessage for HistoryMessage {
                 Ok(Encoded::Owned(serde_json::to_string(&*typed)?))
             };
         }
+        let shared = |record: &EncodedPayload| {
+            record
+                .shared_json()
+                .map(Encoded::Shared)
+                .map_err(|e| ClaudeError::Protocol(e.to_string()))
+        };
         let owned = |json: String| {
             if subscription {
                 crate::subscription_wire::encode_record(&json).map(Encoded::Owned)
@@ -2837,27 +2843,13 @@ impl WireMessage for HistoryMessage {
                 self.subscription_or_same(s.as_str(), || Ok(Encoded::Slice(s.clone())), encode)
             }
             Content::Zstd(b) => owned(decompress_wire(b)),
-            Content::Full(f) => {
-                let shared = || {
-                    f.0.shared_json()
-                        .map(Encoded::Shared)
-                        .map_err(|e| ClaudeError::Protocol(e.to_string()))
-                };
-                if !subscription {
-                    return shared();
-                }
+            Content::Full(f) if subscription => {
                 let json = f.0.json().expect("message bytes");
-                self.subscription_or_same(json, shared, encode)
+                self.subscription_or_same(json, || shared(&f.0), encode)
             }
-            Content::Paged(p) => {
-                if !subscription {
-                    p.1.shared_json()
-                        .map(Encoded::Shared)
-                        .map_err(|e| ClaudeError::Protocol(e.to_string()))
-                } else {
-                    encode(&self.0.typed()).map(Encoded::Owned)
-                }
-            }
+            Content::Paged(_) if subscription => encode(&self.0.typed()).map(Encoded::Owned),
+            Content::Full(f) => shared(&f.0),
+            Content::Paged(p) => shared(&p.1),
         }
     }
 }
@@ -3097,18 +3089,10 @@ impl AdmittedIds {
     }
 }
 
-impl Extend<String> for AdmittedIds {
-    fn extend<I: IntoIterator<Item = String>>(&mut self, ids: I) {
+impl<T: AsRef<str>> Extend<T> for AdmittedIds {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, ids: I) {
         for id in ids {
-            self.insert(&id);
-        }
-    }
-}
-
-impl Extend<Arc<str>> for AdmittedIds {
-    fn extend<I: IntoIterator<Item = Arc<str>>>(&mut self, ids: I) {
-        for id in ids {
-            self.insert(&id);
+            self.insert(id.as_ref());
         }
     }
 }

@@ -6,17 +6,12 @@ use crate::idle::KEPT_LABEL_PREFIX;
 
 const FRESH_MS: u64 = 15 * 60 * 1000;
 
-/// No lease may run into a box's last 15 minutes: the box is swapped then.
 pub const CLOSE_WINDOW_MS: u64 = 15 * 60_000;
 
-/// A waiter whose take has not retried for this long (its client died) is dropped.
 pub const WAITER_GONE_MS: u64 = 2 * 60_000;
 
-/// A standing reservation (label prefix P) with no lease inside it (no take labelled P*) for this
-/// long is given back whenever a client reads or writes the state.
 pub const RESERVATION_IDLE_MS: u64 = 15 * 60_000;
 
-/// Standing reservations under these label prefixes are never given back for being idle.
 pub const IDLE_EXEMPT_PREFIXES: [&str; 7] = [
     "p2live-",
     "nf-deploy-",
@@ -27,11 +22,8 @@ pub const IDLE_EXEMPT_PREFIXES: [&str; 7] = [
     "claims-nf-",
 ];
 
-/// A standing reservation's last use is rewritten only once it is this old, so reads and takes
-/// inside a busy reservation do not each rewrite the shared state.
 pub const USE_REFRESH_MS: u64 = 60_000;
 
-/// Whether a standing reservation with label prefix P is kept however long it sits idle.
 pub fn idle_exempt(prefix: &str) -> bool {
     IDLE_EXEMPT_PREFIXES
         .iter()
@@ -67,14 +59,9 @@ pub struct Machine {
     pub kinds: Option<Vec<String>>,
 }
 
-/// A machine's new observation replaces its last one only when the last is this old or the new
-/// one differs materially, so samplers do not rewrite the shared state on every tick.
 pub const OBSERVATION_REFRESH_MS: u64 = 60_000;
 
 impl Observation {
-    /// Whether this observation says nothing a recent one does not: at most
-    /// OBSERVATION_REFRESH_MS newer, same cores, load and runnable cpu count within an eighth of
-    /// the cores (at least 1), and available memory within 5%.
     pub fn same_as(&self, last: &Self) -> bool {
         let slack = f64::from(self.cores.max(8)) / 8.0;
         let runnable = |observation: &Self| {
@@ -117,9 +104,6 @@ pub struct Lease {
     pub label: String,
     pub taken_ms: u64,
     pub until_ms: u64,
-    /// For a standing reservation: when it was made or a lease was last taken inside it. Optional
-    /// in the state, so files written before it load; a reservation without it counts from the
-    /// first time the state is read.
     pub used_ms: Option<u64>,
 }
 
@@ -157,7 +141,6 @@ pub struct Want {
     pub queue: Option<Queue>,
 }
 
-/// A take --wait's place in line: its id (stable across its retries), when it first asked and for how long.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Queue {
     pub id: String,
@@ -165,7 +148,6 @@ pub struct Queue {
     pub wait_ms: u64,
 }
 
-/// A take --wait still waiting, recorded in the state so cpus can be held for the oldest one per machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiter {
     pub id: String,
@@ -179,7 +161,6 @@ pub struct Waiter {
     pub seen_ms: u64,
 }
 
-/// The cpus first_cpu..end_cpu on machine held for waiter, whose N contiguous cpus are all free at ready_ms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hold {
     pub machine: String,
@@ -488,9 +469,6 @@ impl State {
         expired
     }
 
-    /// Gives back every standing reservation that has had no lease inside it for
-    /// RESERVATION_IDLE_MS, except those under IDLE_EXEMPT_PREFIXES. A live lease inside one
-    /// counts as use now, and one with no recorded use (an older state) starts counting now.
     pub fn give_back_idle(&mut self, now_ms: u64) -> Vec<Lease> {
         let in_use: Vec<String> = self
             .leases
@@ -651,8 +629,6 @@ impl State {
         (start + want <= held.end_cpu()).then_some(start)
     }
 
-    /// The window of want contiguous cpus on machine that is all free soonest (now when it is
-    /// free now): its first cpu and when it is free, the latest end of the leases over it.
     pub fn window(&self, machine: &str, cores: u32, want: u32, now_ms: u64) -> Option<(u32, u64)> {
         if want == 0 || want > cores {
             return None;
@@ -681,10 +657,6 @@ impl State {
             .any(|cap| cap.covers(kind, label) && self.held(cap) + cores > cap.cores)
     }
 
-    /// The cpus held for waiting takes: the oldest live waiter on each machine (by request time;
-    /// one without --machine on the machine where its window is free soonest) holds the window of
-    /// its N cpus that frees soonest, unless it cannot fit before that machine's close window or
-    /// its lane is over its cap, so it could not take there anyway.
     pub fn holds(&self, machines: &[Machine], now_ms: u64) -> Vec<Hold> {
         let mut waiters: Vec<&Waiter> = self
             .waiters
@@ -737,11 +709,9 @@ impl State {
         let Some(queue) = &want.queue else { return };
         let until_ms = queue.since_ms.saturating_add(queue.wait_ms);
         if let Some(waiter) = self.waiters.iter_mut().find(|waiter| waiter.id == queue.id) {
-            // A waiter moved off a closing box waits for any machine from then on.
             if waiter.machine != want.only {
                 waiter.machine.clone_from(&want.only);
             }
-            // Refresh at most every 30s, so a waiter's 5s retries don't rewrite the state each time.
             if now_ms >= waiter.seen_ms + WAITER_GONE_MS / 4 {
                 waiter.seen_ms = now_ms;
             }
@@ -760,9 +730,6 @@ impl State {
         }
     }
 
-    /// Takes a lease; a take with a queue (take --wait) is recorded as a waiter until it gets one or
-    /// its wait ends, and every take sees the cpus held for an older waiter as busy, except a
-    /// backfill: a take whose lease ends by the time that waiter's window is free.
     pub fn take(
         &mut self,
         machines: &[Machine],
@@ -936,8 +903,6 @@ impl State {
     ) -> Option<Lease> {
         self.expire(now_ms);
         let end = first_cpu + want.cores;
-        // The same reservation again (machine, cpus and label) renews the one there instead of
-        // stacking a duplicate, so a caller that retries after a timeout cannot pile them up.
         if let Some(same) = self.leases.iter_mut().find(|lease| {
             lease.machine == machine
                 && lease.first_cpu == first_cpu

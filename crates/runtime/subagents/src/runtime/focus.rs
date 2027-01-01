@@ -44,12 +44,9 @@ impl SubagentControl {
                 .deliver_message(
                     root,
                     None,
-                    id,
-                    priority,
-                    MessagePurpose::Coordinate,
-                    None,
-                    body,
+                    super::SendMessageTask::coordinate(id, priority, body),
                     true,
+                    None,
                 )
                 .await
         })
@@ -101,7 +98,9 @@ impl SubagentControl {
     pub(super) async fn active(&self, root: &str) -> Result<Vec<AgentDirectoryEntry>> {
         self.require_root(root).await?;
         self.registry.await_restored(root).await?;
-        self.registry.listed(root, true, false, None).await
+        self.registry
+            .load_directory(root, super::DirectoryView::ResidentAndPending, false, None)
+            .await
     }
 
     pub async fn session_id(&self, root: &str, id: AgentId) -> Result<String> {

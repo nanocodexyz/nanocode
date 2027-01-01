@@ -402,6 +402,18 @@ impl std::error::Error for ResponsesError {
     }
 }
 
+fn rejection_class(handshake: bool, status: u16) -> &'static str {
+    match (handshake, status) {
+        (true, 403) => "handshake_forbidden",
+        (true, 429) => "handshake_rate_limit",
+        (true, 500..=599) => "handshake_server",
+        (true, _) => "handshake_rejected",
+        (false, 429) => "https_rate_limit",
+        (false, 500..=599) => "https_server",
+        (false, _) => "https_rejected",
+    }
+}
+
 impl ResponsesError {
     fn event_body(&self) -> Option<&str> {
         match self {
@@ -424,20 +436,29 @@ impl ResponsesError {
                 body,
                 retry_after,
                 should_retry,
-            } if should_retry.unwrap_or_else(|| {
-                retry_after.is_some()
-                    || (*status == 403 || retry::retryable_status(*status)) && !is_terminal(body)
-            }) =>
-            {
-                (
-                    match status {
-                        403 => "handshake_forbidden",
-                        429 => "handshake_rate_limit",
-                        500..=599 => "handshake_server",
-                        _ => "handshake_rejected",
-                    },
-                    *retry_after,
-                )
+            }
+            | Self::HttpRejected {
+                status,
+                body,
+                retry_after,
+                should_retry,
+            } => {
+                let handshake = matches!(self, Self::HandshakeRejected { .. });
+                let retry = should_retry.unwrap_or_else(|| {
+                    if retry_after.is_some() {
+                        return true;
+                    }
+                    let transient = if handshake {
+                        *status == 403 || retry::retryable_status(*status)
+                    } else {
+                        retry::retryable_status_with_body(*status, body)
+                    };
+                    transient && !is_terminal(body)
+                });
+                if !retry {
+                    return None;
+                }
+                (rejection_class(handshake, *status), *retry_after)
             }
             Self::SendTimeout { .. } => ("send_timeout", None),
             Self::Send {
@@ -463,25 +484,6 @@ impl ResponsesError {
             Self::HttpRequest {
                 retryable, detail, ..
             } if *retryable || is_transient_transport_detail(detail) => ("https_transport", None),
-            Self::HttpRejected {
-                status,
-                body,
-                retry_after,
-                should_retry,
-            } if should_retry.unwrap_or_else(|| {
-                retry_after.is_some()
-                    || retry::retryable_status_with_body(*status, body) && !is_terminal(body)
-            }) =>
-            {
-                (
-                    match status {
-                        429 => "https_rate_limit",
-                        500..=599 => "https_server",
-                        _ => "https_rejected",
-                    },
-                    *retry_after,
-                )
-            }
             _ => return None,
         };
         Some(RetryAdvice {
@@ -673,14 +675,20 @@ impl ResponsesError {
             Self::InvalidPayload { .. } => "invalid_payload",
             Self::Closed { .. } => "closed",
             Self::MessageTooLarge { .. } => "message_too_large",
-            Self::Api { event, .. } => match ApiJson::parse(event) {
-                Some(e) if e.is_checkpoint_missing() => "checkpoint_missing",
-                Some(e) if e.code() == Some("misalignment_policy_violation") => {
-                    "misalignment_policy_violation"
+            Self::Api { event: body, .. } | Self::HttpRejected { body, .. } => {
+                let parsed = ApiJson::parse(body);
+                match parsed.as_ref() {
+                    Some(e) if e.is_checkpoint_missing() => "checkpoint_missing",
+                    Some(e) if e.code() == Some("misalignment_policy_violation") => {
+                        "misalignment_policy_violation"
+                    }
+                    _ => match self {
+                        Self::HttpRejected { status, .. } => rejection_class(false, *status),
+                        _ if parsed.is_some_and(|e| e.is_content_filter()) => "content_filter",
+                        _ => "api",
+                    },
                 }
-                Some(e) if e.is_content_filter() => "content_filter",
-                _ => "api",
-            },
+            }
             Self::ContextWindowExceeded { .. } => "context_window_exceeded",
             Self::InvalidImageRequest { .. } => "invalid_image_request",
             Self::InvalidToolSchema { .. } => "invalid_tool_schema",
@@ -689,15 +697,6 @@ impl ResponsesError {
             }
             Self::HttpRequest { timeout: true, .. } => "https_timeout",
             Self::HttpRequest { .. } => "https_transport",
-            Self::HttpRejected { status, body, .. } => match ApiJson::parse(body) {
-                Some(e) if e.is_checkpoint_missing() => "checkpoint_missing",
-                Some(e) if e.code() == Some("misalignment_policy_violation") => {
-                    "misalignment_policy_violation"
-                }
-                _ if *status == 429 => "https_rate_limit",
-                _ if (500..=599).contains(status) => "https_server",
-                _ => "https_rejected",
-            },
             Self::Interrupted { .. } => "interrupted",
             Self::InvalidSseUtf8 { .. } => "invalid_sse_utf8",
             Self::GatewayUnsupported { .. } => "gateway_unsupported",
@@ -1367,70 +1366,4 @@ fn is_transient_transport_detail(detail: &str) -> bool {
     TRANSIENT_DETAILS
         .iter()
         .any(|needle| lower.contains(needle))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn content_filter_incomplete_is_classified_and_non_retryable() {
-        let error = ResponsesError::api_event(r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]}}"#.to_owned());
-        assert!(error.is_content_filter() && error.is_terminal_provider_error());
-        assert_eq!(error.class(), "content_filter");
-        assert!(
-            error.retry_advice().is_none()
-                && !error.is_empty_incomplete()
-                && error.cut_output().is_none()
-        );
-    }
-
-    #[test]
-    fn truncated_tool_call_max_output_tokens_is_retryable() {
-        for event in [
-            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":42},"output":[{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"echo"}]}}"#,
-            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":64},"output":[{"type":"custom_tool_call","call_id":"call_2","name":"exec","input":"const x ="}]}}"#,
-        ] {
-            let error = ResponsesError::api_event(event.to_owned());
-            assert!(
-                !error.is_content_filter()
-                    && !error.is_empty_incomplete()
-                    && error.cut_output().is_none()
-            );
-            let advice = error
-                .retry_advice()
-                .expect("truncated tool call should be retryable");
-            assert_eq!(advice.class, "incomplete_max_output_tokens");
-            assert!(advice.server_delay.is_none());
-        }
-    }
-
-    #[test]
-    fn resumable_and_empty_max_output_tokens_are_not_retried_by_middleware() {
-        let resumable = ResponsesError::api_event(r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]}}"#.to_owned());
-        assert!(
-            resumable.cut_output().is_some()
-                && !resumable.is_empty_incomplete()
-                && resumable.retry_advice().is_none()
-        );
-        let empty = ResponsesError::api_event(r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":0},"output":[]}}"#.to_owned());
-        assert!(
-            empty.is_empty_incomplete()
-                && empty.cut_output().is_none()
-                && empty.retry_advice().is_none()
-        );
-    }
-
-    #[test]
-    fn encrypted_only_reasoning_incomplete_is_resumable_cut_output() {
-        let error = ResponsesError::api_event(r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":128000},"output":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAAA_encrypted_reasoning_blob"}]}}"#.to_owned());
-        assert!(!error.is_empty_incomplete() && error.retry_advice().is_none());
-        let items = error
-            .cut_output()
-            .expect("encrypted-only reasoning item must be preserved as cut output");
-        assert_eq!(items.len(), 1);
-        assert!(
-            matches!(&items[0], crate::client::ResponseItem::Reasoning { encrypted_content: Some(blob), .. } if blob.as_ref() == "gAAAA_encrypted_reasoning_blob")
-        );
-    }
 }

@@ -89,6 +89,39 @@ enum Kind {
     Version,
 }
 
+macro_rules! opt_setter {
+    ($name:ident : $ty:ty => $field:ident) => {
+        #[must_use]
+        pub const fn $name(self, $name: $ty) -> Self {
+            Self {
+                $field: Some($name),
+                ..self
+            }
+        }
+    };
+}
+
+macro_rules! bool_setter {
+    ($name:ident => $field:ident = $val:literal) => {
+        #[must_use]
+        pub const fn $name(self) -> Self {
+            Self {
+                $field: $val,
+                ..self
+            }
+        }
+    };
+}
+
+macro_rules! slice_setter {
+    ($name:ident : $ty:ty) => {
+        #[must_use]
+        pub const fn $name(self, $name: $ty) -> Self {
+            Self { $name, ..self }
+        }
+    };
+}
+
 impl Command {
     #[must_use]
     pub const fn new(name: &'static str) -> Self {
@@ -107,58 +140,13 @@ impl Command {
         }
     }
 
-    #[must_use]
-    pub const fn about(self, about: &'static str) -> Self {
-        Self {
-            about: Some(about),
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn long_about(self, long_about: &'static str) -> Self {
-        Self {
-            long_about: Some(long_about),
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn version(self, version: &'static str) -> Self {
-        Self {
-            version: Some(version),
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn aliases(self, aliases: &'static [Alias]) -> Self {
-        Self { aliases, ..self }
-    }
-
-    #[must_use]
-    pub const fn hidden(self) -> Self {
-        Self {
-            hidden: true,
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn subcommand_required(self) -> Self {
-        Self {
-            subcommand_required: true,
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn without_help_subcommand(self) -> Self {
-        Self {
-            help_subcommand: false,
-            ..self
-        }
-    }
+    opt_setter!(about: &'static str => about);
+    opt_setter!(long_about: &'static str => long_about);
+    opt_setter!(version: &'static str => version);
+    slice_setter!(aliases: &'static [Alias]);
+    bool_setter!(hidden => hidden = true);
+    bool_setter!(subcommand_required => subcommand_required = true);
+    bool_setter!(without_help_subcommand => help_subcommand = false);
 
     const fn without_help_flag(self) -> Self {
         Self {
@@ -167,18 +155,8 @@ impl Command {
         }
     }
 
-    #[must_use]
-    pub const fn groups(self, groups: &'static [Group]) -> Self {
-        Self { groups, ..self }
-    }
-
-    #[must_use]
-    pub const fn subcommands(self, subcommands: &'static [Self]) -> Self {
-        Self {
-            subcommands,
-            ..self
-        }
-    }
+    slice_setter!(groups: &'static [Group]);
+    slice_setter!(subcommands: &'static [Self]);
 
     #[must_use]
     pub const fn name(&self) -> &'static str {
@@ -251,13 +229,7 @@ impl Choice {
         Self { name, help: None }
     }
 
-    #[must_use]
-    pub const fn help(self, help: &'static str) -> Self {
-        Self {
-            help: Some(help),
-            ..self
-        }
-    }
+    opt_setter!(help: &'static str => help);
 }
 
 impl Argument {
@@ -316,106 +288,23 @@ impl Argument {
         Self::with_kind(id, value_name, Kind::Trailing)
     }
 
-    #[must_use]
-    pub const fn long(self, long: &'static str) -> Self {
-        Self {
-            long: Some(long),
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn short(self, short: char) -> Self {
-        Self {
-            short: Some(short),
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn env(self, env: &'static str) -> Self {
-        Self {
-            env: Some(env),
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn help(self, help: &'static str) -> Self {
-        Self {
-            help: Some(help),
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn default(self, default: &'static str) -> Self {
-        Self {
-            default: Some(default),
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn hidden(self) -> Self {
-        Self {
-            hidden: true,
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn hide_env_values(self) -> Self {
-        Self {
-            hide_env_values: true,
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn global(self) -> Self {
-        Self {
-            global: true,
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn required(self) -> Self {
-        Self {
-            required: true,
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn required_unless(self, id: &'static str) -> Self {
-        Self {
-            required_unless: Some(id),
-            ..self
-        }
-    }
+    opt_setter!(long: &'static str => long);
+    opt_setter!(short: char => short);
+    opt_setter!(env: &'static str => env);
+    opt_setter!(help: &'static str => help);
+    opt_setter!(default: &'static str => default);
+    opt_setter!(required_unless: &'static str => required_unless);
+    opt_setter!(requires: &'static str => requires);
+    bool_setter!(hidden => hidden = true);
+    bool_setter!(hide_env_values => hide_env_values = true);
+    bool_setter!(global => global = true);
+    bool_setter!(required => required = true);
+    bool_setter!(allow_hyphen_values => hyphen_values = true);
 
     #[must_use]
     pub const fn conflicts(self, ids: &'static [&'static str]) -> Self {
         Self {
             conflicts: ids,
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn requires(self, id: &'static str) -> Self {
-        Self {
-            requires: Some(id),
-            ..self
-        }
-    }
-
-    #[must_use]
-    pub const fn allow_hyphen_values(self) -> Self {
-        Self {
-            hyphen_values: true,
             ..self
         }
     }

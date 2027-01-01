@@ -803,7 +803,7 @@ impl ManagedAuthInner {
         }
         if state.credentials.refresh_token.is_none() {
             self.record_permanent_failure(&state, Arc::from(EXTERNAL_LOGIN_REQUIRED));
-            if self.reload_if_changed(self.read_stored().await?)? {
+            if self.reload().await? {
                 return Ok(());
             }
             return Err(login_required(EXTERNAL_LOGIN_REQUIRED));
@@ -829,7 +829,7 @@ impl ManagedAuthInner {
                     return res;
                 }
                 Claimed::Busy => {
-                    if self.reload_if_changed(self.read_stored().await?)? {
+                    if self.reload().await? {
                         return Ok(());
                     }
                     if nanocode_platform::elapsed(started) >= REFRESH_CLAIM_LIFETIME {
@@ -843,17 +843,18 @@ impl ManagedAuthInner {
         }
     }
 
-    async fn read_stored(&self) -> Result<(StoredCredentials, CodexAuthDocument), OpenAiAuthError> {
+    async fn reload(&self) -> Result<bool, OpenAiAuthError> {
         let explicit = self.explicit;
-        run_blocking(self.auth_file.clone(), move |p| {
+        let stored = run_blocking(self.auth_file.clone(), move |p| {
             read_stored_auth(p, explicit)
         })
         .await
-        .map_err(unavailable)
+        .map_err(unavailable)?;
+        self.reload_if_changed(stored)
     }
 
     async fn refresh_claimed(&self) -> Result<(), OpenAiAuthError> {
-        if self.reload_if_changed(self.read_stored().await?)? {
+        if self.reload().await? {
             return Ok(());
         }
         let attempted = self.state.load_full();
@@ -879,7 +880,7 @@ impl ManagedAuthInner {
             let detail: Arc<str> =
                 Arc::from(code.unwrap_or_else(|| format!("token endpoint returned HTTP {status}")));
             if permanent {
-                if self.reload_if_changed(self.read_stored().await?)? {
+                if self.reload().await? {
                     return Ok(());
                 }
                 if self.record_permanent_failure(&attempted, Arc::clone(&detail)) {
@@ -890,7 +891,7 @@ impl ManagedAuthInner {
             return Err(OpenAiAuthError::Refresh(detail));
         }
         let refreshed: OAuthTokens = serde_json::from_slice(&body).map_err(refresh_err)?;
-        if self.reload_if_changed(self.read_stored().await?)? {
+        if self.reload().await? {
             return Ok(());
         }
         let current = self.state.load_full();

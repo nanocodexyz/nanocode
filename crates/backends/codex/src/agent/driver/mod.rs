@@ -77,6 +77,57 @@ enum BusyAction {
     Reopen,
 }
 
+impl BusyAction {
+    fn reply<T>(result: oneshot::Sender<Result<T>>, outcome: Result<T>) -> Self {
+        let reopen = outcome_requires_reopen(&outcome);
+        drop(result.send(outcome));
+        if reopen { Self::Reopen } else { Self::Continue }
+    }
+}
+
+impl ActiveTurn<'_> {
+    fn cancel(&mut self, result: oneshot::Sender<Result<()>>) -> BusyAction {
+        let Some(cancel) = self.cancel.take() else {
+            drop(result.send(Err(NanocodeError::TurnNotCancellable)));
+            return BusyAction::Continue;
+        };
+        let _ = cancel.send(CancelKind::User);
+        *self.cancel_result = Some(result);
+        BusyAction::Break
+    }
+
+    async fn steer(&mut self, id: Option<String>, prompt: Prompt) -> Result<()> {
+        let steers = self
+            .steers
+            .upgrade()
+            .ok_or(NanocodeError::TurnNotSteerable)?;
+        self.accepted_steers
+            .retain(|receipt| receipt.1.delivery.get() == SteerDelivery::Pending);
+        let call_index = self
+            .model_call_index
+            .load(std::sync::atomic::Ordering::Acquire);
+        let Some(steer) = self
+            .execution_turn
+            .accept_steer(prompt.clone(), id.clone(), call_index)
+            .await?
+        else {
+            return Ok(());
+        };
+        Execution::accepted_input(self.input_events, &prompt, "steer", id.as_deref())?;
+        self.accepted_steers.push((
+            id,
+            SteerReceipt {
+                durable_index: steer.durable_index,
+                delivery: Arc::clone(&steer.delivery),
+            },
+        ));
+        steers.push(steer);
+        self.steer_preempt
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        Ok(())
+    }
+}
+
 impl AgentDriver {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -926,17 +977,16 @@ impl AgentDriver {
         mut active: Option<&mut ActiveTurn<'_>>,
     ) -> BusyAction {
         let mut reopen = false;
-        let command = match incoming {
-            Some(cmd) => match Box::pin(self.accept_command(cmd, &mut reopen)).await {
-                Some(cmd) => Some(cmd),
-                None if reopen => return BusyAction::Reopen,
-                None => return BusyAction::Continue,
-            },
-            None => None,
-        };
-        let Some(command) = command else {
+        let Some(command) = incoming else {
             self.intake = Intake::Detached;
             return BusyAction::Break;
+        };
+        let Some(command) = Box::pin(self.accept_command(command, &mut reopen)).await else {
+            return if reopen {
+                BusyAction::Reopen
+            } else {
+                BusyAction::Continue
+            };
         };
         match command {
             Command::Prompt { turn, .. } => {
@@ -972,28 +1022,14 @@ impl AgentDriver {
                     };
                     let outcome = match unfinished {
                         Ok(true) => Err(NanocodeError::TurnNotSteerable),
-                        Ok(false) => accept_turn_steer(
-                            active.input_events,
-                            active.steers,
-                            active.steer_preempt,
-                            active.accepted_steers,
-                            request_id.clone(),
-                            active.execution_turn,
-                            active.model_call_index,
-                            turn.prompt.clone(),
-                        )
-                        .await
-                        .map(|()| PromptRouteKind::Steered),
+                        Ok(false) => active
+                            .steer(request_id.clone(), turn.prompt.clone())
+                            .await
+                            .map(|()| PromptRouteKind::Steered),
                         Err(error) => Err(error),
                     };
                     if !matches!(outcome, Err(NanocodeError::TurnNotSteerable)) {
-                        let reopen = outcome_requires_reopen(&outcome);
-                        drop(route_result.send(outcome));
-                        return if reopen {
-                            BusyAction::Reopen
-                        } else {
-                            BusyAction::Continue
-                        };
+                        return BusyAction::reply(route_result, outcome);
                     }
                 }
                 let mut reopen = false;
@@ -1024,30 +1060,14 @@ impl AgentDriver {
                         if let Some(active) = active.as_deref_mut()
                             && target == active.key
                         {
-                            let Some(cancel) = active.cancel.take() else {
-                                drop(result.send(Err(NanocodeError::TurnNotCancellable)));
-                                return BusyAction::Continue;
-                            };
-                            let _ = cancel.send(CancelKind::User);
-                            *active.cancel_result = Some(result);
-                            return BusyAction::Break;
+                            return active.cancel(result);
                         }
                         let outcome = self.cancel_queued(target).await;
-                        let reopen = outcome_requires_reopen(&outcome);
-                        drop(result.send(outcome));
-                        if reopen {
-                            BusyAction::Reopen
-                        } else {
-                            BusyAction::Continue
-                        }
+                        BusyAction::reply(result, outcome)
                     }
                     ControlAction::CancelActive => {
-                        if let Some(active) = active.as_deref_mut()
-                            && let Some(cancel) = active.cancel.take()
-                        {
-                            let _ = cancel.send(CancelKind::User);
-                            *active.cancel_result = Some(result);
-                            return BusyAction::Break;
+                        if let Some(active) = active.as_deref_mut() {
+                            return active.cancel(result);
                         }
                         drop(result.send(Err(NanocodeError::TurnNotCancellable)));
                         BusyAction::Continue
@@ -1094,29 +1114,13 @@ impl AgentDriver {
                             }));
                             return BusyAction::Continue;
                         }
-                        let outcome = accept_turn_steer(
-                            active.input_events,
-                            active.steers,
-                            active.steer_preempt,
-                            active.accepted_steers,
-                            id.clone(),
-                            active.execution_turn,
-                            active.model_call_index,
-                            prompt,
-                        )
-                        .await;
+                        let outcome = active.steer(id.clone(), prompt).await;
                         if let (Some(id), Some(input)) = (id, receipt)
                             && outcome.is_ok()
                         {
                             active.steer_ids.insert(id, (input, false));
                         }
-                        let reopen = outcome_requires_reopen(&outcome);
-                        drop(result.send(outcome));
-                        if reopen {
-                            BusyAction::Reopen
-                        } else {
-                            BusyAction::Continue
-                        }
+                        BusyAction::reply(result, outcome)
                     }
                     _ => BusyAction::Continue,
                 }
@@ -1144,13 +1148,7 @@ impl AgentDriver {
                     } else {
                         Ok(false)
                     };
-                let reopen = outcome_requires_reopen(&outcome);
-                drop(result.send(outcome));
-                if reopen {
-                    BusyAction::Reopen
-                } else {
-                    BusyAction::Continue
-                }
+                BusyAction::reply(result, outcome)
             }
             Command::SideQuestion { question, result } => {
                 let checkpoint = if let Some(active) = active.as_deref() {
@@ -1939,39 +1937,6 @@ fn error_requires_stop(error: &NanocodeError) -> bool {
             .responses_error()
             .is_some_and(|source| source.is_misalignment_policy_violation()),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn accept_turn_steer(
-    events: &EventSink,
-    steers: &SteerSender,
-    preempt: &watch::Sender<u64>,
-    accepted: &mut Vec<(Option<String>, SteerReceipt)>,
-    id: Option<String>,
-    execution_turn: &ExecutionTurn,
-    model_call_index: &std::sync::atomic::AtomicU32,
-    prompt: Prompt,
-) -> Result<()> {
-    let steers = steers.upgrade().ok_or(NanocodeError::TurnNotSteerable)?;
-    accepted.retain(|receipt| receipt.1.delivery.get() == SteerDelivery::Pending);
-    let call_index = model_call_index.load(std::sync::atomic::Ordering::Acquire);
-    let Some(steer) = execution_turn
-        .accept_steer(prompt.clone(), id.clone(), call_index)
-        .await?
-    else {
-        return Ok(());
-    };
-    Execution::accepted_input(events, &prompt, "steer", id.as_deref())?;
-    accepted.push((
-        id,
-        SteerReceipt {
-            durable_index: steer.durable_index,
-            delivery: Arc::clone(&steer.delivery),
-        },
-    ));
-    steers.push(steer);
-    preempt.send_modify(|generation| *generation = generation.wrapping_add(1));
-    Ok(())
 }
 
 fn settle_cancelled_queued_turn(

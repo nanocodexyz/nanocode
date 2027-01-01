@@ -68,7 +68,6 @@ impl FileHost for Workspace {
 fn status(finished: &Finished) -> (i32, Option<String>) {
     match &finished.ran.ended {
         Ended::Exited(_) if sim::mutated(Mutation::ExitIgnored) => (0, None),
-        // Killed by a signal: the status a parent shell's `$?` shows for it.
         Ended::Exited(status) if *status < 0 => (
             128 - status,
             Some(format!("the command was killed by signal {}", -status)),
@@ -212,8 +211,7 @@ impl ShellExecutor for Workspace {
             let output = String::from_utf8_lossy(&output).into_owned();
             let limit = effective_token_limit(command.max_output_tokens);
             let raw_tokens = output.len().div_ceil(4);
-            let (output, truncated) =
-                redact_and_limit_in(output, &[], limit, command.output_unit);
+            let (output, truncated) = redact_and_limit_in(output, &[], limit, command.output_unit);
             ExecCommandResult {
                 error: None,
                 chunk_id: None,

@@ -10,80 +10,44 @@ macro_rules! __trace_names {
     (@ [$($out:expr),*] $($k:ident).+ = ?$val:expr, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)] $($rest)*)
     };
-    (@ [$($out:expr),*] $($k:ident).+ = ?$val:expr) => {
-        $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)])
-    };
     (@ [$($out:expr),*] $($k:ident).+ = %$val:expr, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)] $($rest)*)
-    };
-    (@ [$($out:expr),*] $($k:ident).+ = %$val:expr) => {
-        $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)])
     };
     (@ [$($out:expr),*] $($k:ident).+ = $val:expr, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)] $($rest)*)
     };
-    (@ [$($out:expr),*] $($k:ident).+ = $val:expr) => {
-        $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)])
-    };
     (@ [$($out:expr),*] $($k:ident).+, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)] $($rest)*)
-    };
-    (@ [$($out:expr),*] $($k:ident).+) => {
-        $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)])
     };
     (@ [$($out:expr),*] ?$($k:ident).+, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)] $($rest)*)
     };
-    (@ [$($out:expr),*] ?$($k:ident).+) => {
-        $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)])
-    };
     (@ [$($out:expr),*] %$($k:ident).+, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)] $($rest)*)
-    };
-    (@ [$($out:expr),*] %$($k:ident).+) => {
-        $crate::__trace_names!(@ [$($out,)* ::core::stringify!($($k).+)])
     };
     (@ [$($out:expr),*] $k:literal = ?$val:expr, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* $k] $($rest)*)
     };
-    (@ [$($out:expr),*] $k:literal = ?$val:expr) => {
-        $crate::__trace_names!(@ [$($out,)* $k])
-    };
     (@ [$($out:expr),*] $k:literal = %$val:expr, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* $k] $($rest)*)
-    };
-    (@ [$($out:expr),*] $k:literal = %$val:expr) => {
-        $crate::__trace_names!(@ [$($out,)* $k])
     };
     (@ [$($out:expr),*] $k:literal = $val:expr, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* $k] $($rest)*)
     };
-    (@ [$($out:expr),*] $k:literal = $val:expr) => {
-        $crate::__trace_names!(@ [$($out,)* $k])
-    };
     (@ [$($out:expr),*] { $k:expr } = ?$val:expr, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* $k] $($rest)*)
-    };
-    (@ [$($out:expr),*] { $k:expr } = ?$val:expr) => {
-        $crate::__trace_names!(@ [$($out,)* $k])
     };
     (@ [$($out:expr),*] { $k:expr } = %$val:expr, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* $k] $($rest)*)
     };
-    (@ [$($out:expr),*] { $k:expr } = %$val:expr) => {
-        $crate::__trace_names!(@ [$($out,)* $k])
-    };
     (@ [$($out:expr),*] { $k:expr } = $val:expr, $($rest:tt)*) => {
         $crate::__trace_names!(@ [$($out,)* $k] $($rest)*)
-    };
-    (@ [$($out:expr),*] { $k:expr } = $val:expr) => {
-        $crate::__trace_names!(@ [$($out,)* $k])
     };
     (@ [$($out:expr),*] $($rest:tt)+) => {
         &["message" $(, $out)*]
     };
     ($($fields:tt)*) => {
-        $crate::__trace_names!(@ [] $($fields)*)
+        $crate::__trace_names!(@ [] $($fields)* ,)
     };
 }
 
@@ -99,80 +63,44 @@ macro_rules! __trace_values {
     (@ [$($out:expr),*] $($k:ident).+ = ?$val:expr, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::debug(&$val) as &dyn $crate::field::Value)] $($rest)*)
     };
-    (@ [$($out:expr),*] $($k:ident).+ = ?$val:expr) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::debug(&$val) as &dyn $crate::field::Value)])
-    };
     (@ [$($out:expr),*] $($k:ident).+ = %$val:expr, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::display(&$val) as &dyn $crate::field::Value)] $($rest)*)
-    };
-    (@ [$($out:expr),*] $($k:ident).+ = %$val:expr) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::display(&$val) as &dyn $crate::field::Value)])
     };
     (@ [$($out:expr),*] $($k:ident).+ = $val:expr, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$val as &dyn $crate::field::Value)] $($rest)*)
     };
-    (@ [$($out:expr),*] $($k:ident).+ = $val:expr) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$val as &dyn $crate::field::Value)])
-    };
     (@ [$($out:expr),*] $($k:ident).+, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$($k).+ as &dyn $crate::field::Value)] $($rest)*)
-    };
-    (@ [$($out:expr),*] $($k:ident).+) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$($k).+ as &dyn $crate::field::Value)])
     };
     (@ [$($out:expr),*] ?$($k:ident).+, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::debug(&$($k).+) as &dyn $crate::field::Value)] $($rest)*)
     };
-    (@ [$($out:expr),*] ?$($k:ident).+) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::debug(&$($k).+) as &dyn $crate::field::Value)])
-    };
     (@ [$($out:expr),*] %$($k:ident).+, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::display(&$($k).+) as &dyn $crate::field::Value)] $($rest)*)
-    };
-    (@ [$($out:expr),*] %$($k:ident).+) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::display(&$($k).+) as &dyn $crate::field::Value)])
     };
     (@ [$($out:expr),*] $k:literal = ?$val:expr, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::debug(&$val) as &dyn $crate::field::Value)] $($rest)*)
     };
-    (@ [$($out:expr),*] $k:literal = ?$val:expr) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::debug(&$val) as &dyn $crate::field::Value)])
-    };
     (@ [$($out:expr),*] $k:literal = %$val:expr, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::display(&$val) as &dyn $crate::field::Value)] $($rest)*)
-    };
-    (@ [$($out:expr),*] $k:literal = %$val:expr) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::display(&$val) as &dyn $crate::field::Value)])
     };
     (@ [$($out:expr),*] $k:literal = $val:expr, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$val as &dyn $crate::field::Value)] $($rest)*)
     };
-    (@ [$($out:expr),*] $k:literal = $val:expr) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$val as &dyn $crate::field::Value)])
-    };
     (@ [$($out:expr),*] { $k:expr } = ?$val:expr, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::debug(&$val) as &dyn $crate::field::Value)] $($rest)*)
-    };
-    (@ [$($out:expr),*] { $k:expr } = ?$val:expr) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::debug(&$val) as &dyn $crate::field::Value)])
     };
     (@ [$($out:expr),*] { $k:expr } = %$val:expr, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::display(&$val) as &dyn $crate::field::Value)] $($rest)*)
     };
-    (@ [$($out:expr),*] { $k:expr } = %$val:expr) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$crate::field::display(&$val) as &dyn $crate::field::Value)])
-    };
     (@ [$($out:expr),*] { $k:expr } = $val:expr, $($rest:tt)*) => {
         $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$val as &dyn $crate::field::Value)] $($rest)*)
-    };
-    (@ [$($out:expr),*] { $k:expr } = $val:expr) => {
-        $crate::__trace_values!(@ [$($out,)* ::core::option::Option::Some(&$val as &dyn $crate::field::Value)])
     };
     (@ [$($out:expr),*] $($rest:tt)+) => {
         &[::core::option::Option::Some(&::core::format_args!($($rest)+) as &dyn $crate::field::Value) $(, $out)*]
     };
     ($fields:expr, $($values:tt)*) => {
-        $fields.value_set_all($crate::__trace_values!(@ [] $($values)*))
+        $fields.value_set_all($crate::__trace_values!(@ [] $($values)* ,))
     };
 }
 

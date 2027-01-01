@@ -18,23 +18,8 @@ pub(super) async fn run_aside(
     messages: Vec<Message>,
     patch: impl FnOnce(&mut MessagesRequest),
 ) -> std::result::Result<Option<MessageResponse>, ClaudeError> {
-    let mut req = MessagesRequest {
-        model,
-        max_tokens,
-        cache_control: None,
-        output_config: None,
-        speed: None,
-        effort_updates: false,
-        thinking: None,
-        context_management: None,
-        compaction: None,
-        diagnostics: None,
-        tool_choice: None,
-        system: Some(Arc::new(system)),
-        messages,
-        container: None,
-        tools: Vec::new(),
-    };
+    let mut req = base_messages_request(model, max_tokens, messages);
+    req.system = Some(Arc::new(system));
     patch(&mut req);
     client.prepare_request(&mut req);
     let mut stream = client.stream(&req).await?;

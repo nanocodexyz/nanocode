@@ -168,7 +168,7 @@ struct PagedRecord {
 
 type PagedMessages = BTreeMap<usize, (Value, serde_json::Map<String, Value>)>;
 
-fn json_bytes(payloads: &[EncodedPayload]) -> u64 {
+pub(crate) fn json_bytes(payloads: &[EncodedPayload]) -> u64 {
     payloads
         .iter()
         .filter_map(|p| p.json().ok())
@@ -1429,22 +1429,21 @@ fn claude_transcript(checkpoint: &Value, prompts: &[AdmittedPrompt]) -> Vec<Tran
                                 items.push(TranscriptItem::Reasoning(t.into()));
                             }
                         }
-                        Some("tool_use" | "server_tool_use") => items.push(TranscriptItem::Tool {
-                            call_id: block["id"].as_str().unwrap_or_default().into(),
-                            name: block["name"].as_str().unwrap_or_default().into(),
-                            arguments: block["input"].to_string(),
-                            parent_call_id: None,
-                        }),
-                        Some("mcp_tool_use") => items.push(TranscriptItem::Tool {
-                            call_id: block["id"].as_str().unwrap_or_default().into(),
-                            name: format!(
-                                "mcp__{}__{}",
-                                block["server_name"].as_str().unwrap_or_default(),
-                                block["name"].as_str().unwrap_or_default()
-                            ),
-                            arguments: block["input"].to_string(),
-                            parent_call_id: None,
-                        }),
+                        Some(kind @ ("tool_use" | "server_tool_use" | "mcp_tool_use")) => {
+                            let name = block["name"].as_str().unwrap_or_default();
+                            let name = if kind == "mcp_tool_use" {
+                                let server = block["server_name"].as_str().unwrap_or_default();
+                                format!("mcp__{server}__{name}")
+                            } else {
+                                name.into()
+                            };
+                            items.push(TranscriptItem::Tool {
+                                call_id: block["id"].as_str().unwrap_or_default().into(),
+                                name,
+                                arguments: block["input"].to_string(),
+                                parent_call_id: None,
+                            });
+                        }
                         _ => {}
                     }
                 }

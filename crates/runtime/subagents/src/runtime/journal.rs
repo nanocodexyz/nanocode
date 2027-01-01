@@ -13,23 +13,50 @@ fn encode_snapshot(
     })
 }
 
+impl AgentScope {
+    fn collect_journal(
+        &mut self,
+        root: &str,
+        registry: &Registry,
+        cache: &mut durable::JournalCache,
+    ) -> IoResult<durable::JournalSnapshot> {
+        cache.track(
+            registry
+                .checkpoint_changes
+                .update(|changes| changes.remove(root))
+                .into_iter()
+                .flatten(),
+        );
+        cache.track(self.sessions.take_changed());
+        self.journal_snapshot(root, &registry.checkpoints.get(), cache)
+    }
+}
+
 impl Registry {
     async fn flush_finals(
         &self,
         root: &str,
         store: &dyn SubagentStore,
         finals: Vec<(JournalWrite, oneshot::Sender<IoResult<()>>)>,
-        slot: &mut Option<nanocode_agent_core::backend::DeferredJournal>,
-        saved: &mut Option<String>,
-        recorded: &mut HashMap<String, Arc<str>>,
-        cache: &mut durable::JournalCache,
-        awaiting: Vec<oneshot::Sender<IoResult<()>>>,
+        writer: &mut JournalWriter,
+        deferred: bool,
     ) -> bool {
         if finals.is_empty() {
             return false;
         }
-        if let Some(open) = slot.take() {
-            let filled = self.fill_journal(root, open, saved, recorded, cache).await;
+        let awaiting = if deferred {
+            std::mem::take(&mut writer.deferred)
+        } else {
+            Vec::new()
+        };
+        if let Some(open) = writer.slot.take() {
+            let filled = match open.await {
+                Ok((fill, commit)) => self
+                    .fill_with(root, fill, writer)
+                    .await
+                    .map(|saving| (commit, saving)),
+                Err(_) => None,
+            };
             acknowledge_deferred(
                 self.this.get().cloned().unwrap_or_default(),
                 root,
@@ -38,27 +65,22 @@ impl Registry {
             );
         }
         for (write, done) in finals {
-            *saved = None;
+            writer.saved = None;
             let _ = done.send(self.save_write(root, store, write).await);
         }
         true
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn write_journal<'a>(
         &'a self,
         root: &'a str,
         requests: Vec<JournalRequest>,
-        saved: &'a mut Option<String>,
-        recorded: &'a mut HashMap<String, Arc<str>>,
-        cache: &'a mut durable::JournalCache,
         fenced: bool,
-        slot: &'a mut Option<nanocode_agent_core::backend::DeferredJournal>,
-        deferrable: &'a mut bool,
-        awaiting: &'a mut Vec<oneshot::Sender<IoResult<()>>>,
+        writer: &'a mut JournalWriter,
     ) -> RegistryFuture<'a, (bool, JournalSave)> {
         Box::pin(async move {
+            let cache = &mut writer.cache;
             let gate = self
                 .claims
                 .read(|c| c.restored.get(root).map(|g| g.borrow().clone()));
@@ -94,7 +116,7 @@ impl Registry {
                 return (true, JournalSave::Idle);
             };
             let mut owned_cache = std::mem::take(cache);
-            let defer = *deferrable;
+            let defer = !writer.immediate;
             let (snapshot, finished, waiters, returned_cache, wanted) = self
                 .with_state(root, move |state, root| {
                     let _span =
@@ -124,17 +146,8 @@ impl Registry {
                             }
                             wanted = !waiters.is_empty() || (background && !scope.life.frozen());
                             scope.cool(root, &reg, &mut owned_cache);
-                            let snap = (wanted && !defer).then(|| {
-                                owned_cache.track(
-                                    reg.checkpoint_changes
-                                        .update(|c| c.remove(root))
-                                        .into_iter()
-                                        .flatten(),
-                                );
-                                owned_cache.track(scope.sessions.take_changed());
-                                let checkpoints = reg.checkpoints.get();
-                                scope.journal_snapshot(root, &checkpoints, &mut owned_cache)
-                            });
+                            let snap = (wanted && !defer)
+                                .then(|| scope.collect_journal(root, &reg, &mut owned_cache));
                             (snap, scope.life.frozen())
                         }
                     };
@@ -143,38 +156,24 @@ impl Registry {
                 .await;
             *cache = returned_cache;
             if defer && wanted {
-                let deferred = match slot {
+                let deferred = match writer.slot {
                     Some(_) => Ok(true),
                     None => store.save_deferred(root).await.map(|open| {
                         let ok = open.is_some();
-                        *slot = open;
+                        writer.slot = open;
                         ok
                     }),
                 };
                 match deferred {
                     Ok(true) => {
-                        awaiting.extend(waiters.into_iter().map(|(_, d)| d));
-                        let taken = if finals.is_empty() {
-                            Vec::new()
-                        } else {
-                            std::mem::take(awaiting)
-                        };
+                        writer.deferred.extend(waiters.into_iter().map(|(_, d)| d));
                         let closed = self
-                            .flush_finals(
-                                root,
-                                store.as_ref(),
-                                finals,
-                                slot,
-                                saved,
-                                recorded,
-                                cache,
-                                taken,
-                            )
+                            .flush_finals(root, store.as_ref(), finals, writer, true)
                             .await;
                         return (finished || closed, JournalSave::Saved);
                     }
                     Ok(false) => {
-                        *deferrable = false;
+                        writer.immediate = true;
                         let requeued: Vec<_> = waiters
                             .into_iter()
                             .map(|(scope, done)| JournalRequest::Persist { scope, done })
@@ -184,11 +183,7 @@ impl Registry {
                                     .map(|(write, done)| JournalRequest::Final { write, done }),
                             )
                             .collect();
-                        return Box::pin(self.write_journal(
-                            root, requeued, saved, recorded, cache, fenced, slot, deferrable,
-                            awaiting,
-                        ))
-                        .await;
+                        return self.write_journal(root, requeued, fenced, writer).await;
                     }
                     Err(error) => {
                         let save = if is_fenced(&error) {
@@ -201,16 +196,7 @@ impl Registry {
                             let _ = done.send(Err(copy_error(&error)));
                         }
                         let closed = self
-                            .flush_finals(
-                                root,
-                                store.as_ref(),
-                                finals,
-                                slot,
-                                saved,
-                                recorded,
-                                cache,
-                                Vec::new(),
-                            )
+                            .flush_finals(root, store.as_ref(), finals, writer, false)
                             .await;
                         return (finished || closed, save);
                     }
@@ -223,7 +209,9 @@ impl Registry {
                 Some(Err(e)) => Err(e),
                 Some(Ok(encoded)) => {
                     let records = &encoded.records;
-                    if waiters.is_empty() && saved.as_deref() == Some(encoded.payload.as_str()) {
+                    if waiters.is_empty()
+                        && writer.saved.as_deref() == Some(encoded.payload.as_str())
+                    {
                         self.acknowledge(root, &encoded.acknowledged);
                         cache.committed(encoded);
                         Ok(())
@@ -245,13 +233,18 @@ impl Registry {
                                 self.acknowledge(root, &encoded.acknowledged);
                                 cache.committed(encoded);
                                 if store.records_sessions() {
-                                    self.record_children(root, store.as_ref(), recorded).await;
+                                    self.record_children(
+                                        root,
+                                        store.as_ref(),
+                                        &mut writer.recorded,
+                                    )
+                                    .await;
                                 }
-                                *saved = Some(payload);
+                                writer.saved = Some(payload);
                                 Ok(())
                             }
                             Err(e) => {
-                                *saved = None;
+                                writer.saved = None;
                                 Err(e)
                             }
                         }
@@ -274,16 +267,7 @@ impl Registry {
                 Err(_) => JournalSave::Failed,
             };
             let closed = self
-                .flush_finals(
-                    root,
-                    store.as_ref(),
-                    finals,
-                    slot,
-                    saved,
-                    recorded,
-                    cache,
-                    Vec::new(),
-                )
+                .flush_finals(root, store.as_ref(), finals, writer, false)
                 .await;
             (finished || closed, save)
         })
@@ -331,11 +315,10 @@ impl Registry {
         &'a self,
         root: &'a str,
         fill: nanocode_agent_core::backend::JournalFill,
-        saved: &'a mut Option<String>,
-        recorded: &'a mut HashMap<String, Arc<str>>,
-        cache: &'a mut durable::JournalCache,
+        writer: &'a mut JournalWriter,
     ) -> RegistryFuture<'a, Option<Saving>> {
         Box::pin(async move {
+            let cache = &mut writer.cache;
             let (Some(store), Some(reg)) = (self.store_for(root), self.shared()) else {
                 return None;
             };
@@ -344,15 +327,7 @@ impl Registry {
                 .with_state(root, move |state, root| {
                     let snapshot = state.scopes.get_mut(root).map(|scope| {
                         scope.cool(root, &reg, &mut owned_cache);
-                        owned_cache.track(
-                            reg.checkpoint_changes
-                                .update(|c| c.remove(root))
-                                .into_iter()
-                                .flatten(),
-                        );
-                        owned_cache.track(scope.sessions.take_changed());
-                        let checkpoints = reg.checkpoints.get();
-                        scope.journal_snapshot(root, &checkpoints, &mut owned_cache)
+                        scope.collect_journal(root, &reg, &mut owned_cache)
                     });
                     (snapshot, owned_cache)
                 })
@@ -374,9 +349,10 @@ impl Registry {
             });
             cache.committed(encoded);
             if store.records_sessions() {
-                self.record_children(root, store.as_ref(), recorded).await;
+                self.record_children(root, store.as_ref(), &mut writer.recorded)
+                    .await;
             }
-            *saved = Some(payload);
+            writer.saved = Some(payload);
             Some(saving)
         })
     }

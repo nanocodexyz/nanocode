@@ -19,7 +19,6 @@ use sim::{Mutation, mutated};
 
 const END: u64 = i64::MAX as u64;
 
-/// How many times [`Board::catch_up`] tries a read that fails.
 pub const READ_TRIES: usize = 3;
 
 pub struct Board {
@@ -33,11 +32,8 @@ pub struct Board {
     contended: bool,
     chain: middleware::Chain,
     opened: checkpoint::Opened,
-    /// The seq of the last checkpoint this board saved or opened from.
     checkpointed: u64,
-    /// Cleared once the host says it keeps no checkpoints.
     checkpoints: bool,
-    /// The saver's fold while no save runs; empty while one does.
     saver: Arc<nanocode_sync::Slot<checkpoint::Shadow>>,
 }
 
@@ -50,8 +46,6 @@ impl Board {
         Self::open_into(host, scope, identity, Fold::new()).await
     }
 
-    /// Opens as open does, folding the scope's rows into fold (a retaining one, say) rather than an empty fold. A
-    /// fold reopened from a checkpoint takes fold's retention and kept labels.
     pub async fn open_into(
         host: Arc<dyn LogHost>,
         scope: &str,
@@ -147,10 +141,6 @@ impl Board {
         self.fold_rows(rows)
     }
 
-    /// Refreshes, trying a read that fails with a store error up to [`READ_TRIES`] times. A
-    /// failed refresh leaves the fold where it was, so it hides tasks, claims, steers and
-    /// phases that landed since: a caller that answers or decides from the fold calls this
-    /// and learns whether the fold is current.
     pub async fn catch_up(&mut self) -> Result<(), BoardError> {
         let tries = if mutated(Mutation::RefreshOnce) {
             1
@@ -166,12 +156,10 @@ impl Board {
         }
     }
 
-    /// The log scope this board reads and appends.
     pub fn scope(&self) -> &str {
         &self.scope
     }
 
-    /// The host this board reads and appends through.
     pub fn host(&self) -> &Arc<dyn LogHost> {
         &self.host
     }
@@ -254,8 +242,6 @@ impl Board {
     }
 }
 
-/// One write in a group: by another actor than the board's writer when `by` is set (a node
-/// committing for the agents it hosts), keyed for idempotence when `key` is set.
 #[derive(Clone, Debug)]
 pub struct Write {
     pub by: Option<String>,
@@ -281,9 +267,6 @@ impl Board {
         EventId(format!("{by}.{minted}"))
     }
 
-    /// Commits many writes as one group: their rows go down in one append at the fold's next
-    /// seq, and the fold judges each in order. Returns each write's verdict, in order, and how
-    /// many appends the group took.
     pub async fn submit_group(
         &mut self,
         writes: Vec<Write>,

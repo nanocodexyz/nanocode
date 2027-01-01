@@ -29,60 +29,34 @@ where
     }
 }
 
-pub async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-    let path = path.as_ref().to_owned();
-    asyncify(move || std::fs::read(path)).await
+macro_rules! asyncify_path {
+    ($(pub async fn $name:ident(path) -> $ret:ty;)*) => {
+        $(
+            pub async fn $name(path: impl AsRef<Path>) -> io::Result<$ret> {
+                let path = path.as_ref().to_owned();
+                asyncify(move || std::fs::$name(path)).await
+            }
+        )*
+    };
 }
 
-pub async fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
-    let path = path.as_ref().to_owned();
-    asyncify(move || std::fs::read_to_string(path)).await
+asyncify_path! {
+    pub async fn read(path) -> Vec<u8>;
+    pub async fn read_to_string(path) -> String;
+    pub async fn remove_file(path) -> ();
+    pub async fn remove_dir(path) -> ();
+    pub async fn remove_dir_all(path) -> ();
+    pub async fn create_dir(path) -> ();
+    pub async fn create_dir_all(path) -> ();
+    pub async fn canonicalize(path) -> PathBuf;
+    pub async fn metadata(path) -> Metadata;
+    pub async fn symlink_metadata(path) -> Metadata;
 }
 
 pub async fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let path = path.as_ref().to_owned();
     let contents = contents.as_ref().to_owned();
     asyncify(move || std::fs::write(path, contents)).await
-}
-
-pub async fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    asyncify(move || std::fs::remove_file(path)).await
-}
-
-pub async fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    asyncify(move || std::fs::remove_dir(path)).await
-}
-
-pub async fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    asyncify(move || std::fs::remove_dir_all(path)).await
-}
-
-pub async fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    asyncify(move || std::fs::create_dir(path)).await
-}
-
-pub async fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    asyncify(move || std::fs::create_dir_all(path)).await
-}
-
-pub async fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
-    let path = path.as_ref().to_owned();
-    asyncify(move || std::fs::canonicalize(path)).await
-}
-
-pub async fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
-    let path = path.as_ref().to_owned();
-    asyncify(move || std::fs::metadata(path)).await
-}
-
-pub async fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
-    let path = path.as_ref().to_owned();
-    asyncify(move || std::fs::symlink_metadata(path)).await
 }
 
 pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {

@@ -125,16 +125,7 @@ impl Registry {
                         .await
                         .map_or(true, |cp| cp.has_conversation());
                 let needs_assignment = !restored_conv && !conversation;
-                let (start, ready) = oneshot::channel();
-                let event_task = forward_events(
-                    root.to_owned(),
-                    id,
-                    parent_id,
-                    events,
-                    ready,
-                    Arc::downgrade(self),
-                    self.updates.clone(),
-                );
+                let (start, event_task) = self.forward_events(root, id, parent_id, events);
                 let (harness, task) = harness::spawn(
                     root.to_owned(),
                     id,
@@ -158,7 +149,7 @@ impl Registry {
                             .sessions
                             .get_mut(&id)
                             .expect("retained child");
-                        if matches!(s.status, AgentStatus::Closing | AgentStatus::Closed) {
+                        if s.status.closing_or_closed() {
                             return None;
                         }
                         s.descriptor.model = Some(context.model);

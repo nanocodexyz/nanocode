@@ -4,10 +4,7 @@ use crate::pending::{Pending, words_be};
 
 const BLOCK_BYTES: usize = 128;
 const MESSAGE_WORDS: usize = 16;
-const SHA384_OUTPUT_BYTES: usize = 48;
 const SHA512_OUTPUT_BYTES: usize = 64;
-const SHA512_224_OUTPUT_BYTES: usize = 28;
-const SHA512_256_OUTPUT_BYTES: usize = 32;
 
 const SHA384_INITIAL: [u64; 8] = [
     0xcbbb9d5dc1059ed8,
@@ -81,129 +78,45 @@ impl Engine {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Sha384(Engine);
+macro_rules! sha512_impl {
+    ($name:ident, $initial:expr, $out:literal) => {
+        #[derive(Clone, Debug)]
+        pub struct $name(Engine);
 
-impl Default for Sha384 {
-    fn default() -> Self {
-        Self::new()
-    }
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $name {
+            pub const OUTPUT_BYTES: usize = $out;
+
+            pub const fn new() -> Self {
+                Self(Engine::new($initial))
+            }
+
+            pub fn update(&mut self, bytes: &[u8]) {
+                self.0.update(bytes);
+            }
+
+            pub fn finalize(&self) -> [u8; $out] {
+                truncated(self.0.finalize())
+            }
+
+            pub fn digest(bytes: &[u8]) -> [u8; $out] {
+                let mut hasher = Self::new();
+                hasher.update(bytes);
+                hasher.finalize()
+            }
+        }
+    };
 }
 
-impl Sha384 {
-    pub const OUTPUT_BYTES: usize = SHA384_OUTPUT_BYTES;
-
-    pub const fn new() -> Self {
-        Self(Engine::new(SHA384_INITIAL))
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    pub fn finalize(&self) -> [u8; SHA384_OUTPUT_BYTES] {
-        words_be(self.0.finalize().map(u64::to_be_bytes))
-    }
-
-    pub fn digest(bytes: &[u8]) -> [u8; SHA384_OUTPUT_BYTES] {
-        let mut hasher = Self::new();
-        hasher.update(bytes);
-        hasher.finalize()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Sha512(Engine);
-
-impl Default for Sha512 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha512 {
-    pub const OUTPUT_BYTES: usize = SHA512_OUTPUT_BYTES;
-
-    pub const fn new() -> Self {
-        Self(Engine::new(SHA512_INITIAL))
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    pub fn finalize(&self) -> [u8; SHA512_OUTPUT_BYTES] {
-        words_be(self.0.finalize().map(u64::to_be_bytes))
-    }
-
-    pub fn digest(bytes: &[u8]) -> [u8; SHA512_OUTPUT_BYTES] {
-        let mut hasher = Self::new();
-        hasher.update(bytes);
-        hasher.finalize()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Sha512_224(Engine);
-
-impl Default for Sha512_224 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha512_224 {
-    pub const OUTPUT_BYTES: usize = SHA512_224_OUTPUT_BYTES;
-
-    pub const fn new() -> Self {
-        Self(Engine::new(SHA512_224_INITIAL))
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    pub fn finalize(&self) -> [u8; SHA512_224_OUTPUT_BYTES] {
-        truncated(self.0.finalize())
-    }
-
-    pub fn digest(bytes: &[u8]) -> [u8; SHA512_224_OUTPUT_BYTES] {
-        let mut hasher = Self::new();
-        hasher.update(bytes);
-        hasher.finalize()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Sha512_256(Engine);
-
-impl Default for Sha512_256 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha512_256 {
-    pub const OUTPUT_BYTES: usize = SHA512_256_OUTPUT_BYTES;
-
-    pub const fn new() -> Self {
-        Self(Engine::new(SHA512_256_INITIAL))
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    pub fn finalize(&self) -> [u8; SHA512_256_OUTPUT_BYTES] {
-        truncated(self.0.finalize())
-    }
-
-    pub fn digest(bytes: &[u8]) -> [u8; SHA512_256_OUTPUT_BYTES] {
-        let mut hasher = Self::new();
-        hasher.update(bytes);
-        hasher.finalize()
-    }
-}
+sha512_impl!(Sha384, SHA384_INITIAL, 48);
+sha512_impl!(Sha512, SHA512_INITIAL, 64);
+sha512_impl!(Sha512_224, SHA512_224_INITIAL, 28);
+sha512_impl!(Sha512_256, SHA512_256_INITIAL, 32);
 
 fn truncated<const OUTPUT_BYTES: usize>(state: [u64; 8]) -> [u8; OUTPUT_BYTES] {
     let full: [u8; SHA512_OUTPUT_BYTES] = words_be(state.map(u64::to_be_bytes));

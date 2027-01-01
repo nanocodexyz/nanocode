@@ -2,7 +2,7 @@ use super::{
     AgentEventKind as EK, ClaudeError as CE, ContentBlock as CB, ContentDelta as CD,
     HedgeOutcome as HO, HistoryMessage as HM, MessagesRequest as MReq, NanocodeError as NE,
     ResponseFailure as RF, ResponseOutcome as RO, ServerRecovery as SRec, StreamEvent as SE,
-    telemetry::{AttemptTiming, CallPipeline, CallTiming, ModelCallTiming, elapsed_ns},
+    telemetry::{AttemptTiming, CallPipeline, CallTiming, ModelCallTiming},
     *,
 };
 use crate::{
@@ -68,10 +68,7 @@ impl CallCtx<'_> {
             (None, Some(e)) => ModelCallCost::EstimatedFromUsage(e.amount().nano_usd()),
             (None, None) => ModelCallCost::Unpriced,
         };
-        let input_tokens = u
-            .input_tokens
-            .saturating_add(u.cache_read_input_tokens)
-            .saturating_add(u.cache_creation_input_tokens);
+        let input_tokens = input_tokens(u);
         let tool_calls = res
             .content
             .iter()

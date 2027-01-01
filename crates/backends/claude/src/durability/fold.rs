@@ -1,4 +1,5 @@
 use super::Referenced;
+use memchr::memmem::Finder;
 use nanocode_agent_core::input::{ImageDetail, Prompt};
 use nanocode_durability_core::{
     Base, BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError,
@@ -12,7 +13,7 @@ use nanocode_tool_host::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 mod cold_section;
 mod wire_text;
 use crate::agent::RenderPolicy;
@@ -64,9 +65,8 @@ pub(super) fn inflate_zstd(
     (!exact || plain.len() == size).then_some(plain)
 }
 pub(super) fn has_thinking_bytes(bytes: &[u8]) -> bool {
-    static TAIL: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
-    let finder = TAIL.get_or_init(|| memchr::memmem::Finder::new(br#"thinking""#));
-    let Some(at) = finder.find(bytes) else {
+    static TAIL: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(br#"thinking""#));
+    let Some(at) = TAIL.find(bytes) else {
         return false;
     };
     let rest = &bytes[at.saturating_sub(17)..];
@@ -75,32 +75,19 @@ pub(super) fn has_thinking_bytes(bytes: &[u8]) -> bool {
 }
 
 fn has_role_system_bytes(bytes: &[u8]) -> bool {
-    static FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
-    FINDER
-        .get_or_init(|| memchr::memmem::Finder::new(br#""role":"system""#))
-        .find(bytes)
-        .is_some()
+    static SYSTEM: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(br#""role":"system""#));
+    SYSTEM.find(bytes).is_some()
 }
 
 fn has_bash_bytes(bytes: &[u8]) -> bool {
-    static FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
-    FINDER
-        .get_or_init(|| memchr::memmem::Finder::new(BASH.as_bytes()))
-        .find(bytes)
-        .is_some()
+    static SHELL: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(BASH.as_bytes()));
+    SHELL.find(bytes).is_some()
 }
 
 fn has_output_config_bytes(bytes: &[u8]) -> bool {
-    static FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
-    FINDER
-        .get_or_init(|| memchr::memmem::Finder::new(OUTPUT_CONFIG.as_bytes()))
-        .find(bytes)
-        .is_some()
-}
-
-fn tool_use_id_finder() -> &'static memchr::memmem::Finder<'static> {
-    static FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
-    FINDER.get_or_init(|| memchr::memmem::Finder::new(TOOL_USE_ID.as_bytes()))
+    static CONFIG: LazyLock<Finder<'static>> =
+        LazyLock::new(|| Finder::new(OUTPUT_CONFIG.as_bytes()));
+    CONFIG.find(bytes).is_some()
 }
 
 fn check_wire_message_role(bytes: &[u8], prev_system: &mut bool, has_system: &mut bool) -> bool {
@@ -1241,7 +1228,8 @@ fn typed_results(message: &Message) -> Results {
 }
 fn json_results(json: &str) -> Results {
     let mut results = Vec::new();
-    for at in tool_use_id_finder().find_iter(json.as_bytes()) {
+    static IDS: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(TOOL_USE_ID.as_bytes()));
+    for at in IDS.find_iter(json.as_bytes()) {
         let id = &json[at + TOOL_USE_ID.len()..];
         let Some(end) = id.find('"') else {
             return Results::Unknown;
@@ -2290,10 +2278,7 @@ pub(crate) struct PendingSteer {
     pub(crate) after: u32,
 }
 const fn usage_is_empty(usage: &Usage) -> bool {
-    usage.input_tokens == 0
-        && usage.cache_read_input_tokens == 0
-        && usage.cache_creation_input_tokens == 0
-        && usage.output_tokens == 0
+    crate::agent::usage_tokens(usage) == 0
         && usage.reasoning_output_tokens == 0
         && usage.cache_creation.is_none()
         && usage.cost.is_none()
@@ -2353,6 +2338,7 @@ pub struct Lasting {
     #[serde(default, skip_serializing_if = "is_zero")]
     rapid: u8,
 }
+#[derive(Default)]
 pub(crate) struct Restored {
     pub(crate) messages: Vec<RestoredMessage>,
     pub(crate) words: Vec<Option<u32>>,
@@ -4362,11 +4348,7 @@ impl ClaudeFold {
                         .content
                         .iter()
                         .any(|block| matches!(block, ContentBlock::ToolUse { .. })),
-                    tokens: usage
-                        .input_tokens
-                        .saturating_add(usage.cache_read_input_tokens)
-                        .saturating_add(usage.cache_creation_input_tokens)
-                        .saturating_add(usage.output_tokens),
+                    tokens: crate::agent::usage_tokens(&usage),
                     usage: Some(usage.clone()),
                     coursed: false,
                     stop: response.stop_reason,
@@ -5199,28 +5181,11 @@ impl ClaudeFold {
     }
 }
 #[cfg(not(target_family = "wasm"))]
-fn spliced_wire_body(
-    messages: &[Message],
-    effort_updates: bool,
-) -> Result<Option<Vec<u8>>, String> {
-    let cache = nanocode_backend_claude_client::WireCache::default();
-    let head = nanocode_backend_claude_client::MessagesRequest {
-        model: "claude-sonnet-4-6".to_owned(),
-        max_tokens: 1024,
-        cache_control: None,
-        output_config: None,
-        speed: None,
-        tool_choice: None,
-        thinking: None,
-        context_management: None,
-        compaction: None,
-        diagnostics: None,
-        system: None,
-        messages: Vec::new(),
-        container: None,
-        tools: Vec::new(),
-        effort_updates,
-    };
+fn fixture_cache(messages: &[Message], effort_updates: bool) -> Result<crate::WireCache, String> {
+    let cache = crate::WireCache::default();
+    let mut head =
+        crate::agent::base_messages_request("claude-sonnet-4-6".into(), 1024, Vec::new());
+    head.effort_updates = effort_updates;
     let client = nanocode_backend_claude_client::ClaudeClient::messages_api(
         "https://api.anthropic.com",
         "sk-ant-test",
@@ -5231,6 +5196,14 @@ fn spliced_wire_body(
     client
         .prepare_cached_wire(&head, messages, true, Some(&cache))
         .map_err(|error| format!("wire prepare: {error}"))?;
+    Ok(cache)
+}
+#[cfg(not(target_family = "wasm"))]
+fn spliced_wire_body(
+    messages: &[Message],
+    effort_updates: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let cache = fixture_cache(messages, effort_updates)?;
     let section = cache
         .harvest_wire_body(false)
         .ok_or_else(|| "wire_body section was not harvested".to_owned())?;
@@ -5302,34 +5275,7 @@ pub fn fold_cold_fixture_for_sim(marked: bool) -> Result<Vec<u8>, String> {
             )
         })
         .collect();
-    let cache = nanocode_backend_claude_client::WireCache::default();
-    let head = nanocode_backend_claude_client::MessagesRequest {
-        model: "claude-sonnet-4-6".to_owned(),
-        max_tokens: 1024,
-        cache_control: None,
-        output_config: None,
-        speed: None,
-        tool_choice: None,
-        thinking: None,
-        context_management: None,
-        compaction: None,
-        diagnostics: None,
-        system: None,
-        messages: Vec::new(),
-        container: None,
-        tools: Vec::new(),
-        effort_updates: false,
-    };
-    let client = nanocode_backend_claude_client::ClaudeClient::messages_api(
-        "https://api.anthropic.com",
-        "sk-ant-test",
-        std::time::Duration::from_secs(5),
-        std::time::Duration::from_secs(5),
-    )
-    .map_err(|error| format!("client: {error}"))?;
-    client
-        .prepare_cached_wire(&head, &messages, true, Some(&cache))
-        .map_err(|error| format!("wire prepare: {error}"))?;
+    let cache = fixture_cache(&messages, false)?;
     let section = cache
         .harvest_wire_body(false)
         .ok_or_else(|| "no request body was harvested".to_owned())?;
@@ -5422,25 +5368,11 @@ pub fn fold_cold_reading_for_sim(fixture: &[u8]) -> Result<String, String> {
 #[doc(hidden)]
 pub fn check_compaction_fold_for_sim(seed: u64) -> std::result::Result<(bool, bool, u32), String> {
     let mut fold = ClaudeFold::default();
-    let template = MessagesRequest {
-        model: "claude-opus-5-5".to_owned(),
-        max_tokens: 4096,
-        cache_control: None,
-        output_config: None,
-        speed: None,
-        tool_choice: None,
-        thinking: None,
-        context_management: None,
-        compaction: None,
-        diagnostics: None,
-        system: Some(std::sync::Arc::new(
-            serde_json::json!([{"type": "text", "text": "sys"}]),
-        )),
-        messages: Vec::new(),
-        container: None,
-        tools: Vec::new(),
-        effort_updates: false,
-    };
+    let mut template =
+        crate::agent::base_messages_request("claude-opus-5-5".into(), 4096, Vec::new());
+    template.system = Some(Arc::new(
+        serde_json::json!([{"type": "text", "text": "sys"}]),
+    ));
     let decision = ClaudeDecision::Template {
         request: template,
         tool_result_tokens: 10_000,

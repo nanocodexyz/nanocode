@@ -69,15 +69,10 @@ pub struct Counters {
     pub start_failures: u64,
     pub retire_failures: u64,
     pub waits: u64,
-    /// Board appends the passes' op groups took (one per round of a group).
     pub appends: u64,
-    /// Ops the passes sent to the board in groups.
     pub ops: u64,
 }
 
-/// One pass's board ops, sent as one `Board::submit_group` so a pass with many spawns, starts
-/// and settles commits them in one or two appends instead of one per op. Starts wait for the
-/// group: an agent starts only once its intent's claim landed and is held.
 #[derive(Default)]
 struct Staged {
     writes: Vec<Write>,
@@ -264,9 +259,6 @@ impl Dispatcher {
         }
     }
 
-    /// Stages one action's ops into the pass's group, or acts at once for retires and waits. An
-    /// action that must see the group's ops land first flushes it, so its ops are computed
-    /// against a fold that includes the earlier ones, as one op at a time did.
     async fn act(
         &mut self,
         pool: &dyn Pool,
@@ -276,8 +268,6 @@ impl Dispatcher {
         failures: &mut Vec<Failure>,
         acted: &mut bool,
     ) -> Result<Option<Failure>, DispatchError> {
-        // A retire writes its own ops (releasing what the agent held) and must see the earlier
-        // ones land first, as must an action on an intent the group already touches.
         if matches!(action, Action::Retire { .. })
             || intent_of(action).is_some_and(|intent| staged.intents.contains(intent))
         {
@@ -329,10 +319,6 @@ impl Dispatcher {
         }));
     }
 
-    /// Sends the staged ops as one group, then starts each staged spawn whose intent the
-    /// dispatcher now holds. Every op gets its own verdict: a rejected one (another writer's
-    /// claim, a stale fence, a cap) is skipped as one op at a time skipped it, and a store error
-    /// on one op still lets the others' starts go ahead before the pass reports it.
     async fn flush(
         &mut self,
         pool: &dyn Pool,

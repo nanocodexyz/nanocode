@@ -21,35 +21,23 @@ type CompletionGroup = Vec<(AgentId, u64, AgentStatus, String, u32)>;
 
 impl Registry {
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn deliver_message_with<'a>(
+    pub(crate) fn deliver_message<'a>(
         self: &'a Arc<Self>,
         session_id: &'a str,
         call_id: Option<&'a str>,
-        to: AgentId,
-        priority: MessagePriority,
-        purpose: MessagePurpose,
-        in_reply_to: Option<MessageId>,
-        body: String,
+        task: SendMessageTask,
         user: bool,
         minted: Option<MessageId>,
     ) -> RegistryFuture<'a, IoResult<MessageReceipt>> {
         Box::pin(async move {
-            let target = self.rehydrate(session_id, to, purpose).await?;
+            let target = self
+                .rehydrate(session_id, task.agent_id, task.purpose)
+                .await?;
             let session = session_id.to_owned();
             let call = call_id.map(str::to_owned);
             let (prepared, delivery) = self
                 .when_messages_flow(session_id, move |state| -> IoResult<_> {
-                    let prepared = state.prepare_message(
-                        &session,
-                        to,
-                        priority,
-                        purpose,
-                        in_reply_to,
-                        body,
-                        user,
-                        minted,
-                    )?;
+                    let prepared = state.prepare_message(&session, task, user, minted)?;
                     let delivery = prepared
                         .harness
                         .enqueue_delivery(prepared.message.clone())?;
@@ -215,6 +203,40 @@ impl Registry {
         })
     }
 
+    async fn ready_completions(
+        self: &Arc<Self>,
+        parent: &Agent,
+        root: &str,
+        completions: impl IntoIterator<Item = (AgentId, u64)>,
+    ) -> IoResult<Vec<(AgentId, u64)>> {
+        let mut ready = Vec::new();
+        let mut parked_any = false;
+        for (id, rev) in completions {
+            if self.route_claimed(root, id, rev) {
+                continue;
+            }
+            let Some((_, _, _, parked)) = self.peek_completion(root, id, rev).await else {
+                continue;
+            };
+            if parked || self.park_completion(root, id, rev, false).await {
+                self.watch_root(root, parent);
+                parked_any |= !parked;
+                continue;
+            }
+            ready.push((id, rev));
+        }
+        if (parked_any || !ready.is_empty())
+            && self.store_for(root).is_some()
+            && let Err(error) = self.persist_durably(root).await
+        {
+            for &(id, rev) in &ready {
+                self.retry_completion(root, id, rev);
+            }
+            return Err(error);
+        }
+        Ok(ready)
+    }
+
     #[inline(never)]
     pub(super) fn dispatch_parent<'a>(
         self: &'a Arc<Self>,
@@ -230,24 +252,12 @@ impl Registry {
                 ));
             }
             let _warm = self.warm(root, vec![id]).await?;
-            if self.route_claimed(root, id, revision) {
-                return Ok(Routed::Skipped);
-            }
-            let Some((_, _, _, parked)) = self.peek_completion(root, id, revision).await else {
-                return Ok(Routed::Skipped);
-            };
-            if parked || self.park_completion(root, id, revision, false).await {
-                self.watch_root(root, parent);
-                if !parked && self.store_for(root).is_some() {
-                    self.persist_durably(root).await?;
-                }
-                return Ok(Routed::Skipped);
-            }
-            if self.store_for(root).is_some()
-                && let Err(error) = self.persist_durably(root).await
+            if self
+                .ready_completions(parent, root, [(id, revision)])
+                .await?
+                .is_empty()
             {
-                self.retry_completion(root, id, revision);
-                return Err(error);
+                return Ok(Routed::Skipped);
             }
             if !self.claim_route(root, id, revision) {
                 return Ok(Routed::Skipped);
@@ -289,31 +299,7 @@ impl Registry {
             let _warm = self
                 .warm(root, completions.iter().map(|(id, _)| *id).collect())
                 .await?;
-            let mut ready = Vec::new();
-            let mut parked_any = false;
-            for (id, rev) in completions {
-                if self.route_claimed(root, id, rev) {
-                    continue;
-                }
-                let Some((_, _, _, parked)) = self.peek_completion(root, id, rev).await else {
-                    continue;
-                };
-                if parked || self.park_completion(root, id, rev, false).await {
-                    self.watch_root(root, parent);
-                    parked_any |= !parked;
-                    continue;
-                }
-                ready.push((id, rev));
-            }
-            if self.store_for(root).is_some()
-                && (parked_any || !ready.is_empty())
-                && let Err(error) = self.persist_durably(root).await
-            {
-                for &(id, rev) in &ready {
-                    self.retry_completion(root, id, rev);
-                }
-                return Err(error);
-            }
+            let ready = self.ready_completions(parent, root, completions).await?;
             let mut groups = Vec::<(Option<Arc<str>>, CompletionGroup)>::new();
             for (id, rev) in ready {
                 let Some((status, session_id, attempt, _)) =

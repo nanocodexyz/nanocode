@@ -888,21 +888,34 @@ impl CodeModeRuntime {
             limits: self.limits,
             journaling: Some((record, Some(plan))),
         }));
+        Some(
+            self.register_cell(cell, epoch, true)
+                .inspect(|cell| cell.yielded()),
+        )
+    }
+
+    fn register_cell(
+        &self,
+        cell: Arc<LiveCell>,
+        epoch: u64,
+        restored: bool,
+    ) -> Result<Arc<LiveCell>, Arc<LiveCell>> {
         let admitted = self.cells.update(|r| {
-            r.next_cell_id = r.next_cell_id.max(cell_id.saturating_add(1));
-            let ok = r.admits(epoch);
-            if ok {
-                r.live_cells.insert(cell_id, Arc::clone(&cell));
+            if restored {
+                r.next_cell_id = r.next_cell_id.max(cell.id.saturating_add(1));
             }
-            ok
+            if !r.admits(epoch) {
+                return false;
+            }
+            r.live_cells.insert(cell.id, Arc::clone(&cell));
+            true
         });
-        if !admitted {
-            retire_cell(&self.cells, &cell);
-            cell.request_terminate();
-            return Some(Err(cell));
+        if admitted {
+            return Ok(cell);
         }
-        cell.yielded();
-        Some(Ok(cell))
+        retire_cell(&self.cells, &cell);
+        cell.request_terminate();
+        Err(cell)
     }
 
     fn find_recorded_cell(&self, call_id: &str) -> Option<Arc<LiveCell>> {
@@ -1187,24 +1200,17 @@ impl CodeModeRuntime {
             limits: self.limits,
             journaling: record.map(|r| (r, None)),
         }));
-        let admitted = self.cells.update(|r| {
-            let ok = r.admits(epoch);
-            if ok {
-                r.live_cells.insert(cell_id, Arc::clone(&cell));
+        match self.register_cell(cell, epoch, false) {
+            Ok(cell) => Ok(cell),
+            Err(cell) => {
+                cell.join().await;
+                Err(terminated_execution(
+                    cell.tools.as_ref(),
+                    started_at,
+                    budget,
+                ))
             }
-            ok
-        });
-        if !admitted {
-            retire_cell(&self.cells, &cell);
-            cell.request_terminate();
-            cell.join().await;
-            return Err(terminated_execution(
-                cell.tools.as_ref(),
-                started_at,
-                budget,
-            ));
         }
-        Ok(cell)
     }
 
     fn allocate_cell_id(&self, session_id: &str) -> u64 {
@@ -1532,13 +1538,11 @@ impl CodeModeControl {
         crate::sim::admission_released().await;
         let cells = self.cells.update(|r| {
             r.fence();
-            let ids: Vec<_> = r
-                .live_cells
-                .iter()
-                .filter_map(|(id, c)| (c.turn_id.load(Ordering::Acquire) == turn_id).then_some(*id))
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| r.live_cells.remove(&id))
+            r.live_cells
+                .extract_if(.., |_, cell| {
+                    cell.turn_id.load(Ordering::Acquire) == turn_id
+                })
+                .map(|(_, cell)| cell)
                 .collect()
         });
         self.stop_cells(cells, observer).await;
@@ -2125,36 +2129,35 @@ async fn observe_updates(
         if let Some(rem) = &mut preempt_rem {
             *rem = rem.saturating_sub(1);
         }
+        let update = update.unwrap_or_else(|| {
+            CellUpdate::HostFailed("local code-mode cell ended before a result".into())
+        });
         let reported = holding
             && matches!(
                 update,
-                Some(
-                    CellUpdate::NestedCall(_)
-                        | CellUpdate::Content(_)
-                        | CellUpdate::Notification { buffered: true, .. }
-                )
+                CellUpdate::NestedCall(_)
+                    | CellUpdate::Content(_)
+                    | CellUpdate::Notification { buffered: true, .. }
             );
         if stream_open
             && matches!(
                 update,
-                Some(
-                    CellUpdate::Started { .. }
-                        | CellUpdate::NestedCall(_)
-                        | CellUpdate::Notification { .. }
-                )
+                CellUpdate::Started { .. }
+                    | CellUpdate::NestedCall(_)
+                    | CellUpdate::Notification { .. }
             )
         {
             stream_output(&cell.origin_call_id, obs, observer);
         }
         match update {
-            Some(CellUpdate::Started {
+            CellUpdate::Started {
                 call_id,
                 name,
                 input,
                 started,
                 delivered,
                 logged,
-            }) => {
+            } => {
                 obs.running.push(RunningCall {
                     call_id: call_id.clone(),
                     input: Arc::clone(&input),
@@ -2169,7 +2172,7 @@ async fn observe_updates(
                     });
                 }
             }
-            Some(CellUpdate::NestedCall(mut c)) => {
+            CellUpdate::NestedCall(mut c) => {
                 obs.running.retain(|r| r.call_id != c.call.call_id);
                 if c.call.structured_result.get("code").and_then(Value::as_str)
                     == Some(CALL_INTERRUPTED)
@@ -2194,11 +2197,11 @@ async fn observe_updates(
                     obs.buffered.nested_calls.push(c);
                 }
             }
-            Some(CellUpdate::Notification {
+            CellUpdate::Notification {
                 notification,
                 delivered,
                 buffered,
-            }) => {
+            } => {
                 if !delivered {
                     observer.update(CodeModeUpdate::Notification(&notification));
                 }
@@ -2206,7 +2209,7 @@ async fn observe_updates(
                     obs.buffered.notifications.push(notification);
                 }
             }
-            Some(CellUpdate::Content(item)) => {
+            CellUpdate::Content(item) => {
                 obs.content_seen += 1;
                 let unstreamed = obs.buffered.content.len() > obs.streamed;
                 match (obs.buffered.content.last_mut(), item) {
@@ -2223,16 +2226,16 @@ async fn observe_updates(
                     stream_output(&cell.origin_call_id, obs, observer);
                 }
             }
-            Some(CellUpdate::Replayed(calls)) => {
+            CellUpdate::Replayed(calls) => {
                 replaying = false;
                 obs.replayed_calls = calls;
             }
-            Some(CellUpdate::Yielded) if terminating => {}
-            Some(CellUpdate::Yielded) => {
+            CellUpdate::Yielded if terminating => {}
+            CellUpdate::Yielded => {
                 return yielded_observation(tools, cell.id, started_at, obs, max_output_tokens)
                     .await;
             }
-            Some(CellUpdate::Completed) => {
+            CellUpdate::Completed => {
                 if obs.buffered.content.is_empty() && obs.buffered.returned > 0 {
                     let text = if obs.yielded {
                         format!(
@@ -2254,7 +2257,7 @@ async fn observe_updates(
                 );
                 return finish(COMPLETED_STATUS, true, obs);
             }
-            Some(CellUpdate::Terminated) => {
+            CellUpdate::Terminated => {
                 push_abandoned(
                     obs,
                     "the script was terminated",
@@ -2269,7 +2272,7 @@ async fn observe_updates(
                 }
                 return finish("Script terminated", true, obs);
             }
-            Some(CellUpdate::ScriptFailed(msg)) => {
+            CellUpdate::ScriptFailed(msg) => {
                 let ab = abandoned_calls(
                     obs,
                     "the script failed",
@@ -2278,12 +2281,8 @@ async fn observe_updates(
                 push_text(obs, format!("Script error:\n{msg}{ab}"));
                 return finish("Script failed", false, obs);
             }
-            Some(CellUpdate::HostFailed(msg)) => {
+            CellUpdate::HostFailed(msg) => {
                 push_text(obs, msg);
-                return finish("Script failed", false, obs);
-            }
-            None => {
-                push_text(obs, "local code-mode cell ended before a result".into());
                 return finish("Script failed", false, obs);
             }
         }
@@ -2881,14 +2880,28 @@ async fn drive_cell(
         && hold_cell(worker, cell_id, record.as_deref());
     let mut flushing: Option<FlushFuture> = None;
     let mut flush_again = false;
+    let mut terminal = None;
+    let notify = |text| {
+        let _ = updates.send(CellUpdate::Notification {
+            notification: CodeModeNotification::new(parent_call_id, text),
+            delivered: false,
+            buffered: true,
+        });
+    };
     loop {
+        if calls.pending_calls.is_empty()
+            && let Some(result) = terminal
+        {
+            return Ok(result);
+        }
+        let running = terminal.is_none();
         nanocode_sync::select! {
             changed = async {
                 match hold.as_mut() {
                     Some(r) => r.changed().await.is_ok(),
                     None => std::future::pending().await,
                 }
-            } => {
+            }, if running => {
                 let Some(rx) = hold.as_mut() else {
                     continue;
                 };
@@ -2911,19 +2924,17 @@ async fn drive_cell(
                 let Some(completed) = completed else {
                     continue;
                 };
-                match watch.settled(&completed.call, now()) {
-                    Watched::Note(text) if !replaying => {
-                        let _ = updates.send(CellUpdate::Notification {
-                            notification: CodeModeNotification::new(parent_call_id, text),
-                            delivered: false,
-                            buffered: true,
-                        });
-                        let _ = updates.send(CellUpdate::Yielded);
+                if running {
+                    match watch.settled(&completed.call, now()) {
+                        Watched::Note(text) if !replaying => {
+                            notify(text);
+                            let _ = updates.send(CellUpdate::Yielded);
+                        }
+                        Watched::Stop(msg) if !held && !replaying => {
+                            return Ok(CellTerminal::Stopped(msg));
+                        }
+                        _ => {}
                     }
-                    Watched::Stop(msg) if !held && !replaying => {
-                        return Ok(CellTerminal::Stopped(msg));
-                    }
-                    _ => {}
                 }
                 if send_completed_call(
                     worker,
@@ -2932,17 +2943,17 @@ async fn drive_cell(
                     &mut calls.pending_receipts,
                     record.as_deref(),
                     held,
-                    true,
+                    running,
                 )? {
                     request_flush(record.as_ref(), &mut flushing, &mut flush_again);
                 }
-                if !held && !calls.deferred.is_empty() {
+                if running && !held && !calls.deferred.is_empty() {
                     calls.resume_deferred();
                 }
             }
             () = maybe_fut(watch.stall.map(|s| {
                 nanocode_platform::sleep(s.saturating_duration_since(now()))
-            })), if watch.stall.is_some() && !held && !replaying => {
+            })), if running && watch.stall.is_some() && !held && !replaying => {
                 return Ok(CellTerminal::Stopped(watch.stalled()));
             }
             () = maybe_fut(flushing.as_mut()), if flushing.is_some() => {
@@ -2951,7 +2962,7 @@ async fn drive_cell(
                     request_flush(record.as_ref(), &mut flushing, &mut flush_again);
                 }
             }
-            event = worker.read_event() => {
+            event = worker.read_event(), if running => {
                 let event = event?;
                 event_count = event_count.saturating_add(1);
                 if event_count == 1 {
@@ -2972,11 +2983,7 @@ async fn drive_cell(
                         }
                     }
                     RuntimeEvent::Notify { text, .. } if !replaying => {
-                        let _ = updates.send(CellUpdate::Notification {
-                            notification: CodeModeNotification::new(parent_call_id, text),
-                            delivered: false,
-                            buffered: true,
-                        });
+                        notify(text);
                     }
                     RuntimeEvent::Content { content, .. } => {
                         if suppressed > 0 {
@@ -3037,32 +3044,7 @@ async fn drive_cell(
                             &mut flushing,
                         )
                         .await;
-                        while !calls.pending_calls.is_empty() {
-                            nanocode_sync::select! {
-                                completed = calls.pending_calls.next() => {
-                                    if let Some(c) = completed
-                                        && send_completed_call(
-                                            worker,
-                                            cell_id,
-                                            c,
-                                            &mut calls.pending_receipts,
-                                            record.as_deref(),
-                                            held,
-                                            false,
-                                        )?
-                                    {
-                                        request_flush(record.as_ref(), &mut flushing, &mut flush_again);
-                                    }
-                                }
-                                () = maybe_fut(flushing.as_mut()), if flushing.is_some() => {
-                                    flushing = None;
-                                    if std::mem::take(&mut flush_again) {
-                                        request_flush(record.as_ref(), &mut flushing, &mut flush_again);
-                                    }
-                                }
-                            }
-                        }
-                        return Ok(match event {
+                        terminal = Some(match event {
                             RuntimeEvent::Done { stored, .. } => CellTerminal::Completed(stored),
                             RuntimeEvent::Error { message, stored, .. } => {
                                 CellTerminal::ScriptFailed(message, stored)

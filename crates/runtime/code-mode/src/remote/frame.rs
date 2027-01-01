@@ -9,67 +9,11 @@ use serde_json::Value;
 use super::{RemoteCatalog, RemoteContext, RemoteFrame, RemoteOperation};
 
 #[derive(Deserialize)]
-struct Request {
-    id: u64,
-    operation: RemoteOperation,
-    #[serde(default)]
-    max_frame_bytes: Option<usize>,
-    #[serde(default)]
-    resumable: bool,
-    #[serde(default)]
-    extend_yield: bool,
-}
-
-#[derive(Deserialize)]
-struct Reply {
-    id: u64,
-    result: Result<Option<Value>, String>,
-}
-
-#[derive(Deserialize)]
-struct Update {
-    id: u64,
-    update: Value,
-}
-
-#[derive(Deserialize)]
-struct Callback {
-    id: u64,
-    name: String,
-    input: Value,
-    freeform: bool,
-    context: RemoteContext,
-    #[serde(default)]
-    hand: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CallbackResult {
-    id: u64,
-    result: Result<Value, String>,
-}
-
-#[derive(Deserialize)]
 struct Detached {
     session_id: String,
     origin_call_id: String,
     #[serde(default)]
     update: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct Id {
-    id: u64,
-}
-
-#[derive(Deserialize)]
-struct Ids {
-    ids: Vec<u64>,
-}
-
-#[derive(Deserialize)]
-struct Pending {
-    pending: Vec<u64>,
 }
 
 #[derive(Deserialize)]
@@ -91,74 +35,69 @@ const TYPES: &[&str] = &[
 ];
 
 fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D::Error> {
+    macro_rules! decode {
+        ($name:ident => $variant:ident { $($(# $attr:tt)* $field:ident: $ty:ty),+ $(,)? }) => {{
+            #[derive(Deserialize)]
+            struct $name {
+                $($(# $attr)* $field: $ty,)+
+            }
+            let $name { $($field,)+ } = $name::deserialize(body)?;
+            RemoteFrame::$variant { $($field,)+ }
+        }};
+    }
+
     Ok(match tag {
         "catalog" => RemoteCatalog::deserialize(body)?.into(),
-        "request" => {
-            let r = Request::deserialize(body)?;
-            RemoteFrame::Request {
-                id: r.id,
-                operation: r.operation,
-                max_frame_bytes: r.max_frame_bytes,
-                resumable: r.resumable,
-                extend_yield: r.extend_yield,
+        "request" => decode!(Request => Request {
+            id: u64,
+            operation: RemoteOperation,
+            #[serde(default)]
+            max_frame_bytes: Option<usize>,
+            #[serde(default)]
+            resumable: bool,
+            #[serde(default)]
+            extend_yield: bool,
+        }),
+        "reply" => decode!(Reply => Reply {
+            id: u64,
+            result: Result<Option<Value>, String>,
+        }),
+        "update" => decode!(Update => Update { id: u64, update: Value }),
+        "callback" => decode!(Callback => Callback {
+            id: u64,
+            name: String,
+            input: Value,
+            freeform: bool,
+            context: RemoteContext,
+            #[serde(default)]
+            hand: Option<String>,
+        }),
+        "callback_cancel" => decode!(Id => CallbackCancel { id: u64 }),
+        "detached_update" | "detached_complete" => {
+            let Detached {
+                session_id,
+                origin_call_id,
+                update,
+            } = Detached::deserialize(body)?;
+            if tag == "detached_update" {
+                RemoteFrame::DetachedUpdate {
+                    session_id,
+                    origin_call_id,
+                    update: update.ok_or_else(|| de::Error::missing_field("update"))?,
+                }
+            } else {
+                RemoteFrame::DetachedComplete {
+                    session_id,
+                    origin_call_id,
+                }
             }
         }
-        "reply" => {
-            let r = Reply::deserialize(body)?;
-            RemoteFrame::Reply {
-                id: r.id,
-                result: r.result,
-            }
-        }
-        "update" => {
-            let u = Update::deserialize(body)?;
-            RemoteFrame::Update {
-                id: u.id,
-                update: u.update,
-            }
-        }
-        "callback" => {
-            let c = Callback::deserialize(body)?;
-            RemoteFrame::Callback {
-                id: c.id,
-                name: c.name,
-                input: c.input,
-                freeform: c.freeform,
-                context: c.context,
-                hand: c.hand,
-            }
-        }
-        "callback_cancel" => RemoteFrame::CallbackCancel {
-            id: Id::deserialize(body)?.id,
-        },
-        "detached_update" => {
-            let d = Detached::deserialize(body)?;
-            RemoteFrame::DetachedUpdate {
-                session_id: d.session_id,
-                origin_call_id: d.origin_call_id,
-                update: d.update.ok_or_else(|| de::Error::missing_field("update"))?,
-            }
-        }
-        "detached_complete" => {
-            let d = Detached::deserialize(body)?;
-            RemoteFrame::DetachedComplete {
-                session_id: d.session_id,
-                origin_call_id: d.origin_call_id,
-            }
-        }
-        "callback_result" => {
-            let r = CallbackResult::deserialize(body)?;
-            RemoteFrame::CallbackResult {
-                id: r.id,
-                result: r.result,
-            }
-        }
-        "ack" => RemoteFrame::Ack {
-            ids: Ids::deserialize(body)?.ids,
-        },
-        "resume" => RemoteFrame::Resume {
-            pending: Pending::deserialize(body)?.pending,
-        },
+        "callback_result" => decode!(CallbackResult => CallbackResult {
+            id: u64,
+            result: Result<Value, String>,
+        }),
+        "ack" => decode!(Ids => Ack { ids: Vec<u64> }),
+        "resume" => decode!(Pending => Resume { pending: Vec<u64> }),
         "move" => {
             Empty::deserialize(body)?;
             RemoteFrame::Move

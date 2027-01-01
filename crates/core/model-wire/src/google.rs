@@ -303,26 +303,24 @@ pub fn build_request_body(
     for message in messages {
         match message {
             PiMessage::User { content } => {
-                let mut parts = Vec::new();
-                for block in content {
-                    match block {
-                        PiContent::Text { text } => {
-                            parts.push(json!({ "text": text }));
-                        }
-                        PiContent::Image { mime_type, data } => {
-                            parts.push(inline_data(mime_type, data));
-                        }
+                let parts: Vec<Value> = content
+                    .iter()
+                    .filter_map(|block| match block {
+                        PiContent::Text { text } => Some(json!({ "text": text })),
+                        PiContent::Image { mime_type, data } => Some(inline_data(mime_type, data)),
                         PiContent::File {
                             mime_type,
                             data,
                             filename,
-                        } => match file_part(options.model, mime_type, data, filename.as_deref()) {
-                            FilePart::Inline(part) => parts.push(part),
-                            FilePart::Notice(text) => parts.push(json!({ "text": text })),
-                        },
-                        _ => {}
-                    }
-                }
+                        } => Some(
+                            match file_part(options.model, mime_type, data, filename.as_deref()) {
+                                FilePart::Inline(p) => p,
+                                FilePart::Notice(text) => json!({ "text": text }),
+                            },
+                        ),
+                        _ => None,
+                    })
+                    .collect();
                 if !parts.is_empty() {
                     contents.push(json!({ "role": "user", "parts": parts }));
                 }
@@ -704,22 +702,11 @@ impl StreamAccumulator {
             self.reported_model = Some(m.to_owned());
         }
         if let Some(usage) = val.get("usageMetadata") {
-            let prompt_tokens = usage
-                .get("promptTokenCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let cached = usage
-                .get("cachedContentTokenCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let candidates = usage
-                .get("candidatesTokenCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let thoughts = usage
-                .get("thoughtsTokenCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let get = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let prompt_tokens = get("promptTokenCount");
+            let cached = get("cachedContentTokenCount");
+            let candidates = get("candidatesTokenCount");
+            let thoughts = get("thoughtsTokenCount");
             self.usage.input_tokens = prompt_tokens.saturating_sub(cached);
             self.usage.cached_input_tokens = cached;
             self.usage.output_tokens = candidates.saturating_add(thoughts);

@@ -148,37 +148,32 @@ fn primary_output(items: &[ResponseItem]) -> Option<&FunctionOutputBody> {
 }
 
 fn restorable_output(output: &ToolOutputBody, primary: &FunctionOutputBody) -> bool {
+    use {FunctionOutputContent as F, ToolOutputContent as T};
     match (output, primary) {
         (ToolOutputBody::Text(t), FunctionOutputBody::Text(p)) => t == &**p,
         (ToolOutputBody::Content(c), FunctionOutputBody::Content(p)) => {
             c.len() == p.len()
                 && c.iter().zip(p).all(|pair| match pair {
-                    (
-                        ToolOutputContent::InputText { text: a },
-                        FunctionOutputContent::InputText { text: b },
+                    (T::InputText { text: a }, F::InputText { text: b })
+                    | (T::InputAudio { audio_url: a }, F::InputAudio { audio_url: b })
+                    | (
+                        T::EncryptedContent {
+                            encrypted_content: a,
+                        },
+                        F::EncryptedContent {
+                            encrypted_content: b,
+                        },
                     ) => a == &**b,
                     (
-                        ToolOutputContent::InputAudio { audio_url: a },
-                        FunctionOutputContent::InputAudio { audio_url: b },
-                    ) => a == &**b,
-                    (
-                        ToolOutputContent::InputFile {
+                        T::InputFile {
                             file_data: a,
                             filename: an,
                         },
-                        FunctionOutputContent::InputFile {
+                        F::InputFile {
                             file_data: b,
                             filename: bn,
                         },
                     ) => a == &**b && an.as_deref() == bn.as_deref(),
-                    (
-                        ToolOutputContent::EncryptedContent {
-                            encrypted_content: a,
-                        },
-                        FunctionOutputContent::EncryptedContent {
-                            encrypted_content: b,
-                        },
-                    ) => a == &**b,
                     _ => false,
                 })
         }
@@ -187,33 +182,29 @@ fn restorable_output(output: &ToolOutputBody, primary: &FunctionOutputBody) -> b
 }
 
 fn restored_output(primary: &FunctionOutputBody) -> Option<ToolOutputBody> {
+    use {FunctionOutputContent as F, ToolOutputContent as T};
     match primary {
         FunctionOutputBody::Text(t) => Some(ToolOutputBody::Text(t.to_string())),
         FunctionOutputBody::Content(c) => c
             .iter()
             .map(|part| match part {
-                FunctionOutputContent::InputText { text } => Some(ToolOutputContent::InputText {
+                F::InputText { text } => Some(T::InputText {
                     text: text.to_string(),
                 }),
-                FunctionOutputContent::InputAudio { audio_url } => {
-                    Some(ToolOutputContent::InputAudio {
-                        audio_url: audio_url.to_string(),
-                    })
-                }
-                FunctionOutputContent::InputFile {
+                F::InputAudio { audio_url } => Some(T::InputAudio {
+                    audio_url: audio_url.to_string(),
+                }),
+                F::InputFile {
                     file_data,
                     filename,
-                } => Some(ToolOutputContent::InputFile {
+                } => Some(T::InputFile {
                     file_data: file_data.to_string(),
                     filename: filename.as_deref().map(str::to_owned),
                 }),
-                FunctionOutputContent::EncryptedContent { encrypted_content } => {
-                    Some(ToolOutputContent::EncryptedContent {
-                        encrypted_content: encrypted_content.to_string(),
-                    })
-                }
-                FunctionOutputContent::InputImage { .. }
-                | FunctionOutputContent::InputImageFile { .. } => None,
+                F::EncryptedContent { encrypted_content } => Some(T::EncryptedContent {
+                    encrypted_content: encrypted_content.to_string(),
+                }),
+                F::InputImage { .. } | F::InputImageFile { .. } => None,
             })
             .collect::<Option<Vec<_>>>()
             .map(ToolOutputBody::Content),

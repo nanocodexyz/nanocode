@@ -23,6 +23,56 @@ fn invalid_share<E>(_: E) -> Error {
     INVALID_KEY_SHARE
 }
 
+macro_rules! ecdh_impl {
+    ($Name:ident, $Active:ident, $module:ident, $group:expr, $BYTES:expr) => {
+        #[derive(Debug)]
+        struct $Name;
+        impl SupportedKxGroup for $Name {
+            fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+                let private = $module::PrivateKey::new_random().map_err(random_failed)?;
+                let public = private.public_key_uncompressed();
+                Ok(Box::new($Active { private, public }))
+            }
+            fn name(&self) -> NamedGroup {
+                $group
+            }
+        }
+        struct $Active {
+            private: $module::PrivateKey,
+            public: [u8; $BYTES],
+        }
+        impl ActiveKeyExchange for $Active {
+            fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+                let peer =
+                    $module::PublicKey::from_x962_uncompressed(peer).map_err(invalid_share)?;
+                let shared = self.private.diffie_hellman(&peer).map_err(invalid_share)?;
+                Ok(SharedSecret::from(&shared.0[..]))
+            }
+            fn pub_key(&self) -> &[u8] {
+                &self.public
+            }
+            fn group(&self) -> NamedGroup {
+                $group
+            }
+        }
+    };
+}
+
+ecdh_impl!(
+    P256,
+    ActiveP256,
+    p256,
+    NamedGroup::secp256r1,
+    P256_SHARE_BYTES
+);
+ecdh_impl!(
+    P384,
+    ActiveP384,
+    p384,
+    NamedGroup::secp384r1,
+    P384_SHARE_BYTES
+);
+
 #[derive(Debug)]
 struct X25519;
 
@@ -57,78 +107,6 @@ impl ActiveKeyExchange for ActiveX25519 {
 
     fn group(&self) -> NamedGroup {
         NamedGroup::X25519
-    }
-}
-
-#[derive(Debug)]
-struct P256;
-
-impl SupportedKxGroup for P256 {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        let private = p256::PrivateKey::new_random().map_err(random_failed)?;
-        let public = private.public_key_uncompressed();
-        Ok(Box::new(ActiveP256 { private, public }))
-    }
-
-    fn name(&self) -> NamedGroup {
-        NamedGroup::secp256r1
-    }
-}
-
-struct ActiveP256 {
-    private: p256::PrivateKey,
-    public: [u8; P256_SHARE_BYTES],
-}
-
-impl ActiveKeyExchange for ActiveP256 {
-    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
-        let peer = p256::PublicKey::from_x962_uncompressed(peer).map_err(invalid_share)?;
-        let shared = self.private.diffie_hellman(&peer).map_err(invalid_share)?;
-        Ok(SharedSecret::from(&shared.0[..]))
-    }
-
-    fn pub_key(&self) -> &[u8] {
-        &self.public
-    }
-
-    fn group(&self) -> NamedGroup {
-        NamedGroup::secp256r1
-    }
-}
-
-#[derive(Debug)]
-struct P384;
-
-impl SupportedKxGroup for P384 {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        let private = p384::PrivateKey::new_random().map_err(random_failed)?;
-        let public = private.public_key_uncompressed();
-        Ok(Box::new(ActiveP384 { private, public }))
-    }
-
-    fn name(&self) -> NamedGroup {
-        NamedGroup::secp384r1
-    }
-}
-
-struct ActiveP384 {
-    private: p384::PrivateKey,
-    public: [u8; P384_SHARE_BYTES],
-}
-
-impl ActiveKeyExchange for ActiveP384 {
-    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
-        let peer = p384::PublicKey::from_x962_uncompressed(peer).map_err(invalid_share)?;
-        let shared = self.private.diffie_hellman(&peer).map_err(invalid_share)?;
-        Ok(SharedSecret::from(&shared.0[..]))
-    }
-
-    fn pub_key(&self) -> &[u8] {
-        &self.public
-    }
-
-    fn group(&self) -> NamedGroup {
-        NamedGroup::secp384r1
     }
 }
 

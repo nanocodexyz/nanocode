@@ -20,6 +20,14 @@ pub mod unix {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct SignalKind(i32);
 
+    macro_rules! signal_kind {
+        ($($name:ident => $sig:ident;)*) => {
+            impl SignalKind {
+                $(#[must_use] pub const fn $name() -> Self { Self(sys::$sig) })*
+            }
+        };
+    }
+
     impl SignalKind {
         #[must_use]
         pub const fn from_raw(signal: i32) -> Self {
@@ -30,56 +38,12 @@ pub mod unix {
         pub const fn as_raw_value(&self) -> i32 {
             self.0
         }
+    }
 
-        #[must_use]
-        pub const fn alarm() -> Self {
-            Self(sys::SIGALRM)
-        }
-
-        #[must_use]
-        pub const fn child() -> Self {
-            Self(sys::SIGCHLD)
-        }
-
-        #[must_use]
-        pub const fn hangup() -> Self {
-            Self(sys::SIGHUP)
-        }
-
-        #[must_use]
-        pub const fn interrupt() -> Self {
-            Self(sys::SIGINT)
-        }
-
-        #[must_use]
-        pub const fn pipe() -> Self {
-            Self(sys::SIGPIPE)
-        }
-
-        #[must_use]
-        pub const fn quit() -> Self {
-            Self(sys::SIGQUIT)
-        }
-
-        #[must_use]
-        pub const fn terminate() -> Self {
-            Self(sys::SIGTERM)
-        }
-
-        #[must_use]
-        pub const fn user_defined1() -> Self {
-            Self(sys::SIGUSR1)
-        }
-
-        #[must_use]
-        pub const fn user_defined2() -> Self {
-            Self(sys::SIGUSR2)
-        }
-
-        #[must_use]
-        pub const fn window_change() -> Self {
-            Self(sys::SIGWINCH)
-        }
+    signal_kind! {
+        alarm => SIGALRM; child => SIGCHLD; hangup => SIGHUP; interrupt => SIGINT;
+        pipe => SIGPIPE; quit => SIGQUIT; terminate => SIGTERM;
+        user_defined1 => SIGUSR1; user_defined2 => SIGUSR2; window_change => SIGWINCH;
     }
 
     impl From<i32> for SignalKind {

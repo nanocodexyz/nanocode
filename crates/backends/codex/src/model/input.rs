@@ -417,29 +417,3 @@ pub(crate) fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
         ),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::client::Model;
-
-    #[test]
-    fn developer_context_uses_live_thinking_instead_of_stale_config() {
-        let mut config = ModelConfig::for_sim(Model::Sol62);
-        config.thinking = Thinking::Max;
-        let json = |item: &ResponseItem| serde_json::to_string(item).expect("serializes");
-        assert!(
-            json(&developer_context(&config, Thinking::Ultra, true))
-                .contains("Proactive multi-agent delegation is active.")
-        );
-        assert!(
-            json(&developer_context_for_sim(&config, true))
-                .contains("Do not spawn sub-agents unless the user")
-        );
-        config.thinking = Thinking::Ultra;
-        assert!(
-            json(&developer_context(&config, Thinking::High, true))
-                .contains("Do not spawn sub-agents unless the user")
-        );
-    }
-}

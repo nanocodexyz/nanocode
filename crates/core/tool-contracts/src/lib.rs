@@ -306,7 +306,6 @@ impl<'a> ToolContext<'a> {
 
 pub enum ToolInput {
     Function(Box<RawValue>),
-
     Freeform(String),
 
     /// Function arguments whose JSON lies in text shared with its owner, such as the recorded
@@ -406,9 +405,7 @@ impl ToolInput {
 #[derive(Debug)]
 pub enum ToolInputError {
     ExpectedFunction,
-
     ExpectedFreeform,
-
     Decode(serde_json::Error),
 }
 
@@ -558,28 +555,17 @@ pub trait ToolCollection: Sized {
 #[derive(Debug)]
 pub enum ToolsBuildError {
     HostInitialization(String),
-
     EmptyName,
-
     EmptyWorkingDirectory,
-
     EmptyDefaultShell,
-
     DuplicateName(Box<str>),
-
     DuplicateSource(&'static str),
-
     BuiltInName(Box<str>),
-
     ReservedName(Box<str>),
-
     InvalidPublicName(Box<str>),
-
     NormalizedNameCollision {
         first: Box<str>,
-
         second: Box<str>,
-
         normalized: Box<str>,
     },
 }

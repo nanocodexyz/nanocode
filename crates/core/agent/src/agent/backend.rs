@@ -122,10 +122,6 @@ pub type BackendFuture<T> = Pin<Box<dyn Future<Output = T> + 'static>>;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BackendTurnKey(pub u64);
 
-/// A recovered operation's continuation read ahead from the durable store,
-/// without an acquired owner: its stored payload's content key and its
-/// hydrated cursor. An agent keeps it only under that key, so a run whose
-/// operation's continuation changed since reads its own.
 #[derive(Clone, Debug)]
 pub struct ContinuationAhead {
     operation_id: String,
@@ -159,23 +155,14 @@ impl ContinuationAhead {
     }
 }
 
-/// What reading a recovered operation's continuation ahead did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Prefetched {
-    /// Nothing stored to read, or nothing that reads ahead.
     Nothing,
-    /// Read and hydrated through the session's owner.
     Read,
-    /// The continuation read ahead had the stored continuation's key: kept
-    /// without reading it again.
     Kept,
-    /// Kept for the owner the session hasn't acquired yet: its run checks
-    /// the key when it reads the continuation.
     Seeded,
 }
 
-/// Runs once when the backend begins executing a turn, before its first
-/// model call, so a turn log records turns in the order they run.
 pub type TurnBegun = Arc<dyn Fn() -> BackendFuture<Result<()>> + Send + Sync>;
 
 #[doc(hidden)]
@@ -441,8 +428,6 @@ pub trait DurableTurns: Send + Sync {
 
     fn end(&self, request_id: String, ending: TurnEnding) -> BackendFuture<Result<()>>;
 
-    /// Makes the turns begun so far durable now instead of with their first
-    /// gate. A store that writes each admission durably needs nothing here.
     fn acknowledge(&self) -> BackendFuture<Result<()>> {
         Box::pin(async { Ok(()) })
     }

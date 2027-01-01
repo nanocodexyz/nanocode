@@ -12,7 +12,7 @@ use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     embedded::{
         CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
-        EmbeddedToolMode, HandCalls, HostFuture, JobNotices, NestedToolCall,
+        EmbeddedToolMode, HandCalls, HostCall, HostFuture, JobNotices, NestedToolCall,
     },
 };
 
@@ -1383,7 +1383,7 @@ impl CodeModeExecutors {
         session_id: &'a str,
         turn: bool,
         mut observer: Option<&'a mut dyn CodeModeObserver>,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    ) -> HostCall<'a> {
         Box::pin(async move {
             let mut outcome = Ok(());
             for host in self.stoppable(session_id) {
@@ -1406,7 +1406,7 @@ impl CodeModeHost for CodeModeExecutors {
         &'a self,
         session_id: &'a str,
         wait: std::time::Duration,
-    ) -> HostFuture<'a, Result<JobNotices, CodeModeHostError>> {
+    ) -> HostCall<'a, JobNotices> {
         Box::pin(async move {
             match self.placement(session_id) {
                 Placement::Hand(HandRoute {
@@ -1450,7 +1450,7 @@ impl CodeModeHost for CodeModeExecutors {
         &'a self,
         source: &'a str,
         context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         Box::pin(self.execute_routed(source, context, Vec::new(), None))
     }
     fn execute_with_updates<'a>(
@@ -1458,7 +1458,7 @@ impl CodeModeHost for CodeModeExecutors {
         source: &'a str,
         context: ToolContext<'a>,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         Box::pin(self.execute_routed(source, context, Vec::new(), Some(observer)))
     }
     fn execute_with_local_tools<'a>(
@@ -1467,7 +1467,7 @@ impl CodeModeHost for CodeModeExecutors {
         context: ToolContext<'a>,
         tools: Vec<Arc<dyn Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         Box::pin(self.execute_routed(source, context, tools, observer))
     }
     fn wait_with_updates<'a>(
@@ -1475,7 +1475,7 @@ impl CodeModeHost for CodeModeExecutors {
         input: &'a str,
         context: ToolContext<'a>,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         Box::pin(self.wait_routed(input, context, observer))
     }
     fn call<'a>(
@@ -1483,7 +1483,7 @@ impl CodeModeHost for CodeModeExecutors {
         name: &'a str,
         input: Value,
         context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<ToolOutput, CodeModeHostError>> {
+    ) -> HostCall<'a, ToolOutput> {
         Box::pin(async move {
             match self.ready_placement(context.session_id()).await {
                 Placement::Local => Err(self.unselected()),
@@ -1491,10 +1491,7 @@ impl CodeModeHost for CodeModeExecutors {
             }
         })
     }
-    fn recover<'a>(
-        &'a self,
-        context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+    fn recover<'a>(&'a self, context: ToolContext<'a>) -> HostCall<'a, Option<CodeModeExecution>> {
         Box::pin(async move {
             let placement = self.ready_placement(context.session_id()).await;
             let (routes, mut uncertain) = self.recovery_routes(placement);
@@ -1562,7 +1559,7 @@ impl CodeModeHost for CodeModeExecutors {
         &'a self,
         context: ToolContext<'a>,
         tools: Vec<Arc<dyn Tool>>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+    ) -> HostCall<'a, Option<CodeModeExecution>> {
         Box::pin(async move {
             self.ready_placement(context.session_id()).await;
             self.adopt(context, tools).await;
@@ -1591,10 +1588,7 @@ impl CodeModeHost for CodeModeExecutors {
             host.detach_turn(session_id, observer);
         }
     }
-    fn preempt_turn<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn preempt_turn<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         Box::pin(async move {
             let mut outcome = Ok(());
             for host in self.touched(session_id) {
@@ -1608,27 +1602,24 @@ impl CodeModeHost for CodeModeExecutors {
             host.settle_preempt(session_id);
         }
     }
-    fn cancel_turn<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn cancel_turn<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         self.run_stop(session_id, true, None)
     }
     fn cancel_turn_with_updates<'a>(
         &'a self,
         session_id: &'a str,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    ) -> HostCall<'a> {
         self.run_stop(session_id, true, Some(observer))
     }
     fn cancel_with_updates<'a>(
         &'a self,
         session_id: &'a str,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    ) -> HostCall<'a> {
         self.run_stop(session_id, false, Some(observer))
     }
-    fn cancel<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn cancel<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         self.run_stop(session_id, false, None)
     }
 }

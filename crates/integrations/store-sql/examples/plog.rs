@@ -1,10 +1,3 @@
-//! The partitioned log (nanocode_turnlog::parted) on a real Postgres 16+: a conformance pass over
-//! SqlParts, then measured appends/s and claims/s at several concurrencies.
-//!
-//! cargo run --release -p nanocode-store-sql --example plog -- postgres://nc@127.0.0.1:5544/plog
-//!
-//! Prints one RESULT line per check and one METRIC line per measurement.
-
 use std::{
     num::NonZeroU32,
     sync::{
@@ -27,7 +20,6 @@ static FIRST_ERROR: SwapOption<String> = SwapOption::const_empty();
 
 type Log = PartedLog<SqlParts<Counted>>;
 
-/// Counts transactions, each one pipelined round trip on PgSql.
 struct Counted {
     inner: PgSql,
     trips: AtomicU64,
@@ -71,7 +63,8 @@ impl Sql for Counted {
         sink: &'a mut dyn nanocode_durability_core::SqlSink,
     ) -> nanocode_durability_core::StoreFuture<'a, Result<(), StoreError>> {
         self.trips.fetch_add(1, Ordering::Relaxed);
-        self.inner.stream(access, settle, operation, statements, sink)
+        self.inner
+            .stream(access, settle, operation, statements, sink)
     }
 }
 
@@ -167,7 +160,10 @@ async fn conformance(sql: Arc<Counted>, failed: &mut u32) -> Result<(), StoreErr
     check(
         "a released lease is claimed at once at a higher epoch, resuming at the committed position",
         b_epoch.as_ref().is_ok_and(|next| *next > epoch) && b.resume(part) == Some(position),
-        &format!("{b_epoch:?} resume={:?} committed={position}", b.resume(part)),
+        &format!(
+            "{b_epoch:?} resume={:?} committed={position}",
+            b.resume(part)
+        ),
         failed,
     );
     let stale = a.append(&scope, &[(3, "d3:1".into())]).await;
@@ -252,9 +248,6 @@ async fn reads(b: &Log, scope: &str, part: Partition, failed: &mut u32) -> Resul
     Ok(())
 }
 
-/// renew_all over two held partitions, then a crash handoff: the holder stops renewing, a peer is
-/// refused while the lease is live and lands once expiry plus grace passed on the database clock,
-/// and the old holder's next renew_all reports the lease lost.
 async fn leases(
     sql: &Arc<Counted>,
     b: &Log,
@@ -269,7 +262,14 @@ async fn leases(
     let lost = b.renew_all(CONFORMANCE_LEASE_MS).await;
     let after = b.store().fence(second).await?;
     let extended = match (&before, &after) {
-        (Row::Held { expires_at: was, .. }, Row::Held { expires_at: now, .. }) => now > was,
+        (
+            Row::Held {
+                expires_at: was, ..
+            },
+            Row::Held {
+                expires_at: now, ..
+            },
+        ) => now > was,
         _ => false,
     };
     check(
@@ -349,10 +349,7 @@ fn percentile(sorted: &[u64], p: f64) -> f64 {
 
 #[derive(Clone, Copy)]
 enum Kind {
-    /// Each worker appends one row to its own scope.
     Append,
-    /// Every worker claims the next seq of one shared scope (read head, append there, retry on
-    /// conflict): a board claim.
     Claim,
 }
 

@@ -329,7 +329,6 @@ impl Inbox {
         }
     }
 
-    /// The tag and body length of the message whose header the inbox holds.
     fn header(&self) -> Result<Option<(u8, usize)>, PgError> {
         let available = &self.bytes[self.start..self.end];
         let Some(header) = available.get(..HEADER_BYTES) else {
@@ -385,9 +384,6 @@ impl Inbox {
         &mut self.bytes[self.end..]
     }
 
-    /// The body length of a data row too large for the base read buffer whose header is next and
-    /// whose body the inbox does not hold whole: a call reads it column by column into its own
-    /// allocations instead of growing the inbox to hold it.
     pub(super) fn large_row(&self) -> Result<Option<usize>, PgError> {
         if crate::postgres::sim::rows_buffered() {
             return Ok(None);
@@ -404,7 +400,6 @@ impl Inbox {
         self.end - self.start
     }
 
-    /// The next bytes the inbox holds, consumed.
     pub(super) fn split(&mut self, bytes: usize) -> &[u8] {
         assert!(
             bytes <= self.available(),

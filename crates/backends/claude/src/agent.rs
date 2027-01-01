@@ -336,11 +336,16 @@ pub(crate) fn bound_tool_result(
         }
     }
 }
+pub(crate) const fn input_tokens(u: &Usage) -> u64 {
+    u.input_tokens
+        .saturating_add(u.cache_read_input_tokens)
+        .saturating_add(u.cache_creation_input_tokens)
+}
+pub(crate) const fn usage_tokens(u: &Usage) -> u64 {
+    input_tokens(u).saturating_add(u.output_tokens)
+}
 pub(crate) fn add_usage(total: &mut Usage, usage: &Usage) {
-    let first = total.input_tokens == 0
-        && total.cache_read_input_tokens == 0
-        && total.cache_creation_input_tokens == 0
-        && total.output_tokens == 0;
+    let first = usage_tokens(total) == 0;
     total.cost = match (total.cost, usage.cost) {
         (Some(sum), Some(cost)) => Some(sum.saturating_add(cost)),
         (None, cost) if first => cost,
@@ -389,10 +394,7 @@ fn reported_cost(usd: UsdAmount) -> EstimatedUsdCost {
     .as_cost(ServiceTier::default())
 }
 fn turn_usage(usage: &Usage) -> TurnUsage {
-    let input_tokens = usage
-        .input_tokens
-        .saturating_add(usage.cache_read_input_tokens)
-        .saturating_add(usage.cache_creation_input_tokens);
+    let input_tokens = input_tokens(usage);
     let (estimated_cost, cost_status) = match (usage.cost, &usage.estimated_cost) {
         (Some(cost), _) => (Some(reported_cost(cost)), CostStatus::ReportedByProvider),
         (None, Some(estimate)) => (Some(estimate.clone()), CostStatus::EstimatedFromUsage),
@@ -500,6 +502,12 @@ pub struct ClaudeToolReply {
     pub structured_result: Option<Value>,
 }
 impl ClaudeToolReply {
+    fn failure(text: String) -> Self {
+        Self {
+            is_error: true,
+            ..Self::success(ToolResultContent::Text(text))
+        }
+    }
     pub const fn success(content: ToolResultContent) -> Self {
         Self {
             content,
@@ -773,26 +781,13 @@ fn hooked_handler(name: String, handler: Handler, hooks: Arc<dyn ClaudeToolHooks
             let mut reply = match handler(input.clone(), invocation.clone()).await {
                 Ok(reply) => reply,
                 Err(error) if error == ClaudeTools::HOST_INTERRUPTED => return Err(error),
-                Err(error) => ClaudeToolReply {
-                    content: ToolResultContent::Text(error),
-                    is_error: true,
-                    metadata: None,
-                    structured_result: None,
-                },
+                Err(error) => ClaudeToolReply::failure(error),
             };
             if let Err(error) = hooks.after(&name, &input, &invocation, &reply).await {
                 let notice = format!(
                     "PostToolUse hook failed: {error}. The tool already returned the preceding result; this does not undo its effects. Reconcile that result before retrying."
                 );
-                match &mut reply.content {
-                    ToolResultContent::Text(text) => {
-                        text.push_str("\n\n");
-                        text.push_str(&notice);
-                    }
-                    ToolResultContent::Blocks(blocks) => {
-                        blocks.push(json!({"type":"text","text":notice}))
-                    }
-                }
+                crate::deadline::append(&mut reply.content, &notice);
                 reply.is_error = true;
             }
             Ok(reply)
@@ -849,12 +844,7 @@ fn capped_handler(
         Box::pin(async move {
             match cap {
                 crate::deadline::Cap::Unchanged => handler(input, invocation).await,
-                crate::deadline::Cap::Expired(text) => Ok(ClaudeToolReply {
-                    content: ToolResultContent::Text(text),
-                    is_error: true,
-                    metadata: None,
-                    structured_result: None,
-                }),
+                crate::deadline::Cap::Expired(text) => Ok(ClaudeToolReply::failure(text)),
                 crate::deadline::Cap::Capped { input, notice } => {
                     let mut reply = handler(input, invocation).await?;
                     crate::deadline::append(&mut reply.content, &notice);
@@ -989,6 +979,30 @@ type WorkspaceResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
 type HandEnvironmentResolver = Arc<dyn Fn(&str) -> Option<ClaudeEnvironment> + Send + Sync>;
 type SubagentTypeResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 type ChildWorkspaceInit = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
+#[derive(Clone, Default)]
+struct RoundPolicy {
+    brief_final: bool,
+    brief_finish: bool,
+    escalation: Option<Escalation>,
+    fold_finish: bool,
+    lean_cells: bool,
+    low_effort_rounds: bool,
+    persist_finish: bool,
+    persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge,
+    codesign: bool,
+    finish_ambiguity: bool,
+    finish_tool_truth: bool,
+    finish_held_out: bool,
+    finish_adversarial: bool,
+    finish_margin: bool,
+    late_finish_check: Option<Duration>,
+    finish_check_min_requests: Option<NonZeroU32>,
+    finish_retries: Option<NonZeroU32>,
+    result_effort: Option<Effort>,
+    stop_at_target: bool,
+    tool_result_tokens: Option<NonZeroU64>,
+}
+
 #[derive(Clone)]
 pub struct ClaudeBuilder {
     subagent_type: Option<String>,
@@ -1039,29 +1053,10 @@ pub struct ClaudeBuilder {
     yield_share: Option<std::num::NonZeroU8>,
     stall_nudge: Option<Duration>,
     headless: bool,
-    brief_final: bool,
-    brief_finish: bool,
-    escalation: Option<Escalation>,
-    fold_finish: bool,
-    lean_cells: bool,
+    rounds: RoundPolicy,
     tool_repair: bool,
-    low_effort_rounds: bool,
-    persist_finish: bool,
-    persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge,
-    codesign: bool,
     skip_finish_check: bool,
-    finish_ambiguity: bool,
-    finish_tool_truth: bool,
-    finish_held_out: bool,
-    finish_adversarial: bool,
-    finish_margin: bool,
     finish_check: bool,
-    late_finish_check: Option<Duration>,
-    finish_check_min_requests: Option<NonZeroU32>,
-    finish_retries: Option<NonZeroU32>,
-    result_effort: Option<Effort>,
-    stop_at_target: bool,
-    tool_result_tokens: Option<NonZeroU64>,
     spawn_factory: Option<Arc<dyn AgentFactory>>,
     child_journal: Option<nanocode_agent_core::backend::ChildJournal>,
     host_context: Option<Arc<str>>,
@@ -1087,6 +1082,25 @@ pub struct ClaudeBuilder {
     task_board: Option<Arc<crate::tools::tasks::ClaudeTasks>>,
     initial_developer_notices: Vec<(String, String)>,
 }
+macro_rules! builder_setters {
+    ($($field:ident: $ty:ty $(=> $parent:ident)?),+ $(,)?) => {
+        $(
+            pub const fn $field(mut self, value: $ty) -> Self {
+                self.$($parent.)?$field = value;
+                self
+            }
+        )+
+    };
+    (optional; $($field:ident: $ty:ty $(=> $parent:ident)?),+ $(,)?) => {
+        $(
+            pub const fn $field(mut self, value: $ty) -> Self {
+                self.$($parent.)?$field = Some(value);
+                self
+            }
+        )+
+    };
+}
+
 impl ClaudeBuilder {
     #[cfg(not(nanocode_gates_only))]
     pub(crate) fn initial_developer_notices(mut self, notices: Vec<(String, String)>) -> Self {
@@ -1158,29 +1172,13 @@ impl ClaudeBuilder {
             yield_share: None,
             stall_nudge: None,
             headless: false,
-            brief_final: false,
-            brief_finish: false,
-            escalation: None,
-            fold_finish: false,
-            lean_cells: false,
+            rounds: RoundPolicy {
+                codesign: true,
+                ..Default::default()
+            },
             tool_repair: false,
-            low_effort_rounds: false,
-            persist_finish: false,
-            persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge::default(),
-            codesign: true,
             skip_finish_check: false,
-            finish_ambiguity: false,
-            finish_tool_truth: false,
-            finish_held_out: false,
-            finish_adversarial: false,
-            finish_margin: false,
             finish_check: false,
-            late_finish_check: None,
-            finish_check_min_requests: None,
-            finish_retries: None,
-            result_effort: None,
-            stop_at_target: false,
-            tool_result_tokens: None,
             spawn_factory: None,
             child_journal: None,
             host_context: None,
@@ -1212,18 +1210,6 @@ impl ClaudeBuilder {
         F: Fn(ClaudeTools) -> Result<ClaudeTools> + Send + Sync + 'static,
     {
         self.tools_adapter = Some(Arc::new(adapter));
-        self
-    }
-    pub const fn code_only(mut self, enabled: bool) -> Self {
-        self.code_only = enabled;
-        self
-    }
-    pub const fn async_tools(mut self, enabled: bool) -> Self {
-        self.async_tools = enabled;
-        self
-    }
-    pub const fn async_tool_yield(mut self, after: Duration) -> Self {
-        self.async_tool_yield = Some(after);
         self
     }
     pub fn configured_checkpoint(&self) -> Result<Option<Value>> {
@@ -1427,10 +1413,6 @@ impl ClaudeBuilder {
         self.lineage = Some(lineage);
         self
     }
-    pub const fn max_tokens(mut self, max_tokens: u32) -> Self {
-        self.max_tokens = Some(max_tokens);
-        self
-    }
     #[must_use]
     pub fn knows_max_tokens(&self) -> bool {
         self.max_tokens.is_some() || model_max_tokens(&self.claude.model).is_some()
@@ -1458,10 +1440,6 @@ impl ClaudeBuilder {
         self.cache_one_hour_explicit = true;
         self
     }
-    pub const fn fast_mode(mut self, enabled: bool) -> Self {
-        self.fast_mode = enabled;
-        self
-    }
     pub(crate) fn subagent_defaults(mut self) -> Self {
         if !mutated(Mutation::SubagentInheritsFastMode) {
             self.fast_mode = false;
@@ -1470,10 +1448,6 @@ impl ClaudeBuilder {
             self.cache_one_hour = false;
             self.cache_one_hour_explicit = true;
         }
-        self
-    }
-    pub const fn tool_input_deltas(mut self, enabled: bool) -> Self {
-        self.tool_input_deltas = enabled;
         self
     }
     #[must_use]
@@ -1485,18 +1459,6 @@ impl ClaudeBuilder {
         self.message_diagnostics = true;
         self
     }
-    pub const fn message_threads(mut self, enabled: bool) -> Self {
-        self.message_threads = enabled;
-        self
-    }
-    pub const fn thinking_retention(mut self, retention: ThinkingRetention) -> Self {
-        self.thinking_retention = retention;
-        self
-    }
-    pub const fn omit_custom_model_thinking(mut self, enabled: bool) -> Self {
-        self.omit_custom_model_thinking = enabled;
-        self
-    }
     #[doc(hidden)]
     #[must_use]
     pub const fn plan_request_bodies(mut self, enabled: bool) -> Self {
@@ -1506,34 +1468,6 @@ impl ClaudeBuilder {
     #[must_use]
     pub fn wire_chunk_store(mut self, store: Arc<dyn crate::WireChunkStore>) -> Self {
         self.wire_chunk_store = Some(store);
-        self
-    }
-    pub const fn refusal_continuations(mut self, continuations: u32) -> Self {
-        self.refusal_continuations = continuations;
-        self
-    }
-    pub const fn output_continuations(mut self, continuations: u32) -> Self {
-        self.output_continuations = continuations;
-        self
-    }
-    pub const fn omit_media_on_empty_cut(mut self, enabled: bool) -> Self {
-        self.omit_media_on_empty_cut = enabled;
-        self
-    }
-    pub const fn refusal_fallback_scope(mut self, scope: RefusalFallbackScope) -> Self {
-        self.refusal_fallback_scope = scope;
-        self
-    }
-    pub const fn steer_preempts_model(mut self, preempts: bool) -> Self {
-        self.steer_preempts_model = preempts;
-        self
-    }
-    pub const fn context_window_tokens(mut self, tokens: u64) -> Self {
-        self.context_window_tokens = tokens;
-        self
-    }
-    pub const fn auto_compact_window_tokens(mut self, tokens: u64) -> Self {
-        self.auto_compact_window_tokens = Some(tokens);
         self
     }
     pub fn images(mut self, images: ImageHistory) -> Self {
@@ -1597,10 +1531,6 @@ impl ClaudeBuilder {
         self.workspace = workspace.into();
         self
     }
-    pub const fn parallel_tools(mut self, enabled: bool) -> Self {
-        self.parallel_tools = enabled;
-        self
-    }
     pub fn parallel_safe_tools<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -1614,124 +1544,68 @@ impl ClaudeBuilder {
         self.tool_hooks.push(hooks);
         self
     }
-    pub const fn deadline(mut self, deadline: Deadline) -> Self {
-        self.deadline = Some(deadline);
-        self
-    }
-    pub const fn yield_floor(mut self, floor: Duration) -> Self {
-        self.yield_floor = Some(floor);
-        self
-    }
-    pub const fn yield_share(mut self, percent: std::num::NonZeroU8) -> Self {
-        self.yield_share = Some(percent);
-        self
-    }
-    pub const fn stall_nudge(mut self, every: Duration) -> Self {
-        self.stall_nudge = Some(every);
-        self
-    }
-    pub const fn headless(mut self, headless: bool) -> Self {
-        self.headless = headless;
-        self
-    }
-    pub const fn brief_final(mut self, brief: bool) -> Self {
-        self.brief_final = brief;
-        self
-    }
-    pub const fn brief_finish(mut self, brief: bool) -> Self {
-        self.brief_finish = brief;
-        self
-    }
     pub fn escalate(mut self, escalation: Escalation) -> Self {
-        self.escalation = Some(escalation);
-        self
-    }
-    pub const fn fold_finish(mut self, fold: bool) -> Self {
-        self.fold_finish = fold;
-        self
-    }
-    pub const fn lean_cells(mut self, lean: bool) -> Self {
-        self.lean_cells = lean;
-        self
-    }
-    pub const fn tool_repair(mut self, repair: bool) -> Self {
-        self.tool_repair = repair;
-        self
-    }
-    pub const fn low_effort_rounds(mut self, low: bool) -> Self {
-        self.low_effort_rounds = low;
-        self
-    }
-    pub const fn persist_finish(mut self, persist: bool) -> Self {
-        self.persist_finish = persist;
+        self.rounds.escalation = Some(escalation);
         self
     }
     pub const fn persistence_nudge(mut self, nudge: bool) -> Self {
-        self.persistence_nudge.set_enabled(nudge);
+        self.rounds.persistence_nudge.set_enabled(nudge);
         self
     }
     pub fn persistence_phrases(
         mut self,
         phrases: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Self {
-        self.persistence_nudge.set_phrases(phrases);
+        self.rounds.persistence_nudge.set_phrases(phrases);
         self
     }
-    pub const fn codesign(mut self, codesign: bool) -> Self {
-        self.codesign = codesign;
-        self
+    builder_setters! {
+        code_only: bool,
+        async_tools: bool,
+        fast_mode: bool,
+        tool_input_deltas: bool,
+        message_threads: bool,
+        thinking_retention: ThinkingRetention,
+        omit_custom_model_thinking: bool,
+        refusal_continuations: u32,
+        output_continuations: u32,
+        omit_media_on_empty_cut: bool,
+        refusal_fallback_scope: RefusalFallbackScope,
+        steer_preempts_model: bool,
+        context_window_tokens: u64,
+        parallel_tools: bool,
+        headless: bool,
+        brief_final: bool => rounds,
+        brief_finish: bool => rounds,
+        fold_finish: bool => rounds,
+        lean_cells: bool => rounds,
+        tool_repair: bool,
+        low_effort_rounds: bool => rounds,
+        persist_finish: bool => rounds,
+        codesign: bool => rounds,
+        skip_finish_check: bool,
+        finish_check: bool,
+        finish_ambiguity: bool => rounds,
+        finish_tool_truth: bool => rounds,
+        finish_held_out: bool => rounds,
+        finish_adversarial: bool => rounds,
+        finish_margin: bool => rounds,
+        stop_at_target: bool => rounds,
     }
-    pub const fn skip_finish_check(mut self, skip: bool) -> Self {
-        self.skip_finish_check = skip;
-        self
-    }
-    pub const fn finish_check(mut self, check: bool) -> Self {
-        self.finish_check = check;
-        self
-    }
-    pub const fn finish_ambiguity(mut self, ambiguity: bool) -> Self {
-        self.finish_ambiguity = ambiguity;
-        self
-    }
-    pub const fn finish_tool_truth(mut self, tool_truth: bool) -> Self {
-        self.finish_tool_truth = tool_truth;
-        self
-    }
-    pub const fn finish_held_out(mut self, held_out: bool) -> Self {
-        self.finish_held_out = held_out;
-        self
-    }
-    pub const fn finish_adversarial(mut self, adversarial: bool) -> Self {
-        self.finish_adversarial = adversarial;
-        self
-    }
-    pub const fn finish_margin(mut self, margin: bool) -> Self {
-        self.finish_margin = margin;
-        self
-    }
-    pub const fn late_finish_check(mut self, min_left: Duration) -> Self {
-        self.late_finish_check = Some(min_left);
-        self
-    }
-    pub const fn finish_check_min_requests(mut self, min: NonZeroU32) -> Self {
-        self.finish_check_min_requests = Some(min);
-        self
-    }
-    pub const fn finish_retries(mut self, retries: NonZeroU32) -> Self {
-        self.finish_retries = Some(retries);
-        self
-    }
-    pub const fn result_effort(mut self, effort: Effort) -> Self {
-        self.result_effort = Some(effort);
-        self
-    }
-    pub const fn stop_at_target(mut self, stop: bool) -> Self {
-        self.stop_at_target = stop;
-        self
-    }
-    pub const fn tool_result_tokens(mut self, limit: NonZeroU64) -> Self {
-        self.tool_result_tokens = Some(limit);
-        self
+    builder_setters! {
+        optional;
+        async_tool_yield: Duration,
+        max_tokens: u32,
+        auto_compact_window_tokens: u64,
+        deadline: Deadline,
+        yield_floor: Duration,
+        yield_share: std::num::NonZeroU8,
+        stall_nudge: Duration,
+        late_finish_check: Duration => rounds,
+        finish_check_min_requests: NonZeroU32 => rounds,
+        finish_retries: NonZeroU32 => rounds,
+        result_effort: Effort => rounds,
+        tool_result_tokens: NonZeroU64 => rounds,
     }
     pub fn tool<F, Fut>(self, definition: ToolDefinition, function: F) -> Self
     where
@@ -2523,7 +2397,7 @@ async fn web_fetch_summary(client: &ClaudeClient, prompt: &str, content: &str) -
     }
     Ok(out)
 }
-fn base_messages_request(
+pub(crate) fn base_messages_request(
     model: String,
     max_tokens: u32,
     messages: Vec<Message>,
@@ -3733,27 +3607,8 @@ struct State {
     round_notices: Vec<RoundNotices>,
     deadline: Option<crate::deadline::Reminders>,
     headless: bool,
-    brief_final: bool,
-    brief_finish: bool,
-    escalation: Option<Escalation>,
-    fold_finish: bool,
-    lean_cells: bool,
-    low_effort_rounds: bool,
-    persist_finish: bool,
-    persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge,
-    codesign: bool,
-    finish_ambiguity: bool,
-    finish_tool_truth: bool,
-    finish_held_out: bool,
-    finish_adversarial: bool,
-    finish_margin: bool,
+    rounds: RoundPolicy,
     finish_check: bool,
-    late_finish_check: Option<Duration>,
-    finish_check_min_requests: Option<NonZeroU32>,
-    finish_retries: Option<NonZeroU32>,
-    result_effort: Option<Effort>,
-    stop_at_target: bool,
-    tool_result_tokens: Option<NonZeroU64>,
     working_directory: Option<env::WorkingDirectory>,
     lifecycle_opened: Atom<Option<String>>,
     subagent_type: Option<String>,
@@ -5767,13 +5622,13 @@ impl State {
     fn finish_checks(&self) -> nanocode_tool_host::deadline::FinishChecks {
         let first_open = self.deadline.as_ref().is_none_or(|d| !d.first_passed());
         nanocode_tool_host::deadline::FinishChecks {
-            adversarial: self.finish_adversarial && first_open,
-            ambiguity: self.finish_ambiguity && first_open,
-            held_out: self.finish_held_out && first_open,
-            margin: self.finish_margin,
-            persist: self.persist_finish,
-            stop_at_target: self.stop_at_target,
-            tool_truth: self.finish_tool_truth,
+            adversarial: self.rounds.finish_adversarial && first_open,
+            ambiguity: self.rounds.finish_ambiguity && first_open,
+            held_out: self.rounds.finish_held_out && first_open,
+            margin: self.rounds.finish_margin,
+            persist: self.rounds.persist_finish,
+            stop_at_target: self.rounds.stop_at_target,
+            tool_truth: self.rounds.finish_tool_truth,
         }
     }
     fn effort(&self) -> Option<Effort> {
@@ -6293,7 +6148,7 @@ impl State {
         let model = self.model();
         request::RenderPolicy {
             total_tokens_reminder: self.upstream_context
-                && env::total_tokens_reminder(&model, self.codesign),
+                && env::total_tokens_reminder(&model, self.rounds.codesign),
             model,
             context_window_tokens: self.context_window_tokens,
             omit_custom_model_thinking: self.omit_custom_model_thinking,
@@ -6335,11 +6190,8 @@ impl State {
                 && thinks)
                 .then(|| json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]})),
             compaction: None,
-            diagnostics: self
-                .message_diagnostics
-                .then_some(!openai)
-                .filter(|enabled| *enabled)
-                .map(|_| json!({"previous_message_id":null})),
+            diagnostics: (self.message_diagnostics && !openai)
+                .then(|| json!({"previous_message_id":null})),
             system: self.current_system(),
             messages: Vec::new(),
             container: None,
@@ -6376,10 +6228,7 @@ impl State {
     ) {
         let estimate = self.estimate_cost(template, usage);
         usage.estimated_cost = if hedge.dispatched() {
-            usage.hedge_input_tokens = usage
-                .input_tokens
-                .saturating_add(usage.cache_read_input_tokens)
-                .saturating_add(usage.cache_creation_input_tokens);
+            usage.hedge_input_tokens = input_tokens(usage);
             let duplicate = crate::Usage {
                 input_tokens: usage.input_tokens,
                 cache_read_input_tokens: usage.cache_read_input_tokens,
@@ -6874,7 +6723,7 @@ impl State {
                 span.record("model.response.id", id.as_str());
             }
         }
-        telemetry::finish_compaction(&span, telemetry::elapsed_ns(started), result.as_ref().err());
+        telemetry::finish_compaction(&span, elapsed_ns(started), result.as_ref().err());
         result
     }
     #[inline(never)]
@@ -8386,26 +8235,9 @@ pub fn check_claude_parity(timeout_float: f64) -> StrResult<ClaudeParityProbe> {
         },
         words: if with_msg { vec![None] } else { Vec::new() },
         records: if with_msg { vec![None] } else { Vec::new() },
-        round: Vec::new(),
-        previous_message_id: None,
-        container: None,
-        open: None,
-        steers: Vec::new(),
         model: Some("claude-opus-5-5".into()),
         effort: Some(Effort::Max),
-        summary: None,
-        tokens: 0,
-        open_usage: None,
-        answer_usage: None,
-        settled: false,
-        answer: None,
-        wire_seed: None,
-        wire_body: None,
-        system: None,
-        cache_one_hour: false,
-        automatic_cache: false,
-        requested_at: 0,
-        prefix: None,
+        ..Default::default()
     };
     let restored_effort =
         |thinking: Option<Thinking>, with_msg: bool| -> StrResult<Option<Effort>> {
@@ -8476,12 +8308,7 @@ pub fn check_claude_parity(timeout_float: f64) -> StrResult<ClaudeParityProbe> {
     let tool_res = |id: &str, text: &str| -> HistoryMessage {
         Message {
             role: Role::User,
-            content: vec![ContentBlock::ToolResult {
-                tool_use_id: id.to_owned(),
-                content: ToolResultContent::Text(text.to_owned()),
-                is_error: None,
-                extra: BTreeMap::new(),
-            }],
+            content: vec![ContentBlock::tool_result(id, text, false)],
             output_config: None,
         }
         .into()

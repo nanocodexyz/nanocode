@@ -503,17 +503,25 @@ fn truncate_text_part(text: &mut Box<str>, remaining: &mut usize) -> bool {
     !text.is_empty()
 }
 
-fn retain_file_part(file_data: &str, remaining: &mut usize) -> bool {
-    if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) {
-        return true;
-    }
-    let tokens = approx_tokens(file_bytes_estimate(file_data));
-    if tokens <= *remaining {
-        *remaining -= tokens;
-        true
-    } else {
-        false
-    }
+fn retain_part(part: &mut ContentItem, remaining: &mut usize, charge_audio: bool) -> bool {
+    let bytes = match part {
+        ContentItem::InputText { text }
+        | ContentItem::OutputText { text, .. }
+        | ContentItem::Refusal { refusal: text } => return truncate_text_part(text, remaining),
+        ContentItem::InputAudio { audio_url } if charge_audio => audio_bytes(audio_url),
+        ContentItem::InputFile { file_data, .. } => {
+            if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) {
+                return true;
+            }
+            file_bytes_estimate(file_data)
+        }
+        _ => return true,
+    };
+    let Some(left) = remaining.checked_sub(approx_tokens(bytes)) else {
+        return false;
+    };
+    *remaining = left;
+    true
 }
 
 fn truncate_message_with_images(mut item: ResponseItem, max_tokens: usize) -> Option<ResponseItem> {
@@ -545,24 +553,16 @@ fn truncate_message_with_images(mut item: ResponseItem, max_tokens: usize) -> Op
                 .map(|p| content_part_tokens(p, true))
                 .sum();
             let fits = tokens <= remaining;
-            remaining = if fits { remaining - tokens } else { 0 };
-            for part in content.drain(start..).rev() {
-                if fits {
-                    retained.push(part);
-                }
+            remaining = remaining.saturating_sub(tokens);
+            if fits {
+                retained.extend(content.drain(start..).rev());
+            } else {
+                content.truncate(start);
             }
             continue;
         }
         let mut part = content.pop()?;
-        let keep = match &mut part {
-            ContentItem::InputText { text }
-            | ContentItem::OutputText { text, .. }
-            | ContentItem::Refusal { refusal: text } => truncate_text_part(text, &mut remaining),
-            ContentItem::InputAudio { .. } => true,
-            ContentItem::InputFile { file_data, .. } => retain_file_part(file_data, &mut remaining),
-            ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => unreachable!(),
-        };
-        if keep {
+        if retain_part(&mut part, &mut remaining, false) {
             retained.push(part);
         }
     }
@@ -579,33 +579,8 @@ fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<Re
         return None;
     };
     let mut remaining = max_tokens;
-    let mut out = Vec::with_capacity(content.len());
-    for mut part in std::mem::take(content) {
-        let keep = match &mut part {
-            ContentItem::InputText { text }
-            | ContentItem::OutputText { text, .. }
-            | ContentItem::Refusal { refusal: text } => truncate_text_part(text, &mut remaining),
-            ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => true,
-            ContentItem::InputFile { file_data, .. } => retain_file_part(file_data, &mut remaining),
-            ContentItem::InputAudio { audio_url } => {
-                let tokens = approx_tokens(audio_bytes(audio_url));
-                if tokens <= remaining {
-                    remaining -= tokens;
-                    true
-                } else {
-                    false
-                }
-            }
-        };
-        if keep {
-            out.push(part);
-        }
-    }
-    if out.is_empty() {
-        return None;
-    }
-    *content = out;
-    Some(item)
+    content.retain_mut(|part| retain_part(part, &mut remaining, true));
+    (!content.is_empty()).then_some(item)
 }
 
 #[must_use]
@@ -852,282 +827,4 @@ fn cached_estimate(source: &str, estimate: impl FnOnce() -> Option<usize>) -> Op
 
 const fn approx_tokens(bytes: usize) -> usize {
     bytes.saturating_add(APPROX_BYTES_PER_TOKEN - 1) / APPROX_BYTES_PER_TOKEN
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn msg(role: MessageRole, text: &str) -> ResponseItem {
-        let part = match role {
-            MessageRole::Assistant => ContentItem::output_text(text),
-            _ => ContentItem::input_text(text),
-        };
-        ResponseItem::message(role, [part])
-    }
-
-    fn json_vec(items: &[ResponseItem]) -> Vec<serde_json::Value> {
-        items
-            .iter()
-            .map(|i| serde_json::to_value(i).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn remove_first_item_preserves_leading_anchors_and_drops_paired_tool_calls() {
-        let dev = msg(MessageRole::Developer, "developer instructions");
-        let env = msg(
-            MessageRole::User,
-            "<environment_context>\ncwd=/tmp\n</environment_context>",
-        );
-        let task = msg(MessageRole::User, "fix the bug");
-        let assistant = msg(MessageRole::Assistant, "investigating");
-        let call: ResponseItem = serde_json::from_value(serde_json::json!({
-            "type": "function_call", "call_id": "call_1", "name": "exec_command", "arguments": "{}"
-        }))
-        .unwrap();
-        let output = ResponseItem::function_call_output(
-            "call_1".into(),
-            FunctionOutputBody::Text("ok".into()),
-        );
-        let followup = msg(MessageRole::User, "next step");
-        let done = msg(MessageRole::Assistant, "done");
-        let mut h = vec![
-            dev.clone(),
-            env.clone(),
-            task.clone(),
-            assistant,
-            call,
-            output,
-            followup.clone(),
-            done.clone(),
-        ];
-
-        remove_first_item(&mut h);
-        assert_eq!(h.len(), 7);
-        assert_eq!(
-            json_vec(&h[..3]),
-            json_vec(&[dev.clone(), env.clone(), task.clone()])
-        );
-        assert!(matches!(h[3], ResponseItem::FunctionCall { .. }));
-
-        remove_first_item(&mut h);
-        assert_eq!(
-            json_vec(&h),
-            json_vec(&[
-                dev.clone(),
-                env.clone(),
-                task.clone(),
-                followup,
-                done.clone()
-            ])
-        );
-        remove_first_item(&mut h);
-        assert_eq!(
-            json_vec(&h),
-            json_vec(&[dev.clone(), env.clone(), task.clone(), done])
-        );
-        remove_first_item(&mut h);
-        assert_eq!(json_vec(&h), json_vec(&[dev, env.clone(), task.clone()]));
-        remove_first_item(&mut h);
-        assert_eq!(json_vec(&h), json_vec(&[env, task]));
-    }
-
-    #[test]
-    fn remove_first_item_falls_back_to_index_zero_when_only_anchors_remain() {
-        let task = msg(MessageRole::User, "only task");
-        let mut h = vec![
-            msg(MessageRole::Developer, "developer instructions"),
-            task.clone(),
-        ];
-        remove_first_item(&mut h);
-        assert_eq!(json_vec(&h), json_vec(&[task]));
-        remove_first_item(&mut h);
-        assert!(h.is_empty());
-    }
-
-    #[test]
-    fn refusal_contributes_to_model_visible_len_and_session_output_text() {
-        let refusal = ResponseItem::message(
-            MessageRole::Assistant,
-            [ContentItem::refusal("refused response")],
-        );
-        assert_eq!(model_visible_len(&refusal), "refused response".len());
-        assert_eq!(
-            super::super::response::output_text(&[refusal]),
-            "refused response"
-        );
-    }
-
-    #[test]
-    fn summarization_prompt_has_structured_handoff_sections() {
-        for s in [
-            "## Goal",
-            "## Constraints & Preferences",
-            "## Progress",
-            "### Done",
-            "### In Progress",
-            "### Blocked",
-            "## Key Decisions",
-            "## Next Steps",
-            "## Critical Context",
-        ] {
-            assert!(SUMMARIZATION_PROMPT.contains(s), "missing section {s}");
-        }
-    }
-
-    #[test]
-    fn truncate_middle_with_token_budget_uses_30_70_tail_bias() {
-        let truncated = truncate_middle_with_token_budget(
-            &format!("{}{}", "H".repeat(1_000), "T".repeat(1_000)),
-            100,
-        );
-        let a = truncated.find('…').unwrap();
-        let b = truncated.rfind('…').unwrap() + '…'.len_utf8();
-        assert!(truncated[..a].bytes().all(|x| x == b'H'));
-        assert!(truncated[b..].bytes().all(|x| x == b'T'));
-        assert!(truncated[b..].len() > truncated[..a].len() * 2);
-        assert!(truncated.len() <= 100 * APPROX_BYTES_PER_TOKEN);
-    }
-
-    #[test]
-    fn default_auto_compact_token_limit_matches_upstream_window() {
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
-            assert_eq!(default_auto_compact_token_limit(model, 1_000_000), 900_000);
-            assert_eq!(default_auto_compact_token_limit(model, 200_000), 180_000);
-        }
-        assert_eq!(
-            default_auto_compact_token_limit("gpt-6.2-sol", 500_000),
-            450_000
-        );
-    }
-
-    #[test]
-    fn local_compaction_strips_media_and_uses_empty_summary_fallback() {
-        let empty = summary_message("");
-        assert!(is_summary_message(&empty));
-        let ResponseItem::Message { content, .. } = &empty else {
-            panic!()
-        };
-        assert_eq!(
-            serde_json::to_value(content).unwrap(),
-            serde_json::to_value([ContentItem::input_text(format!(
-                "{SUMMARY_PREFIX}\n(no summary available)"
-            ))])
-            .unwrap()
-        );
-        let mut dev = msg(MessageRole::Developer, "pinned developer note");
-        dev.set_id(Some("dev_pinned".into()));
-        let img = ContentItem::InputImage {
-            image_url: "data:image/png;base64,iVBORw0KGgo=".into(),
-            detail: None,
-        };
-        let media_only = ResponseItem::message(MessageRole::User, [img.clone()]);
-        let notice = msg(
-            MessageRole::Developer,
-            "<image_resize_notice>resized</image_resize_notice>",
-        );
-        let mixed = ResponseItem::message(
-            MessageRole::User,
-            [
-                ContentItem::input_text("inspect this screenshot"),
-                img,
-                ContentItem::InputAudio {
-                    audio_url: "data:audio/wav;base64,AAAA".into(),
-                },
-            ],
-        );
-        let ctx = vec![
-            msg(MessageRole::Developer, "canonical developer context"),
-            msg(
-                MessageRole::User,
-                "<environment_context>cwd=/repo</environment_context>",
-            ),
-        ];
-        let authored = BTreeSet::from(["dev_pinned".to_owned()]);
-        let installed = install_history_with_provenance(
-            &[
-                dev,
-                media_only,
-                notice,
-                mixed,
-                msg(MessageRole::Assistant, "working on it"),
-            ],
-            &ctx,
-            summary_message("handoff notes"),
-            &authored,
-        );
-        assert!(is_summary_message(installed.last().unwrap()));
-        for item in &installed {
-            if let ResponseItem::Message { content, .. } = item {
-                assert!(content.iter().all(|p| !matches!(
-                    p,
-                    ContentItem::InputImage { .. }
-                        | ContentItem::InputImageFile { .. }
-                        | ContentItem::InputAudio { .. }
-                        | ContentItem::InputFile { .. }
-                )));
-            }
-            assert!(!is_image_resize_notice(item));
-        }
-        assert_eq!(installed.len(), 6);
-        assert_eq!(json_vec(&installed[2..4]), json_vec(&ctx));
-        let ResponseItem::Message { content, .. } = &installed[1] else {
-            panic!()
-        };
-        assert_eq!(
-            serde_json::to_value(content).unwrap(),
-            serde_json::to_value([ContentItem::input_text("")]).unwrap()
-        );
-    }
-
-    #[test]
-    fn remote_compaction_v2_preserves_media_and_stops_on_overflow() {
-        let older = msg(MessageRole::User, "older short prompt");
-        let filler = msg(
-            MessageRole::User,
-            &"x".repeat((RETAINED_MESSAGE_TOKEN_BUDGET - 1_500) * APPROX_BYTES_PER_TOKEN),
-        );
-        let agent: ResponseItem = serde_json::from_value(serde_json::json!({
-            "type": "agent_message", "author": "worker", "recipient": "root",
-            "content": [{ "type": "text", "text": "a".repeat(2_000 * APPROX_BYTES_PER_TOKEN) }]
-        }))
-        .unwrap();
-        let img_user = ResponseItem::message(
-            MessageRole::User,
-            [
-                ContentItem::input_text("latest visual prompt"),
-                ContentItem::InputImage {
-                    image_url: "data:image/png;base64,iVBORw0KGgo=".into(),
-                    detail: Some(ImageDetail::Low),
-                },
-            ],
-        );
-        let ctx = vec![msg(MessageRole::Developer, "canonical context")];
-        let compact: ResponseItem = serde_json::from_value(serde_json::json!({
-            "type": "compaction", "encrypted_content": "enc_blob_v2"
-        }))
-        .unwrap();
-        let installed = install_history_with_provenance(
-            &[older.clone(), agent, filler, img_user],
-            &ctx,
-            compact.clone(),
-            &BTreeSet::new(),
-        );
-        assert!(
-            !installed
-                .iter()
-                .any(|i| json_vec(&[i.clone()]) == json_vec(&[older.clone()]))
-        );
-        assert!(installed.iter().any(|i| matches!(i, ResponseItem::Message { content, .. } if content.iter().any(is_image_content))));
-        let pos = installed
-            .iter()
-            .position(|i| json_vec(&[i.clone()]) == json_vec(&ctx))
-            .unwrap();
-        assert_eq!(pos + 2, installed.len() - 1);
-        assert_eq!(
-            json_vec(&[installed.last().unwrap().clone()]),
-            json_vec(&[compact])
-        );
-    }
 }

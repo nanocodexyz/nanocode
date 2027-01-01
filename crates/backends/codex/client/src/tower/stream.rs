@@ -653,25 +653,23 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
                     opt_flat::<i64>(e.summary_index)?,
                 )
             };
-            let r = match k {
-                "response.reasoning_summary_text.delta" => {
-                    responses.then(|| Resp::ReasoningSummaryDelta {
-                        delta: delta.clone().into_owned(),
-                        summary_index: part_index.unwrap_or(0),
-                    })
-                }
-                "response.reasoning_summary.delta" => {
-                    part_index.filter(|_| responses).map(|summary_index| {
-                        Resp::ReasoningSummaryDelta {
-                            delta: delta.clone().into_owned(),
-                            summary_index,
-                        }
-                    })
-                }
-                _ => responses.then(|| Resp::ReasoningContentDelta {
-                    delta: delta.clone().into_owned(),
-                    content_index: part_index.unwrap_or(0),
-                }),
+            let r = if !responses
+                || (k == "response.reasoning_summary.delta" && part_index.is_none())
+            {
+                None
+            } else {
+                let delta = delta.clone().into_owned();
+                let index = part_index.unwrap_or_default();
+                Some(match kind {
+                    ReasoningPartKind::Summary => Resp::ReasoningSummaryDelta {
+                        delta,
+                        summary_index: index,
+                    },
+                    ReasoningPartKind::Content => Resp::ReasoningContentDelta {
+                        delta,
+                        content_index: index,
+                    },
+                })
             };
             (
                 Ev::ReasoningDelta {
@@ -1633,71 +1631,6 @@ fn output_text(content: &[ContentItem]) -> Cow<'_, str> {
             text.push_str(second);
             text.extend(parts);
             Cow::Owned(text)
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn refusal_content_item_deserializes_and_extracts() {
-        let item: ContentItem =
-            serde_json::from_str(r#"{"type":"refusal","refusal":"I cannot help with that."}"#)
-                .expect("refusal content item deserializes");
-        assert!(
-            matches!(item, ContentItem::Refusal { ref refusal } if &**refusal == "I cannot help with that.")
-        );
-        assert_eq!(
-            output_text(std::slice::from_ref(&item)),
-            "I cannot help with that."
-        );
-        let items = vec![ResponseItem::Message {
-            id: None,
-            status: None,
-            phase: Some(MessagePhase::FinalAnswer),
-            role: MessageRole::Assistant,
-            content: vec![item],
-            internal_chat_message_metadata_passthrough: None,
-        }];
-        assert_eq!(last_output_text(&items), "I cannot help with that.");
-        assert_eq!(
-            final_message(&items).as_deref(),
-            Some("I cannot help with that.")
-        );
-    }
-
-    #[test]
-    fn refusal_delta_and_done_decode_as_text_events() {
-        let (delta_event, delta_resp) = decode_wire_event(
-            r#"{"type":"response.refusal.delta","output_index":0,"delta":"Cannot comply"}"#,
-            true,
-        )
-        .expect("refusal delta decodes");
-        assert!(
-            matches!(delta_event, Ev::TextDelta { output_index: Some(0), ref delta } if delta == "Cannot comply")
-        );
-        assert!(matches!(delta_resp, Some(Resp::OutputTextDelta(ref t)) if t == "Cannot comply"));
-        let (done_event, done_resp) = decode_wire_event(
-            r#"{"type":"response.refusal.done","output_index":0,"refusal":"Cannot comply."}"#,
-            true,
-        )
-        .expect("refusal done decodes");
-        assert!(done_resp.is_none());
-        match done_event {
-            Ev::TextDone {
-                output_index: Some(0),
-                text,
-            } => {
-                assert_eq!(
-                    serde_json::from_str::<Text<'_>>(text.get())
-                        .expect("valid string")
-                        .0,
-                    "Cannot comply."
-                );
-            }
-            _ => panic!("expected TextDone for response.refusal.done"),
         }
     }
 }

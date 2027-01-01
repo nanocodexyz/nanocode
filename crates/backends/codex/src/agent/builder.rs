@@ -1,5 +1,6 @@
 use super::spawn::{validate_model_reasoning_mode, validate_model_thinking};
 use super::*;
+use crate::client::config_setters;
 
 #[derive(Clone)]
 pub struct CodexBuilder<F = StandardServiceFactory> {
@@ -107,6 +108,22 @@ impl Default for CodexCompatibility {
 }
 
 impl<F> CodexBuilder<F> {
+    config_setters! {
+        omit_custom_model_reasoning: bool,
+        lean_custom_tool_arguments: bool,
+        finish_check: bool,
+        persist_finish: bool,
+        verification_requested: bool,
+        single_verification: bool,
+        headless: bool,
+        codesign: bool,
+    }
+    config_setters! { optional;
+        max_output_tokens: u64,
+        custom_tool_output_tokens: usize,
+        working_state: crate::client::session::working_state::WorkingStatePolicy,
+    }
+
     #[must_use]
     pub const fn stateless_http(mut self) -> Self {
         apply_stateless_http(&mut self.config);
@@ -193,15 +210,7 @@ impl<F> CodexBuilder<F> {
 
     #[must_use]
     pub fn model(mut self, model: Model) -> Self {
-        self.config.retarget(model);
-        if !self.config.thinking_explicit {
-            self.config.thinking = model.default_thinking();
-        }
-        if let Some(maximum) = model.context_window_limit()
-            && self.config.context_window_tokens > maximum
-        {
-            self.config.context_window_tokens = maximum;
-        }
+        crate::client::retarget(&mut self.config, model);
         self
     }
 
@@ -253,12 +262,6 @@ impl<F> CodexBuilder<F> {
     }
 
     #[must_use]
-    pub const fn max_output_tokens(mut self, tokens: u64) -> Self {
-        self.config.max_output_tokens = Some(tokens);
-        self
-    }
-
-    #[must_use]
     pub fn prompt_cache_retention(
         mut self,
         retention: impl Into<Option<crate::client::PromptCacheRetention>>,
@@ -283,30 +286,6 @@ impl<F> CodexBuilder<F> {
     }
 
     #[must_use]
-    pub const fn omit_custom_model_reasoning(mut self, enabled: bool) -> Self {
-        self.config.omit_custom_model_reasoning = enabled;
-        self
-    }
-
-    #[must_use]
-    pub const fn custom_tool_output_tokens(mut self, tokens: usize) -> Self {
-        self.config.custom_tool_output_tokens = Some(tokens);
-        self
-    }
-
-    #[must_use]
-    pub const fn lean_custom_tool_arguments(mut self, enabled: bool) -> Self {
-        self.config.lean_custom_tool_arguments = enabled;
-        self
-    }
-
-    #[must_use]
-    pub const fn finish_check(mut self, enabled: bool) -> Self {
-        self.config.finish_check = enabled;
-        self
-    }
-
-    #[must_use]
     pub const fn persistence_nudge(mut self, nudge: bool) -> Self {
         self.codex.persistence_nudge.set_enabled(nudge);
         self
@@ -318,45 +297,6 @@ impl<F> CodexBuilder<F> {
         phrases: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Self {
         self.codex.persistence_nudge.set_phrases(phrases);
-        self
-    }
-
-    #[must_use]
-    pub const fn persist_finish(mut self, persist: bool) -> Self {
-        self.config.persist_finish = persist;
-        self
-    }
-
-    #[must_use]
-    pub const fn verification_requested(mut self, requested: bool) -> Self {
-        self.config.verification_requested = requested;
-        self
-    }
-
-    #[must_use]
-    pub const fn single_verification(mut self, single: bool) -> Self {
-        self.config.single_verification = single;
-        self
-    }
-
-    #[must_use]
-    pub const fn working_state(
-        mut self,
-        policy: crate::client::session::working_state::WorkingStatePolicy,
-    ) -> Self {
-        self.config.working_state = Some(policy);
-        self
-    }
-
-    #[must_use]
-    pub const fn headless(mut self, headless: bool) -> Self {
-        self.config.headless = headless;
-        self
-    }
-
-    #[must_use]
-    pub const fn codesign(mut self, codesign: bool) -> Self {
-        self.config.codesign = codesign;
         self
     }
 

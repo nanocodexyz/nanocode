@@ -12,11 +12,8 @@ use std::sync::Arc;
 pub enum ToolExposure {
     #[default]
     CodeModeOnly,
-
     DirectAndCodeMode,
-
     DirectOnly,
-
     Hidden,
 }
 

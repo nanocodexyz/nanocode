@@ -219,9 +219,6 @@ impl Board {
         };
         let applied = self.step(at_ms, step).await?;
         let fold = &self.fold;
-        // The lane indexed these rows under the thread they had then; a later
-        // move must not drop them from the lease, so read the lane, not roots.
-        // A take read back after another worker consumed the rows is stale.
         let lane = fold
             .marks()
             .watchers()

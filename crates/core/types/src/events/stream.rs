@@ -34,7 +34,6 @@ pub fn monotonic_now_ns() -> u64 {
 #[derive(Clone, Copy, Debug)]
 pub struct AgentEventTiming {
     pub emitted_ns: u64,
-
     pub source_received_ns: Option<u64>,
 }
 
@@ -42,9 +41,7 @@ pub struct AgentEventTiming {
 #[derive(Clone, Debug)]
 pub struct TimedAgentEvent {
     pub event: AgentEvent,
-
     pub timing: AgentEventTiming,
-
     pub delta: Option<SharedTextDelta>,
 }
 
@@ -52,17 +49,11 @@ pub struct TimedAgentEvent {
 #[derive(Clone, Debug)]
 pub struct SharedTextDelta {
     pub model_call_index: u32,
-
     pub item_id: Option<Arc<str>>,
-
     pub call_id: Option<Arc<str>>,
-
     pub tool: Option<Arc<str>>,
-
     pub phase: Option<MessagePhase>,
-
     pub text: Arc<str>,
-
     pub model_elapsed_ns: Option<u64>,
 }
 

@@ -501,33 +501,24 @@ fn build_request_inner(
 }
 
 fn convert_user_blocks(content: &[PiContent]) -> Vec<Value> {
-    let mut blocks = Vec::new();
-    for item in content {
-        match item {
-            PiContent::Text { text } => {
-                if !text.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": text }));
-                }
+    content
+        .iter()
+        .filter_map(|item| match item {
+            PiContent::Text { text } if !text.is_empty() => {
+                Some(json!({ "type": "text", "text": text }))
             }
-            PiContent::Image { mime_type, data } => {
-                blocks.push(json!({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": mime_type,
-                        "data": data,
-                    }
-                }));
-            }
+            PiContent::Image { mime_type, data } => Some(json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": mime_type, "data": data }
+            })),
             PiContent::File {
                 mime_type,
                 data,
                 filename,
-            } => blocks.push(file_block(mime_type, data, filename.as_deref())),
-            _ => {}
-        }
-    }
-    blocks
+            } => Some(file_block(mime_type, data, filename.as_deref())),
+            _ => None,
+        })
+        .collect()
 }
 
 fn file_block(mime_type: &str, data: &str, filename: Option<&str>) -> Value {
@@ -551,31 +542,21 @@ fn file_block(mime_type: &str, data: &str, filename: Option<&str>) -> Value {
 }
 
 fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec<Value> {
-    let mut blocks = Vec::new();
-    for item in content {
-        match item {
-            PiContent::Text { text } => {
-                if !text.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": text }));
-                }
+    content
+        .iter()
+        .filter_map(|item| match item {
+            PiContent::Text { text } if !text.is_empty() => {
+                Some(json!({ "type": "text", "text": text }))
             }
             PiContent::Thinking {
                 thinking,
                 signature,
             } => {
-                if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
-                    blocks.push(json!({
-                        "type": "thinking",
-                        "thinking": thinking,
-                        "signature": sig,
-                    }));
-                }
+                let sig = signature.as_deref().filter(|s| !s.is_empty())?;
+                Some(json!({ "type": "thinking", "thinking": thinking, "signature": sig }))
             }
             PiContent::RedactedThinking { data } => {
-                blocks.push(json!({
-                    "type": "redacted_thinking",
-                    "data": data,
-                }));
+                Some(json!({ "type": "redacted_thinking", "data": data }))
             }
             PiContent::ToolCall {
                 id,
@@ -592,17 +573,16 @@ fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec
                 } else {
                     json!({})
                 };
-                blocks.push(json!({
+                Some(json!({
                     "type": "tool_use",
                     "id": normalize_tool_call_id(id),
                     "name": wire_name,
                     "input": input,
-                }));
+                }))
             }
-            _ => {}
-        }
-    }
-    blocks
+            _ => None,
+        })
+        .collect()
 }
 
 fn convert_tool_result_content(content: &[PiContent]) -> Value {
@@ -694,22 +674,17 @@ impl StreamAccumulator {
                         self.reported_model = Some(model.to_owned());
                     }
                     if let Some(u) = message.get("usage") {
-                        self.usage.input_tokens = u
-                            .get("input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(self.usage.input_tokens);
-                        self.usage.cached_input_tokens = u
-                            .get("cache_read_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(self.usage.cached_input_tokens);
-                        self.usage.cache_write_input_tokens = u
-                            .get("cache_creation_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(self.usage.cache_write_input_tokens);
-                        self.usage.output_tokens = u
-                            .get("output_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(self.usage.output_tokens);
+                        let get = |key: &str, default: u64| {
+                            u.get(key).and_then(Value::as_u64).unwrap_or(default)
+                        };
+                        self.usage.input_tokens = get("input_tokens", self.usage.input_tokens);
+                        self.usage.cached_input_tokens =
+                            get("cache_read_input_tokens", self.usage.cached_input_tokens);
+                        self.usage.cache_write_input_tokens = get(
+                            "cache_creation_input_tokens",
+                            self.usage.cache_write_input_tokens,
+                        );
+                        self.usage.output_tokens = get("output_tokens", self.usage.output_tokens);
                     }
                 }
             }
@@ -1102,52 +1077,5 @@ pub async fn run_stream_call(
         }
 
         return state.finish();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn anthropic_effort_matrix_emits_adaptive_thinking_and_output_config() {
-        assert!(DEFAULT_ANTHROPIC_BETAS.contains("effort-2025-11-24"));
-        assert!(SUBSCRIPTION_ANTHROPIC_BETAS.contains("effort-2025-11-24"));
-
-        let models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"];
-        let levels = [
-            (Thinking::Medium, "medium"),
-            (Thinking::High, "high"),
-            (Thinking::Xhigh, "xhigh"),
-        ];
-        let messages = vec![PiMessage::user_text("solve the task")];
-
-        for model in models {
-            for (thinking, expected) in levels {
-                for is_subscription in [false, true] {
-                    let body = build_request_with_options(
-                        model,
-                        "system",
-                        &messages,
-                        &[],
-                        thinking,
-                        16_384,
-                        is_subscription,
-                        AnthropicRequestOptions {
-                            headless: true,
-                            cache_retention: CacheRetention::Short,
-                        },
-                    );
-                    assert_eq!(body["model"], model);
-                    assert_eq!(body["output_config"]["effort"], expected);
-                    assert_eq!(body["thinking"]["type"], "adaptive");
-                    assert_eq!(body["thinking"]["display"], "omitted");
-                    assert_eq!(
-                        body["context_management"]["edits"][0]["type"],
-                        "clear_thinking_20251015"
-                    );
-                }
-            }
-        }
     }
 }

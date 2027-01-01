@@ -130,7 +130,7 @@ impl Registry {
                 .filter(|id| {
                     scope.sessions.get(id).is_some_and(|s| {
                         (s.harness().is_some() || s.stored_runtime.recoverable())
-                            && !matches!(s.status, AgentStatus::Closing | AgentStatus::Closed)
+                            && !s.status.closing_or_closed()
                     })
                 })
                 .collect();

@@ -15,20 +15,8 @@ impl Registry {
         schema: String,
     ) -> RegistryFuture<'a, IoResult<()>> {
         Box::pin(async move {
-            let checkpoint = if self.store_for(root).is_some() {
-                match agent.checkpoint().await {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(error) => {
-                        let _ = agent.shutdown().await;
-                        return Err(Error::other(error));
-                    }
-                }
-            } else {
-                None
-            };
+            let checkpoint = self.initial_checkpoint(root, &agent, None).await?;
             let reg = Arc::clone(self);
-            let updates = self.updates.clone();
-            let (start, ready) = oneshot::channel();
             let attached = self
                 .with_state(root, move |state, root| {
                     let Some(s) = state
@@ -60,37 +48,15 @@ impl Registry {
                     s.descriptor.model = model;
                     s.descriptor.thinking = thinking;
                     s.descriptor.reasoning_mode = reasoning_mode;
-                    let event_task = forward_events(
-                        root.to_owned(),
-                        id,
-                        s.descriptor.parent,
-                        events,
-                        ready,
-                        Arc::downgrade(&reg),
-                        updates,
-                    );
-                    let (harness, harness_task) = harness::spawn(
-                        root.to_owned(),
-                        id,
-                        s.descriptor.context(),
-                        agent,
-                        reg.capacity.clone(),
-                        Arc::downgrade(&reg),
-                        schema,
-                        contract,
-                    );
-                    if let Some(snapshot) = checkpoint {
-                        reg.record_checkpoint(root, id, &s.marks, snapshot);
-                    }
-                    s.residency = Residency::Resident(harness);
-                    s.harness_task = Some(harness_task);
-                    s.event_task = Some(event_task);
-                    s.stored_runtime = StoredRuntime::None;
-                    Ok(Arc::clone(&s.marks))
+                    let (start, event_task) =
+                        reg.forward_events(root, id, s.descriptor.parent, events);
+                    let marks =
+                        reg.start_harness(root, s, agent, event_task, schema, contract, checkpoint);
+                    Ok((start, marks))
                 })
                 .await;
             match attached {
-                Ok(marks) => {
+                Ok((start, marks)) => {
                     let _ = start.send((0, marks));
                     self.changed();
                     Ok(())
@@ -125,7 +91,7 @@ impl Registry {
                     };
                     if matches!(result, Err(NanocodeError::TurnStopped))
                         && submitted.is_none()
-                        && !matches!(s.status, AgentStatus::Closing | AgentStatus::Closed)
+                        && !s.status.closing_or_closed()
                     {
                         return Some((s.status.clone(), None, None, false, Arc::clone(&s.marks)));
                     }
@@ -144,7 +110,7 @@ impl Registry {
                     if let Some(output) = &submitted {
                         s.last_output = Some(output.clone());
                     }
-                    if !matches!(s.status, AgentStatus::Closing | AgentStatus::Closed) {
+                    if !s.status.closing_or_closed() {
                         s.status = match result {
                             Ok(tr) => {
                                 let output = submitted.or(follow_up).or_else(|| {
@@ -411,55 +377,7 @@ impl Registry {
         session_id: &'a str,
         id: AgentId,
     ) -> RegistryFuture<'a, IoResult<Vec<AgentSummary>>> {
-        Box::pin(async move {
-            self.await_restored(session_id).await?;
-            let warm = self.warm_subtree(session_id, id).await?;
-            let session = session_id.to_owned();
-            self.in_scope_order(session_id, Footprint::Agent(id), move |reg| {
-                Box::pin(async move {
-                    let paused = reg.pause_messages(&session).await;
-                    let requested = reg
-                        .state
-                        .call(move |state| state.request_close(&session, id))
-                        .await;
-                    let CloseRequest {
-                        root_session_id: root,
-                        ids,
-                        harnesses,
-                        status_updates,
-                    } = match requested {
-                        Ok(req) => req,
-                        Err(e) => return Staged::Done(Err(e)),
-                    };
-                    for (id, status, lane) in status_updates {
-                        reg.enqueue_status(&root, id, lane, OrderedJob::Status(status));
-                    }
-                    reg.changed();
-                    Staged::Stopping(Box::pin(async move {
-                        let _guards = (paused, warm);
-                        let summaries = reg
-                            .stop_and_close(root.clone(), ids, harnesses, false)
-                            .await?;
-                        let frozen = reg
-                            .with_scope(&root, |s| s.life.frozen())
-                            .await
-                            .unwrap_or(false);
-                        if reg.store_for(&root).is_some() && !frozen {
-                            reg.persist_durably(&root).await.map_err(|e| {
-                                Error::new(
-                                    e.kind(),
-                                    format!(
-                                        "agent {id} closed, but its closure is not durable yet: {e}"
-                                    ),
-                                )
-                            })?;
-                        }
-                        Ok(summaries)
-                    }))
-                })
-            })
-            .await?
-        })
+        Box::pin(self.stop_subtree(session_id, id, StopKind::Close))
     }
 
     #[inline(never)]

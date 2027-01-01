@@ -21,8 +21,6 @@ pub struct IdleLease {
 
 pub const KEPT_KINDS: [&str; 3] = ["reserved", "closed-load", "bench"];
 
-/// Labels whose leases are never reaped for idling: box-closing- moves, and long-lived services
-/// (Nanofactory planes and node agents, p2live) whose cpus sit idle between scheduled work.
 pub const KEPT_LABEL_PREFIX: &str = "box-closing-";
 
 pub const KEPT_LABEL_PREFIXES: [&str; 6] = [

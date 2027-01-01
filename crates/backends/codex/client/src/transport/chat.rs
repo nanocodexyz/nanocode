@@ -12,11 +12,11 @@ use super::{
     GatewayHeader,
     endpoint::ApiFormat,
     freeform,
-    host::{HostConnectRequest, HostTransport},
+    host::HostTransport,
     http::{
-        HttpMetadata, ResponsesHttpStream, SseDecoder, StreamBody, map_host_error, wrap_received,
+        Frames, HttpMetadata, Request, ResponsesHttpStream, StreamBody, map_host_error,
+        wrap_received,
     },
-    idle::IdleTimer,
     wire::{
         CHAT_COMPACTION_PREFIX, COMPACTION_INSTRUCTIONS, agent_envelope, declared_tools,
         extract_message_text, fields, non_empty_str, parse_data_image, parse_input_history,
@@ -25,9 +25,9 @@ use super::{
 };
 #[cfg(not(target_family = "wasm"))]
 use super::{RetryAfter, http::map_http_error, wire::USER_AGENT};
-use crate::client::{
-    Model, OpenAiAuthSnapshot, ResponsesError, pricing::UsdAmount, socket::ReceivedText,
-};
+#[cfg(not(target_family = "wasm"))]
+use crate::client::OpenAiAuthSnapshot;
+use crate::client::{Model, ResponsesError, pricing::UsdAmount, socket::ReceivedText};
 
 pub const OPENROUTER_API_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const OPENCODE_GO_API_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
@@ -383,22 +383,18 @@ impl ChatGateway {
             stream.compaction(&completion)?;
             return Ok((ResponsesHttpStream::chat(stream), HttpMetadata::EMPTY));
         }
-        stream.phase = ChatPhase::Reading(StreamBody::Reqwest(response));
-        stream.created();
-        Ok((ResponsesHttpStream::chat(stream), HttpMetadata::EMPTY))
+        Ok(stream.start(StreamBody::Reqwest(response)))
     }
 
-    pub(crate) async fn send_host(
+    pub(super) async fn send_host(
         &self,
         host: &dyn HostTransport,
-        api_base_url: &str,
-        auth: &OpenAiAuthSnapshot,
-        session_id: &str,
-        thread_id: &str,
+        req: Request<'_>,
         request: &str,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         let (body, mut stream, compact, affinity) = self.prepare(request)?;
-        let endpoint = self.endpoint(api_base_url)?;
+        let endpoint = self.endpoint(req.api_base_url)?;
+        let auth = req.auth;
         let headers = if self.provider == Provider::Custom {
             auth.sends_bearer().then(|| {
                 GatewayHeader::secret("authorization", &format!("Bearer {}", auth.bearer()))
@@ -406,15 +402,7 @@ impl ChatGateway {
         } else {
             affinity
         };
-        let mut connect = HostConnectRequest::new_with_thread_id(
-            &endpoint,
-            auth.bearer(),
-            auth.account_id(),
-            auth.is_fedramp(),
-            session_id,
-            thread_id,
-            None,
-        );
+        let mut connect = req.connect(&endpoint, None);
         if self.provider == Provider::Custom {
             connect = connect.with_plain_headers();
         }
@@ -438,9 +426,7 @@ impl ChatGateway {
             stream.compaction(&completion)?;
             return Ok((ResponsesHttpStream::chat(stream), HttpMetadata::EMPTY));
         }
-        stream.phase = ChatPhase::Reading(StreamBody::Host(resp_body));
-        stream.created();
-        Ok((ResponsesHttpStream::chat(stream), HttpMetadata::EMPTY))
+        Ok(stream.start(StreamBody::Host(resp_body)))
     }
 
     pub(crate) const fn supports_prompt_cache_retention(&self) -> bool {
@@ -1450,19 +1436,11 @@ struct ToolFragment {
 struct LiveItem {
     kind: &'static str,
     id: String,
-    index: usize,
     text: String,
 }
 
-enum ChatPhase {
-    Reading(StreamBody),
-    Drained,
-    Done,
-}
-
 pub(crate) struct ChatStream {
-    phase: ChatPhase,
-    decoder: SseDecoder,
+    frames: Option<Frames>,
     queue: VecDeque<String>,
     model: Model,
     registry: Registry,
@@ -1476,14 +1454,18 @@ pub(crate) struct ChatStream {
     finish_reason: Option<String>,
     retained: usize,
     stall_timeout: Duration,
-    idle: IdleTimer,
 }
 
 impl ChatStream {
+    fn start(mut self, body: StreamBody) -> (ResponsesHttpStream, HttpMetadata) {
+        self.frames = Some(Frames::new(body));
+        self.created();
+        (ResponsesHttpStream::chat(self), HttpMetadata::EMPTY)
+    }
+
     fn new(model: Model, registry: Registry, tool_choice: Option<Value>) -> Self {
         Self {
-            phase: ChatPhase::Done,
-            decoder: SseDecoder::default(),
+            frames: None,
             queue: VecDeque::new(),
             model,
             registry,
@@ -1497,7 +1479,6 @@ impl ChatStream {
             finish_reason: None,
             retained: 0,
             stall_timeout: DEFAULT_STALL_TIMEOUT,
-            idle: IdleTimer::default(),
         }
     }
 
@@ -1572,14 +1553,13 @@ impl ChatStream {
             self.live.push(LiveItem {
                 kind,
                 id,
-                index,
                 text: String::new(),
             });
             index
         };
         let item = &mut self.live[pos];
         item.text.push_str(text);
-        let (index, id) = (item.index, item.id.clone());
+        let (index, id) = (pos, item.id.clone());
         self.emit(
             if kind == "message" {
                 "response.output_text.delta"
@@ -1775,40 +1755,27 @@ impl ChatStream {
             self.tool_choice.as_ref(),
         )?;
         response["id"] = json!(self.id);
-        let produced = response["output"].as_array().cloned().unwrap_or_default();
-        let mut output = Vec::new();
+        let mut produced = response["output"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let mut output = Vec::with_capacity(produced.len());
         for live in &self.live {
-            let mut item = produced
+            let index = produced
                 .iter()
-                .find(|item| item["type"] == live.kind)
-                .cloned()
+                .position(|item| item["type"] == live.kind)
                 .ok_or_else(|| invalid("output_text_mismatch"))?;
+            let mut item = produced.remove(index);
             item["id"] = json!(live.id);
             output.push(item);
         }
         output.extend(
             produced
                 .into_iter()
-                .filter(|item| !self.live.iter().any(|l| item["type"] == l.kind)),
+                .filter(|item| !self.live.iter().any(|live| item["type"] == live.kind)),
         );
         response["output"] = Value::Array(output);
-        let live_indices: Vec<usize> = self.live.iter().map(|i| i.index).collect();
-        for (kind, event) in response_events(&response) {
-            if kind == "response.created" {
-                continue;
-            }
-            let idx = event
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .and_then(|i| usize::try_from(i).ok());
-            if idx.is_some_and(|i| live_indices.contains(&i))
-                && (kind.ends_with(".added") || kind.ends_with(".delta"))
-            {
-                continue;
-            }
-            self.emit(&kind, event);
-        }
-        self.phase = ChatPhase::Done;
+        self.finish_response(response);
         Ok(())
     }
 
@@ -1834,11 +1801,99 @@ impl ChatStream {
             "id": new_id("cmp"),
             "encrypted_content": format!("{CHAT_COMPACTION_PREFIX}{}", json!({ "summary": summary })),
         }]);
-        for (kind, event) in response_events(&response) {
-            self.emit(&kind, event);
-        }
-        self.phase = ChatPhase::Done;
+        let mut created = response.clone();
+        created["status"] = json!("in_progress");
+        created["output"] = json!([]);
+        created["usage"] = Value::Null;
+        self.emit("response.created", fields([("response", created)]));
+        self.finish_response(response);
         Ok(())
+    }
+
+    fn finish_response(&mut self, response: Value) {
+        for (index, item) in response["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            self.finish_item(index, item);
+        }
+        let terminal = if response["status"] == "incomplete" {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        self.emit(terminal, fields([("response", response)]));
+        self.frames = None;
+    }
+
+    fn finish_item(&mut self, index: usize, item: &Value) {
+        let kind = str_or(item, "type");
+        let live = index < self.live.len();
+        let indexed = |item| fields([("output_index", json!(index)), ("item", item)]);
+        if !live {
+            let mut initial = item.clone();
+            initial["status"] = json!("in_progress");
+            match kind {
+                "message" | "reasoning" => initial["content"] = json!([]),
+                "function_call" => initial["arguments"] = json!(""),
+                "custom_tool_call" => initial["input"] = json!(""),
+                _ => {}
+            }
+            self.emit("response.output_item.added", indexed(initial));
+        }
+        let detail = |key, value, field, payload| {
+            fields([
+                ("output_index", json!(index)),
+                ("item_id", item["id"].clone()),
+                (key, value),
+                (field, payload),
+            ])
+        };
+        match kind {
+            "message" | "reasoning"
+                if item["content"].as_array().is_some_and(|p| !p.is_empty()) =>
+            {
+                let part = &item["content"][0];
+                let text = &part["text"];
+                let content = |field, value| detail("content_index", json!(0), field, value);
+                let stem = if kind == "message" {
+                    "output_text"
+                } else {
+                    "reasoning_text"
+                };
+                if !live {
+                    let mut empty = json!({ "type": stem, "text": "" });
+                    if kind == "message" {
+                        empty["annotations"] = json!([]);
+                    }
+                    self.emit("response.content_part.added", content("part", empty));
+                    self.emit(
+                        &format!("response.{stem}.delta"),
+                        content("delta", text.clone()),
+                    );
+                }
+                self.emit(
+                    &format!("response.{stem}.done"),
+                    content("text", text.clone()),
+                );
+                self.emit("response.content_part.done", content("part", part.clone()));
+            }
+            "function_call" | "custom_tool_call" => {
+                let (stem, field) = if kind == "custom_tool_call" {
+                    ("custom_tool_call_input", "input")
+                } else {
+                    ("function_call_arguments", "arguments")
+                };
+                let call =
+                    |key| detail("call_id", item["call_id"].clone(), key, item[field].clone());
+                self.emit(&format!("response.{stem}.delta"), call("delta"));
+                self.emit(&format!("response.{stem}.done"), call(field));
+            }
+            _ => {}
+        }
+        self.emit("response.output_item.done", indexed(item.clone()));
     }
 
     pub(crate) fn try_next_text(&mut self) -> Option<ReceivedText> {
@@ -1847,35 +1902,16 @@ impl ChatStream {
 
     pub(crate) async fn next_text(&mut self) -> Result<ReceivedText, ResponsesError> {
         loop {
-            if let Some(text) = self.queue.pop_front() {
-                return Ok(wrap_received(text));
-            }
-            if matches!(self.phase, ChatPhase::Done) {
-                return Err(ResponsesError::UnexpectedEnd);
-            }
-            if let Some(data) = self.decoder.next()? {
-                let value: Value =
-                    serde_json::from_str(&data).map_err(|_| invalid("frame_json"))?;
-                self.chunk(&value)?;
-                continue;
+            if let Some(text) = self.try_next_text() {
+                return Ok(text);
             }
             let timeout = self.stall_timeout;
-            let pushed = match &mut self.phase {
-                ChatPhase::Done => return Err(ResponsesError::UnexpectedEnd),
-                ChatPhase::Drained => {
-                    self.complete()?;
-                    continue;
-                }
-                ChatPhase::Reading(body) => {
-                    body.push_next(&mut self.decoder, &mut self.idle, timeout, || {
-                        stalled(timeout)
-                    })
-                    .await?
-                }
-            };
-            if !pushed {
-                self.phase = ChatPhase::Drained;
-                self.decoder.finish();
+            let frames = self.frames.as_mut().ok_or(ResponsesError::UnexpectedEnd)?;
+            if let Some(data) = frames.next(timeout, || stalled(timeout)).await? {
+                let value = serde_json::from_str(&data).map_err(|_| invalid("frame_json"))?;
+                self.chunk(&value)?;
+            } else {
+                self.complete()?;
             }
         }
     }
@@ -2130,112 +2166,6 @@ fn reported_cost(usage: &Value) -> Option<Value> {
         cost["input_usd"] = json!(UsdAmount::from_nano_usd(input).decimal());
     }
     Some(cost)
-}
-
-fn response_events(response: &Value) -> Vec<(String, Map<String, Value>)> {
-    let mut events = Vec::new();
-    let mut created = response.clone();
-    created["status"] = json!("in_progress");
-    created["output"] = json!([]);
-    created["usage"] = Value::Null;
-    events.push((
-        "response.created".to_owned(),
-        fields([("response", created)]),
-    ));
-    for (index, item) in response["output"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        let kind = str_or(item, "type");
-        let id = item["id"].clone();
-        let mut initial = item.clone();
-        initial["status"] = json!("in_progress");
-        match kind {
-            "message" | "reasoning" => initial["content"] = json!([]),
-            "function_call" => initial["arguments"] = json!(""),
-            "custom_tool_call" => initial["input"] = json!(""),
-            _ => {}
-        }
-        events.push((
-            "response.output_item.added".to_owned(),
-            fields([("output_index", json!(index)), ("item", initial)]),
-        ));
-        let base = |extra: &[(&str, Value)]| {
-            let mut m = fields([("output_index", json!(index)), ("item_id", id.clone())]);
-            for (k, v) in extra {
-                m.insert((*k).to_owned(), v.clone());
-            }
-            m
-        };
-        match kind {
-            "message" | "reasoning"
-                if item["content"].as_array().is_some_and(|p| !p.is_empty()) =>
-            {
-                let part = item["content"][0].clone();
-                let text = part["text"].clone();
-                let (stem, empty_part) = if kind == "message" {
-                    (
-                        "output_text",
-                        json!({ "type": "output_text", "text": "", "annotations": [] }),
-                    )
-                } else {
-                    (
-                        "reasoning_text",
-                        json!({ "type": "reasoning_text", "text": "" }),
-                    )
-                };
-                events.push((
-                    "response.content_part.added".to_owned(),
-                    base(&[("content_index", json!(0)), ("part", empty_part)]),
-                ));
-                events.push((
-                    format!("response.{stem}.delta"),
-                    base(&[("content_index", json!(0)), ("delta", text.clone())]),
-                ));
-                events.push((
-                    format!("response.{stem}.done"),
-                    base(&[("content_index", json!(0)), ("text", text)]),
-                ));
-                events.push((
-                    "response.content_part.done".to_owned(),
-                    base(&[("content_index", json!(0)), ("part", part)]),
-                ));
-            }
-            "function_call" | "custom_tool_call" => {
-                let (stem, field) = if kind == "custom_tool_call" {
-                    ("custom_tool_call_input", "input")
-                } else {
-                    ("function_call_arguments", "arguments")
-                };
-                let val = item[field].clone();
-                events.push((
-                    format!("response.{stem}.delta"),
-                    base(&[("call_id", item["call_id"].clone()), ("delta", val.clone())]),
-                ));
-                events.push((
-                    format!("response.{stem}.done"),
-                    base(&[("call_id", item["call_id"].clone()), (field, val)]),
-                ));
-            }
-            _ => {}
-        }
-        events.push((
-            "response.output_item.done".to_owned(),
-            fields([("output_index", json!(index)), ("item", item.clone())]),
-        ));
-    }
-    let terminal = if response["status"] == "incomplete" {
-        "response.incomplete"
-    } else {
-        "response.completed"
-    };
-    events.push((
-        terminal.to_owned(),
-        fields([("response", response.clone())]),
-    ));
-    events
 }
 
 fn repair_arguments(text: &str) -> Option<Value> {

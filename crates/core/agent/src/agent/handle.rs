@@ -1490,15 +1490,6 @@ impl Agent {
         self.backend.steer_receipt(id, prompt.into()).await
     }
 
-    /// Makes the prompts of the turns this agent has started durable now.
-    ///
-    /// On a facts-only (gate log) session a started turn's prompt reaches
-    /// storage with the turn's first gate, so a crash before then loses the
-    /// turn. A host that tells a caller a turn was accepted or started before
-    /// it ends, and keeps no durable copy of the prompt itself, calls this
-    /// after [`Agent::prompt`] returns and before it replies. It writes one
-    /// gate when the session holds unwritten facts and nothing otherwise, and
-    /// does nothing on a session without durable turns.
     pub async fn acknowledge(&self) -> Result<()> {
         match &self.turns {
             Some(turns) => turns.acknowledge().await,
@@ -1515,9 +1506,6 @@ impl Agent {
         self.backend.prefetch_request(id.to_owned())
     }
 
-    /// [`Self::prefetch_request`] with `ahead`, the continuation read
-    /// ahead from the durable store: kept, without reading it again, while
-    /// the operation's stored continuation has its key.
     pub fn prefetch_request_ahead(
         &self,
         id: &str,

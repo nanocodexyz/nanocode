@@ -15,8 +15,9 @@ use crate::{
     CodeModeToolset, Tool, ToolContext, ToolDefinition, ToolOutput,
     code_mode_description::normalize_identifier,
     embedded::{
-        CodeModeHost, CodeModeHostError, EmbeddedToolMode, HandCalls, HostFuture, OwnedToolContext,
-        declares_hand, host_owned_name, nested_tool_input, take_hand, tool_not_available,
+        CodeModeHost, CodeModeHostError, EmbeddedToolMode, HandCalls, HostCall, HostFuture,
+        OwnedToolContext, declares_hand, host_owned_name, nested_tool_input, take_hand,
+        tool_not_available,
     },
 };
 
@@ -123,7 +124,7 @@ impl LocalCells {
         session_id: &'a str,
         turn_only: bool,
         observer: Option<&'a mut dyn CodeModeObserver>,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    ) -> HostCall<'a> {
         let session = if turn_only {
             self.existing(session_id)
         } else {
@@ -151,7 +152,7 @@ impl LocalCells {
         &'a self,
         context: ToolContext<'a>,
         tools: Option<Vec<Arc<dyn Tool>>>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+    ) -> HostCall<'a, Option<CodeModeExecution>> {
         let session = self.session(context.session_id());
         let toolset = self.toolset(tools.clone().unwrap_or_default());
         let owned = OwnedToolContext::from_context(context);
@@ -365,7 +366,7 @@ impl CodeModeHost for LocalCells {
         &'a self,
         source: &'a str,
         context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         self.execute_with_local_tools(source, context, Vec::new(), None)
     }
     fn execute_with_updates<'a>(
@@ -373,7 +374,7 @@ impl CodeModeHost for LocalCells {
         source: &'a str,
         context: ToolContext<'a>,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         self.execute_with_local_tools(source, context, Vec::new(), Some(observer))
     }
     fn execute_with_local_tools<'a>(
@@ -382,7 +383,7 @@ impl CodeModeHost for LocalCells {
         context: ToolContext<'a>,
         tools: Vec<Arc<dyn Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         let session = self.session(context.session_id());
         let tools = self.toolset(tools);
         let context = OwnedToolContext::from_context(context);
@@ -400,7 +401,7 @@ impl CodeModeHost for LocalCells {
         input: &'a str,
         context: ToolContext<'a>,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+    ) -> HostCall<'a, CodeModeExecution> {
         let session = self.session(context.session_id());
         Box::pin(async move {
             Ok(session
@@ -409,17 +410,14 @@ impl CodeModeHost for LocalCells {
                 .await)
         })
     }
-    fn recover<'a>(
-        &'a self,
-        context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+    fn recover<'a>(&'a self, context: ToolContext<'a>) -> HostCall<'a, Option<CodeModeExecution>> {
         self.recover_inner(context, None)
     }
     fn recover_with_local_tools<'a>(
         &'a self,
         context: ToolContext<'a>,
         tools: Vec<Arc<dyn Tool>>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+    ) -> HostCall<'a, Option<CodeModeExecution>> {
         self.recover_inner(context, Some(tools))
     }
     fn adopt<'a>(
@@ -443,10 +441,7 @@ impl CodeModeHost for LocalCells {
             super::spawn(journals.forget_finished(session_id));
         }
     }
-    fn preempt_turn<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn preempt_turn<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         if let Some(session) = self.existing(session_id) {
             session.runtime.control().preempt_turn();
         }
@@ -471,24 +466,24 @@ impl CodeModeHost for LocalCells {
                 .now_or_never();
         }
     }
-    fn cancel_turn<'a>(&'a self, sid: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn cancel_turn<'a>(&'a self, sid: &'a str) -> HostCall<'a> {
         self.cancel_session(sid, true, None)
     }
     fn cancel_turn_with_updates<'a>(
         &'a self,
         sid: &'a str,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    ) -> HostCall<'a> {
         self.cancel_session(sid, true, Some(observer))
     }
-    fn cancel<'a>(&'a self, sid: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    fn cancel<'a>(&'a self, sid: &'a str) -> HostCall<'a> {
         self.cancel_session(sid, false, None)
     }
     fn cancel_with_updates<'a>(
         &'a self,
         sid: &'a str,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+    ) -> HostCall<'a> {
         self.cancel_session(sid, false, Some(observer))
     }
 }

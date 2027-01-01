@@ -150,7 +150,7 @@ async fn compact_held(s: Arc<State>, c: Arc<Cancellation>, inst: Option<String>)
     let res = s
         .compact_locked(&mut ctx, &c, mode, &cur, "manual-compact")
         .await;
-    let ns = telemetry::elapsed_ns(started);
+    let ns = elapsed_ns(started);
     let (kind, pl) = match &res {
         Ok(_) => (
             AgentEventKind::ModelCompactionCompleted,

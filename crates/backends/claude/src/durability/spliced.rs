@@ -85,16 +85,34 @@ fn end(bytes: &[u8], at: usize) -> Option<usize> {
     }
 }
 
-fn fields(bytes: &[u8], range: Range<usize>) -> Option<Fields<'_>> {
-    if bytes.get(range.start) != Some(&b'{') {
+fn entries<T>(
+    bytes: &[u8],
+    range: Range<usize>,
+    [open, close]: [u8; 2],
+    mut entry: impl FnMut(usize) -> Option<(T, usize)>,
+) -> Option<Vec<T>> {
+    if bytes.get(range.start) != Some(&open) {
         return None;
     }
     let mut out = Vec::new();
     let mut at = range.start + 1;
-    if bytes.get(at) == Some(&b'}') {
-        return (at + 1 == range.end).then_some(out);
+    if bytes.get(at) != Some(&close) {
+        loop {
+            let (item, next) = entry(at)?;
+            out.push(item);
+            at = next;
+            match bytes.get(at)? {
+                b',' => at += 1,
+                b if *b == close => break,
+                _ => return None,
+            }
+        }
     }
-    loop {
+    (at + 1 == range.end).then_some(out)
+}
+
+fn fields(bytes: &[u8], range: Range<usize>) -> Option<Fields<'_>> {
+    entries(bytes, range, *b"{}", |at| {
         if bytes.get(at) != Some(&b'"') {
             return None;
         }
@@ -104,33 +122,15 @@ fn fields(bytes: &[u8], range: Range<usize>) -> Option<Fields<'_>> {
             return None;
         }
         let value = end(bytes, key + 1)?;
-        out.push((name, key + 1..value));
-        match bytes.get(value)? {
-            b',' => at = value + 1,
-            b'}' => return (value + 1 == range.end).then_some(out),
-            _ => return None,
-        }
-    }
+        Some(((name, key + 1..value), value))
+    })
 }
 
 fn elements(bytes: &[u8], range: Range<usize>) -> Option<Vec<Range<usize>>> {
-    if bytes.get(range.start) != Some(&b'[') {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut at = range.start + 1;
-    if bytes.get(at) == Some(&b']') {
-        return (at + 1 == range.end).then_some(out);
-    }
-    loop {
-        let value = end(bytes, at)?;
-        out.push(at..value);
-        match bytes.get(value)? {
-            b',' => at = value + 1,
-            b']' => return (value + 1 == range.end).then_some(out),
-            _ => return None,
-        }
-    }
+    entries(bytes, range, *b"[]", |at| {
+        let next = end(bytes, at)?;
+        Some((at..next, next))
+    })
 }
 
 fn field(fields: &Fields<'_>, name: &str) -> Option<Range<usize>> {

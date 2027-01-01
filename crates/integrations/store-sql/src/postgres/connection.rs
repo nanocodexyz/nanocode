@@ -1051,9 +1051,6 @@ impl PgConnection {
         Ok(())
     }
 
-    /// The next message, or a data row too large for the base read buffer, read column by column
-    /// straight from the stream: each large column is read once, into the allocation that keeps
-    /// it, and the inbox never grows to hold the row.
     async fn receive_or_row(&mut self) -> Result<Received, PgError> {
         loop {
             match self.inbox.next() {
@@ -1128,7 +1125,6 @@ impl PgConnection {
                         "a column of length {declared} in a row of {body} bytes"
                     )))
                 })?;
-            // Zeroed pages straight from the allocator, written once by the reads below.
             let mut column = vec![0; bytes];
             let buffered = self.inbox.available().min(bytes);
             column[..buffered].copy_from_slice(self.inbox.split(buffered));

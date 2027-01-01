@@ -3,13 +3,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use nanocode_http::types::header::{
     ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT,
 };
-use nanocode_sync::stream::{self, StreamExt};
 use serde_json::{Value, json};
 
 use crate::{
-    ClaudeError, ClaudeStream, ContentBlock, ContentDelta, FIRST_PARTY_HOST, HEDGE_HEADER,
-    MessageChange, MessageResponse, RawInput, Role, SseState, StopReason, StreamEvent, Usage,
-    UsageDelta, redact_error, sim, transport::HttpResponse,
+    ClaudeError, ClaudeStream, ContentBlock, ContentDelta, EventDecoder, FIRST_PARTY_HOST, Frame,
+    HEDGE_HEADER, MessageChange, MessageResponse, RawInput, Role, SseState, StopReason,
+    StreamEvent, Usage, UsageDelta, proto, sim, transport::HttpResponse,
 };
 
 const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
@@ -24,9 +23,6 @@ const SERVER_TOOL_PREFIXES: [&str; 6] = [
     "text_editor_",
 ];
 
-fn proto(msg: impl Into<String>) -> ClaudeError {
-    ClaudeError::Protocol(msg.into())
-}
 fn str_of<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
@@ -252,64 +248,11 @@ pub fn stream_response(
 ) -> Result<ClaudeStream, ClaudeError> {
     let events = response.take_events();
     let sse = SseState::new(response.bytes_stream(), credentials, events);
-    Ok(Box::pin(stream::unfold(
-        Some(OpenAiStream::new(sse, fallback_model)),
-        poll_openai_stream,
-    )))
-}
-
-async fn poll_openai_stream(
-    state: Option<OpenAiStream>,
-) -> Option<(Result<StreamEvent, ClaudeError>, Option<OpenAiStream>)> {
-    let mut s = state?;
-    loop {
-        if let Some(item) = s.st.pending.pop_front() {
-            return match item {
-                Ok(StreamEvent::MessageStop) => {
-                    let mut resp = s.sse.response;
-                    nanocode_platform::spawn(async move {
-                        while let Some(Ok(_)) = resp.next().await {}
-                    });
-                    Some((Ok(StreamEvent::MessageStop), None))
-                }
-                Err(e) => Some((Err(redact_error(e, &s.sse.credentials)), None)),
-                Ok(ev) => Some((Ok(ev), Some(s))),
-            };
-        }
-        if s.st.finished {
-            return None;
-        }
-        match s.step_frame().await {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(e) => return Some((Err(redact_error(e, &s.sse.credentials)), None)),
-        }
-        if s.st.eof_flushed {
-            let e = if s.st.saw_any_bytes {
-                ClaudeError::IncompleteStream
-            } else {
-                empty_stream_err()
-            };
-            return Some((Err(e), None));
-        }
-        match s.sse.response.next().await {
-            Some(Ok(chunk)) => {
-                if !chunk.is_empty() {
-                    s.st.saw_any_bytes = true;
-                }
-                s.sse.push(&chunk);
-            }
-            None => {
-                s.st.eof_flushed = true;
-                if s.st.saw_any_bytes {
-                    s.sse.push(b"\n\n");
-                    continue;
-                }
-                return Some((Err(empty_stream_err()), None));
-            }
-            Some(Err(e)) => return Some((Err(ClaudeError::Transport(e)), None)),
-        }
-    }
+    Ok(sse.stream(StreamState {
+        response_model: fallback_model.clone(),
+        fallback_model,
+        ..StreamState::default()
+    }))
 }
 
 fn extract_instructions(system: Option<&Value>) -> String {
@@ -746,9 +689,6 @@ struct StreamState {
     response_id: String,
     response_model: String,
     started: bool,
-    finished: bool,
-    saw_any_bytes: bool,
-    eof_flushed: bool,
     next_block: usize,
     active_text: Option<usize>,
     active_thinking: Option<usize>,
@@ -762,58 +702,56 @@ struct StreamState {
     saw_refusal: bool,
     saw_refusal_delta: bool,
     saw_text_delta: bool,
-    pending: VecDeque<Result<StreamEvent, ClaudeError>>,
+    pending: VecDeque<StreamEvent>,
 }
 
-struct OpenAiStream {
-    sse: SseState,
-    st: StreamState,
-}
-impl OpenAiStream {
-    fn new(sse: SseState, fallback_model: String) -> Self {
-        let st = StreamState {
-            response_model: fallback_model.clone(),
-            fallback_model,
-            ..StreamState::default()
-        };
-        Self { sse, st }
+impl EventDecoder for StreamState {
+    const FLUSH_EOF: bool = true;
+
+    fn pending(&mut self) -> Option<StreamEvent> {
+        self.pending.pop_front()
     }
-    async fn step_frame(&mut self) -> Result<bool, ClaudeError> {
-        let Some(frame) = self.sse.pop_frame()? else {
-            return Ok(false);
-        };
-        if let Some(h) = self.sse.handled_event(&frame)? {
-            h.await.map_err(|e| ClaudeError::Transport(e.into()))?;
-            return Ok(true);
-        }
-        let raw = self.sse.frame_data(&frame)?.trim().to_owned();
+
+    fn empty_error() -> ClaudeError {
+        empty_stream_err()
+    }
+
+    fn decode(
+        &mut self,
+        sse: &SseState,
+        frame: &Frame,
+    ) -> Result<Option<StreamEvent>, ClaudeError> {
+        let raw = sse.frame_data(frame)?.trim();
         if !raw.is_empty() && raw != "[DONE]" {
-            self.handle_event(&raw)?;
+            self.handle_event(raw)?;
         }
-        Ok(true)
+        Ok(self.pending())
     }
+}
+
+impl StreamState {
     fn update_meta(&mut self, resp: Option<&Value>) {
         let Some(r) = resp else { return };
         if let Some(id) = non_empty(r, "id") {
-            id.clone_into(&mut self.st.response_id);
+            id.clone_into(&mut self.response_id);
         }
         if let Some(m) = non_empty(r, "model") {
-            m.clone_into(&mut self.st.response_model);
+            m.clone_into(&mut self.response_model);
         }
     }
     fn ensure_started(&mut self) {
-        if self.st.started {
+        if self.started {
             return;
         }
-        self.st.started = true;
-        let model = if self.st.response_model.is_empty() {
-            &self.st.fallback_model
+        self.started = true;
+        let model = if self.response_model.is_empty() {
+            &self.fallback_model
         } else {
-            &self.st.response_model
+            &self.response_model
         }
         .clone();
         let message = MessageResponse {
-            id: self.st.response_id.clone(),
+            id: self.response_id.clone(),
             role: Role::Assistant,
             model,
             content: Vec::new(),
@@ -822,35 +760,31 @@ impl OpenAiStream {
             usage: Usage::default(),
             container: None,
         };
-        self.st
-            .pending
-            .push_back(Ok(StreamEvent::MessageStart { message }));
+        self.pending
+            .push_back(StreamEvent::MessageStart { message });
     }
     fn alloc(&mut self, content_block: ContentBlock) -> usize {
         self.ensure_started();
-        let index = self.st.next_block;
-        self.st.next_block = index.saturating_add(1);
-        self.st.open_blocks.insert(index);
-        self.st
-            .pending
-            .push_back(Ok(StreamEvent::ContentBlockStart {
-                index,
-                content_block,
-            }));
+        let index = self.next_block;
+        self.next_block = index.saturating_add(1);
+        self.open_blocks.insert(index);
+        self.pending.push_back(StreamEvent::ContentBlockStart {
+            index,
+            content_block,
+        });
         index
     }
     fn emit_delta(&mut self, index: usize, delta: ContentDelta) {
-        self.st
-            .pending
-            .push_back(Ok(StreamEvent::ContentBlockDelta { index, delta }));
+        self.pending
+            .push_back(StreamEvent::ContentBlockDelta { index, delta });
     }
     fn emit_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
-        let idx = self.st.active_text.unwrap_or_else(|| {
+        let idx = self.active_text.unwrap_or_else(|| {
             let i = self.alloc(ContentBlock::text(""));
-            self.st.active_text = Some(i);
+            self.active_text = Some(i);
             i
         });
         self.emit_delta(
@@ -861,14 +795,14 @@ impl OpenAiStream {
         );
     }
     fn ensure_thinking(&mut self) -> usize {
-        self.st.active_thinking.unwrap_or_else(|| {
+        self.active_thinking.unwrap_or_else(|| {
             let blk = ContentBlock::Thinking {
                 thinking: String::new(),
                 signature: String::new(),
                 extra: BTreeMap::new(),
             };
             let i = self.alloc(blk);
-            self.st.active_thinking = Some(i);
+            self.active_thinking = Some(i);
             i
         })
     }
@@ -877,7 +811,7 @@ impl OpenAiStream {
         let id = str_of(item, "call_id")
             .or(iid)
             .filter(|s| !s.is_empty())
-            .map_or_else(|| format!("call_{}", self.st.next_block), str::to_owned);
+            .map_or_else(|| format!("call_{}", self.next_block), str::to_owned);
         let name = str_of(item, "name").unwrap_or_default().to_owned();
         let blk = ContentBlock::ToolUse {
             id,
@@ -886,40 +820,39 @@ impl OpenAiStream {
             extra: BTreeMap::new(),
         };
         let idx = self.alloc(blk);
-        self.st.saw_tool_use = true;
-        self.st.active_tool = Some(idx);
+        self.saw_tool_use = true;
+        self.active_tool = Some(idx);
         if let Some(o) = oi {
-            self.st.tool_by_output.insert(o, idx);
+            self.tool_by_output.insert(o, idx);
         }
         if let Some(s) = iid.filter(|s| !s.is_empty()) {
-            self.st.tool_by_item.insert(s.to_owned(), idx);
+            self.tool_by_item.insert(s.to_owned(), idx);
         }
         idx
     }
     fn close_block(&mut self, idx: usize) {
-        if !self.st.open_blocks.remove(&idx) {
+        if !self.open_blocks.remove(&idx) {
             return;
         }
         for s in [
-            &mut self.st.active_text,
-            &mut self.st.active_thinking,
-            &mut self.st.active_tool,
+            &mut self.active_text,
+            &mut self.active_thinking,
+            &mut self.active_tool,
         ] {
             if *s == Some(idx) {
                 *s = None;
             }
         }
-        self.st.tool_by_output.retain(|_, b| *b != idx);
-        self.st.tool_by_item.retain(|_, b| *b != idx);
-        self.st
-            .pending
-            .push_back(Ok(StreamEvent::ContentBlockStop { index: idx }));
+        self.tool_by_output.retain(|_, b| *b != idx);
+        self.tool_by_item.retain(|_, b| *b != idx);
+        self.pending
+            .push_back(StreamEvent::ContentBlockStop { index: idx });
     }
     fn find_tool(&self, oi: Option<u64>, iid: Option<&str>) -> Option<usize> {
-        oi.and_then(|i| self.st.tool_by_output.get(&i).copied())
-            .or_else(|| iid.and_then(|id| self.st.tool_by_item.get(id).copied()))
-            .or(self.st.active_tool)
-            .filter(|i| self.st.open_blocks.contains(i))
+        oi.and_then(|i| self.tool_by_output.get(&i).copied())
+            .or_else(|| iid.and_then(|id| self.tool_by_item.get(id).copied()))
+            .or(self.active_tool)
+            .filter(|i| self.open_blocks.contains(i))
     }
     fn handle_event(&mut self, raw: &str) -> Result<(), ClaudeError> {
         let ev: Value = serde_json::from_str(raw)?;
@@ -943,15 +876,15 @@ impl OpenAiStream {
             }
             "response.output_text.delta" => {
                 if let Some(d) = non_empty(&ev, "delta") {
-                    self.st.saw_text_delta = true;
+                    self.saw_text_delta = true;
                     self.emit_text(d);
                 }
             }
             "response.output_text.done" => {
-                if !self.st.saw_text_delta
+                if !self.saw_text_delta
                     && let Some(t) = non_empty(&ev, "text")
                 {
-                    self.st.saw_text_delta = true;
+                    self.saw_text_delta = true;
                     self.emit_text(t);
                 }
             }
@@ -959,26 +892,26 @@ impl OpenAiStream {
                 if let Some(p) = ev.get("part")
                     && str_of(p, "type") == Some("refusal")
                 {
-                    self.st.saw_refusal = true;
+                    self.saw_refusal = true;
                     if let Some(t) = non_empty(p, "refusal") {
-                        self.st.saw_refusal_delta = true;
+                        self.saw_refusal_delta = true;
                         self.emit_text(t);
                     }
                 }
             }
             "response.refusal.delta" => {
-                self.st.saw_refusal = true;
+                self.saw_refusal = true;
                 if let Some(d) = non_empty(&ev, "delta") {
-                    self.st.saw_refusal_delta = true;
+                    self.saw_refusal_delta = true;
                     self.emit_text(d);
                 }
             }
             "response.refusal.done" => {
-                self.st.saw_refusal = true;
-                if !self.st.saw_refusal_delta
+                self.saw_refusal = true;
+                if !self.saw_refusal_delta
                     && let Some(t) = non_empty(&ev, "refusal")
                 {
-                    self.st.saw_refusal_delta = true;
+                    self.saw_refusal_delta = true;
                     self.emit_text(t);
                 }
             }
@@ -994,7 +927,7 @@ impl OpenAiStream {
                     && let Some(i) =
                         self.find_tool(u64_of(&ev, "output_index"), str_of(&ev, "item_id"))
                 {
-                    self.st.tool_emitted_args.insert(i);
+                    self.tool_emitted_args.insert(i);
                     self.emit_delta(
                         i,
                         ContentDelta::InputJsonDelta {
@@ -1020,7 +953,7 @@ impl OpenAiStream {
         match str_of(item, "type") {
             Some("reasoning") => {
                 if let Some(id) = non_empty(item, "id")
-                    && !self.st.seen_reasoning.insert(id.to_owned())
+                    && !self.seen_reasoning.insert(id.to_owned())
                 {
                     return Ok(());
                 }
@@ -1036,10 +969,10 @@ impl OpenAiStream {
                 let i = self
                     .find_tool(oi, str_of(item, "id"))
                     .unwrap_or_else(|| self.open_tool(oi, item));
-                if !self.st.tool_emitted_args.contains(&i)
+                if !self.tool_emitted_args.contains(&i)
                     && let Some(a) = non_empty(item, "arguments")
                 {
-                    self.st.tool_emitted_args.insert(i);
+                    self.tool_emitted_args.insert(i);
                     self.emit_delta(
                         i,
                         ContentDelta::InputJsonDelta {
@@ -1052,9 +985,9 @@ impl OpenAiStream {
             Some("message") => {
                 if let Some(parts) = item.get("content").and_then(Value::as_array) {
                     if parts.iter().any(|p| str_of(p, "type") == Some("refusal")) {
-                        self.st.saw_refusal = true;
+                        self.saw_refusal = true;
                     }
-                    if !self.st.saw_text_delta && !self.st.saw_refusal_delta {
+                    if !self.saw_text_delta && !self.saw_refusal_delta {
                         for p in parts {
                             let t = match str_of(p, "type") {
                                 Some("output_text") => str_of(p, "text"),
@@ -1067,11 +1000,11 @@ impl OpenAiStream {
                         }
                     }
                 }
-                if let Some(i) = self.st.active_text {
+                if let Some(i) = self.active_text {
                     self.close_block(i);
                 }
-                self.st.saw_text_delta = false;
-                self.st.saw_refusal_delta = false;
+                self.saw_text_delta = false;
+                self.saw_refusal_delta = false;
             }
             _ => {}
         }
@@ -1082,7 +1015,7 @@ impl OpenAiStream {
         self.update_meta(resp);
         self.ensure_started();
         if let Some(output) = resp.and_then(|v| v.get("output")).and_then(Value::as_array) {
-            if self.st.next_block == 0 {
+            if self.next_block == 0 {
                 for (i, item) in output.iter().enumerate() {
                     self.emit_done_item(u64::try_from(i).ok(), item)?;
                 }
@@ -1091,20 +1024,20 @@ impl OpenAiStream {
                     .and_then(Value::as_array)
                     .is_some_and(|ps| ps.iter().any(|p| str_of(p, "type") == Some("refusal")))
             }) {
-                self.st.saw_refusal = true;
+                self.saw_refusal = true;
             }
         }
-        for i in self.st.open_blocks.iter().copied().collect::<Vec<_>>() {
+        for i in self.open_blocks.iter().copied().collect::<Vec<_>>() {
             self.close_block(i);
         }
         let reason = resp
             .and_then(|v| v.get("incomplete_details"))
             .and_then(|d| str_of(d, "reason"));
-        let stop = if self.st.saw_refusal || reason == Some("content_filter") {
+        let stop = if self.saw_refusal || reason == Some("content_filter") {
             StopReason::Refusal
         } else if reason == Some("max_output_tokens") {
             StopReason::MaxTokens
-        } else if self.st.saw_tool_use {
+        } else if self.saw_tool_use {
             StopReason::ToolUse
         } else {
             StopReason::EndTurn
@@ -1114,12 +1047,11 @@ impl OpenAiStream {
             stop_details: None,
             container: None,
         };
-        self.st.pending.push_back(Ok(StreamEvent::MessageDelta {
+        self.pending.push_back(StreamEvent::MessageDelta {
             delta,
             usage: extract_usage(resp),
-        }));
-        self.st.pending.push_back(Ok(StreamEvent::MessageStop));
-        self.st.finished = true;
+        });
+        self.pending.push_back(StreamEvent::MessageStop);
         Ok(())
     }
 }

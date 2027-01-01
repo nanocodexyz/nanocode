@@ -119,14 +119,6 @@ impl Matches {
     }
 
     #[must_use]
-    pub fn text(&self, id: &str) -> Option<String> {
-        match self.single(id)? {
-            Value::Text(value) => Some(value.clone()),
-            other => panic!("argument {id} is text, not {other:?}"),
-        }
-    }
-
-    #[must_use]
     pub fn texts(&self, id: &str) -> Vec<String> {
         self.values(id)
             .iter()
@@ -136,44 +128,35 @@ impl Matches {
             })
             .collect()
     }
-
-    #[must_use]
-    pub fn path(&self, id: &str) -> Option<PathBuf> {
-        match self.single(id)? {
-            Value::Path(value) => Some(value.clone()),
-            other => panic!("argument {id} is a path, not {other:?}"),
-        }
-    }
-
-    #[must_use]
-    pub fn u64(&self, id: &str) -> Option<u64> {
-        match self.single(id)? {
-            Value::U64(value) => Some(*value),
-            other => panic!("argument {id} is a u64, not {other:?}"),
-        }
-    }
-
-    #[must_use]
-    pub fn u128(&self, id: &str) -> Option<u128> {
-        match self.single(id)? {
-            Value::U128(value) => Some(*value),
-            other => panic!("argument {id} is a u128, not {other:?}"),
-        }
-    }
-
-    #[must_use]
-    pub fn address(&self, id: &str) -> Option<SocketAddr> {
-        match self.single(id)? {
-            Value::Address(value) => Some(*value),
-            other => panic!("argument {id} is a socket address, not {other:?}"),
-        }
-    }
-
-    #[must_use]
-    pub fn choice(&self, id: &str) -> Option<usize> {
-        match self.single(id)? {
-            Value::Choice(value) => Some(*value),
-            other => panic!("argument {id} is a choice, not {other:?}"),
-        }
-    }
 }
+
+macro_rules! match_value {
+    (clone $name:ident : $Variant:ident($ty:ty), $desc:literal) => {
+        impl Matches {
+            #[must_use]
+            pub fn $name(&self, id: &str) -> Option<$ty> {
+                match self.single(id)? {
+                    Value::$Variant(value) => Some(value.clone()),
+                    other => panic!("argument {id} is {}, not {other:?}", $desc),
+                }
+            }
+        }
+    };
+    (copy $name:ident : $Variant:ident($ty:ty), $desc:literal) => {
+        impl Matches {
+            #[must_use]
+            pub fn $name(&self, id: &str) -> Option<$ty> {
+                match self.single(id)? {
+                    Value::$Variant(value) => Some(*value),
+                    other => panic!("argument {id} is {}, not {other:?}", $desc),
+                }
+            }
+        }
+    };
+}
+match_value!(clone text: Text(String), "text");
+match_value!(clone path: Path(PathBuf), "a path");
+match_value!(copy u64: U64(u64), "a u64");
+match_value!(copy u128: U128(u128), "a u128");
+match_value!(copy address: Address(SocketAddr), "a socket address");
+match_value!(copy choice: Choice(usize), "a choice");

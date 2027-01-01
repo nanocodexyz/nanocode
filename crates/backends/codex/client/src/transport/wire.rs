@@ -51,6 +51,17 @@ pub(super) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name)?.to_str().ok().map(str::to_owned)
 }
 
+pub(super) fn set_sse_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("text/event-stream"),
+    );
+}
+
 pub(super) fn write_common_headers(
     headers: &mut HeaderMap,
     cfg: &CommonHeaders<'_>,

@@ -161,9 +161,6 @@ pub(super) struct CallPipeline {
     pub(super) display_delta_count: u64,
     pub(super) display_delta_bytes: u64,
 }
-pub(super) fn elapsed_ns(started: Instant) -> u64 {
-    u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX)
-}
 pub(super) fn record_model_response(span: &Span, res: &MessageResponse, t: &ModelCallTiming) {
     span.record("model.replayed", t.attempt == 0);
     if t.attempt != 0 {

@@ -79,19 +79,12 @@ const fn is_zero(value: &u64) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReportedTurnUsage {
     pub input_tokens: u64,
-
     pub cached_input_tokens: u64,
-
     pub cache_write_input_tokens: u64,
-
     pub output_tokens: u64,
-
     pub reasoning_output_tokens: u64,
-
     pub total_tokens: u64,
-
     pub estimated_cost: Option<EstimatedUsdCost>,
-
     pub cost_status: CostStatus,
 }
 

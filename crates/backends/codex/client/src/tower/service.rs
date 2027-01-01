@@ -382,19 +382,17 @@ impl ResponsesService {
             span: nanocode_trace::Span::current(),
             completed: false,
         };
-        let res = if matches!(transport, Transport::WebSocket) {
-            Box::pin(self.run_websocket(&mut guard, &mut active, started)).await
-        } else {
-            self.run_https(&mut guard, request, started).await
-        }
-        .map_err(|e| e.with_request_input(active.as_ref()))
-        .map(|mut resp| {
-            if let ResponsesOutput::Generation(out) = &mut resp.output {
-                out.timing.queue_ns = Some(queue_ns);
-                out.timing.attempt_started_ns = attempt_started_ns;
-            }
-            resp
-        });
+        let res = self
+            .run_transport(&mut guard, &mut active)
+            .await
+            .map_err(|e| e.with_request_input(active.as_ref()))
+            .map(|mut resp| {
+                if let ResponsesOutput::Generation(out) = &mut resp.output {
+                    out.timing.queue_ns = Some(queue_ns);
+                    out.timing.attempt_started_ns = attempt_started_ns;
+                }
+                resp
+            });
         guard.completed = true;
         drop(guard);
         let res = res.map_err(|mut e| {
@@ -484,53 +482,72 @@ impl ResponsesService {
         Ok(output)
     }
 
-    async fn run_websocket(
+    async fn run_transport(
         &self,
         conn: &mut AttemptGuard<'_>,
         req: &mut Cow<'_, ResponsesAttempt>,
-        started: Instant,
     ) -> Result<ResponsesServiceResponse, SvcErr> {
+        let websocket = matches!(conn.transport, Transport::WebSocket);
+        let started = conn.started_at;
         let g = conn.generation;
         let mut renewed = false;
         let mut throttled = Vec::new();
         loop {
-            match self.run_websocket_once(conn, req, started).await {
-                Err(e) if !renewed && g > 0 && conn.generation == g && e.can_renew_connection() => {
-                    renewed = true;
-                    self.renew_websocket(conn, req);
-                    nanocode_trace::info!(
-                        target: "nanocode_codex",
-                        generation = g,
-                        reason = "websocket_connection_limit_reached",
-                        "renewing expired Responses connection before response progress"
-                    );
-                }
-                Err(e) => {
-                    let Some(auth) = conn.socket_auth.clone() else {
-                        return Err(e);
-                    };
-                    if !self
-                        .rotate_throttled(
-                            &mut throttled,
-                            &auth,
-                            &e,
-                            "credential rotation after a throttled first event failed",
-                        )
-                        .await
-                    {
-                        return Err(e);
-                    }
-                    conn.turn_state = None;
-                    conn.invalidate(Purpose::Reconnect);
-                    req.to_mut().force_full_replay();
-                    nanocode_trace::info!(
-                        target: "nanocode_codex",
-                        generation = g,
-                        reason = "credential_throttled",
-                        "rotating to the next pooled credential before response progress"
-                    );
-                }
-                res => return res,
+            let result = if websocket {
+                Box::pin(self.run_websocket_once(conn, req, started))
+                    .await
+                    .map_err(|error| (error, conn.socket_auth.clone()))
+            } else {
+                self.run_https_once(conn, req, started).await
+            };
+            let (error, auth) = match result {
+                Ok(response) => return Ok(response),
+                Err(failure) => failure,
+            };
+            if websocket
+                && !renewed
+                && g > 0
+                && conn.generation == g
+                && error.can_renew_connection()
+            {
+                renewed = true;
+                self.renew_websocket(conn, req);
+                nanocode_trace::info!(
+                    target: "nanocode_codex",
+                    generation = g,
+                    reason = "websocket_connection_limit_reached",
+                    "renewing expired Responses connection before response progress"
+                );
+                continue;
+            }
+            let Some(auth) = auth else { return Err(error) };
+            let warning = if websocket {
+                "credential rotation after a throttled first event failed"
+            } else {
+                "credential rotation after a throttled HTTPS first event failed"
+            };
+            if !self
+                .rotate_throttled(&mut throttled, &auth, &error, warning)
+                .await
+            {
+                return Err(error);
+            }
+            conn.turn_state = None;
+            if websocket {
+                conn.invalidate(Purpose::Reconnect);
+                req.to_mut().force_full_replay();
+                nanocode_trace::info!(
+                    target: "nanocode_codex",
+                    generation = g,
+                    reason = "credential_throttled",
+                    "rotating to the next pooled credential before response progress"
+                );
+            } else {
+                nanocode_trace::info!(
+                    target: "nanocode_codex",
+                    reason = "credential_throttled",
+                    "rotating to the next pooled credential after HTTPS throttled first event"
+                );
             }
         }
     }
@@ -591,38 +608,6 @@ impl ResponsesService {
             connection_generation: g,
             server_reasoning_included: conn.server_reasoning_included,
         })
-    }
-
-    async fn run_https(
-        &self,
-        conn: &mut AttemptGuard<'_>,
-        req: &ResponsesAttempt,
-        started: Instant,
-    ) -> Result<ResponsesServiceResponse, SvcErr> {
-        let mut throttled = Vec::new();
-        loop {
-            match self.run_https_once(conn, req, started).await {
-                Err((e, Some(auth)))
-                    if self
-                        .rotate_throttled(
-                            &mut throttled,
-                            &auth,
-                            &e,
-                            "credential rotation after a throttled HTTPS first event failed",
-                        )
-                        .await =>
-                {
-                    conn.turn_state = None;
-                    nanocode_trace::info!(
-                        target: "nanocode_codex",
-                        reason = "credential_throttled",
-                        "rotating to the next pooled credential after HTTPS throttled first event"
-                    );
-                }
-                Err((e, _)) => return Err(e),
-                Ok(resp) => return Ok(resp),
-            }
-        }
     }
 
     async fn run_https_once(

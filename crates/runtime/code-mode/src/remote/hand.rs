@@ -27,7 +27,7 @@ use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput,
     embedded::{
         CodeModeExecution, CodeModeHostError, CodeModeObserver, CodeModeUpdate, HandCalls,
-        HostFuture, JobNotices, OwnedToolContext,
+        HostCall, HostFuture, JobNotices, OwnedToolContext,
     },
 };
 
@@ -103,7 +103,7 @@ pub trait HandHost: Send + Sync + 'static {
     ) -> HostFuture<'a, Result<HandPermission, String>> {
         Box::pin(async move { Err(format!("this hand offers no capability named `{name}`")) })
     }
-    fn peer(&self, _operation: PeerOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+    fn peer(&self, _operation: PeerOperation) -> HostCall<'_, Value> {
         Box::pin(async {
             Err(CodeModeHostError::new(
                 "this hand does not support peer file transfer",
@@ -131,13 +131,13 @@ pub trait HandSession: Send + Sync + 'static {
         source: &'a str,
         context: OwnedToolContext,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>>;
+    ) -> HostCall<'a, CodeModeExecution>;
     fn wait<'a>(
         &'a self,
         input: &'a str,
         context: OwnedToolContext,
         observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>>;
+    ) -> HostCall<'a, CodeModeExecution>;
     fn call<'a>(
         &'a self,
         name: &'a str,
@@ -340,28 +340,23 @@ impl OutboundWire {
     }
 }
 
-#[derive(Clone)]
+#[derive(Default)]
 struct Outgoing {
-    wire: Arc<Atom<Option<OutboundWire>>>,
-    limit: Arc<AtomicUsize>,
-    backlog: Arc<Atom<VecDeque<Arc<String>>>>,
-    flushing: Arc<AtomicBool>,
-    resumed: Arc<AtomicBool>,
-    lost: Arc<AtomicBool>,
-    epoch: Arc<AtomicU64>,
+    wire: Atom<Option<OutboundWire>>,
+    limit: AtomicUsize,
+    backlog: Atom<VecDeque<Arc<String>>>,
+    flushing: AtomicBool,
+    resumed: AtomicBool,
+    lost: AtomicBool,
+    epoch: AtomicU64,
 }
 
 impl Outgoing {
-    fn new() -> Self {
-        Self {
-            wire: Arc::default(),
-            limit: Arc::new(AtomicUsize::new(usize::MAX)),
-            backlog: Arc::default(),
-            flushing: Arc::default(),
-            resumed: Arc::default(),
-            lost: Arc::default(),
-            epoch: Arc::default(),
-        }
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            limit: AtomicUsize::new(usize::MAX),
+            ..Self::default()
+        })
     }
     fn connect(&self, wire: OutboundWire) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -819,7 +814,7 @@ fn origin(call_id: &str) -> &str {
 
 struct Observer {
     id: u64,
-    outgoing: Outgoing,
+    outgoing: Arc<Outgoing>,
     catalog: CallbackCatalog,
     calls: SentCalls,
     extend_yield: bool,
@@ -865,7 +860,7 @@ impl CodeModeObserver for Observer {
 struct DetachedObserver {
     session_id: String,
     origin_call_id: String,
-    outgoing: Outgoing,
+    outgoing: Arc<Outgoing>,
     catalog: CallbackCatalog,
     calls: SentCalls,
 }
@@ -898,7 +893,7 @@ struct PendingCallback {
 }
 
 struct CallbackBus {
-    outgoing: Outgoing,
+    outgoing: Arc<Outgoing>,
     pending: Atom<nanocode_sync::Map<u64, PendingCallback>>,
     next: AtomicU64,
     timeout: Option<Duration>,
@@ -1061,6 +1056,29 @@ struct HandCallbacks {
     name: Atom<Option<String>>,
 }
 
+impl HandCallbacks {
+    fn invoke<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: RemoteContext,
+        hand: Option<&'a str>,
+    ) -> HostFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            callback(
+                &self.bus,
+                name.into(),
+                input,
+                false,
+                context,
+                hand.map(str::to_owned),
+            )
+            .await
+            .unwrap_or_else(|e| ToolOutput::error(e.to_string()))
+        })
+    }
+}
+
 impl HandCalls for HandCallbacks {
     fn here(&self, hand: &str) -> bool {
         self.name.read(|n| n.as_deref() == Some(hand))
@@ -1073,19 +1091,12 @@ impl HandCalls for HandCallbacks {
         input: Value,
         context: ToolContext<'a>,
     ) -> HostFuture<'a, ToolOutput> {
-        let context = RemoteContext::from_context(context);
-        Box::pin(async move {
-            callback(
-                &self.bus,
-                name.into(),
-                input,
-                false,
-                context,
-                Some(hand.into()),
-            )
-            .await
-            .unwrap_or_else(|e| ToolOutput::error(e.to_string()))
-        })
+        self.invoke(
+            name,
+            input,
+            RemoteContext::from_context(context),
+            Some(hand),
+        )
     }
 
     fn copy<'a>(
@@ -1104,18 +1115,7 @@ impl HandCalls for HandCallbacks {
             "to_hand": to_hand.map(str::to_owned).or(here),
             "to_path": to_path,
         });
-        Box::pin(async move {
-            callback(
-                &self.bus,
-                crate::embedded::COPY_HOST_TOOL.into(),
-                input,
-                false,
-                context,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| ToolOutput::error(e.to_string()))
-        })
+        self.invoke(crate::embedded::COPY_HOST_TOOL, input, context, None)
     }
 }
 
@@ -1344,6 +1344,34 @@ struct Done {
     live: LiveReply,
     full: Option<FullReply>,
     status: Option<String>,
+}
+
+impl Done {
+    fn reply(id: u64, result: ReplyResult) -> Self {
+        Self {
+            id,
+            live: LiveReply::Result(result),
+            full: None,
+            status: None,
+        }
+    }
+
+    fn execution(
+        id: u64,
+        execution: CodeModeExecution,
+        calls: &SentCalls,
+        resumable: bool,
+    ) -> Self {
+        let status = Some(status_line(&execution));
+        let live = LiveReply::Result(Ok(Some(calls.encode(&execution))));
+        let full = resumable.then(|| Box::new((execution, status.clone())));
+        Self {
+            id,
+            live,
+            full,
+            status,
+        }
+    }
 }
 
 struct Running {
@@ -1656,7 +1684,7 @@ struct State {
     host: Arc<dyn HandHost>,
     options: ExecutorOptions,
     definitions: Option<Vec<ToolDefinition>>,
-    outgoing: Outgoing,
+    outgoing: Arc<Outgoing>,
     bus: Arc<CallbackBus>,
     callbacks: Arc<HandCallbacks>,
     sessions: HashMap<String, Session>,
@@ -1952,12 +1980,7 @@ impl State {
     }
 
     fn finish(&self, id: u64, live: ReplyResult) {
-        let _ = self.finished.send(Done {
-            id,
-            live: LiveReply::Result(live),
-            full: None,
-            status: None,
-        });
+        let _ = self.finished.send(Done::reply(id, live));
     }
 
     fn deliver(&mut self, done: Done) -> Result<(), CodeModeHostError> {
@@ -2043,17 +2066,12 @@ impl State {
         Ok(())
     }
 
-    fn spawn_simple(&mut self, id: u64, work: HostFuture<'static, ReplyResult>) {
+    fn spawn_reply(&mut self, id: u64, work: HostFuture<'static, ReplyResult>) {
         let finished = self.finished.clone();
         self.spawn(
             id,
             Box::pin(async move {
-                let _ = finished.send(Done {
-                    id,
-                    live: LiveReply::Result(work.await),
-                    full: None,
-                    status: None,
-                });
+                let _ = finished.send(Done::reply(id, work.await));
             }),
         );
     }
@@ -2199,7 +2217,6 @@ impl State {
                 result: Err(NOT_RECEIVED.into()),
             });
         }
-        let session_id = work.session_id.clone();
         self.running.insert(
             id,
             Running {
@@ -2229,7 +2246,8 @@ impl State {
                 return Ok(());
             }
         }
-        match operation {
+        let host = Arc::clone(&self.host);
+        let reply: HostFuture<'static, ReplyResult> = match operation {
             Op::EndTurn {
                 session_id,
                 turn_id,
@@ -2237,61 +2255,64 @@ impl State {
             } => {
                 self.turn_calls
                     .remove(&(session_id.clone(), turn_id.clone()));
-                let host = Arc::clone(&self.host);
-                self.spawn_simple(
-                    id,
-                    Box::pin(async move {
-                        host.end_turn(&session_id, &turn_id, &hook_event_name).await;
-                        Ok(None)
-                    }),
-                );
-                return Ok(());
+                Box::pin(async move {
+                    host.end_turn(&session_id, &turn_id, &hook_event_name).await;
+                    Ok(None)
+                })
             }
-            op @ (Op::Capabilities
-            | Op::RequestCapability { .. }
-            | Op::HostInfo
-            | Op::Peer { .. }) => {
-                let (host, device, host_info) = (
-                    Arc::clone(&self.host),
-                    self.options.device.clone(),
-                    self.options.host_info.clone(),
-                );
-                self.spawn_simple(
-                    id,
-                    Box::pin(async move {
-                        match op {
-                            Op::RequestCapability { name, reason } => {
-                                let offered = match &device {
-                                    Some(d) => {
-                                        d.capabilities().await.iter().any(|c| c.name == name)
-                                    }
-                                    None => false,
-                                };
-                                match (&device, offered) {
-                                    (Some(d), true) => d.request(&name, &reason).await,
-                                    _ => host.request_capability(&name, &reason).await,
-                                }
-                                .map(|p| Some(json!({ "permission": p })))
-                            }
-                            Op::HostInfo => match host_info {
-                                Some(src) => Ok(Some(json!({ "host": src().await }))),
-                                None => Err("this hand reports no host information".into()),
-                            },
-                            Op::Peer { operation } => host
-                                .peer(operation)
-                                .await
-                                .map(Some)
-                                .map_err(|e| e.to_string()),
-                            _ => Ok(Some(
-                                json!({ "capabilities": listed(&host, device.as_ref()).await }),
-                            )),
+            Op::RequestCapability { name, reason } => {
+                let device = self.options.device.clone();
+                Box::pin(async move {
+                    let permission = match device {
+                        Some(d) if d.capabilities().await.iter().any(|c| c.name == name) => {
+                            d.request(&name, &reason).await
                         }
-                    }),
-                );
-                return Ok(());
+                        _ => host.request_capability(&name, &reason).await,
+                    }?;
+                    Ok(Some(json!({ "permission": permission })))
+                })
             }
-            op => operation = op,
-        }
+            Op::HostInfo => {
+                let source = self.options.host_info.clone();
+                Box::pin(async move {
+                    let src = source.ok_or("this hand reports no host information")?;
+                    Ok(Some(json!({ "host": src().await })))
+                })
+            }
+            Op::Peer { operation } => Box::pin(async move {
+                host.peer(operation)
+                    .await
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            }),
+            Op::Capabilities => {
+                let device = self.options.device.clone();
+                Box::pin(async move {
+                    Ok(Some(
+                        json!({ "capabilities": listed(&host, device.as_ref()).await }),
+                    ))
+                })
+            }
+            op => {
+                return self
+                    .session_request(id, op, work, resumable, extend_yield)
+                    .await;
+            }
+        };
+        self.spawn_reply(id, reply);
+        Ok(())
+    }
+
+    async fn session_request(
+        &mut self,
+        id: u64,
+        operation: Op,
+        work: Arc<Pending>,
+        resumable: bool,
+        extend_yield: bool,
+    ) -> Result<(), CodeModeHostError> {
+        let session_id = work.session_id.clone();
+        let outgoing = self.outgoing.clone();
         if matches!(operation, Op::Execute { .. })
             && (self.options.tools_only || !self.host.runs_cells())
         {
@@ -2301,14 +2322,10 @@ impl State {
             );
             return Ok(());
         }
-        let selected = match &operation {
-            Op::Execute { selected_tools, .. } | Op::Call { selected_tools, .. } => {
-                Some(selected_tools.clone())
-            }
-            _ => None,
-        };
-        if let Some(selected_tools) = selected
-            && let Err(msg) = self.ensure_session(id, &session_id, selected_tools).await
+        if let Op::Execute { selected_tools, .. } | Op::Call { selected_tools, .. } = &operation
+            && let Err(msg) = self
+                .ensure_session(id, &session_id, selected_tools.clone())
+                .await
         {
             self.finish(id, Err(msg));
             return Ok(());
@@ -2345,27 +2362,23 @@ impl State {
             self.finish(id, Ok(None));
             return Ok(());
         }
-        let session_calls = self.calls.entry(session_id.clone()).or_default().clone();
-        let mut cancelled = match &operation {
-            Op::Call {
-                context:
-                    RemoteContext {
-                        turn_id: Some(tid), ..
-                    },
-                ..
-            } => self
-                .turn_calls
-                .entry((session_id.clone(), tid.clone()))
-                .or_insert_with(|| session_calls.child())
-                .clone(),
-            _ => session_calls,
-        };
-        if matches!(&operation, Op::Call { .. }) {
-            cancelled = cancelled.child();
+        let session_calls = self.calls.entry(session_id.clone()).or_default();
+        let cancelled = if let Op::Call { context, .. } = &operation {
+            let parent = match &context.turn_id {
+                Some(turn) => self
+                    .turn_calls
+                    .entry((session_id.clone(), turn.clone()))
+                    .or_insert_with(|| session_calls.child()),
+                None => session_calls,
+            };
+            let cancel = parent.child();
             if let Some(r) = self.running.get_mut(&id) {
-                r.cancel = Some(cancelled.clone());
+                r.cancel = Some(cancel.clone());
             }
-        }
+            cancel
+        } else {
+            session_calls.clone()
+        };
         if let Op::Execute {
             hand,
             local_tools,
@@ -2389,16 +2402,14 @@ impl State {
             self.publish_sessions();
             removed
         } else {
-            self.sessions
-                .get(&session_id)
-                .map(|(s, c)| (Arc::clone(s), c.clone()))
+            self.sessions.get(&session_id).cloned()
         }
         .map(|(s, c)| {
             let turn = c.state.read(|st| st.turn);
             (s, c, turn)
         });
         if let Some((session, catalog, turn)) = &session {
-            match &operation {
+            let handled = match &operation {
                 Op::CancelTurn { .. } => {
                     session
                         .cancel_turn(&mut Observer {
@@ -2410,19 +2421,16 @@ impl State {
                         })
                         .await;
                     catalog.finish_turn(Some(*turn));
-                    self.finish(id, Ok(None));
-                    return Ok(());
+                    true
                 }
                 Op::BeginTurn { .. } => {
                     session.begin_turn();
                     catalog.state.update(|s| s.turn += 1);
-                    self.finish(id, Ok(None));
-                    return Ok(());
+                    true
                 }
                 Op::SettlePreempt { .. } => {
                     session.settle_preempt();
-                    self.finish(id, Ok(None));
-                    return Ok(());
+                    true
                 }
                 Op::DetachTurn { session_id } => {
                     session
@@ -2436,18 +2444,20 @@ impl State {
                             })
                         })
                         .await;
-                    self.finish(id, Ok(None));
-                    return Ok(());
+                    true
                 }
-                _ => {}
+                _ => false,
+            };
+            if handled {
+                self.finish(id, Ok(None));
+                return Ok(());
             }
         }
         let finished = self.finished.clone();
         self.spawn(
             id,
             Box::pin(async move {
-                let (mut status, mut full) = (None, None);
-                let live = run(
+                let done = run(
                     id,
                     operation,
                     session,
@@ -2455,75 +2465,40 @@ impl State {
                     resumable,
                     extend_yield,
                     &cancelled,
-                    &mut status,
-                    &mut full,
                 )
                 .await
-                .unwrap_or_else(|e| LiveReply::Result(Err(e.to_string())));
-                let _ = finished.send(Done {
-                    id,
-                    live,
-                    full,
-                    status,
-                });
+                .unwrap_or_else(|e| Done::reply(id, Err(e.to_string())));
+                let _ = finished.send(done);
             }),
         );
         Ok(())
     }
 }
 
-fn encode_execution(
-    execution: CodeModeExecution,
-    observer: &mut Observer,
-    outgoing: &Outgoing,
-    resumable: bool,
-    status: &mut Option<String>,
-    full: &mut Option<FullReply>,
-) -> LiveReply {
-    let line = status_line(&execution);
-    *status = Some(line.clone());
-    observer.calls.rebase(outgoing.epoch.load(Ordering::SeqCst));
-    let live = observer.calls.encode(&execution);
-    if resumable {
-        *full = Some(Box::new((execution, Some(line))));
-    }
-    LiveReply::Result(Ok(Some(live)))
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn run(
     id: u64,
     operation: Op,
     session: Option<(Arc<dyn HandSession>, CallbackCatalog, u64)>,
-    outgoing: &Outgoing,
+    outgoing: &Arc<Outgoing>,
     resumable: bool,
     extend_yield: bool,
     cancelled: &Cancel,
-    status: &mut Option<String>,
-    full: &mut Option<FullReply>,
-) -> Result<LiveReply, CodeModeHostError> {
+) -> Result<Done, CodeModeHostError> {
+    let reply = |value| Done::reply(id, Ok(value));
     let Some((session, catalog, turn)) = session else {
         return match operation {
             Op::Wait { input, .. } => {
                 let started = Instant::now();
-                match crate::code_mode_spec::wait_arguments(&input) {
-                    Ok(_) => Err(error(NO_CELLS)),
-                    Err(msg) => {
-                        let exec = CodeModeExecution::failed(
-                            started.elapsed().as_secs_f64(),
-                            &msg,
-                            Vec::new(),
-                        );
-                        *status = Some(status_line(&exec));
-                        Ok(LiveReply::Result(Ok(Some(
-                            SentCalls::new().execution(exec),
-                        ))))
-                    }
-                }
+                let Err(msg) = crate::code_mode_spec::wait_arguments(&input) else {
+                    return Err(error(NO_CELLS));
+                };
+                let exec =
+                    CodeModeExecution::failed(started.elapsed().as_secs_f64(), &msg, Vec::new());
+                Ok(Done::execution(id, exec, &SentCalls::new(), false))
             }
             Op::Execute { .. } | Op::Call { .. } => Err(error(NO_CELLS)),
-            Op::Notices { .. } => Ok(LiveReply::Result(Ok(Some(json!(JobNotices::default()))))),
-            _ => Ok(LiveReply::Result(Ok(None))),
+            Op::Notices { .. } => Ok(reply(Some(json!(JobNotices::default())))),
+            _ => Ok(reply(None)),
         };
     };
     let answered = Some(Arc::clone(&catalog.bus.answers));
@@ -2534,7 +2509,7 @@ async fn run(
         calls: SentCalls::new().answers(answered.clone()).asks(answered),
         extend_yield,
     };
-    match operation {
+    let execution = match operation {
         Op::Execute {
             source, context, ..
         } => {
@@ -2549,14 +2524,7 @@ async fn run(
                 catalog.forget(&guard.1);
             }
             guard.2 = true;
-            Ok(encode_execution(
-                result?,
-                &mut observer,
-                outgoing,
-                resumable,
-                status,
-                full,
-            ))
+            result?
         }
         Op::Wait { input, context } => {
             let exec = session.wait(&input, context.owned(), &mut observer).await?;
@@ -2572,51 +2540,49 @@ async fn run(
                     catalog.forget(&cell.origin_call_id);
                 }
             }
-            Ok(encode_execution(
-                exec,
-                &mut observer,
-                outgoing,
-                resumable,
-                status,
-                full,
-            ))
+            exec
         }
         Op::Call {
             name,
             input,
             context,
             ..
-        } => nanocode_sync::select! {
-            output = session.call(&name, input, context.owned()) => {
-                match encode_call_reply_fast(id, output, outgoing.limit.load(Ordering::Relaxed))? {
-                    FastCallEncode::Direct(text) => Ok(LiveReply::Encoded(text)),
-                    FastCallEncode::Fallback(out) => {
-                        encode_output(*out).map(|v| LiveReply::Result(Ok(Some(v))))
+        } => {
+            return nanocode_sync::select! {
+                output = session.call(&name, input, context.owned()) => {
+                    match encode_call_reply_fast(id, output, outgoing.limit.load(Ordering::Relaxed))? {
+                        FastCallEncode::Direct(text) => Ok(Done { live: LiveReply::Encoded(text), ..reply(None) }),
+                        FastCallEncode::Fallback(out) => {
+                            encode_output(*out).map(|v| reply(Some(v)))
+                        }
                     }
                 }
-            }
-            () = cancelled.cancelled() => Err(error(CALL_CANCELLED)),
-        },
+                () = cancelled.cancelled() => Err(error(CALL_CANCELLED)),
+            };
+        }
         Op::Notices {
             session_id,
             yield_time_ms,
-        } => Ok(LiveReply::Result(Ok(Some(json!(
-            session
+        } => {
+            let notices = session
                 .notices(&session_id, Duration::from_millis(yield_time_ms))
-                .await
-        ))))),
+                .await;
+            return Ok(reply(Some(json!(notices))));
+        }
         Op::Cancel { .. } => {
             session.cancel(&mut observer).await;
             catalog.finish_turn(None);
             session.close().await;
-            Ok(LiveReply::Result(Ok(None)))
+            return Ok(reply(None));
         }
         Op::Preempt { .. } => {
             session.preempt().await;
-            Ok(LiveReply::Result(Ok(None)))
+            return Ok(reply(None));
         }
-        _ => Ok(LiveReply::Result(Ok(None))),
-    }
+        _ => return Ok(reply(None)),
+    };
+    observer.calls.rebase(outgoing.epoch.load(Ordering::SeqCst));
+    Ok(Done::execution(id, execution, &observer.calls, resumable))
 }
 
 impl Drop for State {

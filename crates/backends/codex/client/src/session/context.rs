@@ -29,7 +29,7 @@ pub struct ContextManager {
     calls: CallIds<Box<str>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct CallIds<S> {
     function_calls: HashSet<S>,
     function_outputs: HashSet<S>,
@@ -38,20 +38,6 @@ struct CallIds<S> {
     tool_search_calls: HashSet<S>,
     tool_search_outputs: HashSet<S>,
     non_server_tool_search_outputs: HashSet<S>,
-}
-
-impl<S> Default for CallIds<S> {
-    fn default() -> Self {
-        Self {
-            function_calls: HashSet::new(),
-            function_outputs: HashSet::new(),
-            custom_calls: HashSet::new(),
-            custom_outputs: HashSet::new(),
-            tool_search_calls: HashSet::new(),
-            tool_search_outputs: HashSet::new(),
-            non_server_tool_search_outputs: HashSet::new(),
-        }
-    }
 }
 
 impl<S: Eq + Hash> CallIds<S> {
@@ -73,46 +59,46 @@ impl CallIds<Box<str>> {
         }
         calls
     }
+}
 
-    fn track(&mut self, item: &ResponseItem) {
+impl<S: Eq + Hash + std::borrow::Borrow<str>> CallIds<S> {
+    fn track<'a>(&mut self, item: &'a ResponseItem) -> bool
+    where
+        S: From<&'a str>,
+    {
         match item {
             ResponseItem::FunctionCall { call_id, .. }
             | ResponseItem::LocalShellCall {
                 call_id: Some(call_id),
                 ..
-            } => {
-                self.function_calls.insert(call_id.clone());
-            }
+            } => self.function_calls.insert(S::from(call_id.as_ref())),
             ResponseItem::FunctionCallOutput { call_id, .. } => {
-                self.function_outputs.insert(call_id.clone());
+                let fresh = self.function_outputs.insert(S::from(call_id.as_ref()));
+                fresh && self.function_calls.contains(call_id.as_ref())
             }
             ResponseItem::CustomToolCall { call_id, .. } => {
-                self.custom_calls.insert(call_id.clone());
+                self.custom_calls.insert(S::from(call_id.as_ref()))
             }
-            ResponseItem::CustomToolCallOutput {
-                call_id,
-                name: None,
-                ..
-            } => {
-                self.custom_outputs.insert(call_id.clone());
+            ResponseItem::CustomToolCallOutput { call_id, name, .. } => {
+                let fresh = name.is_some() || self.custom_outputs.insert(S::from(call_id.as_ref()));
+                fresh && self.custom_calls.contains(call_id.as_ref())
             }
             ResponseItem::ToolSearchCall {
                 call_id: Some(call_id),
                 ..
-            } => {
-                self.tool_search_calls.insert(call_id.clone());
-            }
+            } => self.tool_search_calls.insert(S::from(call_id.as_ref())),
             ResponseItem::ToolSearchOutput {
                 call_id: Some(call_id),
                 execution,
                 ..
             } => {
-                self.tool_search_outputs.insert(call_id.clone());
-                if execution.as_ref() != "server" {
-                    self.non_server_tool_search_outputs.insert(call_id.clone());
-                }
+                self.tool_search_outputs.insert(S::from(call_id.as_ref()));
+                execution.as_ref() == "server"
+                    || self
+                        .non_server_tool_search_outputs
+                        .insert(S::from(call_id.as_ref()))
             }
-            _ => {}
+            _ => true,
         }
     }
 }
@@ -261,51 +247,42 @@ impl ContextManager {
     }
 
     pub(super) fn replace_invalid_tool_images(&mut self) -> usize {
-        if !self.items.iter().any(|i| {
-            output_content(i).is_some_and(|c| c.iter().any(|p| invalid_tool_image_msg(p).is_some()))
-        }) {
-            return 0;
-        }
-        let mut replaced = 0;
-        let mut items = self.flattened_items();
-        for item in &mut items {
-            if let Some(content) = output_content_mut(item) {
-                for part in content {
-                    if let Some(text) = invalid_tool_image_msg(part) {
-                        *part = FunctionOutputContent::InputText { text: text.into() };
-                        replaced += 1;
-                    }
-                }
-            }
-        }
-        if replaced > 0 {
-            self.replace_and_recompute(items, &[]);
-        }
-        replaced
+        self.replace_images(None, invalid_tool_image_msg)
     }
 
     pub fn replace_rejected_images(&mut self) -> usize {
         const MSG: &str = "[image omitted after the provider rejected its data]";
+        self.replace_images(Some(MSG), |part| is_out_image(part).then_some(MSG))
+    }
+
+    fn replace_images(
+        &mut self,
+        message: Option<&'static str>,
+        tool_message: impl Fn(&FunctionOutputContent) -> Option<&'static str>,
+    ) -> usize {
         if !self.items.iter().any(|item| match item {
-            ResponseItem::Message { content, .. } => content.iter().any(is_msg_image),
-            _ => output_content(item).is_some_and(|c| c.iter().any(is_out_image)),
+            ResponseItem::Message { content, .. } => {
+                message.is_some() && content.iter().any(is_msg_image)
+            }
+            _ => output_content(item)
+                .is_some_and(|parts| parts.iter().any(|part| tool_message(part).is_some())),
         }) {
             return 0;
         }
         let mut replaced = 0;
         let mut items = self.flattened_items();
         for item in &mut items {
-            if let ResponseItem::Message { content, .. } = item {
-                for part in content {
-                    if is_msg_image(part) {
-                        *part = ContentItem::input_text(MSG);
-                        replaced += 1;
-                    }
+            if let Some(text) = message
+                && let ResponseItem::Message { content, .. } = item
+            {
+                for part in content.iter_mut().filter(|part| is_msg_image(part)) {
+                    *part = ContentItem::input_text(text);
+                    replaced += 1;
                 }
             } else if let Some(content) = output_content_mut(item) {
                 for part in content {
-                    if is_out_image(part) {
-                        *part = FunctionOutputContent::InputText { text: MSG.into() };
+                    if let Some(text) = tool_message(part) {
+                        *part = FunctionOutputContent::InputText { text: text.into() };
                         replaced += 1;
                     }
                 }
@@ -713,37 +690,7 @@ pub(super) fn has_well_formed_tool_calls_iter<'a>(
 ) -> bool {
     let mut c: CallIds<&'a str> = CallIds::default();
     for item in items {
-        let valid = match item {
-            ResponseItem::FunctionCall { call_id, .. }
-            | ResponseItem::LocalShellCall {
-                call_id: Some(call_id),
-                ..
-            } => c.function_calls.insert(call_id.as_ref()),
-            ResponseItem::FunctionCallOutput { call_id, .. } => {
-                c.function_calls.contains(call_id.as_ref())
-                    && c.function_outputs.insert(call_id.as_ref())
-            }
-            ResponseItem::CustomToolCall { call_id, .. } => c.custom_calls.insert(call_id.as_ref()),
-            ResponseItem::CustomToolCallOutput { call_id, name, .. } => {
-                c.custom_calls.contains(call_id.as_ref())
-                    && (name.is_some() || c.custom_outputs.insert(call_id.as_ref()))
-            }
-            ResponseItem::ToolSearchCall {
-                call_id: Some(call_id),
-                ..
-            } => c.tool_search_calls.insert(call_id.as_ref()),
-            ResponseItem::ToolSearchOutput {
-                call_id: Some(call_id),
-                execution,
-                ..
-            } => {
-                c.tool_search_outputs.insert(call_id.as_ref());
-                execution.as_ref() == "server"
-                    || c.non_server_tool_search_outputs.insert(call_id.as_ref())
-            }
-            _ => true,
-        };
-        if !valid {
+        if !c.track(item) {
             return false;
         }
     }

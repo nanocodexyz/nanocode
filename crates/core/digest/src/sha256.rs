@@ -4,8 +4,6 @@ use crate::pending::{Pending, words_be};
 
 const BLOCK_BYTES: usize = 64;
 const MESSAGE_WORDS: usize = 16;
-const SHA224_OUTPUT_BYTES: usize = 28;
-const SHA256_OUTPUT_BYTES: usize = 32;
 
 const SHA224_INITIAL: [u32; 8] = [
     0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4,
@@ -44,67 +42,43 @@ impl Engine {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Sha224(Engine);
+macro_rules! sha256_impl {
+    ($name:ident, $initial:expr, $out:literal) => {
+        #[derive(Clone, Debug)]
+        pub struct $name(Engine);
 
-impl Default for Sha224 {
-    fn default() -> Self {
-        Self::new()
-    }
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $name {
+            pub const OUTPUT_BYTES: usize = $out;
+
+            pub const fn new() -> Self {
+                Self(Engine::new($initial))
+            }
+
+            pub fn update(&mut self, bytes: &[u8]) {
+                self.0.update(bytes);
+            }
+
+            pub fn finalize(&self) -> [u8; $out] {
+                words_be(self.0.finalize().map(u32::to_be_bytes))
+            }
+
+            pub fn digest(bytes: &[u8]) -> [u8; $out] {
+                let mut hasher = Self::new();
+                hasher.update(bytes);
+                hasher.finalize()
+            }
+        }
+    };
 }
 
-impl Sha224 {
-    pub const OUTPUT_BYTES: usize = SHA224_OUTPUT_BYTES;
-
-    pub const fn new() -> Self {
-        Self(Engine::new(SHA224_INITIAL))
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    pub fn finalize(&self) -> [u8; SHA224_OUTPUT_BYTES] {
-        words_be(self.0.finalize().map(u32::to_be_bytes))
-    }
-
-    pub fn digest(bytes: &[u8]) -> [u8; SHA224_OUTPUT_BYTES] {
-        let mut hasher = Self::new();
-        hasher.update(bytes);
-        hasher.finalize()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Sha256(Engine);
-
-impl Default for Sha256 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha256 {
-    pub const OUTPUT_BYTES: usize = SHA256_OUTPUT_BYTES;
-
-    pub const fn new() -> Self {
-        Self(Engine::new(SHA256_INITIAL))
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    pub fn finalize(&self) -> [u8; SHA256_OUTPUT_BYTES] {
-        words_be(self.0.finalize().map(u32::to_be_bytes))
-    }
-
-    pub fn digest(bytes: &[u8]) -> [u8; SHA256_OUTPUT_BYTES] {
-        let mut hasher = Self::new();
-        hasher.update(bytes);
-        hasher.finalize()
-    }
-}
+sha256_impl!(Sha224, SHA224_INITIAL, 28);
+sha256_impl!(Sha256, SHA256_INITIAL, 32);
 
 fn compress(state: &mut [u32; 8], blocks: &[[u8; BLOCK_BYTES]]) {
     match Sha256Instructions::detect() {

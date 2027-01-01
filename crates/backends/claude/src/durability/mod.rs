@@ -48,6 +48,7 @@ pub(crate) use fold::{
 #[cfg(not(target_family = "wasm"))]
 pub use fold::{check_spliced_wire_body_literal, check_spliced_wire_system_notes};
 pub use format::ClaudeCheckpointFormat;
+pub(crate) use format::json_bytes;
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
 pub use resume::{Resumed, pending_wire, recovered, recovered_session, resumed, resumed_wire};
@@ -660,6 +661,10 @@ impl ClaudeExecution {
         }
     }
 
+    async fn owner(&self) -> AgentResult<&DurableOwner> {
+        self.exec().await?.owner().await
+    }
+
     async fn exec(&self) -> AgentResult<&ReadyExec> {
         match &self.inner {
             ExecInner::Ready(e) => Ok(e),
@@ -1148,9 +1153,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn begin_attempt(&self, id: String) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
-            self.exec()
-                .await?
-                .owner()
+            self.owner()
                 .await?
                 .begin_attempt(id)
                 .await
@@ -1193,9 +1196,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn unfinished_operation(&self, id: String) -> PolicyFuture<'_, bool> {
         Box::pin(async move {
-            self.exec()
-                .await?
-                .owner()
+            self.owner()
                 .await?
                 .unfinished_operation(id)
                 .await
@@ -1220,13 +1221,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 .await
                 .map_err(agent_error)?;
             if status == SteerReceiptStatus::Different && identity_json != input_json {
-                let legacy = owner
+                return owner
                     .steer_receipt(message_id, &common::raw_input(&identity_json)?)
                     .await
-                    .map_err(agent_error)?;
-                if legacy != SteerReceiptStatus::Different {
-                    return Ok(legacy);
-                }
+                    .map_err(agent_error);
             }
             Ok(status)
         })
@@ -1353,9 +1351,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn withdraw_steer(&self, id: String, index: u32) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
-            self.exec()
-                .await?
-                .owner()
+            self.owner()
                 .await?
                 .withdraw_steer(id, index)
                 .await
@@ -1364,17 +1360,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn bind_steer(&self, id: String, index: u32, boundary: u32) -> PolicyFuture<'_, ()> {
-        Box::pin(async move {
-            let e = self.exec().await?;
-            let owner = e.owner().await?;
-            if let Some(facts) = e.kept_facts() {
-                return steers::bind(owner, facts, id, index..=index, boundary).await;
-            }
-            owner
-                .bind_steer(id, index, boundary)
-                .await
-                .map_err(agent_error)
-        })
+        self.bind_steers(id, index..=index, boundary)
     }
 
     fn bind_steers(
@@ -1485,9 +1471,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn advance(&self, id: String, state: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
-            self.exec()
-                .await?
-                .owner()
+            self.owner()
                 .await?
                 .advance(id, payload(&state)?)
                 .await
@@ -1498,9 +1482,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     fn advance_encoded(&self, id: String, state: Box<RawValue>) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
             let state = EncodedPayload::from_json(Arc::from(state.get()));
-            self.exec()
-                .await?
-                .owner()
+            self.owner()
                 .await?
                 .advance(id, state)
                 .await
@@ -1537,14 +1519,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         input: Box<RawValue>,
     ) -> PolicyFuture<'_, Step> {
         if matches!(self.inner, ExecInner::Lazy(_)) {
-            return match serde_json::from_str(input.get()) {
-                Ok(val) => self.begin_step(id, step_id, kind, val),
-                Err(error) => Box::pin(async move {
-                    Err(nanocode_agent_core::NanocodeError::InvalidRequest(format!(
-                        "invalid encoded Claude execution state: {error}"
-                    )))
-                }),
-            };
+            return crate::execution::decode_state(&input, |value| {
+                self.begin_step(id, step_id, kind, value)
+            });
         }
         Box::pin(async move {
             let e = self.exec().await?;
@@ -1695,9 +1672,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn fail_attempt(&self, id: String, _checkpoint: Value, error: String) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
-            self.exec()
-                .await?
-                .owner()
+            self.owner()
                 .await?
                 .fail_attempt(id, error)
                 .await
@@ -2012,9 +1987,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn checkpoint(&self, state: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
-            self.exec()
-                .await?
-                .owner()
+            self.owner()
                 .await?
                 .commit_checkpoint(payload(&state)?)
                 .await

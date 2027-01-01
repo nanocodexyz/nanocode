@@ -65,8 +65,6 @@ impl Board {
         task: &TaskId,
         claim: &ClaimId,
     ) -> Result<Vec<Steer>, BoardError> {
-        // The heed before this read has landed: failing the boundary on a read that a retry
-        // would answer leaves the worker unable to finish.
         self.catch_up().await?;
         let steers = self
             .fold

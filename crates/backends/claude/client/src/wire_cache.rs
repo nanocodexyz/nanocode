@@ -80,6 +80,13 @@ fn pack_id(id: Option<u64>) -> usize {
         .filter(|&v| v != NO_WIRE_ID)
         .unwrap_or(NO_WIRE_ID)
 }
+fn set_stamp(current: &mut Option<WireStamp>, ids: &mut Vec<usize>, stamp: Option<WireStamp>) {
+    if stamp.is_some() && !ids.is_empty() {
+        *ids = Vec::new();
+    }
+    *current = stamp;
+}
+
 fn known_prefix<M: WireMessage>(
     mine: Option<WireStamp>,
     len: usize,
@@ -701,6 +708,10 @@ impl ExternalChunk {
         dst: &mut Vec<u8>,
         dec: &mut StreamingDecoder,
     ) -> bool {
+        let mut read_blob = |b: &ExternalBlob| {
+            sized(dst, b.len());
+            b.read_at(0, dst)
+        };
         match &self.source {
             Source::Wire(s) => {
                 let Some(t) = s.get(self.id) else {
@@ -710,17 +721,13 @@ impl ExternalChunk {
                 dst.extend_from_slice(t.as_bytes());
                 true
             }
-            Source::Blob(b) => {
-                sized(dst, b.len());
-                b.read_at(0, dst)
-            }
+            Source::Blob(b) => read_blob(b),
             Source::Frame(b) => b
                 .read()
                 .is_some_and(|f| inflate_with(&f, self.len, dst, dec)),
             Source::Section(s, r, c) => {
                 if let Some(b) = c.spilled.get() {
-                    sized(dst, b.len());
-                    return b.read_at(0, dst);
+                    return read_blob(b);
                 }
                 let Some(f) = s.read(r.clone()) else {
                     return false;
@@ -963,11 +970,7 @@ impl CachedBody {
         known_prefix(self.stamp, self.total_messages(), &self.ids, msgs, s)
     }
     pub(crate) fn set_stamp(&mut self, stamp: Option<WireStamp>) {
-        self.stamp = stamp;
-        if stamp.is_some() && !self.ids.is_empty() {
-            self.ids.clear();
-            self.ids.shrink_to_fit();
-        }
+        set_stamp(&mut self.stamp, &mut self.ids, stamp);
     }
     fn owned_tail(&mut self, keep: usize) -> &mut String {
         if Arc::get_mut(&mut self.tail).is_none() {
@@ -1470,10 +1473,7 @@ impl ImageCache {
         known_prefix(self.stamp, self.len, &self.ids, msgs, s)
     }
     pub fn set_stamp(&mut self, stamp: Option<WireStamp>) {
-        if stamp.is_some() && !self.ids.is_empty() {
-            self.ids = Vec::new();
-        }
-        self.stamp = stamp;
+        set_stamp(&mut self.stamp, &mut self.ids, stamp);
     }
     pub fn truncate(&mut self, at: usize) {
         let k = self.non_zero.partition_point(|&(m, _)| m < at);
@@ -1499,15 +1499,11 @@ impl ImageCache {
     }
     pub fn push(&mut self, id: Option<u64>, count: usize) {
         self.record(id, count);
-        if count > 0 {
-            self.sizes.resize(self.sizes.len() + count, 0);
-        }
+        self.sizes.resize(self.sizes.len() + count, 0);
     }
     pub fn push_sizes(&mut self, id: Option<u64>, sizes: &[usize]) {
         self.record(id, sizes.len());
-        if !sizes.is_empty() {
-            self.sizes.extend_from_slice(sizes);
-        }
+        self.sizes.extend_from_slice(sizes);
     }
     pub fn sizes(&self) -> &[usize] {
         &self.sizes
@@ -1609,10 +1605,7 @@ impl WireCache {
             }
             l.len += 1;
         }
-        if stamp.is_some() && !l.ids.is_empty() {
-            l.ids = Vec::new();
-        }
-        l.stamp = stamp;
+        set_stamp(&mut l.stamp, &mut l.ids, stamp);
         self.layouts.put(l);
         cur
     }

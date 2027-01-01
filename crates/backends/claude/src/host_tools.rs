@@ -299,15 +299,31 @@ impl HostJob {
     }
 }
 async fn run(shell: &dyn ForegroundExecutor, workspace: &Path, request: &BashRequest) -> Outcome {
-    let output = shell
+    run_foreground(
+        shell,
+        workspace,
+        request,
+        Duration::from_millis(request.timeout_ms),
+        None,
+    )
+    .await
+}
+pub(super) async fn run_foreground(
+    executor: &dyn ForegroundExecutor,
+    workspace: &Path,
+    request: &BashRequest,
+    duration: Duration,
+    output: Option<&dyn nanocode_process_contracts::OutputSink>,
+) -> Outcome {
+    let output = executor
         .execute(ForegroundCommand {
             workspace,
             command: &request.command,
-            timeout: Duration::from_millis(request.timeout_ms),
+            timeout: duration,
             max_stdout: request.max_stdout_bytes,
             max_stderr: request.max_stderr_bytes,
             session: request.session.as_ref(),
-            output: None,
+            output,
         })
         .await?;
     Ok(BashResult {

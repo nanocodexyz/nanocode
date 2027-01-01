@@ -1,5 +1,6 @@
 use crate::{
     agent::Steer,
+    host_tools::run_foreground,
     tools::{
         BashExecution, BashExecutor, BashRequest, BashResult, ClaudeBash,
         bash::{
@@ -824,31 +825,6 @@ struct LocalBash {
     jobs: Arc<Jobs>,
     executor: Arc<dyn ForegroundExecutor>,
 }
-async fn run(
-    executor: &dyn ForegroundExecutor,
-    workspace: &Path,
-    request: &BashRequest,
-    duration: Duration,
-    output: Option<&dyn OutputSink>,
-) -> Outcome {
-    let output = executor
-        .execute(nanocode_process_contracts::ForegroundCommand {
-            workspace,
-            command: &request.command,
-            timeout: duration,
-            max_stdout: request.max_stdout_bytes,
-            max_stderr: request.max_stderr_bytes,
-            session: request.session.as_ref(),
-            output,
-        })
-        .await?;
-    Ok(BashResult {
-        stdout: output.stdout,
-        stderr: output.stderr,
-        exit_code: output.exit_code,
-        truncated: output.truncated,
-    })
-}
 impl BashExecutor for LocalBash {
     fn nested_timeout_ms(&self) -> u64 {
         MAX_TIMEOUT_MS
@@ -857,7 +833,7 @@ impl BashExecutor for LocalBash {
         self.jobs.has_background(session)
     }
     async fn execute(&self, request: BashRequest) -> Outcome {
-        run(
+        run_foreground(
             self.executor.as_ref(),
             &self.workspace,
             &request,
@@ -974,7 +950,7 @@ impl BashExecutor for LocalBash {
                     }
                 };
                 let result = nanocode_sync::select! {
-                    result = run(executor.as_ref(), &directory, &request, Duration::MAX, Some(&sink as &dyn OutputSink)) => result,
+                    result = run_foreground(executor.as_ref(), &directory, &request, Duration::MAX, Some(&sink as &dyn OutputSink)) => result,
                     () = deadline => {
                         stopped.store(true, Ordering::SeqCst);
                         Err("Bash command stopped after reaching its background time limit".into())

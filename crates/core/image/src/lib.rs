@@ -299,8 +299,6 @@ pub async fn prepare_output_images(output: &mut ToolOutputBody) {
     }
 }
 
-/// Whether any item holds an image `prepare_history_images` would prepare, so a
-/// caller can skip copying a history that has none.
 pub fn history_has_images<'a>(
     items: impl IntoIterator<Item = &'a nanocode_types_core::responses::ResponseItem>,
 ) -> bool {

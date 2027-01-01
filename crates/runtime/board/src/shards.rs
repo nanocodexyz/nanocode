@@ -1,17 +1,3 @@
-//! Partitioned boards: tasks hash onto P partitions, each its own log scope with its own seq.
-//!
-//! A task lives in one partition for life, picked by one function, `partition_of`, over its
-//! routing key: a task that names a thread sits in the partition of the thread's UUID as 16 raw
-//! bytes, one that names a project in its project's, whether or not it has a parent; any other
-//! child sits in its parent's, and any other root in its own id's. A child placed away from its
-//! parent is posted with the parent named by its `parent` label instead of its fold link, and the
-//! merged view joins the two (`Merged::parent`, `Merged::children`). Single-task events (claim,
-//! renew, finish, reply, relabel, rank) go to the task's partition, so claims on tasks in
-//! different partitions never meet in one log, and claims on different tasks in one partition
-//! share a group commit rather than racing for a seq. Grants and revokes go to every partition. A
-//! move across partitions lands through the outbox. Reads fold each partition on its own and
-//! merge the folds into one view of the whole board.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
@@ -29,7 +15,6 @@ use crate::{
     tasks::TaskOp,
 };
 
-/// The label a task names its thread with; its value is the thread's UUID.
 pub const THREAD_LABEL: &str = "thread";
 
 pub const PROJECT_LABEL: &str = "project";
@@ -38,7 +23,6 @@ pub const PARENT_LABEL: &str = "parent";
 
 pub const CHILD_LABEL: &str = "child.";
 
-/// The scope of partition `index` of the board at `scope`: one partition keeps the bare scope.
 pub fn scope_of(scope: &str, count: NonZeroU32, partition: Partition) -> String {
     if count.get() == 1 {
         scope.to_owned()
@@ -47,7 +31,6 @@ pub fn scope_of(scope: &str, count: NonZeroU32, partition: Partition) -> String 
     }
 }
 
-/// A UUID's 16 raw bytes from its hyphenated or plain hex form.
 pub fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
     let hex: Vec<u8> = text.bytes().filter(|byte| *byte != b'-').collect();
     if hex.len() != 32 {
@@ -61,7 +44,6 @@ pub fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-/// The key a root task hashes by: its thread's UUID bytes, else its id's bytes.
 pub fn home_key(task: &NewTask) -> Vec<u8> {
     own_key(task).unwrap_or_else(|| task.id.0.as_bytes().to_vec())
 }
@@ -79,7 +61,6 @@ pub fn own_key(task: &NewTask) -> Option<Vec<u8>> {
         .or_else(|| key(PROJECT_LABEL))
 }
 
-/// Where one write goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     One(Partition),
@@ -88,7 +69,6 @@ pub enum Route {
     Refused(String),
 }
 
-/// The folds of every partition, read together.
 pub struct Merged<'a> {
     folds: Vec<&'a Fold>,
 }
@@ -116,7 +96,6 @@ impl<'a> Merged<'a> {
             .map(|(index, fold)| (Partition(index as u32), *fold))
     }
 
-    /// The partition that holds this task, if any partition's fold has it.
     pub fn home(&self, id: &TaskId) -> Option<Partition> {
         self.shown()
             .find(|(_, fold)| fold.task(id).is_some())
@@ -127,7 +106,6 @@ impl<'a> Merged<'a> {
         self.shown().find_map(|(_, fold)| fold.task(id))
     }
 
-    /// Every task on the board, in id order.
     pub fn tasks(&self) -> BTreeMap<&'a TaskId, &'a Task> {
         self.shown()
             .flat_map(|(_, fold)| fold.tasks().iter())
@@ -179,8 +157,6 @@ impl<'a> Merged<'a> {
         self.len() == 0
     }
 
-    /// Claimable tasks across partitions: ranked first by rank, then by when they were posted,
-    /// then by partition and id, so the order doesn't depend on which partition answered first.
     pub fn ready(&self, at_ms: u64) -> Vec<(Partition, &'a TaskId)> {
         let mut ready: Vec<(u64, Partition, &'a TaskId)> = self
             .shown()
@@ -198,17 +174,14 @@ impl<'a> Merged<'a> {
             .collect()
     }
 
-    /// Rows folded across every partition.
     pub fn rows(&self) -> u64 {
         self.shown().map(|(_, fold)| fold.next()).sum()
     }
 
-    /// Records held across every partition (Fold::records).
     pub fn held(&self) -> u64 {
         self.shown().map(|(_, fold)| fold.records() as u64).sum()
     }
 
-    /// Where a write goes, given what the folds know about the tasks it names.
     pub fn route(&self, by: &str, op: &Op) -> Route {
         let count = self.count();
         let hash = |key: &[u8]| partition_of(key, count);
@@ -515,17 +488,12 @@ impl ReadyIndex {
 
 type Reply = oneshot::Sender<Result<Applied, BoardError>>;
 
-/// A handle that queues writes for one partition's committer.
 #[derive(Clone)]
 pub struct Committer {
     queue: mpsc::UnboundedSender<(Write, Reply)>,
 }
 
 impl Committer {
-    /// A committer for `board` and the loop that drives it: run the loop on one task, hand
-    /// clones of the committer to every writer. Each pass takes every queued write, up to
-    /// `batch`, and commits them as one group. The loop returns the board once every committer
-    /// is dropped.
     pub fn start(
         board: Board,
         batch: usize,
@@ -578,7 +546,6 @@ impl Committer {
     }
 }
 
-/// What one committer did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub groups: u64,
@@ -588,8 +555,6 @@ pub struct Stats {
     pub largest: u64,
 }
 
-/// Catches every partition's board up with its log in one read where they share a host (one round trip and one
-/// snapshot, rather than a scan per partition); boards on other hosts refresh one by one.
 pub async fn refresh(boards: &mut [Board]) -> Result<(), BoardError> {
     let Some(host) = boards.first().map(|board| Arc::clone(board.host())) else {
         return Ok(());
@@ -612,7 +577,6 @@ pub async fn refresh(boards: &mut [Board]) -> Result<(), BoardError> {
     Ok(())
 }
 
-/// Opens the board for every partition of `scope` on one host.
 pub async fn open(
     host: &Arc<dyn LogHost>,
     scope: &str,

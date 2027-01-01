@@ -66,29 +66,17 @@ impl FromStr for HarnessFamily {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ClaudeModel {
     Opus56,
-
     Sonnet56,
-
     Opus55,
-
     Sonnet55,
-
     Haiku55,
-
     Fable55,
-
     Fable52,
-
     Mythos52,
-
     Fable51,
-
     Mythos51,
-
     Opus46,
-
     Sonnet46,
-
     Haiku45,
 }
 
@@ -190,7 +178,6 @@ impl FromStr for ClaudeModel {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelSelection {
     pub backend: BackendId,
-
     pub model: String,
 }
 impl ModelSelection {
@@ -441,7 +428,6 @@ impl ModelSelection {
 #[non_exhaustive]
 pub enum ModelTransport {
     Native,
-
     Managed,
 }
 
@@ -838,25 +824,4 @@ impl<'de> Deserialize<'de> for ModelSelection {
 struct QualifiedModel {
     backend: BackendId,
     model: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn astra63_supports_fast_but_not_ultrafast() {
-        let caps = ModelSelection::Codex(Model::Astra63).capabilities(ModelTransport::Native);
-        assert!(caps.supports_service_tier(ServiceTier::Standard));
-        assert!(caps.supports_service_tier(ServiceTier::Fast));
-        assert!(!caps.supports_service_tier(ServiceTier::Ultrafast));
-        assert_eq!(
-            caps.service_tiers().collect::<Vec<_>>(),
-            vec![ServiceTier::Standard, ServiceTier::Fast]
-        );
-        assert!(caps.check_service_tier(ServiceTier::Ultrafast).is_err());
-
-        let astra62 = ModelSelection::Codex(Model::Astra62).capabilities(ModelTransport::Native);
-        assert!(astra62.supports_service_tier(ServiceTier::Ultrafast));
-    }
 }

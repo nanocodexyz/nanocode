@@ -1,20 +1,3 @@
-//! One durable session as a host runs it, for scripts/text-order to profile: create (SESSION -) or reopen a
-//! session on a gate store, send one prompt with a machine hand's tools, and shut down, which closes the session
-//! and writes its snapshot. STORE is a directory (its gates.sqlite, as the CLI keeps) or a postgres:// URL (the
-//! gate log on Postgres, as hosted sessions keep). BACKEND is claude or codex.
-//!
-//! cargo run --locked --profile dist -p nanocode --example session_profile -- BACKEND STORE SESSION|- PROMPT...
-//! NANOCODE_EXAMPLE_API_BASE, OPENAI_API_KEY and ANTHROPIC_API_KEY point both clients at a local endpoint.
-//! Models call their tools from Code Mode cells, or directly with NANOCODE_EXAMPLE_DIRECT=1: Codex as the CLI's
-//! --codex-orchestration direct, Claude with only Claude's own hand tools (it installs freeform tools only in Code
-//! Mode), as a host that gives Claude function tools runs it.
-//! With NANOCODE_EXAMPLE_SDK=1 (BACKEND claude) it runs the session as a host on the Claude SDK does, as hosted
-//! sessions on the Postgres gate log run: Claude::builder over a DurableSession on the gate store, the host's own
-//! function tool, and the gate log as the turn intake (submit, start and finish around the prompt). That path reopens
-//! sessions on Postgres too.
-//!
-//! It allocates through nanocode_sys::alloc::Heap, the global allocator nanocode's binaries ship with.
-
 #[cfg(not(target_family = "wasm"))]
 #[global_allocator]
 static ALLOCATOR: nanocode_sys::alloc::Heap = nanocode_sys::alloc::Heap;
@@ -207,7 +190,6 @@ async fn sdk(args: &[String]) -> support::Result<()> {
 
 #[cfg(not(target_family = "wasm"))]
 fn main() {
-    // Commands run through psh, as in the CLI: this process serves psh when spawned as it.
     #[cfg(unix)]
     {
         if let Some(code) =
