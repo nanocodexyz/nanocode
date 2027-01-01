@@ -57,120 +57,89 @@ impl FormatError {
 struct Chunk<'a>(&'a [u8; 4]);
 
 impl fmt::Display for Chunk<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for &byte in self.0 {
-            write!(formatter, "{}", char::from(byte))?;
+            write!(f, "{}", char::from(byte))?;
         }
         Ok(())
     }
 }
 
 impl fmt::Display for PngError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Format(error) => write!(formatter, "{error}"),
-            Self::UnexpectedEnd => formatter.write_str("unexpected end of file"),
-            Self::LimitsExceeded => formatter.write_str("limits are exceeded"),
+            Self::Format(error) => write!(f, "{error}"),
+            Self::UnexpectedEnd => f.write_str("unexpected end of file"),
+            Self::LimitsExceeded => f.write_str("limits are exceeded"),
         }
     }
 }
 
 impl fmt::Display for FormatError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidSignature => formatter.write_str("Invalid PNG signature."),
+            Self::InvalidSignature => f.write_str("Invalid PNG signature."),
             Self::ChunkBeforeHeader { chunk } => {
-                write!(
-                    formatter,
-                    "{} chunk appeared before IHDR chunk",
-                    Chunk(chunk)
-                )
+                write!(f, "{} chunk appeared before IHDR chunk", Chunk(chunk))
             }
             Self::CrcMismatch { chunk } => {
-                write!(
-                    formatter,
-                    "CRC error while decoding {} chunk.",
-                    Chunk(chunk)
-                )
+                write!(f, "CRC error while decoding {} chunk.", Chunk(chunk))
             }
             Self::DuplicateChunk { chunk } => {
-                write!(
-                    formatter,
-                    "Chunk {} must appear at most once.",
-                    Chunk(chunk)
-                )
+                write!(f, "Chunk {} must appear at most once.", Chunk(chunk))
             }
             Self::BeforePalette { chunk } => {
+                write!(f, "Chunk {} is invalid before PLTE chunk.", Chunk(chunk))
+            }
+            Self::ShortPalette { expected, length } => {
                 write!(
-                    formatter,
-                    "Chunk {} is invalid before PLTE chunk.",
-                    Chunk(chunk)
+                    f,
+                    "Not enough palette entries, expect {expected} got {length}."
                 )
             }
-            Self::ShortPalette { expected, length } => write!(
-                formatter,
-                "Not enough palette entries, expect {expected} got {length}."
-            ),
             Self::PaletteTooLong { length } => write!(
-                formatter,
+                f,
                 "Palette of {length} bytes is not a whole number of at most 256 entries."
             ),
-            Self::PaletteRequired => formatter.write_str("Missing palette of indexed image."),
+            Self::PaletteRequired => f.write_str("Missing palette of indexed image."),
             Self::InvalidColorBitDepth {
                 color_type,
                 bit_depth,
             } => write!(
-                formatter,
+                f,
                 "Invalid color/depth combination in header: {color_type}/{bit_depth}"
             ),
-            Self::TransparencyForColor { color_type } => write!(
-                formatter,
-                "Transparency chunk found for color type {color_type}."
-            ),
-            Self::InvalidDimensions => formatter.write_str("Invalid image dimensions"),
-            Self::InvalidBitDepth(value) => write!(formatter, "Invalid bit depth {value}."),
-            Self::InvalidColorType(value) => write!(formatter, "Invalid color type {value}."),
-            Self::InvalidDisposeOp(value) => write!(formatter, "Invalid dispose op {value}."),
-            Self::InvalidBlendOp(value) => write!(formatter, "Invalid blend op {value}."),
-            Self::InvalidUnit(value) => {
-                write!(formatter, "Invalid physical pixel size unit {value}.")
+            Self::TransparencyForColor { color_type } => {
+                write!(f, "Transparency chunk found for color type {color_type}.")
             }
-            Self::InvalidRenderingIntent(value) => {
-                write!(formatter, "Invalid sRGB rendering intent {value}.")
-            }
-            Self::UnknownCompressionMethod(value) => {
-                write!(formatter, "Unknown compression method {value}.")
-            }
-            Self::UnknownFilterMethod(value) => write!(formatter, "Unknown filter method {value}."),
-            Self::UnknownInterlaceMethod(value) => {
-                write!(formatter, "Unknown interlace method {value}.")
-            }
-            Self::BadSubFrameBounds => formatter.write_str("Sub frame is out-of-bounds."),
-            Self::CorruptFlateStream(message) => {
-                write!(formatter, "Corrupt deflate stream. {message}")
-            }
+            Self::InvalidDimensions => f.write_str("Invalid image dimensions"),
+            Self::InvalidBitDepth(v) => write!(f, "Invalid bit depth {v}."),
+            Self::InvalidColorType(v) => write!(f, "Invalid color type {v}."),
+            Self::InvalidDisposeOp(v) => write!(f, "Invalid dispose op {v}."),
+            Self::InvalidBlendOp(v) => write!(f, "Invalid blend op {v}."),
+            Self::InvalidUnit(v) => write!(f, "Invalid physical pixel size unit {v}."),
+            Self::InvalidRenderingIntent(v) => write!(f, "Invalid sRGB rendering intent {v}."),
+            Self::UnknownCompressionMethod(v) => write!(f, "Unknown compression method {v}."),
+            Self::UnknownFilterMethod(v) => write!(f, "Unknown filter method {v}."),
+            Self::UnknownInterlaceMethod(v) => write!(f, "Unknown interlace method {v}."),
+            Self::BadSubFrameBounds => f.write_str("Sub frame is out-of-bounds."),
+            Self::CorruptFlateStream(msg) => write!(f, "Corrupt deflate stream. {msg}"),
             Self::NoMoreImageData => {
-                formatter.write_str("IDAT or fDAT chunk does not have enough data for image.")
+                f.write_str("IDAT or fDAT chunk does not have enough data for image.")
             }
-            Self::MissingImageData => formatter.write_str("IDAT or fdAT chunk is missing."),
-            Self::MissingFrameControl => {
-                formatter.write_str("fcTL chunk missing before fdAT chunk.")
+            Self::MissingImageData => f.write_str("IDAT or fdAT chunk is missing."),
+            Self::MissingFrameControl => f.write_str("fcTL chunk missing before fdAT chunk."),
+            Self::SequenceOrder { expected, present } => {
+                write!(
+                    f,
+                    "Sequence is not in order, expected #{expected} got #{present}."
+                )
             }
-            Self::SequenceOrder { expected, present } => write!(
-                formatter,
-                "Sequence is not in order, expected #{expected} got #{present}."
-            ),
-            Self::FrameDataShorterThanFourBytes => {
-                formatter.write_str("fdAT chunk shorter than 4 bytes")
+            Self::FrameDataShorterThanFourBytes => f.write_str("fdAT chunk shorter than 4 bytes"),
+            Self::UnexpectedRestartOfDataChunkSequence { chunk } => {
+                write!(f, "Unexpected restart of {} chunk sequence", Chunk(chunk))
             }
-            Self::UnexpectedRestartOfDataChunkSequence { chunk } => write!(
-                formatter,
-                "Unexpected restart of {} chunk sequence",
-                Chunk(chunk)
-            ),
-            Self::ChunkTooShort { chunk } => {
-                write!(formatter, "Chunk is too short: {}", Chunk(chunk))
-            }
+            Self::ChunkTooShort { chunk } => write!(f, "Chunk is too short: {}", Chunk(chunk)),
         }
     }
 }

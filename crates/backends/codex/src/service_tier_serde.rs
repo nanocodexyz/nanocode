@@ -7,20 +7,17 @@ use serde::{
     ser::SerializeMap,
 };
 
-pub(crate) fn serialize<S: Serializer>(
-    tier: &ServiceTier,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let mut map = serializer.serialize_map(Some(1))?;
+pub(crate) fn serialize<S: Serializer>(tier: &ServiceTier, s: S) -> Result<S::Ok, S::Error> {
+    let mut map = s.serialize_map(Some(1))?;
     map.serialize_entry("service_tier", tier)?;
     map.end()
 }
 
 pub(crate) fn serialize_admission<S: Serializer>(
     tier: &ServiceTier,
-    serializer: S,
+    s: S,
 ) -> Result<S::Ok, S::Error> {
-    let mut map = serializer.serialize_map(Some(1))?;
+    let mut map = s.serialize_map(Some(1))?;
     match tier {
         ServiceTier::Ultrafast => map.serialize_entry("service_tier", tier)?,
         _ => map.serialize_entry("fast_mode", &!matches!(tier, ServiceTier::Standard))?,
@@ -28,9 +25,7 @@ pub(crate) fn serialize_admission<S: Serializer>(
     map.end()
 }
 
-pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<ServiceTier, D::Error> {
+pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ServiceTier, D::Error> {
     #[derive(Deserialize)]
     #[serde(field_identifier, rename_all = "snake_case")]
     enum Field {
@@ -39,23 +34,18 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         #[serde(other)]
         Ignore,
     }
-
     struct TierVisitor;
-
     impl<'de> Visitor<'de> for TierVisitor {
         type Value = ServiceTier;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("one service_tier or legacy fast_mode field")
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("one service_tier or legacy fast_mode field")
         }
-
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut tier = None;
             while let Some(field) = map.next_key()? {
                 let next = match field {
                     Field::ServiceTier => {
-                        let value = map.next_value::<String>()?;
-                        ServiceTier::deserialize(value.into_deserializer())?
+                        ServiceTier::deserialize(map.next_value::<String>()?.into_deserializer())?
                     }
                     Field::FastMode => ServiceTier::from_fast_mode(map.next_value::<bool>()?),
                     Field::Ignore => {
@@ -72,6 +62,5 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
             tier.ok_or_else(|| M::Error::missing_field("service_tier"))
         }
     }
-
-    deserializer.deserialize_map(TierVisitor)
+    d.deserialize_map(TierVisitor)
 }

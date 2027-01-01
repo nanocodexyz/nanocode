@@ -1,44 +1,12 @@
 mod tables;
 
-use std::ops::RangeInclusive;
 use tables::{LEAF_BITS, LEAVES, MIDDLE, MIDDLE_BITS, PROPERTIES, ROOT};
 
 const LEAF_MASK: usize = (1 << LEAF_BITS) - 1;
 const MIDDLE_MASK: usize = (1 << MIDDLE_BITS) - 1;
-const LAST_NARROW_IN_SEQUENCE: char = '\u{A0}';
-const ZERO_WIDTH_JOINER: char = '\u{200D}';
-const QUOTE_SELECTOR: char = '\u{FE01}';
-const TEXT_SELECTOR: char = '\u{FE0E}';
-const EMOJI_SELECTOR: char = '\u{FE0F}';
-const ARABIC_LETTER_LAM: char = '\u{644}';
-const ARABIC_LETTERS_LAM_WITH_MARKS: RangeInclusive<char> = '\u{6B5}'..='\u{6B8}';
-const ARABIC_LETTER_LAM_WITH_BAR: char = '\u{76A}';
-const ARABIC_LETTER_LAM_WITH_SMALL_ARABIC_LETTER_TAH_ABOVE: char = '\u{8A6}';
-const ARABIC_LETTER_LAM_WITH_SMALL_ARABIC_LETTER_JEEM_ABOVE: char = '\u{8C7}';
-const HEBREW_LETTER_ALEF: char = '\u{5D0}';
-const KHMER_SIGN_COENG: char = '\u{17D2}';
-const BUGINESE_LETTER_A: char = '\u{1A15}';
-const BUGINESE_VOWEL_SIGN_I: char = '\u{1A17}';
-const TIFINAGH_CONSONANTS: RangeInclusive<char> = '\u{2D31}'..='\u{2D65}';
-const TIFINAGH_LETTER_YAWA: char = '\u{2D6F}';
-const TIFINAGH_CONSONANT_JOINER: char = '\u{2D7F}';
-const LISU_LETTER_TONES: RangeInclusive<char> = '\u{A4F8}'..='\u{A4FB}';
-const OLD_TURKIC_LETTER_ORKHON_EC: char = '\u{10C32}';
-const KIRAT_RAI_SIGN_VIRAMA: char = '\u{16D63}';
-const KIRAT_RAI_VOWEL_SIGN_E: char = '\u{16D67}';
-const KIRAT_RAI_VOWEL_SIGN_AI: char = '\u{16D68}';
-const KIRAT_RAI_VOWEL_SIGN_O: char = '\u{16D69}';
-const LEFT_SINGLE_QUOTATION_MARK: char = '\u{2018}';
-const RIGHT_SINGLE_QUOTATION_MARK: char = '\u{2019}';
-const LEFT_DOUBLE_QUOTATION_MARK: char = '\u{201C}';
-const RIGHT_DOUBLE_QUOTATION_MARK: char = '\u{201D}';
-const COMBINING_ENCLOSING_KEYCAP: char = '\u{20E3}';
-const REGIONAL_INDICATORS: RangeInclusive<char> = '\u{1F1E6}'..='\u{1F1FF}';
-const EMOJI_MODIFIERS: RangeInclusive<char> = '\u{1F3FB}'..='\u{1F3FF}';
-const WAVING_BLACK_FLAG: char = '\u{1F3F4}';
-const CANCEL_TAG: char = '\u{E007F}';
-const TAG_LETTERS: RangeInclusive<char> = '\u{E0061}'..='\u{E007A}';
-const TAG_DIGITS: RangeInclusive<char> = '\u{E0030}'..='\u{E0039}';
+const SEL_EMOJI: u8 = 1;
+const SEL_TEXT: u8 = 2;
+const SEL_QUOTE: u8 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WidthKind {
@@ -104,10 +72,10 @@ struct Properties {
 
 #[inline]
 fn properties(character: char) -> &'static Properties {
-    let code_point = character as usize;
-    let middle = usize::from(ROOT[code_point >> (LEAF_BITS + MIDDLE_BITS)]);
-    let leaf = usize::from(MIDDLE[middle][(code_point >> LEAF_BITS) & MIDDLE_MASK]);
-    &PROPERTIES[usize::from(LEAVES[leaf][code_point & LEAF_MASK])]
+    let cp = character as usize;
+    let mid = usize::from(ROOT[cp >> (LEAF_BITS + MIDDLE_BITS)]);
+    let leaf = usize::from(MIDDLE[mid][(cp >> LEAF_BITS) & MIDDLE_MASK]);
+    &PROPERTIES[usize::from(LEAVES[leaf][cp & LEAF_MASK])]
 }
 
 pub fn char_width(character: char) -> Option<usize> {
@@ -117,15 +85,14 @@ pub fn char_width(character: char) -> Option<usize> {
     if character.is_ascii() {
         return Some(1);
     }
-    let (columns, _) = properties(character).width.alone();
-    Some(usize::try_from(columns).expect("a character alone has a non-negative width"))
+    Some(properties(character).width.alone().0 as usize)
 }
 
 pub fn ellipsize(text: &str, width_max: usize) -> String {
     if width(text) <= width_max {
         return text.to_owned();
     }
-    let Some(room) = width_max.checked_sub(width("…")) else {
+    let Some(room) = width_max.checked_sub(1) else {
         return String::new();
     };
     let mut result = String::new();
@@ -145,38 +112,35 @@ pub fn ellipsize_start(text: &str, width_max: usize) -> String {
     if width(text) <= width_max {
         return text.to_owned();
     }
-    let Some(room) = width_max.checked_sub(width("…")) else {
+    let Some(room) = width_max.checked_sub(1) else {
         return String::new();
     };
-    let pieces = graphemes(text).collect::<Vec<_>>();
     let mut used = 0;
-    let mut start = pieces.len();
-    while let Some(&piece) = start.checked_sub(1).and_then(|index| pieces.get(index)) {
-        used += width(piece);
+    let mut start = text.len();
+    for (offset, grapheme) in grapheme_indices(text).rev() {
+        used += width(grapheme);
         if used > room {
             break;
         }
-        start -= 1;
+        start = offset;
     }
-    let mut result = String::from("…");
-    result.extend(pieces[start..].iter().copied());
-    result
+    format!("…{}", &text[start..])
 }
 
 pub fn width(text: &str) -> usize {
     if text.is_ascii() {
         return ascii_width(text.as_bytes(), Following::Plain);
     }
-    let mut characters = text.chars();
+    let mut chars = text.chars();
     let mut total = 0_usize;
     let mut following = Following::Plain;
-    while let Some(character) = characters.next_back() {
-        if character.is_ascii() && !following.emoji_selected() {
-            let before = characters.as_str().as_bytes();
+    while let Some(character) = chars.next_back() {
+        if character.is_ascii() && !following.has_selector(SEL_EMOJI) {
+            let before = chars.as_str().as_bytes();
             let start = before
                 .iter()
-                .rposition(|byte| !byte.is_ascii())
-                .map_or(0, |index| index + 1);
+                .rposition(|b| !b.is_ascii())
+                .map_or(0, |i| i + 1);
             let run = &text.as_bytes()[start..=before.len()];
             total += ascii_width(run, following);
             following = if run[0] == b'\n' {
@@ -184,13 +148,11 @@ pub fn width(text: &str) -> usize {
             } else {
                 Following::Plain
             };
-            characters = text[..start].chars();
+            chars = text[..start].chars();
             continue;
         }
-        let (columns, next) = step(character, following);
-        total = total
-            .checked_add_signed(columns)
-            .expect("a negative width cancels a width already counted");
+        let (cols, next) = step(character, following);
+        total = total.checked_add_signed(cols).expect("width underflow");
         following = next;
     }
     total
@@ -198,7 +160,7 @@ pub fn width(text: &str) -> usize {
 
 fn ascii_width(run: &[u8], following: Following) -> usize {
     let joined = memchr::memchr_iter(b'\r', run)
-        .filter(|&index| run.get(index + 1) == Some(&b'\n'))
+        .filter(|&i| run.get(i + 1) == Some(&b'\n'))
         .count();
     let joined_last = run.last() == Some(&b'\r') && following == Following::LineFeed;
     run.len() - joined - usize::from(joined_last)
@@ -213,24 +175,18 @@ impl WidthKind {
             Self::Two => (2, Following::Plain),
             Self::Three => (3, Following::Plain),
             Self::LineFeed => (1, Following::LineFeed),
-            Self::HebrewLetterLamed => (1, Following::ligature(Ligature::HebrewLetterLamed)),
-            Self::JoiningGroupAlef => (1, Following::ligature(Ligature::JoiningGroupAlef)),
-            Self::KhmerCoengEligibleLetter => {
-                (1, Following::ligature(Ligature::KhmerCoengEligibleLetter))
-            }
-            Self::BugineseLetterYa => (1, Following::ligature(Ligature::BugineseLetterYa)),
-            Self::TifinaghConsonant => (1, Following::ligature(Ligature::TifinaghConsonant)),
-            Self::LisuToneLetterMyaNaJeu => {
-                (1, Following::ligature(Ligature::LisuToneLetterMyaNaJeu))
-            }
+            Self::HebrewLetterLamed => (1, Following::Ligature(Ligature::HebrewLamed, 0)),
+            Self::JoiningGroupAlef => (1, Following::Ligature(Ligature::Alef, 0)),
+            Self::KhmerCoengEligibleLetter => (1, Following::Ligature(Ligature::Khmer, 0)),
+            Self::BugineseLetterYa => (1, Following::Ligature(Ligature::BugineseYa, 0)),
+            Self::TifinaghConsonant => (1, Following::Ligature(Ligature::Tifinagh, 0)),
+            Self::LisuToneLetterMyaNaJeu => (1, Following::Ligature(Ligature::Lisu, 0)),
             Self::QuoteSelector => (0, Following::QuoteSelector),
             Self::TextSelector => (0, Following::TextSelector),
             Self::EmojiSelector => (0, Following::EmojiSelector),
-            Self::OldTurkicLetterOrkhonI => {
-                (1, Following::ligature(Ligature::OldTurkicLetterOrkhonI))
-            }
-            Self::KiratRaiVowelSignE => (1, Following::KiratRaiVowelSignE),
-            Self::KiratRaiVowelSignAi => (1, Following::KiratRaiVowelSignAi),
+            Self::OldTurkicLetterOrkhonI => (1, Following::Ligature(Ligature::OldTurkic, 0)),
+            Self::KiratRaiVowelSignE => (1, Following::KiratE),
+            Self::KiratRaiVowelSignAi => (1, Following::KiratAi),
             Self::RegionalIndicator => (1, Following::RegionalIndicator),
             Self::EmojiModifier => (2, Following::EmojiModifier),
             Self::EmojiPresentation => (2, Following::EmojiPresentation),
@@ -240,97 +196,57 @@ impl WidthKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ligature {
-    JoiningGroupAlef,
-    HebrewLetterLamed,
-    JoinedHebrewLetterLamed,
-    BugineseLetterYa,
-    JoinedBugineseLetterYa,
-    BugineseVowelSignIJoinedLetterYa,
-    TifinaghConsonant,
-    JoinedTifinaghConsonant,
-    TifinaghJoinerConsonant,
-    LisuToneLetterMyaNaJeu,
-    OldTurkicLetterOrkhonI,
-    JoinedOldTurkicLetterOrkhonI,
-    KhmerCoengEligibleLetter,
+    Alef,
+    HebrewLamed,
+    JoinedHebrewLamed,
+    BugineseYa,
+    JoinedBugineseYa,
+    BugineseVowelIYa,
+    Tifinagh,
+    JoinedTifinagh,
+    TifinaghJoiner,
+    Lisu,
+    OldTurkic,
+    JoinedOldTurkic,
+    Khmer,
 }
 
 impl Ligature {
     const fn joined(self) -> Self {
         match self {
-            Self::HebrewLetterLamed => Self::JoinedHebrewLetterLamed,
-            Self::BugineseLetterYa => Self::JoinedBugineseLetterYa,
-            Self::TifinaghConsonant => Self::JoinedTifinaghConsonant,
-            Self::OldTurkicLetterOrkhonI => Self::JoinedOldTurkicLetterOrkhonI,
+            Self::HebrewLamed => Self::JoinedHebrewLamed,
+            Self::BugineseYa => Self::JoinedBugineseYa,
+            Self::Tifinagh => Self::JoinedTifinagh,
+            Self::OldTurkic => Self::JoinedOldTurkic,
             other => other,
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Selectors {
-    emoji: bool,
-    text: bool,
-    quote: bool,
-}
-
-impl Selectors {
-    const NONE: Self = Self {
-        emoji: false,
-        text: false,
-        quote: false,
-    };
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum TagRun {
-    End,
-    OneLetter,
-    TwoLetters,
-    ThreeLetters,
-    FourLetters,
-    FiveLetters,
-    SixLetters,
-    OneDigit,
-    TwoDigits,
-    ThreeDigits,
+    Letters(u8),
+    Digits(u8),
 }
 
 impl TagRun {
     const fn letter(self) -> Option<Self> {
         match self {
-            Self::End => Some(Self::OneLetter),
-            Self::OneLetter => Some(Self::TwoLetters),
-            Self::TwoLetters => Some(Self::ThreeLetters),
-            Self::ThreeLetters => Some(Self::FourLetters),
-            Self::FourLetters => Some(Self::FiveLetters),
-            Self::FiveLetters => Some(Self::SixLetters),
-            Self::SixLetters | Self::OneDigit | Self::TwoDigits | Self::ThreeDigits => None,
+            Self::Letters(n) if n < 6 => Some(Self::Letters(n + 1)),
+            _ => None,
         }
     }
 
     const fn digit(self) -> Option<Self> {
         match self {
-            Self::End
-            | Self::OneLetter
-            | Self::TwoLetters
-            | Self::ThreeLetters
-            | Self::FourLetters => Some(Self::OneDigit),
-            Self::OneDigit => Some(Self::TwoDigits),
-            Self::TwoDigits => Some(Self::ThreeDigits),
-            Self::FiveLetters | Self::SixLetters | Self::ThreeDigits => None,
+            Self::Letters(n) if n <= 4 => Some(Self::Digits(1)),
+            Self::Digits(n) if n < 3 => Some(Self::Digits(n + 1)),
+            _ => None,
         }
     }
 
     const fn completes_flag(self) -> bool {
-        matches!(
-            self,
-            Self::ThreeLetters
-                | Self::FourLetters
-                | Self::FiveLetters
-                | Self::SixLetters
-                | Self::ThreeDigits
-        )
+        matches!(self, Self::Letters(3..=6) | Self::Digits(3))
     }
 }
 
@@ -349,270 +265,158 @@ enum Following {
     EvenJoinedRegionalIndicators,
     OddJoinedRegionalIndicators,
     Tag(TagRun),
-    KiratRaiVowelSignE,
-    KiratRaiVowelSignAi,
+    KiratE,
+    KiratAi,
     EmojiSelector,
     TextSelector,
     QuoteSelector,
-    Ligature(Ligature, Selectors),
+    Ligature(Ligature, u8),
 }
 
 impl Following {
-    const fn ligature(ligature: Ligature) -> Self {
-        Self::Ligature(ligature, Selectors::NONE)
-    }
-
-    const fn emoji_selected(self) -> bool {
+    const fn has_selector(self, mask: u8) -> bool {
         match self {
-            Self::EmojiSelector | Self::SelectedJoinedEmoji => true,
-            Self::Ligature(_, selectors) => selectors.emoji,
+            Self::EmojiSelector | Self::SelectedJoinedEmoji => mask == SEL_EMOJI,
+            Self::TextSelector => mask == SEL_TEXT,
+            Self::QuoteSelector => mask == SEL_QUOTE,
+            Self::Ligature(_, sel) => (sel & mask) != 0,
             _ => false,
         }
     }
 
-    const fn text_selected(self) -> bool {
+    const fn set_selector(self, mask: u8) -> Self {
         match self {
-            Self::TextSelector => true,
-            Self::Ligature(_, selectors) => selectors.text,
-            _ => false,
+            Self::Ligature(lig, sel) => Self::Ligature(lig, sel | mask),
+            Self::JoinedEmoji | Self::JoinedKeycap if mask == SEL_EMOJI => {
+                Self::SelectedJoinedEmoji
+            }
+            _ => match mask {
+                SEL_EMOJI => Self::EmojiSelector,
+                SEL_TEXT => Self::TextSelector,
+                _ => Self::QuoteSelector,
+            },
         }
     }
 
-    const fn quote_selected(self) -> bool {
+    const fn clear_selector(self, mask: u8) -> Self {
         match self {
-            Self::QuoteSelector => true,
-            Self::Ligature(_, selectors) => selectors.quote,
-            _ => false,
-        }
-    }
-
-    const fn select_emoji(self) -> Self {
-        match self {
-            Self::Ligature(ligature, selectors) => Self::Ligature(
-                ligature,
-                Selectors {
-                    emoji: true,
-                    ..selectors
-                },
-            ),
-            Self::JoinedEmoji | Self::JoinedKeycap => Self::SelectedJoinedEmoji,
-            _ => Self::EmojiSelector,
-        }
-    }
-
-    const fn select_text(self) -> Self {
-        match self {
-            Self::Ligature(ligature, selectors) => Self::Ligature(
-                ligature,
-                Selectors {
-                    text: true,
-                    ..selectors
-                },
-            ),
-            _ => Self::TextSelector,
-        }
-    }
-
-    const fn select_quote(self) -> Self {
-        match self {
-            Self::Ligature(ligature, selectors) => Self::Ligature(
-                ligature,
-                Selectors {
-                    quote: true,
-                    ..selectors
-                },
-            ),
-            _ => Self::QuoteSelector,
-        }
-    }
-
-    const fn deselect_emoji(self) -> Self {
-        match self {
-            Self::Ligature(ligature, selectors) => Self::Ligature(
-                ligature,
-                Selectors {
-                    emoji: false,
-                    ..selectors
-                },
-            ),
-            _ => Self::Plain,
-        }
-    }
-
-    const fn deselect_text(self) -> Self {
-        match self {
-            Self::Ligature(ligature, selectors) => Self::Ligature(
-                ligature,
-                Selectors {
-                    text: false,
-                    ..selectors
-                },
-            ),
-            Self::TextSelector => Self::Plain,
-            other => other,
-        }
-    }
-
-    const fn deselect_quote(self) -> Self {
-        match self {
-            Self::Ligature(ligature, selectors) => Self::Ligature(
-                ligature,
-                Selectors {
-                    quote: false,
-                    ..selectors
-                },
-            ),
-            Self::QuoteSelector => Self::Plain,
+            Self::Ligature(lig, sel) => Self::Ligature(lig, sel & !mask),
+            _ if mask == SEL_EMOJI => Self::Plain,
+            Self::TextSelector if mask == SEL_TEXT => Self::Plain,
+            Self::QuoteSelector if mask == SEL_QUOTE => Self::Plain,
             other => other,
         }
     }
 }
 
 #[inline]
-fn step(character: char, following: Following) -> (isize, Following) {
-    if following == Following::Plain && character > LAST_NARROW_IN_SEQUENCE {
-        return properties(character).width.alone();
+fn step(ch: char, mut following: Following) -> (isize, Following) {
+    if following == Following::Plain && ch > '\u{A0}' {
+        return properties(ch).width.alone();
     }
-    let mut following = following;
-    if following.emoji_selected() {
-        if properties(character).emoji_presentation_base {
-            let columns = if following == Following::SelectedJoinedEmoji {
+    if following.has_selector(SEL_EMOJI) {
+        if properties(ch).emoji_presentation_base {
+            let cols = if following == Following::SelectedJoinedEmoji {
                 0
             } else {
                 2
             };
-            return (columns, Following::EmojiPresentation);
+            return (cols, Following::EmojiPresentation);
         }
-        following = following.deselect_emoji();
+        following = following.clear_selector(SEL_EMOJI);
     }
-    if character <= LAST_NARROW_IN_SEQUENCE {
-        return match character {
+    if ch <= '\u{A0}' {
+        return match ch {
             '\n' => (1, Following::LineFeed),
             '\r' if following == Following::LineFeed => (0, Following::Plain),
             _ => (1, Following::Plain),
         };
     }
-    let properties = properties(character);
+    let props = properties(ch);
     if following != Following::Plain
-        && let Some(result) = sequence_step(character, properties, following)
+        && let Some(result) = sequence_step(ch, props, following)
     {
         return result;
     }
-    properties.width.alone()
+    props.width.alone()
 }
 
 #[inline]
 fn sequence_step(
-    character: char,
-    properties: &Properties,
-    following: Following,
+    ch: char,
+    props: &Properties,
+    mut following: Following,
 ) -> Option<(isize, Following)> {
-    match character {
-        EMOJI_SELECTOR => return Some((0, following.select_emoji())),
-        QUOTE_SELECTOR => return Some((0, following.select_quote())),
-        TEXT_SELECTOR => return Some((0, following.select_text())),
+    match ch {
+        '\u{FE0F}' => return Some((0, following.set_selector(SEL_EMOJI))),
+        '\u{FE01}' => return Some((0, following.set_selector(SEL_QUOTE))),
+        '\u{FE0E}' => return Some((0, following.set_selector(SEL_TEXT))),
         _ => {}
     }
-    let mut following = following;
-    if following.text_selected() {
-        if properties.narrow_text_presentation_base {
+    if following.has_selector(SEL_TEXT) {
+        if props.narrow_text_presentation_base {
             return Some((1, Following::Plain));
         }
-        following = following.deselect_text();
-    } else if following.quote_selected() {
-        if matches!(
-            character,
-            LEFT_SINGLE_QUOTATION_MARK
-                | RIGHT_SINGLE_QUOTATION_MARK
-                | LEFT_DOUBLE_QUOTATION_MARK
-                | RIGHT_DOUBLE_QUOTATION_MARK
-        ) {
+        following = following.clear_selector(SEL_TEXT);
+    } else if following.has_selector(SEL_QUOTE) {
+        if matches!(ch, '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}') {
             return Some((2, Following::Plain));
         }
-        following = following.deselect_quote();
+        following = following.clear_selector(SEL_QUOTE);
     }
-    match following {
-        Following::Ligature(ligature, selectors) => {
-            if ligature != Ligature::JoiningGroupAlef {
-                if character == ZERO_WIDTH_JOINER {
-                    return Some((0, Following::Ligature(ligature.joined(), selectors)));
-                }
-                if properties.ligature_transparent {
-                    return Some((0, following));
-                }
+    if let Following::Ligature(lig, sel) = following {
+        if lig != Ligature::Alef {
+            if ch == '\u{200D}' {
+                return Some((0, Following::Ligature(lig.joined(), sel)));
             }
-            if selectors == Selectors::NONE {
-                ligature_step(character, properties, ligature)
-            } else {
-                None
+            if props.ligature_transparent {
+                return Some((0, following));
             }
         }
-        _ => emoji_step(character, properties, following),
+        return (sel == 0).then(|| ligature_step(ch, props, lig)).flatten();
     }
+    emoji_step(ch, props, following)
 }
 
-fn ligature_step(
-    character: char,
-    properties: &Properties,
-    ligature: Ligature,
-) -> Option<(isize, Following)> {
-    let tifinagh_consonant =
-        TIFINAGH_CONSONANTS.contains(&character) || character == TIFINAGH_LETTER_YAWA;
-    match ligature {
-        Ligature::JoiningGroupAlef
-            if character == ARABIC_LETTER_LAM
-                || ARABIC_LETTERS_LAM_WITH_MARKS.contains(&character)
-                || character == ARABIC_LETTER_LAM_WITH_BAR
-                || character == ARABIC_LETTER_LAM_WITH_SMALL_ARABIC_LETTER_TAH_ABOVE
-                || character == ARABIC_LETTER_LAM_WITH_SMALL_ARABIC_LETTER_JEEM_ABOVE =>
+fn ligature_step(ch: char, props: &Properties, lig: Ligature) -> Option<(isize, Following)> {
+    let tifinagh = matches!(ch, '\u{2D31}'..='\u{2D65}' | '\u{2D6F}');
+    match lig {
+        Ligature::Alef
+            if matches!(
+                ch,
+                '\u{644}' | '\u{6B5}'..='\u{6B8}' | '\u{76A}' | '\u{8A6}' | '\u{8C7}'
+            ) =>
         {
             Some((0, Following::Plain))
         }
-        Ligature::JoiningGroupAlef if properties.joining_transparent => {
-            Some((0, Following::ligature(Ligature::JoiningGroupAlef)))
+        Ligature::Alef if props.joining_transparent => {
+            Some((0, Following::Ligature(Ligature::Alef, 0)))
         }
-        Ligature::JoinedHebrewLetterLamed if character == HEBREW_LETTER_ALEF => {
-            Some((0, Following::Plain))
+        Ligature::JoinedHebrewLamed if ch == '\u{5D0}' => Some((0, Following::Plain)),
+        Ligature::Khmer if ch == '\u{17D2}' => Some((-1, Following::Plain)),
+        Ligature::JoinedBugineseYa if ch == '\u{1A17}' => {
+            Some((0, Following::Ligature(Ligature::BugineseVowelIYa, 0)))
         }
-        Ligature::KhmerCoengEligibleLetter if character == KHMER_SIGN_COENG => {
-            Some((-1, Following::Plain))
+        Ligature::BugineseVowelIYa if ch == '\u{1A15}' => Some((0, Following::Plain)),
+        Ligature::Tifinagh | Ligature::JoinedTifinagh if ch == '\u{2D7F}' => {
+            Some((1, Following::Ligature(Ligature::TifinaghJoiner, 0)))
         }
-        Ligature::JoinedBugineseLetterYa if character == BUGINESE_VOWEL_SIGN_I => Some((
-            0,
-            Following::ligature(Ligature::BugineseVowelSignIJoinedLetterYa),
-        )),
-        Ligature::BugineseVowelSignIJoinedLetterYa if character == BUGINESE_LETTER_A => {
-            Some((0, Following::Plain))
-        }
-        Ligature::TifinaghConsonant | Ligature::JoinedTifinaghConsonant
-            if character == TIFINAGH_CONSONANT_JOINER =>
-        {
-            Some((1, Following::ligature(Ligature::TifinaghJoinerConsonant)))
-        }
-        Ligature::JoinedTifinaghConsonant if tifinagh_consonant => Some((0, Following::Plain)),
-        Ligature::TifinaghJoinerConsonant if tifinagh_consonant => Some((-1, Following::Plain)),
-        Ligature::LisuToneLetterMyaNaJeu if LISU_LETTER_TONES.contains(&character) => {
-            Some((0, Following::Plain))
-        }
-        Ligature::JoinedOldTurkicLetterOrkhonI if character == OLD_TURKIC_LETTER_ORKHON_EC => {
-            Some((0, Following::Plain))
-        }
+        Ligature::JoinedTifinagh if tifinagh => Some((0, Following::Plain)),
+        Ligature::TifinaghJoiner if tifinagh => Some((-1, Following::Plain)),
+        Ligature::Lisu if matches!(ch, '\u{A4F8}'..='\u{A4FB}') => Some((0, Following::Plain)),
+        Ligature::JoinedOldTurkic if ch == '\u{10C32}' => Some((0, Following::Plain)),
         _ => None,
     }
 }
 
 #[inline]
-fn emoji_step(
-    character: char,
-    properties: &Properties,
-    following: Following,
-) -> Option<(isize, Following)> {
-    let regional_indicator = REGIONAL_INDICATORS.contains(&character);
+fn emoji_step(ch: char, props: &Properties, following: Following) -> Option<(isize, Following)> {
+    let ri = matches!(ch, '\u{1F1E6}'..='\u{1F1FF}');
     match following {
-        Following::EmojiModifier if properties.emoji_modifier_base => {
+        Following::EmojiModifier if props.emoji_modifier_base => {
             Some((0, Following::EmojiPresentation))
         }
-        Following::RegionalIndicator | Following::RegionalIndicators if regional_indicator => {
+        Following::RegionalIndicator | Following::RegionalIndicators if ri => {
             Some((1, Following::RegionalIndicators))
         }
         Following::EmojiPresentation
@@ -620,65 +424,41 @@ fn emoji_step(
         | Following::EvenJoinedRegionalIndicators
         | Following::OddJoinedRegionalIndicators
         | Following::EmojiModifier
-            if character == ZERO_WIDTH_JOINER =>
+            if ch == '\u{200D}' =>
         {
             Some((0, Following::JoinedEmoji))
         }
-        Following::JoinedEmoji => joined_emoji_step(character, properties, regional_indicator),
-        Following::JoinedRegionalIndicator | Following::OddJoinedRegionalIndicators
-            if regional_indicator =>
-        {
-            Some((-1, Following::EvenJoinedRegionalIndicators))
-        }
-        Following::EvenJoinedRegionalIndicators if regional_indicator => {
-            Some((3, Following::OddJoinedRegionalIndicators))
-        }
-        Following::Tag(run) => tag_step(character, run),
-        Following::KiratRaiVowelSignE => match character {
-            KIRAT_RAI_SIGN_VIRAMA | KIRAT_RAI_VOWEL_SIGN_O => Some((0, Following::Plain)),
-            KIRAT_RAI_VOWEL_SIGN_E => Some((0, Following::KiratRaiVowelSignAi)),
-            KIRAT_RAI_VOWEL_SIGN_AI => Some((1, Following::KiratRaiVowelSignE)),
+        Following::JoinedEmoji => match ch {
+            '\u{20E3}' => Some((0, Following::JoinedKeycap)),
+            _ if ri => Some((1, Following::JoinedRegionalIndicator)),
+            '\u{1F3FB}'..='\u{1F3FF}' => Some((0, Following::EmojiModifier)),
+            '\u{E007F}' => Some((0, Following::Tag(TagRun::Letters(0)))),
+            _ if props.width == WidthKind::EmojiPresentation => {
+                Some((0, Following::EmojiPresentation))
+            }
             _ => None,
         },
-        Following::KiratRaiVowelSignAi if character == KIRAT_RAI_SIGN_VIRAMA => {
-            Some((0, Following::Plain))
+        Following::JoinedRegionalIndicator | Following::OddJoinedRegionalIndicators if ri => {
+            Some((-1, Following::EvenJoinedRegionalIndicators))
         }
+        Following::EvenJoinedRegionalIndicators if ri => {
+            Some((3, Following::OddJoinedRegionalIndicators))
+        }
+        Following::Tag(run) => match ch {
+            '\u{E0061}'..='\u{E007A}' => run.letter().map(|r| (0, Following::Tag(r))),
+            '\u{E0030}'..='\u{E0039}' => run.digit().map(|r| (0, Following::Tag(r))),
+            '\u{1F3F4}' if run.completes_flag() => Some((0, Following::EmojiPresentation)),
+            _ => None,
+        },
+        Following::KiratE => match ch {
+            '\u{16D63}' | '\u{16D69}' => Some((0, Following::Plain)),
+            '\u{16D67}' => Some((0, Following::KiratAi)),
+            '\u{16D68}' => Some((1, Following::KiratE)),
+            _ => None,
+        },
+        Following::KiratAi if ch == '\u{16D63}' => Some((0, Following::Plain)),
         _ => None,
     }
-}
-
-#[inline]
-fn joined_emoji_step(
-    character: char,
-    properties: &Properties,
-    regional_indicator: bool,
-) -> Option<(isize, Following)> {
-    if character == COMBINING_ENCLOSING_KEYCAP {
-        Some((0, Following::JoinedKeycap))
-    } else if regional_indicator {
-        Some((1, Following::JoinedRegionalIndicator))
-    } else if EMOJI_MODIFIERS.contains(&character) {
-        Some((0, Following::EmojiModifier))
-    } else if character == CANCEL_TAG {
-        Some((0, Following::Tag(TagRun::End)))
-    } else if properties.width == WidthKind::EmojiPresentation {
-        Some((0, Following::EmojiPresentation))
-    } else {
-        None
-    }
-}
-
-fn tag_step(character: char, run: TagRun) -> Option<(isize, Following)> {
-    let next = if TAG_LETTERS.contains(&character) {
-        run.letter().map(Following::Tag)
-    } else if TAG_DIGITS.contains(&character) {
-        run.digit().map(Following::Tag)
-    } else if character == WAVING_BLACK_FLAG && run.completes_flag() {
-        Some(Following::EmojiPresentation)
-    } else {
-        None
-    };
-    next.map(|following| (0, following))
 }
 
 pub const fn graphemes(text: &str) -> Graphemes<'_> {
@@ -711,10 +491,7 @@ impl<'a> Iterator for Graphemes<'a> {
         }
         let start = self.front;
         let end = grapheme_end(self.text, start);
-        assert!(
-            end <= self.back,
-            "a grapheme ends at or before the back boundary"
-        );
+        assert!(end <= self.back);
         self.front = end;
         Some(&self.text[start..end])
     }
@@ -732,10 +509,7 @@ impl<'a> DoubleEndedIterator for Graphemes<'a> {
         }
         let end = self.back;
         let start = grapheme_start(self.text, end);
-        assert!(
-            start >= self.front,
-            "a grapheme starts at or after the front boundary"
-        );
+        assert!(start >= self.front);
         self.back = start;
         Some(&self.text[start..end])
     }
@@ -751,7 +525,7 @@ impl<'a> Iterator for GraphemeIndices<'a> {
 
     fn next(&mut self) -> Option<(usize, &'a str)> {
         let start = self.graphemes.front;
-        self.graphemes.next().map(|grapheme| (start, grapheme))
+        self.graphemes.next().map(|g| (start, g))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -761,8 +535,8 @@ impl<'a> Iterator for GraphemeIndices<'a> {
 
 impl<'a> DoubleEndedIterator for GraphemeIndices<'a> {
     fn next_back(&mut self) -> Option<(usize, &'a str)> {
-        let grapheme = self.graphemes.next_back()?;
-        Some((self.graphemes.back, grapheme))
+        let g = self.graphemes.next_back()?;
+        Some((self.graphemes.back, g))
     }
 }
 
@@ -776,11 +550,7 @@ enum Pair {
 }
 
 const fn pair(previous: &Properties, next: &Properties) -> Pair {
-    use GraphemeCategory::{
-        CarriageReturn, ConjunctConsonant, Control, Extend, ExtendedPictographic, LeadingJamo,
-        LeadingVowelSyllable, LeadingVowelTrailingSyllable, LineFeed, Prepend, RegionalIndicator,
-        SpacingMark, TrailingJamo, VowelJamo, ZeroWidthJoiner,
-    };
+    use GraphemeCategory::*;
     match (previous.grapheme, next.grapheme) {
         (CarriageReturn, LineFeed) => Pair::Join,
         (Control | CarriageReturn | LineFeed, _) | (_, Control | CarriageReturn | LineFeed) => {
@@ -801,70 +571,6 @@ const fn pair(previous: &Properties, next: &Properties) -> Pair {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pictograph {
-    Outside,
-    Extending,
-    Joined,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConjunctRun {
-    Outside,
-    Consonant,
-    Linked,
-}
-
-#[derive(Clone, Copy)]
-struct Context {
-    regional_indicators_odd: bool,
-    pictograph: Pictograph,
-    conjunct: ConjunctRun,
-}
-
-impl Context {
-    const START: Self = Self {
-        regional_indicators_odd: false,
-        pictograph: Pictograph::Outside,
-        conjunct: ConjunctRun::Outside,
-    };
-
-    fn advance(self, properties: &Properties) -> Self {
-        let regional_indicators_odd = properties.grapheme == GraphemeCategory::RegionalIndicator
-            && !self.regional_indicators_odd;
-        let pictograph = match (properties.grapheme, self.pictograph) {
-            (GraphemeCategory::ExtendedPictographic, _)
-            | (GraphemeCategory::Extend, Pictograph::Extending) => Pictograph::Extending,
-            (GraphemeCategory::ZeroWidthJoiner, Pictograph::Extending) => Pictograph::Joined,
-            _ => Pictograph::Outside,
-        };
-        let conjunct = match properties.conjunct {
-            Conjunct::Linker if self.conjunct == ConjunctRun::Outside => ConjunctRun::Outside,
-            Conjunct::Linker => ConjunctRun::Linked,
-            Conjunct::Extend => self.conjunct,
-            Conjunct::None if properties.grapheme == GraphemeCategory::ConjunctConsonant => {
-                ConjunctRun::Consonant
-            }
-            Conjunct::None => ConjunctRun::Outside,
-        };
-        Self {
-            regional_indicators_odd,
-            pictograph,
-            conjunct,
-        }
-    }
-
-    fn breaks(self, pair: Pair) -> bool {
-        match pair {
-            Pair::Break => true,
-            Pair::Join => false,
-            Pair::Conjunct => self.conjunct != ConjunctRun::Linked,
-            Pair::Pictograph => self.pictograph != Pictograph::Joined,
-            Pair::RegionalIndicator => !self.regional_indicators_odd,
-        }
-    }
-}
-
 fn grapheme_end(text: &str, start: usize) -> usize {
     let bytes = text.as_bytes();
     let first = bytes[start];
@@ -877,26 +583,56 @@ fn grapheme_end(text: &str, start: usize) -> usize {
             Some(_) => {}
         }
     }
-    let mut characters = text[start..].char_indices();
-    let (_, first) = characters.next().expect("a grapheme starts at a character");
-    let mut previous = properties(first);
-    let mut context = Context::START.advance(previous);
-    for (offset, character) in characters {
-        let next = properties(character);
-        if context.breaks(pair(previous, next)) {
+    let mut chars = text[start..].char_indices();
+    let (_, first) = chars.next().expect("grapheme start");
+    let mut prev = properties(first);
+    let mut ri_odd = false;
+    let mut picto = 0_u8;
+    let mut conjunct = 0_u8;
+    let advance = |p: &Properties, ri_odd: &mut bool, picto: &mut u8, conjunct: &mut u8| {
+        *ri_odd = p.grapheme == GraphemeCategory::RegionalIndicator && !*ri_odd;
+        *picto = match (p.grapheme, *picto) {
+            (GraphemeCategory::ExtendedPictographic, _) | (GraphemeCategory::Extend, 1) => 1,
+            (GraphemeCategory::ZeroWidthJoiner, 1) => 2,
+            _ => 0,
+        };
+        *conjunct = match p.conjunct {
+            Conjunct::Linker => {
+                if *conjunct == 0 {
+                    0
+                } else {
+                    2
+                }
+            }
+            Conjunct::Extend => *conjunct,
+            Conjunct::None if p.grapheme == GraphemeCategory::ConjunctConsonant => 1,
+            Conjunct::None => 0,
+        };
+    };
+    advance(prev, &mut ri_odd, &mut picto, &mut conjunct);
+    for (offset, ch) in chars {
+        let next = properties(ch);
+        let breaks = match pair(prev, next) {
+            Pair::Break => true,
+            Pair::Join => false,
+            Pair::Conjunct => conjunct != 2,
+            Pair::Pictograph => picto != 2,
+            Pair::RegionalIndicator => !ri_odd,
+        };
+        if breaks {
             return start + offset;
         }
-        context = context.advance(next);
-        previous = next;
+        advance(next, &mut ri_odd, &mut picto, &mut conjunct);
+        prev = next;
     }
     text.len()
 }
 
 fn grapheme_start(text: &str, end: usize) -> usize {
     let bytes = text.as_bytes();
-    assert!(end > 0, "a grapheme ends after the start of the text");
+    assert!(end > 0);
     if bytes[end - 1].is_ascii() {
-        match end.checked_sub(2).map(|index| bytes[index]) {
+        match end.checked_sub(2).map(|i| bytes[i]) {
             None => return 0,
             Some(before) if before.is_ascii() => {
                 return end - 1 - usize::from(before == b'\r' && bytes[end - 1] == b'\n');
@@ -909,70 +645,48 @@ fn grapheme_start(text: &str, end: usize) -> usize {
             return offset;
         }
     }
-    unreachable!("the first character starts at offset zero")
+    0
 }
 
 fn is_boundary(text: &str, offset: usize) -> bool {
     let before = &text[..offset];
-    let previous = properties(
-        before
-            .chars()
-            .next_back()
-            .expect("a boundary follows a character"),
-    );
-    let next = properties(
-        text[offset..]
-            .chars()
-            .next()
-            .expect("a boundary precedes a character"),
-    );
-    match pair(previous, next) {
+    let prev = properties(before.chars().next_back().expect("prev char"));
+    let next = properties(text[offset..].chars().next().expect("next char"));
+    match pair(prev, next) {
         Pair::Break => true,
         Pair::Join => false,
-        Pair::Conjunct => !conjunct_linked(before),
-        Pair::Pictograph => !pictograph_joined(before),
-        Pair::RegionalIndicator => regional_indicators_before(before).is_multiple_of(2),
-    }
-}
-
-fn conjunct_linked(before: &str) -> bool {
-    let mut linkers = 0_usize;
-    for character in before.chars().rev() {
-        let properties = properties(character);
-        match properties.conjunct {
-            Conjunct::Linker => linkers += 1,
-            Conjunct::Extend => {}
-            Conjunct::None => {
-                return linkers > 0 && properties.grapheme == GraphemeCategory::ConjunctConsonant;
+        Pair::Conjunct => {
+            let mut linkers = 0_usize;
+            for ch in before.chars().rev() {
+                let p = properties(ch);
+                match p.conjunct {
+                    Conjunct::Linker => linkers += 1,
+                    Conjunct::Extend => {}
+                    Conjunct::None => {
+                        return !(linkers > 0 && p.grapheme == GraphemeCategory::ConjunctConsonant);
+                    }
+                }
             }
+            true
         }
-    }
-    false
-}
-
-fn pictograph_joined(before: &str) -> bool {
-    let mut characters = before.chars().rev();
-    let joiner = characters.next().expect("a joiner precedes the pictograph");
-    assert!(
-        properties(joiner).grapheme == GraphemeCategory::ZeroWidthJoiner,
-        "a joiner precedes the pictograph"
-    );
-    for character in characters {
-        match properties(character).grapheme {
-            GraphemeCategory::Extend => {}
-            GraphemeCategory::ExtendedPictographic => return true,
-            _ => return false,
+        Pair::Pictograph => {
+            let mut chars = before.chars().rev();
+            let joiner = chars.next().expect("joiner");
+            assert!(properties(joiner).grapheme == GraphemeCategory::ZeroWidthJoiner);
+            for ch in chars {
+                match properties(ch).grapheme {
+                    GraphemeCategory::Extend => {}
+                    GraphemeCategory::ExtendedPictographic => return false,
+                    _ => return true,
+                }
+            }
+            true
         }
+        Pair::RegionalIndicator => before
+            .chars()
+            .rev()
+            .take_while(|&ch| properties(ch).grapheme == GraphemeCategory::RegionalIndicator)
+            .count()
+            .is_multiple_of(2),
     }
-    false
-}
-
-fn regional_indicators_before(before: &str) -> usize {
-    before
-        .chars()
-        .rev()
-        .take_while(|&character| {
-            properties(character).grapheme == GraphemeCategory::RegionalIndicator
-        })
-        .count()
 }

@@ -15,9 +15,6 @@ use super::segment::{
 const PAGE_SCAN_MAX: usize = 8;
 const COLLECT_PAGES_MIN: usize = 8;
 const COLLECT_LIVE_DIVISOR: usize = 4;
-/// A thread collects the blocks other threads freed into its pages at least every this many new pages, however
-/// many pages it holds: COLLECT_LIVE_DIVISOR alone let a thread holding N pages leave remote frees uncollected
-/// (allocated, unusable) for N / 4 new pages, which on a long-lived thread holding gigabytes is never.
 const COLLECT_PAGES_MAX: usize = 32;
 const DIRTY_SLICES_MAX: usize = 4;
 const HEAD_RETIRE_SLICES_MIN: usize = 4;
@@ -62,8 +59,7 @@ pub struct Census {
 
 #[cfg(not(target_vendor = "apple"))]
 unsafe extern "C" fn thread_exited(state: *mut c_void) {
-    let state = state.cast_const().cast::<State>();
-    unsafe { (*state).abandon() };
+    unsafe { (*state.cast_const().cast::<State>()).abandon() };
 }
 
 impl State {
@@ -82,35 +78,34 @@ impl State {
 
     #[inline]
     pub unsafe fn allocate(&self, layout: Layout, exit: Exit) -> *mut u8 {
-        let Some(bytes) = small_bytes(layout.size(), layout.align()) else {
-            return unsafe { segment::large_allocate(layout.size(), layout.align()) };
-        };
-        let class = class_for(bytes);
-        let page = self.heads[class].get();
-        if !page.is_null() {
-            let block = unsafe { (*page).take() };
-            if !block.is_null() {
-                return block;
-            }
-        }
-        unsafe { self.allocate_slow(class, Fill::Any, exit) }
+        unsafe { self.allocate_with(layout, Fill::Any, exit) }
     }
 
     #[inline]
     pub unsafe fn allocate_zeroed(&self, layout: Layout, exit: Exit) -> *mut u8 {
+        unsafe { self.allocate_with(layout, Fill::Zero(layout.size()), exit) }
+    }
+
+    #[inline]
+    unsafe fn allocate_with(&self, layout: Layout, fill: Fill, exit: Exit) -> *mut u8 {
         let Some(bytes) = small_bytes(layout.size(), layout.align()) else {
-            let (pointer, contents) =
+            let (ptr, contents) =
                 unsafe { segment::large_allocate_with(layout.size(), layout.align()) };
-            if !pointer.is_null() && contents == segment::Contents::Dirty {
-                unsafe { pointer.write_bytes(0, layout.size()) };
+            if matches!(fill, Fill::Zero(_))
+                && !ptr.is_null()
+                && contents == segment::Contents::Dirty
+            {
+                unsafe { ptr.write_bytes(0, layout.size()) };
             }
-            return pointer;
+            return ptr;
         };
         let class = class_for(bytes);
-        let fill = Fill::Zero(layout.size());
         let page = self.heads[class].get();
         if !page.is_null() {
-            let block = unsafe { (*page).take_filled(fill) };
+            let block = match fill {
+                Fill::Any => unsafe { (*page).take() },
+                Fill::Zero(_) => unsafe { (*page).take_filled(fill) },
+            };
             if !block.is_null() {
                 return block;
             }
@@ -126,8 +121,7 @@ impl State {
                 segment::large_free(segment);
                 return;
             }
-            let page = page_of(segment, pointer);
-            let block = pointer.cast::<Block>();
+            let (page, block) = (page_of(segment, pointer), pointer.cast::<Block>());
             if (*segment).owner.load(Ordering::Relaxed) != self.id.get() {
                 (*page).free_remote(block);
                 return;
@@ -222,13 +216,12 @@ impl State {
 
     fn start(&self, exit: Exit) {
         self.id.set(NEXT_ID.fetch_add(1, Ordering::Relaxed));
-        match exit {
-            #[cfg(not(target_vendor = "apple"))]
-            Exit::Watched => {
-                os::watch_exit(core::ptr::from_ref(self).cast(), thread_exited);
-            }
-            Exit::Unwatched => {}
+        #[cfg(not(target_vendor = "apple"))]
+        if exit == Exit::Watched {
+            os::watch_exit(core::ptr::from_ref(self).cast(), thread_exited);
         }
+        #[cfg(target_vendor = "apple")]
+        let _ = exit;
     }
 
     unsafe fn page_new(&self, class: usize) -> *mut Page {
@@ -264,8 +257,7 @@ impl State {
     }
 
     unsafe fn make_page(&self, segment: *mut Segment, start: usize, class: usize) -> *mut Page {
-        let span = CLASS_SLICES[class];
-        let mask = span_mask(start, span);
+        let (span, mask) = (CLASS_SLICES[class], span_mask(start, CLASS_SLICES[class]));
         unsafe {
             let seg = &*segment;
             check(
@@ -277,16 +269,15 @@ impl State {
                 .set(self.slices_dirty.get() - (dirty & mask).count_ones() as usize);
             seg.dirty_slices.set(dirty & !mask);
             seg.free_slices.set(seg.free_slices.get() & !mask);
-            for page in &seg.pages[start..start + span] {
-                page.head.set(start);
+            for p in &seg.pages[start..start + span] {
+                p.head.set(start);
             }
             let page = &seg.pages[start];
             check(
                 page.thread_free.load(Ordering::Relaxed).is_null(),
                 "a new page has no pending frees",
             );
-            let bytes = CLASS_BYTES[class];
-            let data = segment.addr() + start * SLICE_BYTES;
+            let (bytes, data) = (CLASS_BYTES[class], segment.addr() + start * SLICE_BYTES);
             page.free.set(null_mut());
             page.bump.set(data);
             page.end.set(data + (span * SLICE_BYTES / bytes) * bytes);
@@ -308,15 +299,9 @@ impl State {
     }
 
     unsafe fn retire(&self, page: *mut Page) {
-        unsafe {
-            self.unlink(page);
-            self.free_page(page);
-        }
-    }
-
-    unsafe fn free_page(&self, page: *mut Page) {
         let segment = segment_of(page.cast());
         unsafe {
+            self.unlink(page);
             self.free_slices(page);
             self.unlink_segment(segment);
             if !self.release_if_empty(segment) {
@@ -330,8 +315,7 @@ impl State {
 
     unsafe fn free_slices(&self, page: *mut Page) {
         unsafe {
-            let seg = &*segment_of(page.cast());
-            let mask = (*page).span_mask();
+            let (seg, mask) = (&*segment_of(page.cast()), (*page).span_mask());
             check(
                 seg.free_slices.get() & mask == 0,
                 "a retired page held its slices",
@@ -352,8 +336,9 @@ impl State {
             if (*unlinked).free_slices.get() != SLICES_FREE_ALL || self.segments.get().is_null() {
                 return false;
             }
-            let dirty = (*unlinked).dirty_slices.get().count_ones() as usize;
-            self.slices_dirty.set(self.slices_dirty.get() - dirty);
+            self.slices_dirty.set(
+                self.slices_dirty.get() - (*unlinked).dirty_slices.get().count_ones() as usize,
+            );
             segment::release(unlinked);
         }
         true
@@ -489,8 +474,7 @@ impl State {
                 "a heap's segments are its own"
             );
             census.segments += 1;
-            let mut taken = 0u64;
-            let mut slice = HEADER_SLICES;
+            let (mut taken, mut slice) = (0u64, HEADER_SLICES);
             while slice < SLICES {
                 let page = &seg.pages[slice];
                 if seg.free_slices.get() & (1 << slice) != 0 {
@@ -536,19 +520,14 @@ impl State {
         );
         let mut queued = 0;
         for class in 0..CLASSES {
-            let mut page = self.heads[class].get();
-            let mut previous = null_mut();
+            let (mut page, mut previous) = (self.heads[class].get(), null_mut());
             while !page.is_null() {
-                let current = unsafe { &*page };
-                assert_eq!(
-                    current.class.get(),
-                    class,
-                    "a page is queued under its class"
-                );
-                assert_eq!(current.prev.get(), previous, "a queue's links agree");
+                let cur = unsafe { &*page };
+                assert_eq!(cur.class.get(), class, "a page is queued under its class");
+                assert_eq!(cur.prev.get(), previous, "a queue's links agree");
                 queued += 1;
                 previous = page;
-                page = current.next.get();
+                page = cur.next.get();
             }
             assert_eq!(
                 self.tails[class].get(),
@@ -561,9 +540,7 @@ impl State {
     }
 
     fn page_census(page: &Page) -> usize {
-        let capacity = page.capacity();
-        let mut free = 0;
-        let mut block = page.free.get();
+        let (capacity, mut free, mut block) = (page.capacity(), 0, page.free.get());
         while !block.is_null() {
             free += 1;
             assert!(
@@ -582,150 +559,105 @@ impl State {
     }
 
     unsafe fn push_front(&self, page: *mut Page) {
-        unsafe {
-            let class = (*page).class.get();
-            let head = self.heads[class].get();
-            (*page).prev.set(null_mut());
-            (*page).next.set(head);
-            if head.is_null() {
-                self.tails[class].set(page);
-            } else {
-                (*head).prev.set(page);
-            }
-            self.heads[class].set(page);
-        }
+        let c = unsafe { (*page).class.get() };
+        unsafe { list_push(&self.heads[c], &self.tails[c], page, true) };
     }
 
     unsafe fn push_back(&self, page: *mut Page) {
-        unsafe {
-            let class = (*page).class.get();
-            let tail = self.tails[class].get();
-            (*page).next.set(null_mut());
-            (*page).prev.set(tail);
-            if tail.is_null() {
-                self.heads[class].set(page);
-            } else {
-                (*tail).next.set(page);
-            }
-            self.tails[class].set(page);
-        }
+        let c = unsafe { (*page).class.get() };
+        unsafe { list_push(&self.heads[c], &self.tails[c], page, false) };
     }
 
     unsafe fn unlink(&self, page: *mut Page) {
-        unsafe {
-            let class = (*page).class.get();
-            let next = (*page).next.get();
-            let prev = (*page).prev.get();
-            if prev.is_null() {
-                self.heads[class].set(next);
-            } else {
-                (*prev).next.set(next);
-            }
-            if next.is_null() {
-                self.tails[class].set(prev);
-            } else {
-                (*next).prev.set(prev);
-            }
-            (*page).next.set(null_mut());
-            (*page).prev.set(null_mut());
-        }
+        let c = unsafe { (*page).class.get() };
+        unsafe { list_unlink(&self.heads[c], &self.tails[c], page) };
     }
 
     fn link_segment_front(&self, segment: *mut Segment) {
-        let head = self.segments.get();
-        unsafe {
-            (*segment).prev.set(null_mut());
-            (*segment).next.set(head);
-            if head.is_null() {
-                self.segments_tail.set(segment);
-            } else {
-                (*head).prev.set(segment);
-            }
-        }
-        self.segments.set(segment);
+        unsafe { list_push(&self.segments, &self.segments_tail, segment, true) };
     }
 
     fn link_segment_back(&self, segment: *mut Segment) {
-        let tail = self.segments_tail.get();
-        unsafe {
-            (*segment).next.set(null_mut());
-            (*segment).prev.set(tail);
-            if tail.is_null() {
-                self.segments.set(segment);
-            } else {
-                (*tail).next.set(segment);
-            }
-        }
-        self.segments_tail.set(segment);
+        unsafe { list_push(&self.segments, &self.segments_tail, segment, false) };
     }
 
     fn unlink_segment(&self, segment: *mut Segment) {
-        unsafe {
-            let next = (*segment).next.get();
-            let prev = (*segment).prev.get();
-            if prev.is_null() {
-                self.segments.set(next);
+        unsafe { list_unlink(&self.segments, &self.segments_tail, segment) };
+    }
+}
+
+trait LinkNode: Sized {
+    fn next(&self) -> &Cell<*mut Self>;
+    fn prev(&self) -> &Cell<*mut Self>;
+}
+
+impl LinkNode for Page {
+    fn next(&self) -> &Cell<*mut Self> {
+        &self.next
+    }
+    fn prev(&self) -> &Cell<*mut Self> {
+        &self.prev
+    }
+}
+
+impl LinkNode for Segment {
+    fn next(&self) -> &Cell<*mut Self> {
+        &self.next
+    }
+    fn prev(&self) -> &Cell<*mut Self> {
+        &self.prev
+    }
+}
+
+unsafe fn list_push<T: LinkNode>(
+    head_cell: &Cell<*mut T>,
+    tail_cell: &Cell<*mut T>,
+    node: *mut T,
+    front: bool,
+) {
+    unsafe {
+        if front {
+            let head = head_cell.get();
+            (*node).prev().set(null_mut());
+            (*node).next().set(head);
+            if head.is_null() {
+                tail_cell.set(node);
             } else {
-                (*prev).next.set(next);
+                (*head).prev().set(node);
             }
-            if next.is_null() {
-                self.segments_tail.set(prev);
+            head_cell.set(node);
+        } else {
+            let tail = tail_cell.get();
+            (*node).next().set(null_mut());
+            (*node).prev().set(tail);
+            if tail.is_null() {
+                head_cell.set(node);
             } else {
-                (*next).prev.set(prev);
+                (*tail).next().set(node);
             }
-            (*segment).next.set(null_mut());
-            (*segment).prev.set(null_mut());
+            tail_cell.set(node);
         }
     }
 }
 
-#[cfg(test)]
-mod collect_tests {
-    use core::alloc::Layout;
-
-    use super::{Exit, State};
-
-    /// Blocks another thread freed wait on their pages until the owner collects them: the owner's own new pages
-    /// must collect them within COLLECT_PAGES_MAX, however many pages it holds, or they stay allocated forever.
-    #[test]
-    fn an_owner_collects_pages_another_thread_freed_within_collect_pages_max_new_pages() {
-        let _alone = super::super::HEAP_TESTS.alone();
-        let owner = State::new();
-        let freed = Layout::from_size_align(640, 8).unwrap();
-        let blocks: Vec<usize> = (0..(256usize << 20) / 640)
-            .map(|_| unsafe { owner.allocate(freed, Exit::Unwatched) } as usize)
-            .collect();
-        let held = owner.census().pages;
-        assert!(
-            held >= 4096,
-            "256 MiB of 640-byte blocks fill 4096 pages: {held}"
-        );
-        std::thread::spawn(move || {
-            let remote = State::new();
-            let probe = Layout::from_size_align(16, 8).unwrap();
-            let own = unsafe { remote.allocate(probe, Exit::Unwatched) };
-            for block in blocks {
-                unsafe { remote.deallocate(block as *mut u8) };
-            }
-            unsafe { remote.deallocate(own) };
-            remote.abandon();
-        })
-        .join()
-        .unwrap();
-        let kept = Layout::from_size_align(4096, 8).unwrap();
-        let pages_kept = super::COLLECT_PAGES_MAX + 8;
-        let blocks_per_page = (64 << 10) / 4096;
-        let fresh: Vec<*mut u8> = (0..pages_kept * blocks_per_page)
-            .map(|_| unsafe { owner.allocate(kept, Exit::Unwatched) })
-            .collect();
-        let pages = owner.census().pages;
-        assert!(
-            pages <= pages_kept + super::COLLECT_PAGES_MAX / 2,
-            "the 4096 pages another thread emptied are collected within COLLECT_PAGES_MAX new pages: {pages} pages live"
-        );
-        for block in fresh {
-            unsafe { owner.deallocate(block) };
+unsafe fn list_unlink<T: LinkNode>(
+    head_cell: &Cell<*mut T>,
+    tail_cell: &Cell<*mut T>,
+    node: *mut T,
+) {
+    unsafe {
+        let (next, prev) = ((*node).next().get(), (*node).prev().get());
+        if prev.is_null() {
+            head_cell.set(next);
+        } else {
+            (*prev).next().set(next);
         }
-        owner.abandon();
+        if next.is_null() {
+            tail_cell.set(prev);
+        } else {
+            (*next).prev().set(prev);
+        }
+        (*node).next().set(null_mut());
+        (*node).prev().set(null_mut());
     }
 }

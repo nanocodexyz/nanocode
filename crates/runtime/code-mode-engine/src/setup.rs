@@ -35,20 +35,15 @@ const NODE_MODULES: [(&str, &str); 20] = [
 ];
 
 #[cfg(feature = "builtins")]
-const NODE_GLOBALS: &str = include_str!("node/globals.mjs");
-#[cfg(feature = "builtins")]
-const NODE_GLOBALS_MODULE: &str = "nanocode:node";
-
-#[cfg(feature = "builtins")]
 struct NodeModules;
 
 #[cfg(feature = "builtins")]
 impl Loader for NodeModules {
     fn resolve(&self, specifier: &str, referrer: Option<&str>) -> Result<String, String> {
         let name = specifier.strip_prefix("node:").unwrap_or(specifier);
-        let internal = name.starts_with("internal/");
-        let builtin = referrer.is_some_and(|referrer| referrer.starts_with("node:"));
-        if NODE_MODULES.iter().any(|(known, _)| *known == name) && (!internal || builtin) {
+        let allowed =
+            !name.starts_with("internal/") || referrer.is_some_and(|r| r.starts_with("node:"));
+        if allowed && NODE_MODULES.iter().any(|(k, _)| *k == name) {
             Ok(format!("node:{name}"))
         } else if specifier.starts_with("node:") {
             Err(format!("No such built-in module: {specifier}"))
@@ -61,19 +56,22 @@ impl Loader for NodeModules {
         let name = key.strip_prefix("node:").unwrap_or(key);
         NODE_MODULES
             .iter()
-            .find(|(known, _)| *known == name)
+            .find(|(k, _)| *k == name)
             .map(|(_, text)| ModuleSource::js(*text))
             .ok_or_else(|| format!("No such built-in module: {key}"))
     }
 }
 
 #[cfg(feature = "builtins")]
-pub(crate) fn node(builder: Builder) -> Builder {
-    let mut builder = builder.loader(NodeModules);
+pub(crate) fn node(mut builder: Builder) -> Builder {
+    builder = builder.loader(NodeModules);
     for (name, text) in NODE_MODULES {
         builder = builder.source(Source::module(format!("node:{name}"), text));
     }
-    builder.source(Source::module(NODE_GLOBALS_MODULE, NODE_GLOBALS))
+    builder.source(Source::module(
+        "nanocode:node",
+        include_str!("node/globals.mjs"),
+    ))
 }
 
 #[cfg(not(feature = "builtins"))]
@@ -102,7 +100,18 @@ pub(crate) const STORE: u32 = 15;
 pub(crate) const SETTLE: u32 = 16;
 pub(crate) const SYNC_TOOL: u32 = 17;
 
-const HOST_FNS: [(u32, &str); 15] = [
+pub(crate) const BYTES_PUT: u32 = 20;
+pub(crate) const BYTES_TAKE: u32 = 21;
+pub(crate) const BYTES_TEXT: u32 = 22;
+pub(crate) const BYTES_DISCARD: u32 = 23;
+pub(crate) const BYTES_DECODE: u32 = 24;
+pub(crate) const BYTES_ENCODE: u32 = 25;
+pub(crate) const BYTES_TO_BASE64: u32 = 26;
+pub(crate) const BYTES_FROM_BASE64: u32 = 27;
+pub(crate) const BYTES_DIGEST: u32 = 28;
+pub(crate) const BYTES_RANDOM: u32 = 29;
+
+const SYNC_HOST_FNS: [(u32, &str); 25] = [
     (TOOL, "__nanocodeTool"),
     (SYNC_TOOL, "__nanocodeSyncTool"),
     (CONTENT, "__nanocodeContent"),
@@ -118,22 +127,6 @@ const HOST_FNS: [(u32, &str); 15] = [
     (CATALOG, "__nanocodeCatalog"),
     (EXIT, "__nanocodeExit"),
     (SETTLE, "__nanocodeSettle"),
-];
-
-pub(crate) const BYTES_PUT: u32 = 20;
-pub(crate) const BYTES_TAKE: u32 = 21;
-pub(crate) const BYTES_TEXT: u32 = 22;
-pub(crate) const BYTES_DISCARD: u32 = 23;
-pub(crate) const BYTES_DECODE: u32 = 24;
-pub(crate) const BYTES_ENCODE: u32 = 25;
-pub(crate) const BYTES_TO_BASE64: u32 = 26;
-pub(crate) const BYTES_FROM_BASE64: u32 = 27;
-pub(crate) const BYTES_DIGEST: u32 = 28;
-pub(crate) const BYTES_RANDOM: u32 = 29;
-
-// The byte helpers back the prelude's buffers and the web globals (crypto and
-// digests), so every snapshot registers them.
-const BYTES_HOST_FNS: [(u32, &str); 10] = [
     (BYTES_PUT, "__nanocodeBytesPut"),
     (BYTES_TAKE, "__nanocodeBytesTake"),
     (BYTES_TEXT, "__nanocodeBytesText"),
@@ -146,52 +139,35 @@ const BYTES_HOST_FNS: [(u32, &str); 10] = [
     (BYTES_RANDOM, "__nanocodeBytesRandom"),
 ];
 
-pub(crate) enum Definitions<'a> {
-    AtSetup(&'a str),
-    PerCell,
-}
-
-pub(crate) fn builder(definitions: &Definitions<'_>, prelude_at_setup: bool) -> Builder {
-    let builder = Snapshot::builder().frozen_builtins(false);
-    let builder = match definitions {
-        Definitions::AtSetup(definitions) => {
-            builder.global("__nanocodeDefinitions", Data::from(*definitions))
-        }
-        Definitions::PerCell => builder,
-    };
-    let mut builder = builder
+pub(crate) fn builder(definitions: Option<&str>, prelude_at_setup: bool) -> Builder {
+    let mut builder = Snapshot::builder().frozen_builtins(false);
+    if let Some(defs) = definitions {
+        builder = builder.global("__nanocodeDefinitions", Data::from(defs));
+    }
+    builder = builder
         .global("__nanocodePreludeAtSetup", Data::Bool(prelude_at_setup))
         .host_fn(HostFn::asynchronous(NEXT, "__nanocodeNext"))
         .setup_probe(HostFn::sync(QUIET, "__nanocodeQuiet"));
-    for (id, name) in HOST_FNS.into_iter().chain(BYTES_HOST_FNS) {
+    for (id, name) in SYNC_HOST_FNS {
         builder = builder.host_fn(HostFn::sync(id, name));
     }
     builder
 }
 
-pub(crate) fn bootstrap(definitions: &Definitions<'_>) -> Result<Source, String> {
-    let values = CODE_VALUES
+pub(crate) fn bootstrap() -> Result<Source, String> {
+    let (values, _) = CODE_VALUES
         .split_once("export const")
-        .ok_or_else(|| "shared value helper export marker is missing".to_owned())?
-        .0;
-    let prepare = format!(
-        "{}(createCodeTools, createValueHelpers(), {})",
-        BOOTSTRAP.trim_end(),
-        WEB.trim_end()
-    );
-    let exports = match definitions {
-        Definitions::AtSetup(_) | Definitions::PerCell => {
-            format!("export const {RUN_CELL} = {prepare};\n")
-        }
-    };
+        .ok_or_else(|| "shared value helper export marker is missing".to_owned())?;
     Ok(Source::module(
         BOOTSTRAP_MODULE,
-        format!("{CODE_TOOLS}\n{values}\n{exports}"),
+        format!(
+            "{CODE_TOOLS}\n{values}\nexport const {RUN_CELL} = {}(createCodeTools, createValueHelpers(), {});\n",
+            BOOTSTRAP.trim_end(),
+            WEB.trim_end()
+        ),
     ))
 }
 
 pub(crate) fn per_cell() -> Result<Builder, String> {
-    Ok(node(
-        builder(&Definitions::PerCell, false).source(bootstrap(&Definitions::PerCell)?),
-    ))
+    Ok(node(builder(None, false).source(bootstrap()?)))
 }

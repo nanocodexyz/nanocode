@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::*;
 pub type Ioctl = c_ulong;
 pub(super) type __SI_BAND_TYPE = c_long;
@@ -74,12 +73,6 @@ pub(super) union __c_anonymous__sigfault__bounds {
     pub(super) _addr_bnd: __c_anonymous__bounds__addr_bnd,
     pub(super) _pkey: u32,
 }
-impl ::core::fmt::Debug for __c_anonymous__sigfault__bounds {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("__c_anonymous__sigfault__bounds")
-            .finish_non_exhaustive()
-    }
-}
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) union __c_anonymous_siginfo_t__si_fields {
@@ -91,12 +84,6 @@ pub(super) union __c_anonymous_siginfo_t__si_fields {
     pub(super) _sigfault: __c_anonymous__si_fields__sigfault,
     pub(super) _sigpoll: __c_anonymous__si_fields__sigpoll,
     pub(super) _sigsys: __c_anonymous__si_fields__sigsys,
-}
-impl ::core::fmt::Debug for __c_anonymous_siginfo_t__si_fields {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("__c_anonymous_siginfo_t__si_fields")
-            .finish_non_exhaustive()
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -153,7 +140,7 @@ pub struct posix_spawnattr_t {
     pub(super) __policy: c_int,
     pub(super) __pad: Padding<[c_int; 16]>,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct rusage {
     pub ru_utime: timeval,
@@ -172,29 +159,6 @@ pub struct rusage {
     pub ru_nsignals: c_long,
     pub ru_nvcsw: c_long,
     pub ru_nivcsw: c_long,
-}
-impl ::core::default::Default for rusage {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            ru_utime: ::core::default::Default::default(),
-            ru_stime: ::core::default::Default::default(),
-            ru_maxrss: ::core::default::Default::default(),
-            ru_ixrss: ::core::default::Default::default(),
-            ru_idrss: ::core::default::Default::default(),
-            ru_isrss: ::core::default::Default::default(),
-            ru_minflt: ::core::default::Default::default(),
-            ru_majflt: ::core::default::Default::default(),
-            ru_nswap: ::core::default::Default::default(),
-            ru_inblock: ::core::default::Default::default(),
-            ru_oublock: ::core::default::Default::default(),
-            ru_msgsnd: ::core::default::Default::default(),
-            ru_msgrcv: ::core::default::Default::default(),
-            ru_nsignals: ::core::default::Default::default(),
-            ru_nvcsw: ::core::default::Default::default(),
-            ru_nivcsw: ::core::default::Default::default(),
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -297,7 +261,7 @@ impl siginfo_t {
 pub struct sigset_t {
     pub(super) __val: [u64; 16],
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[allow(clippy::manual_non_exhaustive)]
 #[repr(C)]
 pub struct statvfs {
@@ -316,27 +280,6 @@ pub struct statvfs {
     pub(super) __f_spare: Padding<[c_int; 5]>,
     pub(super) __non_exhaustive: (),
 }
-impl ::core::default::Default for statvfs {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            f_bsize: ::core::default::Default::default(),
-            f_frsize: ::core::default::Default::default(),
-            f_blocks: ::core::default::Default::default(),
-            f_bfree: ::core::default::Default::default(),
-            f_bavail: ::core::default::Default::default(),
-            f_files: ::core::default::Default::default(),
-            f_ffree: ::core::default::Default::default(),
-            f_favail: ::core::default::Default::default(),
-            f_fsid: ::core::default::Default::default(),
-            f_flag: ::core::default::Default::default(),
-            f_namemax: ::core::default::Default::default(),
-            f_type: ::core::default::Default::default(),
-            __f_spare: ::core::default::Default::default(),
-            __non_exhaustive: (),
-        }
-    }
-}
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct termios {
@@ -348,12 +291,6 @@ pub struct termios {
     pub c_cc: [cc_t; NCCS],
     pub c_ispeed: speed_t,
     pub c_ospeed: speed_t,
-}
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-pub struct timespec {
-    pub tv_sec: time_t,
-    pub tv_nsec: c_long,
 }
 pub const AT_SYSINFO_EHDR: c_ulong = 33;
 pub const DF_TEXTREL: u64 = 4;
@@ -493,6 +430,10 @@ pub unsafe extern "C" fn CMSG_NXTHDR(mhdr: *const msghdr, cmsg: *const cmsghdr) 
         }
     }
 }
+opaque_debug!(
+    __c_anonymous__sigfault__bounds,
+    __c_anonymous_siginfo_t__si_fields
+);
 unsafe extern "C" {
     pub fn dl_iterate_phdr(
         callback: Option<unsafe extern "C" fn(*mut dl_phdr_info, size_t, *mut c_void) -> c_int>,

@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::ui::{
-    buffer::{Buffer, Cell},
+    buffer::Buffer,
     layout::{Position, Rect},
     style::Modifier,
 };
@@ -16,12 +16,17 @@ pub(crate) struct Selection {
 
 impl Selection {
     pub(crate) fn begin(regions: &[Rect], anchor: Position, screen: Buffer) -> Option<Self> {
-        region_at(regions, anchor).map(|region| Self {
-            region,
-            anchor,
-            pointer: None,
-            screen,
-        })
+        regions
+            .iter()
+            .rev()
+            .copied()
+            .find(|r| r.contains(anchor))
+            .map(|region| Self {
+                region,
+                anchor,
+                pointer: None,
+                screen,
+            })
     }
 
     pub(crate) fn extend(&mut self, pointer: Position) -> bool {
@@ -55,18 +60,17 @@ impl Selection {
     }
 
     pub(crate) fn text(&self) -> String {
-        let buffer = &self.screen;
         let mut text = String::new();
         for (index, (y, from, to)) in self.rows().enumerate() {
             if index > 0 {
                 text.push('\n');
             }
-            let columns = columns(buffer, self.region, y, from, to);
-            let mut x = columns.start;
-            while x < columns.end {
-                let cell = &buffer[(x, y)];
+            let cols = columns(&self.screen, self.region, y, from, to);
+            let mut x = cols.start;
+            while x < cols.end {
+                let cell = &self.screen[(x, y)];
                 text.push_str(cell.symbol());
-                x += width(cell);
+                x += cell.cell_width().max(1);
             }
             text.truncate(text.trim_end_matches(' ').len());
         }
@@ -74,64 +78,45 @@ impl Selection {
     }
 
     fn head(&self) -> Option<Position> {
-        let region = self.region;
-        self.pointer.map(|pointer| {
-            if pointer.y < region.top() {
-                Position::new(region.left(), region.top())
-            } else if pointer.y >= region.bottom() {
-                Position::new(region.right() - 1, region.bottom() - 1)
+        let r = self.region;
+        self.pointer.map(|p| {
+            if p.y < r.top() {
+                Position::new(r.left(), r.top())
+            } else if p.y >= r.bottom() {
+                Position::new(r.right() - 1, r.bottom() - 1)
             } else {
-                Position::new(
-                    pointer.x.clamp(region.left(), region.right() - 1),
-                    pointer.y,
-                )
+                Position::new(p.x.clamp(r.left(), r.right() - 1), p.y)
             }
         })
     }
 
     fn rows(&self) -> impl Iterator<Item = (u16, u16, u16)> + use<> {
-        let (anchor, region) = (self.anchor, self.region);
+        let (anchor, r) = (self.anchor, self.region);
         self.head().into_iter().flat_map(move |head| {
-            let (start, end) = if (anchor.y, anchor.x) <= (head.y, head.x) {
+            let (s, e) = if (anchor.y, anchor.x) <= (head.y, head.x) {
                 (anchor, head)
             } else {
                 (head, anchor)
             };
-            (start.y..=end.y).map(move |y| {
+            (s.y..=e.y).map(move |y| {
                 (
                     y,
-                    if y == start.y { start.x } else { region.left() },
-                    if y == end.y {
-                        end.x
-                    } else {
-                        region.right() - 1
-                    },
+                    if y == s.y { s.x } else { r.left() },
+                    if y == e.y { e.x } else { r.right() - 1 },
                 )
             })
         })
     }
 }
 
-fn region_at(regions: &[Rect], position: Position) -> Option<Rect> {
-    regions
-        .iter()
-        .rev()
-        .copied()
-        .find(|region| region.contains(position))
-}
-
 fn columns(buffer: &Buffer, region: Rect, y: u16, from: u16, to: u16) -> Range<u16> {
     let mut start = region.left();
     let mut x = start;
     while x <= to {
-        x += width(&buffer[(x, y)]);
+        x += buffer[(x, y)].cell_width().max(1);
         if x <= from {
             start = x;
         }
     }
     start..x.min(region.right())
-}
-
-fn width(cell: &Cell) -> u16 {
-    cell.cell_width().max(1)
 }

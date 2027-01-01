@@ -1,4 +1,4 @@
-use super::data::GB18030_RANGES_INDEX;
+use super::data;
 use super::{
     ASCII_END, AsciiRun, BMP_BYTES_MAX, Decoded, DecoderResult, GB18030, SCALAR_BYTES_MAX,
     Transcode, WORD_BYTES, ascii_word, copy_ascii_run, put_scalar,
@@ -281,8 +281,5 @@ fn ranges_code_point(pointer: usize) -> u32 {
     if pointer == RANGES_SPECIAL_POINTER {
         return RANGES_SPECIAL_CODE_POINT;
     }
-    let after = GB18030_RANGES_INDEX.partition_point(|&(start, _)| start as usize <= pointer);
-    assert!(after > 0, "gb18030 ranges start at pointer 0");
-    let (start, code_point) = GB18030_RANGES_INDEX[after - 1];
-    code_point + (pointer - start as usize) as u32
+    data::gb18030_range_code_point(pointer)
 }

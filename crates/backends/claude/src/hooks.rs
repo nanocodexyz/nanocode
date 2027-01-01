@@ -1,38 +1,32 @@
 use crate::{ClaudeToolInvocation, ClaudeToolReply};
 use serde_json::Value;
 use std::{future::Future, pin::Pin};
-
 #[cfg(not(target_family = "wasm"))]
 pub type ClaudeHookFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_family = "wasm")]
 pub type ClaudeHookFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
-
 #[derive(Clone, Debug)]
 pub enum ClaudeToolDecision {
     Allow,
     UpdateInput(Value),
     Deny(String),
 }
-
 pub trait ClaudeToolHooks: Send + Sync {
     fn handles_lifecycle(&self, _event: &ClaudeLifecycleEvent) -> bool {
         false
     }
-
     fn lifecycle<'a>(
         &'a self,
         _invocation: &'a ClaudeLifecycleInvocation,
     ) -> ClaudeHookFuture<'a, Result<ClaudeLifecycleOutcome, String>> {
         Box::pin(async { Ok(ClaudeLifecycleOutcome::default()) })
     }
-
     fn before<'a>(
         &'a self,
         name: &'a str,
         input: &'a Value,
         invocation: &'a ClaudeToolInvocation,
     ) -> ClaudeHookFuture<'a, Result<ClaudeToolDecision, String>>;
-
     fn after<'a>(
         &'a self,
         _name: &'a str,
@@ -43,7 +37,6 @@ pub trait ClaudeToolHooks: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 }
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "hook_event_name")]
 pub enum ClaudeLifecycleEvent {
@@ -97,7 +90,6 @@ impl ClaudeLifecycleEvent {
             Self::SessionEnd { .. } => "SessionEnd",
         }
     }
-
     pub fn matcher_value(&self) -> &str {
         match self {
             Self::SessionStart { source } => source,
@@ -120,11 +112,9 @@ impl ClaudeLifecycleEvent {
         )
     }
 }
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ClaudeLifecycleInvocation {
     pub session_id: String,
-
     #[serde(skip)]
     pub root_session_id: String,
     pub turn_id: String,
@@ -134,24 +124,19 @@ pub struct ClaudeLifecycleInvocation {
     #[serde(flatten)]
     pub event: ClaudeLifecycleEvent,
 }
-
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum ClaudeLifecycleDecision {
     #[default]
     Continue,
-
     Block(String),
-
     Stop(String),
 }
-
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ClaudeLifecycleOutcome {
     pub decision: ClaudeLifecycleDecision,
     pub additional_context: Vec<String>,
     pub diagnostics: Vec<String>,
 }
-
 pub async fn run_lifecycle_hooks(
     hooks: &[std::sync::Arc<dyn ClaudeToolHooks>],
     invocation: &ClaudeLifecycleInvocation,
@@ -159,7 +144,7 @@ pub async fn run_lifecycle_hooks(
 ) -> nanocode_agent_core::Result<ClaudeLifecycleOutcome> {
     use crate::execution::Step;
     use nanocode_agent_core::NanocodeError;
-    let serialization_error =
+    let ser_err =
         |error: serde_json::Error| NanocodeError::backend("Claude lifecycle receipt", error);
     let mut combined = ClaudeLifecycleOutcome::default();
     for (index, hook) in hooks.iter().enumerate() {
@@ -174,7 +159,7 @@ pub async fn run_lifecycle_hooks(
                         invocation.turn_id.clone(),
                         step_id.clone(),
                         "claude_lifecycle_hook".to_owned(),
-                        serde_json::to_value(invocation).map_err(serialization_error)?,
+                        serde_json::to_value(invocation).map_err(ser_err)?,
                     )
                     .await?
             }
@@ -182,11 +167,11 @@ pub async fn run_lifecycle_hooks(
         };
         let outcome: ClaudeLifecycleOutcome = match admitted {
             Step::Interrupted => {
-                return Err(nanocode_agent_core::NanocodeError::InvalidExecutionPolicy(
+                return Err(NanocodeError::InvalidExecutionPolicy(
                     "lifecycle step was admitted with an interrupted tool outcome".into(),
                 ));
             }
-            Step::Replay(value) => serde_json::from_value(value).map_err(serialization_error)?,
+            Step::Replay(value) => serde_json::from_value(value).map_err(ser_err)?,
             Step::Execute => {
                 let uncertain = if let Some(policy) = policy {
                     let intent_id = format!("{step_id}-started");
@@ -195,7 +180,7 @@ pub async fn run_lifecycle_hooks(
                             invocation.turn_id.clone(),
                             intent_id.clone(),
                             "claude_lifecycle_intent".into(),
-                            serde_json::to_value(invocation).map_err(serialization_error)?,
+                            serde_json::to_value(invocation).map_err(ser_err)?,
                         )
                         .await?
                     {
@@ -223,28 +208,25 @@ pub async fn run_lifecycle_hooks(
                 } else {
                     hook.lifecycle(invocation).await
                 };
-                let outcome = match result {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        let mut outcome = ClaudeLifecycleOutcome::default();
-                        if matches!(
-                            invocation.event,
-                            ClaudeLifecycleEvent::UserPromptSubmit { .. }
-                                | ClaudeLifecycleEvent::PreCompact { .. }
-                        ) {
-                            outcome.decision = ClaudeLifecycleDecision::Block(error);
-                        } else {
-                            outcome.diagnostics.push(error);
-                        }
-                        outcome
+                let outcome = result.unwrap_or_else(|error| {
+                    let mut outcome = ClaudeLifecycleOutcome::default();
+                    if matches!(
+                        invocation.event,
+                        ClaudeLifecycleEvent::UserPromptSubmit { .. }
+                            | ClaudeLifecycleEvent::PreCompact { .. }
+                    ) {
+                        outcome.decision = ClaudeLifecycleDecision::Block(error);
+                    } else {
+                        outcome.diagnostics.push(error);
                     }
-                };
+                    outcome
+                });
                 if let Some(policy) = policy {
                     policy
                         .complete_step(
                             invocation.turn_id.clone(),
                             step_id,
-                            serde_json::to_value(&outcome).map_err(serialization_error)?,
+                            serde_json::to_value(&outcome).map_err(ser_err)?,
                         )
                         .await?;
                 }

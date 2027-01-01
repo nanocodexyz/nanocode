@@ -12,16 +12,7 @@ use crate::lossy::{self, Expected};
 use crate::stream::Cursor;
 use crate::yuv;
 
-const FRAME_CHUNK_BYTES_MIN: u64 = 32;
-const FRAME_HEADER_BYTES: u64 = 24;
-const FRAME_DIMENSION_MAX: u32 = 16384;
-const FRAME_OFFSET_SCALE: u32 = 2;
-const FLAG_NO_BLENDING: u8 = 0b0000_0010;
-const RGB_BYTES_PER_PIXEL: usize = 3;
-const RGBA_BYTES_PER_PIXEL: usize = 4;
-const ALPHA_OPAQUE: u8 = u8::MAX;
-
-struct FrameRectangle {
+struct Rect {
     x: u32,
     y: u32,
     width: u32,
@@ -38,99 +29,88 @@ pub(crate) fn first_frame(
     let mut cursor = Cursor::new(data);
     cursor.seek(frame.start - CHUNK_HEADER_BYTES);
     let head = container::read_chunk_head(&mut cursor)?;
-    if head.fourcc != FOURCC_FRAME || head.size < FRAME_CHUNK_BYTES_MIN {
+    if head.fourcc != FOURCC_FRAME || head.size < 32 {
         return Err(WebpError::ChunkHeader(FOURCC_FRAME));
     }
-    let frame_size = head.size;
-    let rectangle = read_rectangle(&mut cursor, canvas)?;
-    let (pixels, pixels_alpha) = decode_frame(&mut cursor, frame_size, &rectangle)?;
-    let canvas_width = canvas.width as usize;
-    let canvas_height = canvas.height as usize;
-    let canvas_bytes = canvas_width * canvas_height * RGBA_BYTES_PER_PIXEL;
+    let rect = read_rect(&mut cursor, canvas)?;
+    let (pixels, has_alpha) = decode_frame(&mut cursor, head.size, &rect)?;
+    let canvas_bytes = canvas.width as usize * canvas.height as usize * 4;
     if canvas.alpha {
-        assert_eq!(output.len(), canvas_bytes);
-        composite(output, canvas, &pixels, pixels_alpha, &rectangle);
-        return Ok(());
-    }
-    let mut rgba = vec![0; canvas_bytes];
-    composite(&mut rgba, canvas, &pixels, pixels_alpha, &rectangle);
-    for (rgb, source) in output
-        .as_chunks_mut::<RGB_BYTES_PER_PIXEL>()
-        .0
-        .iter_mut()
-        .zip(rgba.as_chunks::<RGBA_BYTES_PER_PIXEL>().0.iter())
-    {
-        rgb.copy_from_slice(&source[..RGB_BYTES_PER_PIXEL]);
+        composite(output, canvas, &pixels, has_alpha, &rect);
+    } else {
+        let mut rgba = vec![0; canvas_bytes];
+        composite(&mut rgba, canvas, &pixels, has_alpha, &rect);
+        alpha::strip_alpha(&rgba, output);
     }
     Ok(())
 }
 
-fn read_rectangle(cursor: &mut Cursor<'_>, canvas: Header) -> Result<FrameRectangle, WebpError> {
-    let x = cursor.read_u24()? * FRAME_OFFSET_SCALE;
-    let y = cursor.read_u24()? * FRAME_OFFSET_SCALE;
+fn read_rect(cursor: &mut Cursor<'_>, canvas: Header) -> Result<Rect, WebpError> {
+    let x = cursor.read_u24()? * 2;
+    let y = cursor.read_u24()? * 2;
     let width = cursor.read_u24()? + 1;
     let height = cursor.read_u24()? + 1;
-    if width > FRAME_DIMENSION_MAX || height > FRAME_DIMENSION_MAX {
+    if width > 16384 || height > 16384 {
         return Err(WebpError::ImageTooLarge);
     }
     if x + width > canvas.width || y + height > canvas.height {
         return Err(WebpError::FrameOutsideImage);
     }
-    let _duration = cursor.read_u24()?;
+    let _ = cursor.read_u24()?;
     let flags = cursor.read_u8()?;
-    Ok(FrameRectangle {
+    Ok(Rect {
         x,
         y,
         width,
         height,
-        blend: flags & FLAG_NO_BLENDING == 0,
+        blend: flags & 2 == 0,
     })
 }
 
 fn decode_frame(
     cursor: &mut Cursor<'_>,
     frame_size: u64,
-    rectangle: &FrameRectangle,
+    rect: &Rect,
 ) -> Result<(Vec<u8>, bool), WebpError> {
-    let width = rectangle.width;
-    let height = rectangle.height;
-    let pixel_count = width as usize * height as usize;
+    let (width, height) = (rect.width, rect.height);
+    let count = width as usize * height as usize;
     let head = container::read_chunk_head(cursor)?;
-    if head.size_rounded + FRAME_HEADER_BYTES > frame_size {
+    if head.size_rounded + 24 > frame_size {
         return Err(WebpError::ChunkHeader(head.fourcc));
     }
     match head.fourcc {
         FOURCC_LOSSY => {
-            let image = lossy::decode(cursor.take(head.size), Expected::Size { width, height })?;
-            let mut rgb = vec![0; pixel_count * RGB_BYTES_PER_PIXEL];
-            yuv::fill_fancy::<RGB_BYTES_PER_PIXEL>(&mut rgb, &image)?;
+            let img = lossy::decode(cursor.take(head.size), Expected::Size { width, height })?;
+            let mut rgb = vec![0; count * 3];
+            yuv::fill_fancy::<3>(&mut rgb, &img)?;
             Ok((rgb, false))
         }
         FOURCC_LOSSLESS => {
-            let mut rgba = vec![0; pixel_count * RGBA_BYTES_PER_PIXEL];
+            let mut rgba = vec![0; count * 4];
             lossless::decode_explicit(cursor.take(head.size), width, height, &mut rgba)?;
             Ok((rgba, true))
         }
         FOURCC_ALPHA => {
-            if head.size_rounded + FRAME_CHUNK_BYTES_MIN > frame_size {
+            if head.size_rounded + 32 > frame_size {
                 return Err(WebpError::ChunkHeader(head.fourcc));
             }
-            let next_chunk = cursor.position() + head.size_rounded;
+            let next = cursor.position() + head.size_rounded;
             let plane = alpha::read(cursor.take(head.size), width as u16, height as u16)?;
-            cursor.seek(next_chunk);
-            let image_head = container::read_chunk_head(cursor)?;
-            if head.size + image_head.size + FRAME_CHUNK_BYTES_MIN > frame_size {
-                return Err(WebpError::ChunkHeader(image_head.fourcc));
+            cursor.seek(next);
+            let img_head = container::read_chunk_head(cursor)?;
+            if head.size + img_head.size + 32 > frame_size {
+                return Err(WebpError::ChunkHeader(img_head.fourcc));
             }
-            let area_max = pixel_count as u64;
-            let image =
-                lossy::decode(cursor.take(image_head.size), Expected::AreaAtMost(area_max))?;
-            let mut rgba = vec![0; pixel_count * RGBA_BYTES_PER_PIXEL];
-            yuv::fill_fancy::<RGBA_BYTES_PER_PIXEL>(&mut rgba, &image)?;
+            let img = lossy::decode(
+                cursor.take(img_head.size),
+                Expected::AreaAtMost(count as u64),
+            )?;
+            let mut rgba = vec![0; count * 4];
+            yuv::fill_fancy::<4>(&mut rgba, &img)?;
             alpha::apply(
                 &plane,
-                usize::from(image.width),
-                usize::from(image.height),
+                usize::from(img.width),
+                usize::from(img.height),
                 &mut rgba,
             )?;
             Ok((rgba, true))
@@ -139,100 +119,50 @@ fn decode_frame(
     }
 }
 
-fn composite(
-    canvas: &mut [u8],
-    canvas_header: Header,
-    pixels: &[u8],
-    pixels_alpha: bool,
-    rectangle: &FrameRectangle,
-) {
-    let full_size = rectangle.x == 0
-        && rectangle.y == 0
-        && rectangle.width == canvas_header.width
-        && rectangle.height == canvas_header.height;
-    if full_size && !rectangle.blend {
-        if pixels_alpha {
-            canvas.copy_from_slice(pixels);
-        } else {
-            for (source, destination) in pixels
-                .as_chunks::<RGB_BYTES_PER_PIXEL>()
-                .0
-                .iter()
-                .zip(canvas.as_chunks_mut::<RGBA_BYTES_PER_PIXEL>().0.iter_mut())
-            {
-                destination[..RGB_BYTES_PER_PIXEL].copy_from_slice(source);
-                destination[RGB_BYTES_PER_PIXEL] = ALPHA_OPAQUE;
-            }
-        }
-        return;
-    }
-    let canvas_width = canvas_header.width as usize;
-    let frame_width = rectangle.width as usize;
-    let width = rectangle
-        .width
-        .min(canvas_header.width.saturating_sub(rectangle.x)) as usize;
-    let height = rectangle
-        .height
-        .min(canvas_header.height.saturating_sub(rectangle.y)) as usize;
-    let x = rectangle.x as usize;
-    let y = rectangle.y as usize;
-    for row in 0..height {
-        let canvas_start = (x + (y + row) * canvas_width) * RGBA_BYTES_PER_PIXEL;
-        let destination = &mut canvas[canvas_start..][..width * RGBA_BYTES_PER_PIXEL];
-        if pixels_alpha {
-            let source =
-                &pixels[row * frame_width * RGBA_BYTES_PER_PIXEL..][..width * RGBA_BYTES_PER_PIXEL];
-            if rectangle.blend {
-                for (input, output) in source.as_chunks::<RGBA_BYTES_PER_PIXEL>().0.iter().zip(
-                    destination
-                        .as_chunks_mut::<RGBA_BYTES_PER_PIXEL>()
-                        .0
-                        .iter_mut(),
-                ) {
-                    let blended = blend(
-                        [input[0], input[1], input[2], input[3]],
-                        [output[0], output[1], output[2], output[3]],
-                    );
-                    output.copy_from_slice(&blended);
+fn composite(canvas: &mut [u8], hdr: Header, pixels: &[u8], has_alpha: bool, rect: &Rect) {
+    let (cw, fw) = (hdr.width as usize, rect.width as usize);
+    let w = rect.width.min(hdr.width.saturating_sub(rect.x)) as usize;
+    let h = rect.height.min(hdr.height.saturating_sub(rect.y)) as usize;
+    let (rx, ry) = (rect.x as usize, rect.y as usize);
+    for row in 0..h {
+        let dst = &mut canvas[(rx + (ry + row) * cw) * 4..][..w * 4];
+        if has_alpha {
+            let src = &pixels[row * fw * 4..][..w * 4];
+            if rect.blend {
+                for (i, o) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0)
+                {
+                    *o = blend(*i, *o);
                 }
             } else {
-                destination.copy_from_slice(source);
+                dst.copy_from_slice(src);
             }
         } else {
-            let source =
-                &pixels[row * frame_width * RGB_BYTES_PER_PIXEL..][..width * RGB_BYTES_PER_PIXEL];
-            for (input, output) in source.as_chunks::<RGB_BYTES_PER_PIXEL>().0.iter().zip(
-                destination
-                    .as_chunks_mut::<RGBA_BYTES_PER_PIXEL>()
-                    .0
-                    .iter_mut(),
-            ) {
-                output[..RGB_BYTES_PER_PIXEL].copy_from_slice(input);
-                output[RGB_BYTES_PER_PIXEL] = ALPHA_OPAQUE;
+            let src = &pixels[row * fw * 3..][..w * 3];
+            for (i, o) in src
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0)
+            {
+                *o = [i[0], i[1], i[2], 255];
             }
         }
     }
 }
 
-const BLEND_SCALE_BITS: u32 = 24;
-
-const fn divide_by_255(value: u32) -> u32 {
-    (((value + 0x80) >> 8) + value + 0x80) >> 8
-}
-
-fn blend(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
-    let source_alpha = u32::from(source[3]);
-    if source_alpha == 0 {
-        return destination;
+fn blend(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let sa = u32::from(src[3]);
+    if sa == 0 {
+        return dst;
     }
-    let destination_factor = divide_by_255(u32::from(destination[3]) * (255 - source_alpha));
-    let blend_alpha = source_alpha + destination_factor;
-    assert!(blend_alpha <= u32::from(u8::MAX));
-    let scale = (1u32 << BLEND_SCALE_BITS) / blend_alpha;
-    let channel = |index: usize| {
-        let mixed = u32::from(source[index]) * source_alpha
-            + u32::from(destination[index]) * destination_factor;
-        ((mixed * scale) >> BLEND_SCALE_BITS) as u8
-    };
-    [channel(0), channel(1), channel(2), blend_alpha as u8]
+    let v = u32::from(dst[3]) * (255 - sa);
+    let df = (((v + 0x80) >> 8) + v + 0x80) >> 8;
+    let ba = sa + df;
+    let scale = (1u32 << 24) / ba;
+    let ch = |i: usize| (((u32::from(src[i]) * sa + u32::from(dst[i]) * df) * scale) >> 24) as u8;
+    [ch(0), ch(1), ch(2), ba as u8]
 }

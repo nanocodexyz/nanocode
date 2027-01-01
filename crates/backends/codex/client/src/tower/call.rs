@@ -4,6 +4,8 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use crate::client::attempt::ResponsesAttempt;
+
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub trait Service<Request> {
@@ -12,7 +14,6 @@ pub trait Service<Request> {
     type Future: Future<Output = Result<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>>;
-
     fn call(&mut self, request: Request) -> Self::Future;
 }
 
@@ -30,6 +31,40 @@ where
     Ok(service)
 }
 
+pub struct ResponsesClient<S> {
+    service: S,
+}
+
+impl<S> ResponsesClient<S> {
+    pub const fn new(service: S) -> Self {
+        Self { service }
+    }
+
+    pub const fn service(&self) -> &S {
+        &self.service
+    }
+
+    pub const fn service_mut(&mut self) -> &mut S {
+        &mut self.service
+    }
+
+    pub fn into_service(self) -> S {
+        self.service
+    }
+
+    #[must_use]
+    pub fn map_service<T>(self, map: impl FnOnce(S) -> T) -> ResponsesClient<T> {
+        ResponsesClient::new(map(self.service))
+    }
+
+    pub async fn execute(&mut self, request: ResponsesAttempt) -> Result<S::Response, S::Error>
+    where
+        S: Service<ResponsesAttempt>,
+    {
+        ready(&mut self.service).await?.call(request).await
+    }
+}
+
 pub trait Policy<Request, Response, Error> {
     type Future: Future<Output = ()>;
 
@@ -38,7 +73,6 @@ pub trait Policy<Request, Response, Error> {
         request: &mut Request,
         result: &mut Result<Response, Error>,
     ) -> Option<Self::Future>;
-
     fn clone_request(&mut self, request: &Request) -> Option<Request>;
 }
 

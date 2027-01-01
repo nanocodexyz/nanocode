@@ -1,17 +1,17 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::color::convert_row;
-use crate::decoder::{Component, Decoder};
-use crate::error::{ColorSpace, ComponentPosition, JpegError};
+use crate::decoder::{COMPONENTS_MAX, Component, Decoder};
+use crate::error::{ColorSpace, JpegError as E, ensure};
 use crate::huffman::HuffmanTable;
-use crate::upsample::SampleRatio;
 
-const DC_LUMA_COUNTS: [u8; 17] = [0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
-const DC_CHROMA_COUNTS: [u8; 17] = [0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
-const DC_VALUES: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-const AC_LUMA_COUNTS: [u8; 17] = [0, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7D];
-const AC_CHROMA_COUNTS: [u8; 17] = [0, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77];
+pub(crate) const DC_LUMA_COUNTS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+pub(crate) const DC_CHROMA_COUNTS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+pub(crate) const DC_VALUES: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+pub(crate) const AC_LUMA_COUNTS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7D];
+pub(crate) const AC_CHROMA_COUNTS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77];
 pub(crate) const AC_LUMA_VALUES: [u8; 162] = [
     0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
     0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
@@ -39,392 +39,439 @@ pub(crate) const AC_CHROMA_VALUES: [u8; 162] = [
     0xF9, 0xFA,
 ];
 
-pub(crate) fn zeroed(factors: &[usize]) -> Result<Vec<i16>, JpegError> {
-    let length = factors
-        .iter()
-        .try_fold(1_usize, |product, &factor| product.checked_mul(factor))
-        .ok_or(JpegError::Allocation)?;
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(length)
-        .map_err(|_| JpegError::Allocation)?;
-    buffer.resize(length, 0);
-    Ok(buffer)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SampleRatio {
+    Hv,
+    V,
+    H,
+    Generic(usize, usize),
+    #[default]
+    None,
 }
 
-pub(crate) const fn padded_width(width: usize, ratio: SampleRatio) -> usize {
-    match ratio {
-        SampleRatio::None | SampleRatio::Vertical => width.div_ceil(8) * 8,
-        SampleRatio::Horizontal | SampleRatio::HorizontalVertical => width.div_ceil(16) * 16,
-        SampleRatio::Generic(horizontal, _) => {
-            let unit = horizontal * 8;
-            (width + unit.saturating_sub(1)) / unit * unit
+impl SampleRatio {
+    const fn of(h: usize, v: usize) -> Self {
+        match (h, v) {
+            (1, 1) => Self::None,
+            (1, 2) => Self::V,
+            (2, 1) => Self::H,
+            (2, 2) => Self::Hv,
+            _ => Self::Generic(h, v),
+        }
+    }
+
+    const fn sample(self) -> usize {
+        match self {
+            Self::Hv => 4,
+            Self::V | Self::H => 2,
+            Self::Generic(h, v) => h * v,
+            Self::None => 1,
+        }
+    }
+
+    fn apply(
+        self,
+        inp: &[i16],
+        near: &[i16],
+        far: &[i16],
+        tmp: &mut [i16],
+        out: &mut [i16],
+    ) -> Result<(), E> {
+        match self {
+            Self::None => Ok(()),
+            Self::H => upsample_h(inp, out),
+            Self::V => upsample_v(inp, near, far, out),
+            Self::Hv => {
+                ensure(inp.len() * 4 == out.len(), E::LayoutOutOfBounds)?;
+                upsample_v(inp, near, far, tmp)?;
+                let ((st, sb), (ot, ob)) =
+                    (tmp.split_at(tmp.len() / 2), out.split_at_mut(out.len() / 2));
+                upsample_h(st, ot)?;
+                upsample_h(sb, ob)
+            }
+            Self::Generic(_, _) => {
+                if let Some(f) = out.len().checked_div(inp.len()).filter(|&f| f > 0) {
+                    for (&s, chunk) in inp.iter().zip(out.chunks_exact_mut(f)) {
+                        chunk.fill(s);
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
 
-const fn ratio_for(horizontal: usize, vertical: usize) -> SampleRatio {
-    match (horizontal, vertical) {
-        (1, 1) => SampleRatio::None,
-        (1, 2) => SampleRatio::Vertical,
-        (2, 1) => SampleRatio::Horizontal,
-        (2, 2) => SampleRatio::HorizontalVertical,
-        (horizontal, vertical) => SampleRatio::Generic(horizontal, vertical),
+fn upsample_h(inp: &[i16], out: &mut [i16]) -> Result<(), E> {
+    ensure(
+        inp.len() * 2 == out.len() && out.len() > 4 && inp.len() > 2,
+        E::LayoutOutOfBounds,
+    )?;
+    (out[0], out[1]) = (inp[0], (inp[0] * 3 + inp[1] + 2) >> 2);
+    let done = nanocode_sys::jpeg::upsample_horizontal(inp, out);
+    for (pair, w) in out[2 + 2 * done..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(inp[done..].windows(3))
+    {
+        let s = 3 * w[1] + 2;
+        *pair = [(s + w[0]) >> 2, (s + w[2]) >> 2];
+    }
+    let (oe, ie) = (out.len() - 2, inp.len() - 2);
+    (out[oe], out[oe + 1]) = ((3 * inp[ie] + inp[ie + 1] + 2) >> 2, inp[ie + 1]);
+    Ok(())
+}
+
+fn upsample_v(inp: &[i16], near: &[i16], far: &[i16], out: &mut [i16]) -> Result<(), E> {
+    ensure(
+        inp.len() * 2 == out.len() && near.len() == inp.len() && far.len() == inp.len(),
+        E::LayoutOutOfBounds,
+    )?;
+    let done = nanocode_sys::jpeg::upsample_vertical(inp, near, far, out);
+    let (top, bot) = out.split_at_mut(inp.len());
+    for (nbrs, dst_row) in [(near, top), (far, bot)] {
+        for ((s, n), dst) in inp[done..]
+            .iter()
+            .zip(&nbrs[done..])
+            .zip(&mut dst_row[done..])
+        {
+            *dst = (3 * s + 2 + n) >> 2;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn zeroed<T: Clone + Default>(factors: &[usize]) -> Result<Vec<T>, E> {
+    let len = factors
+        .iter()
+        .try_fold(1_usize, |a, &f| a.checked_mul(f))
+        .ok_or(E::Allocation)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| E::Allocation)?;
+    buf.resize(len, T::default());
+    Ok(buf)
+}
+
+fn sl(s: &[i16], r: Range<usize>) -> Result<&[i16], E> {
+    s.get(r).ok_or(E::LayoutOutOfBounds)
+}
+fn sl_m(s: &mut [i16], r: Range<usize>) -> Result<&mut [i16], E> {
+    s.get_mut(r).ok_or(E::LayoutOutOfBounds)
+}
+fn planes<'a>(cs: &'a [Component], f: fn(&Component) -> &[i16]) -> [&'a [i16]; 4] {
+    core::array::from_fn(|i| cs.get(i).map_or(&[][..], f))
+}
+
+pub(crate) struct OutputState<'p> {
+    pixels: &'p mut [u8],
+    written: usize,
+    mcu_height: usize,
+    width: usize,
+    padded: usize,
+    scratch: Vec<i16>,
+}
+
+impl<'p> OutputState<'p> {
+    pub(crate) fn new(d: &Decoder<'_>, pixels: &'p mut [u8], mcu_height: usize) -> Result<Self, E> {
+        let width = usize::from(d.s.width);
+        let unit = match d.s.ratio {
+            SampleRatio::None | SampleRatio::V => 8,
+            SampleRatio::H | SampleRatio::Hv => 16,
+            SampleRatio::Generic(h, _) => h * 8,
+        };
+        let scratch = zeroed(&[usize::from(d.s.interleaved), d.s.components[0].stride])?;
+        Ok(Self {
+            pixels,
+            written: 0,
+            mcu_height,
+            width,
+            padded: width.div_ceil(unit) * unit,
+            scratch,
+        })
     }
 }
 
 impl Decoder<'_> {
-    pub(crate) fn setup_component_params(&mut self) -> Result<(), JpegError> {
-        if self.components.len() == 3 && self.input == ColorSpace::Cmyk {
+    pub(crate) fn prepare_decode(&mut self, check_tables: bool) -> Result<(usize, usize), E> {
+        if self.s.components.len() == 3 && self.input == ColorSpace::Cmyk {
             self.input = ColorSpace::Rgb;
         }
-        let width = usize::from(self.width);
-        let height = usize::from(self.height);
-        for component in &mut self.components {
-            self.horizontal_max = self.horizontal_max.max(component.horizontal_sample);
-            self.vertical_max = self.vertical_max.max(component.vertical_sample);
-            let mcu_width = self.horizontal_max * 8;
-            let mcu_height = self.vertical_max * 8;
-            self.mcu_columns = width.div_ceil(mcu_width);
-            self.mcu_rows = height.div_ceil(mcu_height);
-            if self.horizontal_max != 1 || self.vertical_max != 1 {
-                self.interleaved = true;
+        let (w, h) = (usize::from(self.s.width), usize::from(self.s.height));
+        for c in &mut self.s.components {
+            (self.s.h_max, self.s.v_max) =
+                (self.s.h_max.max(c.h_sample), self.s.v_max.max(c.v_sample));
+            (self.s.mcu_cols, self.s.mcu_rows) =
+                (w.div_ceil(self.s.h_max * 8), h.div_ceil(self.s.v_max * 8));
+            self.s.interleaved |= self.s.h_max != 1 || self.s.v_max != 1;
+            if self.s.quant[usize::from(c.q_num)].is_none() {
+                return Err(E::MissingQuantizationTable(c.position()));
             }
-            component.quantization = self.quantization_tables
-                [usize::from(component.quantization_number)]
-            .ok_or(JpegError::MissingQuantizationTable(component.position))?;
-            component.width_stride *= self.mcu_columns * 8;
+            c.stride *= self.s.mcu_cols * 8;
         }
-        let luma_sampled = self
+        if self
+            .s
             .components
             .iter()
-            .find(|component| component.position == ComponentPosition::Y)
-            .is_some_and(|luma| luma.horizontal_sample == 2 || luma.vertical_sample == 2);
-        if luma_sampled {
-            for component in &mut self.components {
-                if component.position != ComponentPosition::Y
-                    && (component.horizontal_sample != 1 || component.vertical_sample != 1)
-                {
-                    component.row_factor = 2;
+            .any(|c| c.idx == 0 && (c.h_sample == 2 || c.v_sample == 2))
+        {
+            for c in &mut self.s.components {
+                if c.idx != 0 && (c.h_sample != 1 || c.v_sample != 1) {
+                    c.row_factor = 2;
                 }
             }
         }
-        if self.motion_jpeg {
-            self.fill_motion_jpeg_tables()?;
+        if self.s.motion_jpeg {
+            let defaults: [(bool, usize, &[u8; 16], &[u8]); 4] = [
+                (true, 0, &DC_LUMA_COUNTS, &DC_VALUES),
+                (true, 1, &DC_CHROMA_COUNTS, &DC_VALUES),
+                (false, 0, &AC_LUMA_COUNTS, &AC_LUMA_VALUES),
+                (false, 1, &AC_CHROMA_COUNTS, &AC_CHROMA_VALUES),
+            ];
+            for (is_dc, slot, counts, vals) in defaults {
+                let dst = if is_dc {
+                    &mut self.s.dc[slot]
+                } else {
+                    &mut self.s.ac[slot]
+                };
+                if dst.is_none() {
+                    *dst = Some(Box::new(HuffmanTable::from_symbols(counts, vals, is_dc)?));
+                }
+            }
         }
-        if self.input.components() > self.components.len() {
-            if self.input == ColorSpace::Ycck {
-                self.input = ColorSpace::YCbCr;
-            } else {
-                return Err(JpegError::ComponentCount {
+        if self.input.components() > self.s.components.len() {
+            if self.input != ColorSpace::Ycck {
+                return Err(E::ComponentCount {
                     expected: self.input.components(),
-                    found: self.components.len(),
+                    found: self.s.components.len(),
                 });
             }
+            self.input = ColorSpace::YCbCr;
         }
-        Ok(())
-    }
-
-    fn fill_motion_jpeg_tables(&mut self) -> Result<(), JpegError> {
-        if self.dc_tables[0].is_none() {
-            self.dc_tables[0] = Some(Box::new(HuffmanTable::from_symbols(
-                &DC_LUMA_COUNTS,
-                &DC_VALUES,
-                true,
-            )?));
+        if check_tables {
+            self.check_tables()?;
         }
-        if self.dc_tables[1].is_none() {
-            self.dc_tables[1] = Some(Box::new(HuffmanTable::from_symbols(
-                &DC_CHROMA_COUNTS,
-                &DC_VALUES,
-                true,
-            )?));
+        if self.input == ColorSpace::Luma && self.s.interleaved {
+            (self.s.h_max, self.s.v_max, self.s.interleaved, self.s.ratio) =
+                (1, 1, false, SampleRatio::None);
+            self.output = ColorSpace::Luma;
+            let f = &mut self.s.components[0];
+            (f.h_sample, f.v_sample, f.stride) = (1, 1, w.div_ceil(8) * 8);
         }
-        if self.ac_tables[0].is_none() {
-            self.ac_tables[0] = Some(Box::new(HuffmanTable::from_symbols(
-                &AC_LUMA_COUNTS,
-                &AC_LUMA_VALUES,
-                false,
-            )?));
-        }
-        if self.ac_tables[1].is_none() {
-            self.ac_tables[1] = Some(Box::new(HuffmanTable::from_symbols(
-                &AC_CHROMA_COUNTS,
-                &AC_CHROMA_VALUES,
-                false,
-            )?));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn set_upsampling(&mut self) -> Result<(), JpegError> {
-        if self.horizontal_max == 1 && self.vertical_max == 1 {
-            return Ok(());
-        }
-        self.sample_ratio = ratio_for(self.horizontal_max, self.vertical_max);
-        for component in &mut self.components {
-            component.sample_ratio = ratio_for(
-                self.horizontal_max / component.horizontal_sample,
-                self.vertical_max / component.vertical_sample,
-            );
-            let row = component.width_stride * component.vertical_sample;
-            let sample = component.sample_ratio.sample();
-            component.row = zeroed(&[row])?;
-            component.row_up = zeroed(&[row])?;
-            component.first_row_upsampled = zeroed(&[row, sample])?;
-            component.first_row_upsampled.fill(128);
-            component.upsampled =
-                zeroed(&[component.width_stride, sample, component.row_factor, 8])?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn reset_params(&mut self) {
-        self.horizontal_max = 1;
-        self.output = ColorSpace::Luma;
-        self.vertical_max = 1;
-        self.sample_ratio = SampleRatio::None;
-        self.interleaved = false;
-        let width_stride = usize::from(self.width).div_ceil(8) * 8;
-        let first = &mut self.components[0];
-        first.vertical_sample = 1;
-        first.width_stride = width_stride;
-        first.horizontal_sample = 1;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn post_process(
-        &mut self,
-        pixels: &mut [u8],
-        row: usize,
-        mcu_height: usize,
-        width: usize,
-        padded_width: usize,
-        pixels_written: &mut usize,
-        scratch: &mut [i16],
-    ) -> Result<(), JpegError> {
-        let output_components = self.output.components();
-        let vertically_sampled = self.components.iter().any(|component| {
-            matches!(
-                component.sample_ratio,
-                SampleRatio::HorizontalVertical | SampleRatio::Vertical
-            )
-        });
-        let mut component_count = self.components.len();
-        if output_components < component_count && self.output == ColorSpace::Luma {
-            component_count = output_components;
-        }
-        let mut rows = RowWriter {
-            pixels,
-            written: *pixels_written,
-            row_bytes: width * output_components,
-            component_count,
-            input: self.input,
-            output: self.output,
-            width,
-            padded_width,
-        };
-        if self.interleaved && self.output != ColorSpace::Luma {
-            for component in &mut self.components {
-                upsample_component(component, mcu_height, row, scratch, vertically_sampled)?;
+        if self.s.interleaved && (self.s.h_max != 1 || self.s.v_max != 1) {
+            self.s.ratio = SampleRatio::of(self.s.h_max, self.s.v_max);
+            for c in &mut self.s.components {
+                c.ratio = SampleRatio::of(self.s.h_max / c.h_sample, self.s.v_max / c.v_sample);
+                let (row, sample) = (c.stride * c.v_sample, c.ratio.sample());
+                (c.row, c.row_up, c.first_row) =
+                    (zeroed(&[row])?, zeroed(&[row])?, zeroed(&[row, sample])?);
+                c.first_row.fill(128);
+                c.upsampled = zeroed(&[c.stride, sample, c.row_factor, 8])?;
             }
-            if vertically_sampled {
-                if row > 0 {
-                    let samples =
-                        planes(&self.components, |component| &component.first_row_upsampled);
-                    rows.write(self.row_factor * self.vertical_max, &samples)?;
-                }
-                for component in &mut self.components {
-                    if component.sample_ratio != SampleRatio::Horizontal {
-                        let size = component.vertical_sample
-                            * component.width_stride
-                            * component.sample_ratio.sample();
-                        let last = component
-                            .samples
-                            .rchunks_exact(size)
-                            .next()
-                            .ok_or(JpegError::LayoutOutOfBounds)?;
-                        if last.len() != component.first_row_upsampled.len() {
-                            return Err(JpegError::LayoutOutOfBounds);
-                        }
-                        component.first_row_upsampled.copy_from_slice(last);
-                    }
-                }
-            }
-            let samples = planes(&self.components, |component| {
-                if component.sample_ratio == SampleRatio::None {
-                    &component.samples
-                } else {
-                    &component.upsampled
-                }
-            });
-            let last_considered = vertically_sampled && row != mcu_height.saturating_sub(1);
-            let count = (8 - usize::from(last_considered)) * self.row_factor * self.vertical_max;
-            rows.write(count, &samples)?;
+        }
+        let (mcu_w, mut mcu_h) = if self.s.interleaved {
+            (self.s.mcu_cols, self.s.mcu_rows)
         } else {
-            let samples = planes(&self.components, |component| &component.samples);
-            let count = match self.sample_ratio {
-                SampleRatio::Generic(_, vertical) => 8 * vertical * self.row_factor,
-                _ => 8 * self.row_factor,
-            };
-            rows.write(count, &samples)?;
-        }
-        *pixels_written = rows.written;
-        Ok(())
-    }
-}
-
-fn planes<'a>(
-    components: &'a [Component],
-    select: impl Fn(&'a Component) -> &'a Vec<i16>,
-) -> [&'a [i16]; 4] {
-    let mut samples: [&[i16]; 4] = [&[]; 4];
-    for (plane, component) in samples.iter_mut().zip(components) {
-        *plane = select(component);
-    }
-    samples
-}
-
-struct RowWriter<'p> {
-    pixels: &'p mut [u8],
-    written: usize,
-    row_bytes: usize,
-    component_count: usize,
-    input: ColorSpace,
-    output: ColorSpace,
-    width: usize,
-    padded_width: usize,
-}
-
-impl RowWriter<'_> {
-    fn write(&mut self, count: usize, samples: &[&[i16]; 4]) -> Result<(), JpegError> {
-        let padded = self.padded_width;
-        for (index, target) in self.pixels[self.written..]
-            .chunks_exact_mut(self.row_bytes)
-            .take(count)
-            .enumerate()
+            (w.div_ceil(8), h.div_ceil(8))
+        };
+        if self.s.interleaved
+            && self.input.components() > 1
+            && self.output.components() == 1
+            && matches!(self.s.ratio, SampleRatio::V | SampleRatio::Hv)
         {
-            let mut rows: [&[i16]; 4] = [&[]; 4];
-            for (row, plane) in rows.iter_mut().zip(samples).take(self.component_count) {
-                *row = plane
-                    .get(index * padded..(index + 1) * padded)
-                    .ok_or(JpegError::LayoutOutOfBounds)?;
+            mcu_h = mcu_h * self.s.v_max / self.s.h_max;
+            self.s.row_factor = 2;
+        }
+        Ok((mcu_w, mcu_h))
+    }
+
+    pub(crate) fn prepare_samples(&mut self, alloc: bool, four_ch: bool) -> Result<(), E> {
+        let last = self.output.components() - 1;
+        for (i, c) in self.s.components.iter_mut().enumerate() {
+            c.needed = last.min(i) == i || four_ch;
+            if alloc && c.needed {
+                c.samples = zeroed(&[c.stride, c.v_sample, 8])?;
             }
-            convert_row(&rows, self.input, self.output, target, self.width, padded)?;
-            self.written += self.row_bytes;
         }
         Ok(())
+    }
+
+    pub(crate) fn finish_buffered(
+        &mut self,
+        buffers: &[Vec<i16>; COMPONENTS_MAX],
+        mcu_h: usize,
+        alloc: bool,
+        pixels: &mut [u8],
+        mut fill_row: impl FnMut(usize, &mut Component, &[i16], usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut out = OutputState::new(self, pixels, mcu_h)?;
+        self.prepare_samples(
+            alloc,
+            matches!(self.input, ColorSpace::Ycck | ColorSpace::Cmyk),
+        )?;
+        for row in 0..mcu_h {
+            for (i, (c, buf)) in self.s.components.iter_mut().zip(buffers).enumerate() {
+                if c.needed {
+                    let step = buf.len() / mcu_h;
+                    fill_row(i, c, &buf[row * step..(row + 1) * step], row * step)?;
+                }
+            }
+            self.post_process(&mut out, row)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn post_process(&mut self, out: &mut OutputState<'_>, row: usize) -> Result<(), E> {
+        let out_c = self.output.components();
+        let n_c = if out_c < self.s.components.len() && self.output == ColorSpace::Luma {
+            out_c
+        } else {
+            self.s.components.len()
+        };
+        let row_bytes = out.width * out_c;
+        let write_rows = |out: &mut OutputState<'_>, count: usize, s: [&[i16]; 4]| {
+            for (i, dst_row) in out.pixels[out.written..]
+                .chunks_exact_mut(row_bytes)
+                .take(count)
+                .enumerate()
+            {
+                let mut rows: [&[i16]; 4] = [&[]; 4];
+                for (dst, plane) in rows.iter_mut().zip(s).take(n_c) {
+                    *dst = sl(plane, i * out.padded..(i + 1) * out.padded)?;
+                }
+                convert_row(
+                    &rows,
+                    self.input,
+                    self.output,
+                    dst_row,
+                    out.width,
+                    out.padded,
+                )?;
+                out.written += row_bytes;
+            }
+            Ok(())
+        };
+        if !self.s.interleaved || self.output == ColorSpace::Luma {
+            let mult = if let SampleRatio::Generic(_, v) = self.s.ratio {
+                8 * v
+            } else {
+                8
+            };
+            return write_rows(
+                out,
+                mult * self.s.row_factor,
+                planes(&self.s.components, |c| &c.samples),
+            );
+        }
+        let vert = self
+            .s
+            .components
+            .iter()
+            .any(|c| matches!(c.ratio, SampleRatio::Hv | SampleRatio::V));
+        for c in &mut self.s.components {
+            upsample_component(c, out.mcu_height, row, &mut out.scratch, vert)?;
+        }
+        if vert {
+            if row > 0 {
+                write_rows(
+                    out,
+                    self.s.row_factor * self.s.v_max,
+                    planes(&self.s.components, |c| &c.first_row),
+                )?;
+            }
+            for c in &mut self.s.components {
+                if c.ratio != SampleRatio::H {
+                    let size = c.v_sample * c.stride * c.ratio.sample();
+                    let last = c
+                        .samples
+                        .rchunks_exact(size)
+                        .next()
+                        .filter(|l| l.len() == c.first_row.len())
+                        .ok_or(E::LayoutOutOfBounds)?;
+                    c.first_row.copy_from_slice(last);
+                }
+            }
+        }
+        let s = planes(&self.s.components, |c| {
+            if c.ratio == SampleRatio::None {
+                &c.samples
+            } else {
+                &c.upsampled
+            }
+        });
+        let skip = usize::from(vert && row != out.mcu_height.saturating_sub(1));
+        write_rows(out, (8 - skip) * self.s.row_factor * self.s.v_max, s)
     }
 }
 
 fn upsample_component(
-    component: &mut Component,
-    mcu_height: usize,
+    c: &mut Component,
+    mcu_h: usize,
     row: usize,
-    scratch: &mut [i16],
-    vertically_sampled: bool,
-) -> Result<(), JpegError> {
-    let ratio = component.sample_ratio;
-    let stride = component.width_stride;
-    match ratio {
-        SampleRatio::Vertical | SampleRatio::HorizontalVertical => {
-            upsample_vertical_rows(component, mcu_height, row, scratch)
-        }
-        SampleRatio::Horizontal => {
-            if component.samples.len() * 2 != component.upsampled.len() {
-                return Err(JpegError::LayoutOutOfBounds);
-            }
-            if vertically_sampled {
-                let length = component.first_row_upsampled.len();
-                let last = component
-                    .upsampled
-                    .rchunks_exact(length)
-                    .next()
-                    .ok_or(JpegError::LayoutOutOfBounds)?;
-                component.first_row_upsampled.copy_from_slice(last);
-            }
-            for (input, output) in component
-                .samples
-                .chunks_exact(stride)
-                .zip(component.upsampled.chunks_exact_mut(stride * 2))
-            {
-                ratio.apply(input, &[], &[], &mut [], output)?;
-            }
-            Ok(())
-        }
-        SampleRatio::Generic(horizontal, vertical) => {
-            for (input, output) in component.samples.chunks_exact(stride).zip(
-                component
-                    .upsampled
-                    .chunks_exact_mut(stride * horizontal * vertical),
-            ) {
-                ratio.apply(input, &[], &[], &mut [], output)?;
-            }
-            Ok(())
-        }
-        SampleRatio::None => Ok(()),
+    tmp: &mut [i16],
+    vert: bool,
+) -> Result<(), E> {
+    let (ratio, w) = (c.ratio, c.stride);
+    if ratio == SampleRatio::None {
+        return Ok(());
     }
-}
-
-fn upsample_vertical_rows(
-    component: &mut Component,
-    mcu_height: usize,
-    row: usize,
-    scratch: &mut [i16],
-) -> Result<(), JpegError> {
-    let ratio = component.sample_ratio;
-    let width_stride = component.width_stride;
-    let written = width_stride * ratio.sample();
-    let samples = &component.samples;
-    let span =
-        |start: usize, end: usize| samples.get(start..end).ok_or(JpegError::LayoutOutOfBounds);
-    if row > 0 {
-        let destination = component
-            .first_row_upsampled
-            .get_mut(..written)
-            .ok_or(JpegError::LayoutOutOfBounds)?;
-        ratio.apply(
-            &component.row,
-            &component.row_up,
-            span(0, width_stride)?,
-            scratch,
-            destination,
+    if matches!(ratio, SampleRatio::V | SampleRatio::Hv) {
+        let written = w * ratio.sample();
+        if row > 0 {
+            ratio.apply(
+                &c.row,
+                &c.row_up,
+                sl(&c.samples, 0..w)?,
+                tmp,
+                sl_m(&mut c.first_row, 0..written)?,
+            )?;
+        }
+        let (stride, last, is_last) = (
+            w * c.v_sample,
+            c.samples.len() / w - 1,
+            row == mcu_h.saturating_sub(1),
+        );
+        let row_s = |i: usize| sl(&c.samples, i * stride..(i + 1) * stride);
+        for (pos, cur) in c.samples.chunks_exact(w).enumerate() {
+            if pos == last && !is_last {
+                let prev = row_s(pos - 1)?;
+                ensure(
+                    c.row_up.len() == prev.len() && c.row.len() == cur.len(),
+                    E::LayoutOutOfBounds,
+                )?;
+                c.row_up.copy_from_slice(prev);
+                c.row.copy_from_slice(cur);
+                break;
+            }
+            let up = if pos == 0 {
+                if row == 0 { row_s(0)? } else { &c.row }
+            } else {
+                row_s(pos - 1)?
+            };
+            let dst = sl_m(&mut c.upsampled, pos * written..(pos + 1) * written)?;
+            ratio.apply(cur, up, row_s((pos + 1).min(last))?, tmp, dst)?;
+        }
+        return Ok(());
+    }
+    if ratio == SampleRatio::H {
+        ensure(
+            c.samples.len() * 2 == c.upsampled.len(),
+            E::LayoutOutOfBounds,
         )?;
+        if vert {
+            let last = c
+                .upsampled
+                .rchunks_exact(c.first_row.len())
+                .next()
+                .ok_or(E::LayoutOutOfBounds)?;
+            c.first_row.copy_from_slice(last);
+        }
     }
-    let stride = width_stride * component.vertical_sample;
-    let stop = samples.len() / width_stride;
-    let mut destination_start = 0;
-    for (position, current) in samples.chunks_exact(width_stride).enumerate() {
-        let (up, down): (&[i16], &[i16]) = if row == 0 && position == 0 {
-            (span(0, stride)?, span(stride, 2 * stride)?)
-        } else if row > 0 && position == 0 {
-            (&component.row, span(stride, 2 * stride)?)
-        } else if row == mcu_height.saturating_sub(1) && position == stop - 1 {
-            (
-                span((position - 1) * stride, position * stride)?,
-                span(position * stride, (position + 1) * stride)?,
-            )
-        } else if position > 0 && position < stop - 1 {
-            (
-                span((position - 1) * stride, position * stride)?,
-                span((position + 1) * stride, (position + 2) * stride)?,
-            )
-        } else {
-            assert_eq!(position, stop - 1);
-            let previous = span((position - 1) * stride, position * stride)?;
-            if component.row_up.len() != previous.len() || component.row.len() != current.len() {
-                return Err(JpegError::LayoutOutOfBounds);
-            }
-            component.row_up.copy_from_slice(previous);
-            component.row.copy_from_slice(current);
-            break;
-        };
-        let destination = component
-            .upsampled
-            .get_mut(destination_start..destination_start + written)
-            .ok_or(JpegError::LayoutOutOfBounds)?;
-        destination_start += written;
-        ratio.apply(current, up, down, scratch, destination)?;
+    for (inp, out) in c
+        .samples
+        .chunks_exact(w)
+        .zip(c.upsampled.chunks_exact_mut(w * ratio.sample()))
+    {
+        ratio.apply(inp, &[], &[], &mut [], out)?;
     }
     Ok(())
 }

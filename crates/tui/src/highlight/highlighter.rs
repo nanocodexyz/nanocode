@@ -4,84 +4,55 @@ use super::{
 };
 use crate::ui::style::{Color, Modifier, Style};
 
-const ATOM_LEN_BITS: u16 = 3;
-const UNSCORED: f64 = -1.0;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct FontStyle {
-    bits: u8,
-}
+pub struct FontStyle(u8);
 
 impl FontStyle {
-    pub const BOLD: Self = Self { bits: 1 };
-    pub const UNDERLINE: Self = Self { bits: 2 };
-    pub const ITALIC: Self = Self { bits: 4 };
-
-    const fn contains(self, other: Self) -> bool {
-        self.bits & other.bits == other.bits
-    }
-}
-
-#[derive(Clone, Copy)]
-struct StyleModifier {
-    foreground: Color,
-    font_style: Option<FontStyle>,
+    pub const BOLD: Self = Self(1);
+    pub const UNDERLINE: Self = Self(2);
+    pub const ITALIC: Self = Self(4);
 }
 
 pub struct Theme {
     foreground: Color,
-    selectors: Vec<(Scope, StyleModifier)>,
+    selectors: Vec<(Scope, Color, Option<FontStyle>)>,
 }
 
 impl Theme {
     pub fn new(foreground: Color, rules: &[(&[&str], Color, Option<FontStyle>)]) -> Self {
-        let mut selectors = Vec::new();
-        for &(scopes, foreground, font_style) in rules {
-            for scope in scopes {
-                selectors.push((
-                    Scope::parse(scope),
-                    StyleModifier {
-                        foreground,
-                        font_style,
-                    },
-                ));
-            }
-        }
-        selectors.sort_by_key(|selector| std::cmp::Reverse(selector.0.len()));
+        let mut selectors: Vec<_> = rules
+            .iter()
+            .flat_map(|&(scopes, color, font)| {
+                scopes.iter().map(move |s| (Scope::parse(s), color, font))
+            })
+            .collect();
+        selectors.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
         Self {
             foreground,
             selectors,
         }
     }
 
-    fn default_style(&self) -> ScoredStyle {
-        ScoredStyle {
-            foreground: (UNSCORED, self.foreground),
-            font_style: (UNSCORED, FontStyle::default()),
-        }
+    const fn default_style(&self) -> ScoredStyle {
+        ScoredStyle((-1.0, self.foreground), (-1.0, FontStyle(0)))
     }
 
-    fn push(&self, current: &ScoredStyle, path: &[Scope]) -> ScoredStyle {
-        let mut style = *current;
+    fn push(&self, mut style: ScoredStyle, path: &[Scope]) -> ScoredStyle {
         let last = path[path.len() - 1];
-        let depth =
-            u16::try_from(path.len() - 1).expect("scope paths are shorter than 65536 scopes");
-        let exponent = ATOM_LEN_BITS
-            .checked_mul(depth)
-            .expect("scope paths are shorter than 21846 scopes");
-        let weight = f64::from(exponent).exp2();
-        for (scope, modifier) in &self.selectors {
+        let depth = u16::try_from(path.len() - 1).expect("scope depth");
+        let weight = f64::from(3_u16.checked_mul(depth).expect("scope depth")).exp2();
+        for &(scope, fg, font) in &self.selectors {
             if !scope.is_prefix_of(last) {
                 continue;
             }
             let score = f64::from(scope.len()) * weight;
-            if score > style.foreground.0 {
-                style.foreground = (score, modifier.foreground);
+            if score > style.0.0 {
+                style.0 = (score, fg);
             }
-            if score > style.font_style.0
-                && let Some(font_style) = modifier.font_style
+            if score > style.1.0
+                && let Some(font) = font
             {
-                style.font_style = (score, font_style);
+                style.1 = (score, font);
             }
         }
         style
@@ -89,93 +60,69 @@ impl Theme {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ScoredStyle {
-    foreground: (f64, Color),
-    font_style: (f64, FontStyle),
-}
+struct ScoredStyle((f64, Color), (f64, FontStyle));
 
 impl ScoredStyle {
-    fn style(&self) -> Style {
-        let font_style = self.font_style.1;
-        let mut modifier = Modifier::empty();
-        if font_style.contains(FontStyle::BOLD) {
-            modifier.insert(Modifier::BOLD);
+    fn style(self) -> Style {
+        let b = self.1.1.0;
+        let mut m = Modifier::empty();
+        for (bit, flag) in [
+            (1, Modifier::BOLD),
+            (2, Modifier::UNDERLINED),
+            (4, Modifier::ITALIC),
+        ] {
+            if b & bit != 0 {
+                m.insert(flag);
+            }
         }
-        if font_style.contains(FontStyle::ITALIC) {
-            modifier.insert(Modifier::ITALIC);
-        }
-        if font_style.contains(FontStyle::UNDERLINE) {
-            modifier.insert(Modifier::UNDERLINED);
-        }
-        Style::default()
-            .fg(self.foreground.1)
-            .add_modifier(modifier)
+        Style::default().fg(self.0.1).add_modifier(m)
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HighlightState {
-    styles: Vec<Style>,
     caches: Vec<ScoredStyle>,
     scopes: Vec<Scope>,
     cleared: Vec<Vec<Scope>>,
 }
 
 impl HighlightState {
-    fn new(theme: &Theme) -> Self {
-        let default = theme.default_style();
-        Self {
-            styles: vec![default.style()],
-            caches: vec![default],
-            scopes: Vec::new(),
-            cleared: Vec::new(),
-        }
-    }
-
     fn push(&mut self, theme: &Theme, scope: Scope) {
         self.scopes.push(scope);
-        let cache = match self.caches.last() {
-            Some(previous) => theme.push(previous, &self.scopes),
-            None => theme.push(&theme.default_style(), &self.scopes),
-        };
-        self.styles.push(cache.style());
-        self.caches.push(cache);
+        let prev = self
+            .caches
+            .last()
+            .copied()
+            .unwrap_or_else(|| theme.default_style());
+        self.caches.push(theme.push(prev, &self.scopes));
     }
 
-    fn pop(&mut self) {
-        self.scopes.pop();
-        self.styles.pop();
-        self.caches.pop();
-    }
-
-    fn apply(&mut self, theme: &Theme, op: &ScopeStackOp) -> bool {
-        match *op {
-            ScopeStackOp::Push(scope) => self.push(theme, scope),
-            ScopeStackOp::Pop(count) => {
-                for _ in 0..count {
-                    self.pop();
+    fn apply(&mut self, theme: &Theme, op: ScopeStackOp) -> bool {
+        match op {
+            ScopeStackOp::Push(s) => self.push(theme, s),
+            ScopeStackOp::Pop(n) => {
+                for _ in 0..n {
+                    self.scopes.pop();
+                    self.caches.pop();
                 }
             }
             ScopeStackOp::Clear(amount) => {
                 let cleared = match amount {
-                    ClearAmount::TopN(count) => {
-                        let keep = self.scopes.len() - (count as usize).min(self.scopes.len());
-                        self.scopes.split_off(keep)
-                    }
+                    ClearAmount::TopN(n) => self
+                        .scopes
+                        .split_off(self.scopes.len().saturating_sub(n as usize)),
                     ClearAmount::All => std::mem::take(&mut self.scopes),
                 };
-                for _ in 0..cleared.len() {
-                    self.styles.pop();
-                    self.caches.pop();
-                }
+                self.caches
+                    .truncate(self.caches.len().saturating_sub(cleared.len()));
                 self.cleared.push(cleared);
             }
             ScopeStackOp::Restore => {
                 let Some(restored) = self.cleared.pop() else {
                     return false;
                 };
-                for scope in restored {
-                    self.push(theme, scope);
+                for s in restored {
+                    self.push(theme, s);
                 }
             }
             ScopeStackOp::Noop => {}
@@ -195,7 +142,11 @@ impl<'a> HighlightLines<'a> {
         Self {
             theme,
             parse_state: ParseState::new(syntax),
-            highlight_state: HighlightState::new(theme),
+            highlight_state: HighlightState {
+                caches: vec![theme.default_style()],
+                scopes: Vec::new(),
+                cleared: Vec::new(),
+            },
         }
     }
 
@@ -221,24 +172,24 @@ impl<'a> HighlightLines<'a> {
         syntaxes: &SyntaxSet,
     ) -> Result<Vec<(Style, &'b str)>, ParseError> {
         let ops = self.parse_state.parse_line(line, syntaxes)?;
-        let state = &mut self.highlight_state;
-        let mut regions = Vec::with_capacity(ops.len() + 1);
-        let mut position = 0;
+        let (state, mut regions, mut pos) = (
+            &mut self.highlight_state,
+            Vec::with_capacity(ops.len() + 1),
+            0,
+        );
         for (end, op) in ops
-            .iter()
-            .map(|(end, op)| (*end, op))
-            .chain(std::iter::once((line.len(), &ScopeStackOp::Noop)))
+            .into_iter()
+            .chain(std::iter::once((line.len(), ScopeStackOp::Noop)))
         {
             let style = state
-                .styles
+                .caches
                 .last()
-                .copied()
-                .unwrap_or_else(|| Style::default().fg(Color::Reset));
-            let text = &line[position..end];
+                .map_or_else(|| Style::default().fg(Color::Reset), |s| s.style());
+            let text = &line[pos..end];
             if !state.apply(self.theme, op) {
                 return Ok(regions);
             }
-            position = end;
+            pos = end;
             if !text.is_empty() {
                 regions.push((style, text));
             }

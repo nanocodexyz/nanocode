@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::*;
 pub use core::ffi::c_ulonglong;
 pub type Ioctl = c_int;
@@ -40,23 +39,11 @@ pub(super) union __c_anonymous___si_common___first {
     pub(super) __piduid: __c_anonymous___first___piduid,
     pub(super) __timer: __c_anonymous___first___timer,
 }
-impl ::core::fmt::Debug for __c_anonymous___si_common___first {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("__c_anonymous___si_common___first")
-            .finish_non_exhaustive()
-    }
-}
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) union __c_anonymous___si_common___second {
     pub(super) si_value: sigval,
     pub(super) __sigchld: __c_anonymous___second___sigchld,
-}
-impl ::core::fmt::Debug for __c_anonymous___si_common___second {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("__c_anonymous___si_common___second")
-            .finish_non_exhaustive()
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -90,12 +77,6 @@ pub(super) union __c_anonymous___sigfault___first {
     pub(super) __addr_band: __c_anonymous___first___addr_band,
     pub(super) si_pkey: c_uint,
 }
-impl ::core::fmt::Debug for __c_anonymous___sigfault___first {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("__c_anonymous___sigfault___first")
-            .finish_non_exhaustive()
-    }
-}
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) union __c_anonymous_siginfo_t___si_fields {
@@ -104,12 +85,6 @@ pub(super) union __c_anonymous_siginfo_t___si_fields {
     pub(super) __sigfault: __c_anonymous___si_fields___sigfault,
     pub(super) __sigpoll: __c_anonymous___si_fields___sigpoll,
     pub(super) __sigsys: __c_anonymous___si_fields___sigsys,
-}
-impl ::core::fmt::Debug for __c_anonymous_siginfo_t___si_fields {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("__c_anonymous_siginfo_t___si_fields")
-            .finish_non_exhaustive()
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -148,7 +123,7 @@ pub struct posix_spawnattr_t {
 pub struct pthread_attr_t {
     pub(super) __size: [u64; 7],
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct rusage {
     pub ru_utime: timeval,
@@ -168,30 +143,6 @@ pub struct rusage {
     pub ru_nvcsw: c_long,
     pub ru_nivcsw: c_long,
     pub(super) __reserved: Padding<[c_long; 16]>,
-}
-impl ::core::default::Default for rusage {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            ru_utime: ::core::default::Default::default(),
-            ru_stime: ::core::default::Default::default(),
-            ru_maxrss: ::core::default::Default::default(),
-            ru_ixrss: ::core::default::Default::default(),
-            ru_idrss: ::core::default::Default::default(),
-            ru_isrss: ::core::default::Default::default(),
-            ru_minflt: ::core::default::Default::default(),
-            ru_majflt: ::core::default::Default::default(),
-            ru_nswap: ::core::default::Default::default(),
-            ru_inblock: ::core::default::Default::default(),
-            ru_oublock: ::core::default::Default::default(),
-            ru_msgsnd: ::core::default::Default::default(),
-            ru_msgrcv: ::core::default::Default::default(),
-            ru_nsignals: ::core::default::Default::default(),
-            ru_nvcsw: ::core::default::Default::default(),
-            ru_nivcsw: ::core::default::Default::default(),
-            __reserved: ::core::default::Default::default(),
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -325,21 +276,6 @@ pub struct termios {
     pub __c_ispeed: speed_t,
     pub __c_ospeed: speed_t,
 }
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct timespec {
-    pub tv_sec: time_t,
-    pub tv_nsec: c_long,
-}
-impl ::core::default::Default for timespec {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            tv_sec: ::core::default::Default::default(),
-            tv_nsec: ::core::default::Default::default(),
-        }
-    }
-}
 pub const EDEADLOCK: c_int = EDEADLK;
 pub const EFD_NONBLOCK: c_int = O_NONBLOCK;
 pub const MAP_ANON: c_int = 0x0020;
@@ -398,6 +334,12 @@ pub unsafe extern "C" fn CMSG_NXTHDR(mhdr: *const msghdr, cmsg: *const cmsghdr) 
         }
     }
 }
+opaque_debug!(
+    __c_anonymous___si_common___first,
+    __c_anonymous___si_common___second,
+    __c_anonymous___sigfault___first,
+    __c_anonymous_siginfo_t___si_fields
+);
 unsafe extern "C" {
     pub fn getrlimit(resource: c_int, rlim: *mut rlimit) -> c_int;
     pub fn setrlimit(resource: c_int, rlim: *const rlimit) -> c_int;

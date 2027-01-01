@@ -1,143 +1,93 @@
-use super::{
-    regex::Regex,
-    syntaxes::{
-        ATOMS, CAPTURE_LISTS, CONTEXT_LISTS, CONTEXTS, MATCHES, PATTERN_LISTS, REGEXES,
-        SCOPE_LISTS, SCOPES, SYNTAXES,
-    },
-};
+use super::{regex::Regex, syntaxes};
 use std::{marker::PhantomData, ops::Deref, sync::OnceLock};
 
-const ATOMS_PER_HALF: usize = 4;
-const ATOM_BITS: u32 = 16;
-const ATOMS_PER_SCOPE: u32 = 8;
-const PLAIN_TEXT: &str = "Plain Text";
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(super) struct Scope {
-    a: u64,
-    b: u64,
-}
+pub(super) struct Scope(u128);
 
 impl Scope {
     pub(super) const fn new(a: u64, b: u64) -> Self {
-        Self { a, b }
+        Self(((a as u128) << 64) | (b as u128))
     }
 
     pub(super) fn parse(text: &str) -> Self {
-        let mut scope = Self::default();
-        let atoms: Vec<&str> = text.trim_end_matches('.').split('.').collect();
-        assert!(
-            atoms.len() <= ATOMS_PER_SCOPE as usize,
-            "a scope has at most eight atoms"
-        );
-        for (index, atom) in atoms.iter().enumerate() {
-            let number = ATOMS
-                .binary_search(atom)
-                .unwrap_or_else(|_| panic!("the generated atoms include {atom}"))
-                as u64
-                + 1;
-            if index < ATOMS_PER_HALF {
-                scope.a |= number << ((ATOMS_PER_HALF - 1 - index) as u32 * ATOM_BITS);
-            } else {
-                scope.b |= number << ((2 * ATOMS_PER_HALF - 1 - index) as u32 * ATOM_BITS);
-            }
+        let mut bits = 0_u128;
+        for (i, atom) in text.trim_end_matches('.').split('.').enumerate() {
+            assert!(i < 8, "a scope has at most eight atoms");
+            let n = syntaxes::atoms().binary_search(&atom).expect("scope atom") as u128 + 1;
+            bits |= n << ((7 - i) * 16);
         }
-        scope
-    }
-
-    const fn missing_atoms(self) -> u32 {
-        let trail = if self.b == 0 {
-            self.a.trailing_zeros() + u64::BITS
-        } else {
-            self.b.trailing_zeros()
-        };
-        trail / ATOM_BITS
+        Self(bits)
     }
 
     pub(super) const fn len(self) -> u32 {
-        ATOMS_PER_SCOPE - self.missing_atoms()
+        8 - self.0.trailing_zeros() / 16
     }
 
     pub(super) const fn is_prefix_of(self, other: Self) -> bool {
-        let missing = self.missing_atoms();
-        let half = ATOMS_PER_HALF as u32;
-        let mask: (u64, u64) = if missing == ATOMS_PER_SCOPE {
-            (0, 0)
-        } else if missing == half {
-            (u64::MAX, 0)
-        } else if missing > half {
-            (u64::MAX << ((missing - half) * ATOM_BITS), 0)
+        let missing = self.0.trailing_zeros() / 16;
+        let mask = if missing == 8 {
+            0
         } else {
-            (u64::MAX, u64::MAX << (missing * ATOM_BITS))
+            u128::MAX << (missing * 16)
         };
-        (self.a ^ other.a) & mask.0 == 0 && (self.b ^ other.b) & mask.1 == 0
+        (self.0 ^ other.0) & mask == 0
     }
 }
 
 pub(super) trait Pooled: Sized + 'static {
-    const POOL: &'static [Self];
+    fn pool() -> &'static [Self];
 }
-
 impl Pooled for u16 {
-    const POOL: &'static [Self] = SCOPE_LISTS;
+    fn pool() -> &'static [Self] {
+        syntaxes::scope_lists()
+    }
 }
-
 impl Pooled for u32 {
-    const POOL: &'static [Self] = CONTEXT_LISTS;
+    fn pool() -> &'static [Self] {
+        syntaxes::context_lists()
+    }
 }
-
 impl Pooled for Pattern {
-    const POOL: &'static [Self] = PATTERN_LISTS;
+    fn pool() -> &'static [Self] {
+        syntaxes::pattern_lists()
+    }
 }
-
 impl Pooled for (usize, List<u16>) {
-    const POOL: &'static [Self] = CAPTURE_LISTS;
+    fn pool() -> &'static [Self] {
+        syntaxes::capture_lists()
+    }
 }
-
-#[derive(Clone, Copy)]
-pub(super) struct List<T> {
-    start: u32,
-    len: u32,
-    items: PhantomData<T>,
-}
-
-impl<T> List<T> {
-    pub(super) const EMPTY: Self = Self::new(0, 0);
-
-    pub(super) const fn new(start: u32, len: u32) -> Self {
-        Self {
-            start,
-            len,
-            items: PhantomData,
-        }
+impl Pooled for &'static str {
+    fn pool() -> &'static [Self] {
+        syntaxes::extension_lists()
     }
 }
 
-impl<T: Pooled> List<T> {
-    fn items(&self) -> &'static [T] {
-        &T::POOL[self.start as usize..(self.start + self.len) as usize]
+#[derive(Clone, Copy)]
+pub(super) struct List<T>(u32, u32, PhantomData<T>);
+
+impl<T> List<T> {
+    pub(super) const EMPTY: Self = Self::new(0, 0);
+    pub(super) const fn new(start: u32, len: u32) -> Self {
+        Self(start, len, PhantomData)
     }
 }
 
 impl<T: Pooled> Deref for List<T> {
     type Target = [T];
-
     fn deref(&self) -> &'static [T] {
-        self.items()
+        &T::pool()[self.0 as usize..(self.0 + self.1) as usize]
     }
 }
 
-impl<T: Pooled> IntoIterator for List<T> {
-    type Item = &'static T;
-    type IntoIter = std::slice::Iter<'static, T>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.items().iter()
-    }
+pub(super) fn scope(i: u16) -> Scope {
+    syntaxes::scopes()[usize::from(i)]
 }
-
-pub(super) fn scope(index: u16) -> Scope {
-    SCOPES[usize::from(index)]
+pub(super) fn context(i: u32) -> &'static Context {
+    &syntaxes::contexts()[i as usize]
+}
+pub(super) fn match_pattern(i: u32) -> &'static MatchPattern {
+    &syntaxes::matches()[i as usize]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,16 +130,8 @@ pub(super) struct Context {
 
 pub struct Syntax {
     pub name: &'static str,
-    pub(super) file_extensions: &'static [&'static str],
+    pub(super) file_extensions: List<&'static str>,
     pub(super) start: u32,
-}
-
-pub(super) const fn context(index: u32) -> &'static Context {
-    &CONTEXTS[index as usize]
-}
-
-pub(super) const fn match_pattern(index: u32) -> &'static MatchPattern {
-    &MATCHES[index as usize]
 }
 
 pub struct SyntaxSet {
@@ -200,69 +142,64 @@ pub struct SyntaxSet {
 impl SyntaxSet {
     pub(super) fn load() -> Self {
         Self {
-            regexes: REGEXES.iter().map(|_| OnceLock::new()).collect(),
-            patterns: CONTEXTS.iter().map(|_| OnceLock::new()).collect(),
+            regexes: (0..syntaxes::regexes().len())
+                .map(|_| OnceLock::new())
+                .collect(),
+            patterns: (0..syntaxes::contexts().len())
+                .map(|_| OnceLock::new())
+                .collect(),
         }
     }
 
     pub fn find_syntax_by_name(&self, name: &str) -> Option<&'static Syntax> {
-        SYNTAXES.iter().rev().find(|syntax| syntax.name == name)
+        syntaxes::syntaxes().iter().rev().find(|s| s.name == name)
     }
 
-    pub fn find_syntax_by_extension(&self, extension: &str) -> Option<&'static Syntax> {
-        SYNTAXES.iter().rev().find(|syntax| {
-            syntax
-                .file_extensions
+    pub fn find_syntax_by_extension(&self, ext: &str) -> Option<&'static Syntax> {
+        syntaxes::syntaxes().iter().rev().find(|s| {
+            s.file_extensions
                 .iter()
-                .any(|known| known.eq_ignore_ascii_case(extension))
+                .any(|k| k.eq_ignore_ascii_case(ext))
         })
     }
 
     pub fn find_syntax_by_token(&self, token: &str) -> Option<&'static Syntax> {
         self.find_syntax_by_extension(token).or_else(|| {
-            SYNTAXES
+            syntaxes::syntaxes()
                 .iter()
                 .rev()
-                .find(|syntax| syntax.name.eq_ignore_ascii_case(token))
+                .find(|s| s.name.eq_ignore_ascii_case(token))
         })
     }
 
     pub fn find_syntax_plain_text(&self) -> &'static Syntax {
-        self.find_syntax_by_name(PLAIN_TEXT)
-            .expect("the generated syntaxes include plain text")
+        self.find_syntax_by_name("Plain Text").expect("plain text")
     }
 
     pub(super) fn regex(&self, index: u32) -> &Regex {
-        self.regexes[index as usize].get_or_init(|| {
-            Regex::new(REGEXES[index as usize]).expect("every generated syntax regex compiles")
-        })
+        self.regexes[index as usize]
+            .get_or_init(|| Regex::new(syntaxes::regexes()[index as usize]).expect("syntax regex"))
     }
 
     pub(super) fn patterns(&self, context: u32) -> &[u32] {
-        self.patterns[context as usize].get_or_init(|| flatten(context))
-    }
-}
-
-fn flatten(context: u32) -> Box<[u32]> {
-    let mut matches = Vec::new();
-    let mut stack: Vec<(u32, usize)> = vec![(context, 0)];
-    while let Some(top) = stack.last_mut() {
-        let patterns = CONTEXTS[top.0 as usize].patterns;
-        let Some(&pattern) = patterns.get(top.1) else {
-            stack.pop();
-            continue;
-        };
-        top.1 += 1;
-        match pattern {
-            Pattern::Match(index) => matches.push(index),
-            Pattern::Include(included) => {
-                assert!(
-                    stack.len() < CONTEXTS.len(),
-                    "syntax includes do not form a cycle"
-                );
-                stack.push((included, 0));
+        self.patterns[context as usize].get_or_init(|| {
+            let contexts = syntaxes::contexts();
+            let (mut matches, mut stack) = (Vec::new(), vec![(context, 0_usize)]);
+            while let Some(top) = stack.last_mut() {
+                let Some(&pat) = contexts[top.0 as usize].patterns.get(top.1) else {
+                    stack.pop();
+                    continue;
+                };
+                top.1 += 1;
+                match pat {
+                    Pattern::Match(i) => matches.push(i),
+                    Pattern::Include(inc) => {
+                        assert!(stack.len() < contexts.len(), "cyclic syntax include");
+                        stack.push((inc, 0));
+                    }
+                }
             }
-        }
+            matches.into_boxed_slice()
+        })
     }
-    matches.into_boxed_slice()
 }

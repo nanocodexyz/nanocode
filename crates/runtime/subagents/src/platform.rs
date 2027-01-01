@@ -5,7 +5,6 @@ use std::{
     time::Duration,
 };
 
-use nanocode_agent_core::backend::BackendFuture;
 use nanocode_platform::{Instant, MaybeSend};
 use nanocode_sync::oneshot;
 use nanocode_sync::{
@@ -62,7 +61,7 @@ where
 {
     let (send, result) = oneshot::channel();
     let (abort, registration) = AbortHandle::new_pair();
-    spawn_detached(Box::pin(
+    nanocode_platform::spawn(Box::pin(
         Abortable::new(
             future.map(move |output| {
                 let _ = send.send(output);
@@ -74,34 +73,25 @@ where
     Task { result, abort }
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn workers() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-}
-
-#[cfg(target_family = "wasm")]
-const fn workers() -> usize {
-    1
-}
-
 pub(crate) async fn spread<T, R, F>(items: Vec<T>, work: F) -> std::io::Result<Vec<R>>
 where
     T: MaybeSend + 'static,
     R: MaybeSend + 'static,
     F: Fn(T) -> std::io::Result<R> + Clone + MaybeSend + 'static,
 {
-    let parts = workers().min(items.len());
+    #[cfg(not(target_family = "wasm"))]
+    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    #[cfg(target_family = "wasm")]
+    let workers = 1;
+    let parts = workers.min(items.len());
     if parts < 2 {
         return items.into_iter().map(work).collect();
     }
     let size = items.len().div_ceil(parts);
     let mut items = items.into_iter();
     let mut running = Vec::with_capacity(parts);
-    loop {
+    while items.len() > 0 {
         let part = items.by_ref().take(size).collect::<Vec<_>>();
-        if part.is_empty() {
-            break;
-        }
         let work = work.clone();
         running.push(spawn(async move {
             part.into_iter()
@@ -124,16 +114,11 @@ where
     F: Future<Output = T>,
 {
     let delay = deadline.saturating_duration_since(nanocode_platform::now());
-    let future = std::pin::pin!(future);
-    let timeout = std::pin::pin!(sleep(delay));
-    match nanocode_sync::future::select(future, timeout).await {
+    match nanocode_sync::future::select(std::pin::pin!(future), std::pin::pin!(sleep(delay))).await
+    {
         nanocode_sync::future::Either::Left((output, _)) => Ok(output),
         nanocode_sync::future::Either::Right(((), _)) => Err(()),
     }
-}
-
-fn spawn_detached(future: BackendFuture<()>) {
-    nanocode_platform::spawn(future);
 }
 
 pub(crate) async fn sleep(duration: Duration) {

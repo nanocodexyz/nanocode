@@ -1,43 +1,51 @@
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock, Weak},
+};
 
+use nanocode_bytes::Bytes;
+use nanocode_http::layer::{BodyChunks, BodySource};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::{ContentItem, FunctionOutputBody, FunctionOutputContent, ResponseItem, ToolDefinition};
-use crate::client::{ModelConfig, Thinking, pricing::ServiceTier};
-
-mod plan;
-
-pub(crate) use plan::{PlanSource, RequestPlan};
+use super::{
+    ContentItem, FunctionOutputBody, FunctionOutputContent, JsonSchema, ResponseItem,
+    StrictJsonSchema, ToolDefinition,
+};
+use crate::{
+    client::{
+        Model, ModelConfig, PromptCacheRetention, PromptCacheTtl, ReasoningMode,
+        ResponsesTransport, Thinking, pricing::ServiceTier, transport::ResponsesGateway,
+    },
+    sim::{Mutation, mutated},
+};
 
 pub const DEFAULT_FUNCTION_NAMESPACE: &str = "functions";
 
-type PrefixItems = [std::sync::OnceLock<Option<Box<[Arc<str>]>>>; 16];
-
 struct SharedPrefix {
-    encoded: PrefixItems,
+    encoded: [OnceLock<Option<Box<[Arc<str>]>>>; 16],
     prefix: Arc<[ResponseItem]>,
-    records: Box<[std::sync::OnceLock<Option<Arc<str>>>]>,
+    records: Box<[OnceLock<Option<Arc<str>>>]>,
 }
 
 fn record<T: Serialize>(value: &T) -> Option<Arc<str>> {
-    let mut record = vec![b'='];
-    serde_json::to_writer(&mut record, value).ok()?;
-    String::from_utf8(record).ok().map(Arc::from)
+    let mut out = vec![b'='];
+    serde_json::to_writer(&mut out, value).ok()?;
+    String::from_utf8(out).ok().map(Arc::from)
 }
 
 impl SharedPrefix {
     fn new(prefix: Arc<[ResponseItem]>) -> Arc<Self> {
         Arc::new(Self {
-            encoded: std::array::from_fn(|_| std::sync::OnceLock::new()),
-            records: prefix.iter().map(|_| std::sync::OnceLock::new()).collect(),
+            encoded: std::array::from_fn(|_| OnceLock::new()),
+            records: prefix.iter().map(|_| OnceLock::new()).collect(),
             prefix,
         })
     }
 
-    fn record(&self, index: usize) -> Option<&Arc<str>> {
-        self.records[index]
-            .get_or_init(|| record(&self.prefix[index]))
+    fn record(&self, i: usize) -> Option<&Arc<str>> {
+        self.records[i]
+            .get_or_init(|| record(&self.prefix[i]))
             .as_ref()
     }
 }
@@ -67,12 +75,8 @@ pub fn shared_prefix_records(prefix: &Arc<[ResponseItem]>) -> Option<Box<[Arc<st
         .load_full()
         .filter(|last| Arc::ptr_eq(&last.prefix, prefix))?;
     (0..prefix.len())
-        .map(|index| shared.record(index).cloned())
+        .map(|i| shared.record(i).cloned())
         .collect()
-}
-
-fn turn_id(thread_id: &str, logical_turn: u64) -> String {
-    format!("{thread_id}:{logical_turn}")
 }
 
 #[derive(Clone)]
@@ -83,15 +87,8 @@ pub struct RequestProfile {
     prefix: Arc<[ResponseItem]>,
     shared: Arc<SharedPrefix>,
     logical_turn: u64,
-    retained_config: Option<RetainedRequestConfig>,
-    wire: Arc<plan::WireMemo>,
-}
-
-#[derive(Clone)]
-struct RetainedRequestConfig {
-    model_id_prefix: Option<String>,
-    reasoning_mode: crate::client::ReasoningMode,
-    store_responses: bool,
+    retained_config: Option<(Option<String>, ReasoningMode, bool)>,
+    wire: Arc<WireMemo>,
 }
 
 impl RequestProfile {
@@ -127,7 +124,7 @@ impl RequestProfile {
 
     #[must_use]
     pub fn turn_id(&self) -> String {
-        turn_id(self.thread_id(), self.logical_turn)
+        format!("{}:{}", self.thread_id, self.logical_turn)
     }
 
     #[must_use]
@@ -166,8 +163,19 @@ impl RequestProfile {
         if !std::ptr::eq(input.input.first, &*self.shared.prefix) {
             return None;
         }
-        self.shared.encoded[input.flags()]
-            .get_or_init(|| input.encode_prefix(&self.shared))
+        self.shared.encoded[input.rewrite.flags()]
+            .get_or_init(|| {
+                self.shared
+                    .prefix
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| input.rewrite.supports(item))
+                    .map(|(i, item)| match input.rewrite.element(item).rewritten() {
+                        Some(item) => record(&item),
+                        None => self.shared.record(i).cloned(),
+                    })
+                    .collect()
+            })
             .as_deref()
     }
 
@@ -176,17 +184,13 @@ impl RequestProfile {
         prompt_cache_key: String,
         prefix: Arc<[ResponseItem]>,
         model_id_prefix: Option<String>,
-        reasoning_mode: crate::client::ReasoningMode,
+        reasoning_mode: ReasoningMode,
         store_responses: bool,
     ) -> Self {
         self.prompt_cache_key = prompt_cache_key;
         self.shared = SharedPrefix::new(Arc::clone(&prefix));
         self.prefix = prefix;
-        self.retained_config = Some(RetainedRequestConfig {
-            model_id_prefix,
-            reasoning_mode,
-            store_responses,
-        });
+        self.retained_config = Some((model_id_prefix, reasoning_mode, store_responses));
         self
     }
 }
@@ -201,7 +205,7 @@ struct HistorySegment {
     previous: Option<Arc<Self>>,
     items: Box<[ResponseItem]>,
     len: usize,
-    totals: std::sync::OnceLock<HistoryTotals>,
+    totals: OnceLock<HistoryTotals>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -213,7 +217,7 @@ struct HistoryTotals {
 
 impl HistoryTotals {
     fn add(mut self, items: &[ResponseItem], offset: usize) -> Self {
-        for (index, item) in items.iter().enumerate() {
+        for (i, item) in items.iter().enumerate() {
             if matches!(
                 item,
                 ResponseItem::Reasoning {
@@ -225,10 +229,10 @@ impl HistoryTotals {
                     .reasoning_tokens
                     .saturating_add(crate::session::compaction::estimate_item_tokens(item));
             }
-            let images = image_count(item);
+            let (images, _) = image_stats(item);
             if images > 0 {
                 self.images += images;
-                self.first_image.get_or_insert(offset + index);
+                self.first_image.get_or_insert(offset + i);
             }
         }
         self
@@ -236,25 +240,38 @@ impl HistoryTotals {
 }
 
 impl HistorySegment {
+    fn push(previous: Option<Arc<Self>>, items: Box<[ResponseItem]>) -> Arc<Self> {
+        let len = previous.as_ref().map_or(0, |s| s.len) + items.len();
+        Arc::new(Self {
+            previous,
+            items,
+            len,
+            totals: OnceLock::new(),
+        })
+    }
+
+    fn start(&self) -> usize {
+        self.previous.as_ref().map_or(0, |s| s.len)
+    }
+
     fn totals(&self) -> HistoryTotals {
         if let Some(totals) = self.totals.get() {
             return *totals;
         }
         let mut pending = Vec::new();
         let mut base = HistoryTotals::default();
-        let mut current = Some(self);
-        while let Some(segment) = current {
-            if let Some(totals) = segment.totals.get() {
-                base = *totals;
+        let mut cur = Some(self);
+        while let Some(seg) = cur {
+            if let Some(t) = seg.totals.get() {
+                base = *t;
                 break;
             }
-            pending.push(segment);
-            current = segment.previous.as_deref();
+            pending.push(seg);
+            cur = seg.previous.as_deref();
         }
-        for segment in pending.into_iter().rev() {
-            let offset = segment.previous.as_ref().map_or(0, |previous| previous.len);
-            base = base.add(&segment.items, offset);
-            let _ = segment.totals.set(base);
+        for seg in pending.into_iter().rev() {
+            base = base.add(&seg.items, seg.start());
+            let _ = seg.totals.set(base);
         }
         base
     }
@@ -275,14 +292,8 @@ impl ResponseHistory {
         if items.is_empty() {
             return Self::default();
         }
-        let items = items.into_boxed_slice();
         Self {
-            head: Some(Arc::new(HistorySegment {
-                previous: None,
-                len: items.len(),
-                items,
-                totals: std::sync::OnceLock::new(),
-            })),
+            head: Some(HistorySegment::push(None, items.into_boxed_slice())),
             tail: Arc::default(),
         }
     }
@@ -290,45 +301,44 @@ impl ResponseHistory {
     #[doc(hidden)]
     #[must_use]
     pub fn extended_loaded(&self, keep: usize, items: Vec<ResponseItem>) -> Self {
-        let mut history = self.clone();
-        if keep < history.len() {
-            history.replace_suffix(keep, Vec::new());
+        let mut h = self.clone();
+        if keep < h.len() {
+            h.replace_suffix(keep, Vec::new());
         }
-        history.commit_tail();
-        if items.is_empty() {
-            return history;
+        h.commit_tail();
+        if !items.is_empty() {
+            h.head = Some(HistorySegment::push(
+                h.head.take(),
+                items.into_boxed_slice(),
+            ));
         }
-        let items = items.into_boxed_slice();
-        let previous_len = history.head.as_ref().map_or(0, |segment| segment.len);
-        history.head = Some(Arc::new(HistorySegment {
-            previous: history.head.take(),
-            len: previous_len + items.len(),
-            items,
-            totals: std::sync::OnceLock::new(),
-        }));
-        history
+        h
+    }
+
+    fn committed_len(&self) -> usize {
+        self.head.as_ref().map_or(0, |s| s.len)
     }
 
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&ResponseItem> {
-        let committed_len = self.head.as_ref().map_or(0, |segment| segment.len);
-        if index >= committed_len {
-            return self.tail.get(index - committed_len);
+        let committed = self.committed_len();
+        if index >= committed {
+            return self.tail.get(index - committed);
         }
-        let mut current = self.head.as_deref();
-        while let Some(segment) = current {
-            let previous_len = segment.previous.as_ref().map_or(0, |previous| previous.len);
-            if index >= previous_len {
-                return segment.items.get(index - previous_len);
+        let mut cur = self.head.as_deref();
+        while let Some(seg) = cur {
+            let start = seg.start();
+            if index >= start {
+                return seg.items.get(index - start);
             }
-            current = segment.previous.as_deref();
+            cur = seg.previous.as_deref();
         }
         None
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.head.as_ref().map_or(0, |segment| segment.len) + self.tail.len()
+        self.committed_len() + self.tail.len()
     }
 
     #[must_use]
@@ -358,51 +368,46 @@ impl ResponseHistory {
         if self.tail.is_empty() {
             return;
         }
-        let tail = std::mem::take(&mut self.tail);
-        let items = match Arc::try_unwrap(tail) {
-            Ok(vec) => vec.into_boxed_slice(),
-            Err(shared) => shared.as_slice().to_vec().into_boxed_slice(),
+        let items = match Arc::try_unwrap(std::mem::take(&mut self.tail)) {
+            Ok(v) => v.into_boxed_slice(),
+            Err(s) => s.as_slice().to_vec().into_boxed_slice(),
         };
-        let previous_len = self.head.as_ref().map_or(0, |segment| segment.len);
-        self.head = Some(Arc::new(HistorySegment {
-            previous: self.head.take(),
-            len: previous_len + items.len(),
-            items,
-            totals: std::sync::OnceLock::new(),
-        }));
+        self.head = Some(HistorySegment::push(self.head.take(), items));
     }
 
     fn totals_before(&self, end: usize) -> HistoryTotals {
-        let committed_len = self.head.as_ref().map_or(0, |segment| segment.len);
-        if end >= committed_len {
+        let committed = self.committed_len();
+        if end >= committed {
             let base = self
                 .head
                 .as_deref()
                 .map(HistorySegment::totals)
                 .unwrap_or_default();
-            let tail = &self.tail[..(end - committed_len).min(self.tail.len())];
-            return base.add(tail, committed_len);
+            return base.add(
+                &self.tail[..(end - committed).min(self.tail.len())],
+                committed,
+            );
         }
-        let mut current = self.head.as_deref();
-        while let Some(segment) = current {
-            let previous_len = segment.previous.as_ref().map_or(0, |previous| previous.len);
-            if previous_len <= end {
-                let base = segment
+        let mut cur = self.head.as_deref();
+        while let Some(seg) = cur {
+            let start = seg.start();
+            if start <= end {
+                let base = seg
                     .previous
                     .as_deref()
                     .map(HistorySegment::totals)
                     .unwrap_or_default();
-                return base.add(&segment.items[..end - previous_len], previous_len);
+                return base.add(&seg.items[..end - start], start);
             }
-            current = segment.previous.as_deref();
+            cur = seg.previous.as_deref();
         }
         HistoryTotals::default()
     }
 
     #[must_use]
     pub fn images_before(&self, end: usize) -> (usize, Option<usize>) {
-        let totals = self.totals_before(end);
-        (totals.images, totals.first_image)
+        let t = self.totals_before(end);
+        (t.images, t.first_image)
     }
 
     pub(crate) fn reasoning_tokens_before(&self, end: usize) -> u64 {
@@ -417,24 +422,24 @@ impl ResponseHistory {
     #[doc(hidden)]
     pub fn replace_suffix(&mut self, start: usize, replacement: Vec<ResponseItem>) {
         let start = start.min(self.len());
-        let committed_len = self.head.as_ref().map_or(0, |segment| segment.len);
-        if start >= committed_len {
-            let tail_prefix_len = start - committed_len;
-            let mut tail = Vec::with_capacity(tail_prefix_len + replacement.len());
-            tail.extend(self.tail[..tail_prefix_len].iter().cloned());
+        let committed = self.committed_len();
+        if start >= committed {
+            let prefix_len = start - committed;
+            let mut tail = Vec::with_capacity(prefix_len + replacement.len());
+            tail.extend(self.tail[..prefix_len].iter().cloned());
             tail.extend(replacement);
             self.tail = Arc::new(tail);
             return;
         }
-        let mut current = self.head.clone();
-        while let Some(segment) = current.take() {
-            let previous_len = segment.previous.as_ref().map_or(0, |previous| previous.len);
-            if start >= previous_len {
-                self.head.clone_from(&segment.previous);
-                self.tail = Arc::new(segment.items[..start - previous_len].to_vec());
+        let mut cur = self.head.clone();
+        while let Some(seg) = cur.take() {
+            let prev = seg.start();
+            if start >= prev {
+                self.head.clone_from(&seg.previous);
+                self.tail = Arc::new(seg.items[..start - prev].to_vec());
                 break;
             }
-            current.clone_from(&segment.previous);
+            cur.clone_from(&seg.previous);
         }
         Arc::make_mut(&mut self.tail).extend(replacement);
     }
@@ -442,16 +447,15 @@ impl ResponseHistory {
     #[doc(hidden)]
     #[must_use]
     pub fn shared_prefix_len(&self, other: &Self) -> usize {
-        let mut left = self.head.as_ref();
-        let mut right = other.head.as_ref();
-        while let (Some(segment), Some(other_segment)) = (left, right) {
-            if Arc::ptr_eq(segment, other_segment) {
-                return segment.len;
+        let (mut l, mut r) = (self.head.as_ref(), other.head.as_ref());
+        while let (Some(a), Some(b)) = (l, r) {
+            if Arc::ptr_eq(a, b) {
+                return a.len;
             }
-            if segment.len >= other_segment.len {
-                left = segment.previous.as_ref();
+            if a.len >= b.len {
+                l = a.previous.as_ref();
             } else {
-                right = other_segment.previous.as_ref();
+                r = b.previous.as_ref();
             }
         }
         0
@@ -459,12 +463,41 @@ impl ResponseHistory {
 
     #[must_use]
     pub fn iter(&self) -> ResponseHistoryIter<'_> {
-        ResponseHistoryIter::new(self, 0)
+        self.iter_from(0)
     }
 
     #[must_use]
     pub fn iter_from(&self, start: usize) -> ResponseHistoryIter<'_> {
-        ResponseHistoryIter::new(self, start)
+        let committed = self.committed_len();
+        let start = start.min(self.len());
+        let remaining = self.len() - start;
+        if start >= committed {
+            return ResponseHistoryIter {
+                slices: Vec::new().into_iter(),
+                current: self.tail[start - committed..].iter(),
+                remaining,
+            };
+        }
+        let mut slices = Vec::new();
+        let mut cur = self.head.as_deref();
+        while let Some(seg) = cur
+            && seg.len > start
+        {
+            let offset = start.saturating_sub(seg.start());
+            slices.push(&seg.items[offset..]);
+            cur = seg.previous.as_deref();
+        }
+        slices.reverse();
+        if !self.tail.is_empty() {
+            slices.push(&self.tail);
+        }
+        let mut slices = slices.into_iter();
+        let current = slices.next().unwrap_or(&[]).iter();
+        ResponseHistoryIter {
+            slices,
+            current,
+            remaining,
+        }
     }
 
     #[must_use]
@@ -475,6 +508,24 @@ impl ResponseHistory {
             segment_items: None,
             remaining: self.len(),
         }
+    }
+
+    fn plan_segments(&self, start: usize) -> (Box<[Arc<HistorySegment>]>, usize, usize) {
+        let committed = self.committed_len();
+        let mut segments = Vec::new();
+        let mut first = 0;
+        let mut cur = self.head.as_ref();
+        while let Some(seg) = cur
+            && seg.len > start
+        {
+            first = start.saturating_sub(seg.start());
+            segments.push(Arc::clone(seg));
+            cur = seg.previous.as_ref();
+        }
+        segments.reverse();
+        let tail_start = start.saturating_sub(committed).min(self.tail.len());
+        assert!(segments.is_empty() || tail_start == 0);
+        (segments.into_boxed_slice(), first, tail_start)
     }
 }
 
@@ -488,49 +539,9 @@ impl<'a> IntoIterator for &'a ResponseHistory {
 }
 
 pub struct ResponseHistoryIter<'a> {
-    history: &'a ResponseHistory,
-    start: usize,
-    segments: Option<Vec<&'a HistorySegment>>,
-    segment_index: usize,
-    item_index: usize,
-    tail: std::slice::Iter<'a, ResponseItem>,
+    slices: std::vec::IntoIter<&'a [ResponseItem]>,
+    current: std::slice::Iter<'a, ResponseItem>,
     remaining: usize,
-}
-
-impl<'a> ResponseHistoryIter<'a> {
-    fn new(history: &'a ResponseHistory, start: usize) -> Self {
-        let committed_len = history.head.as_ref().map_or(0, |segment| segment.len);
-        let start = start.min(history.len());
-        let tail_start = start.saturating_sub(committed_len);
-        Self {
-            history,
-            start,
-            segments: (start >= committed_len).then(Vec::new),
-            segment_index: 0,
-            item_index: 0,
-            tail: history.tail[tail_start..].iter(),
-            remaining: history.len() - start,
-        }
-    }
-
-    fn segments(&mut self) -> &[&'a HistorySegment] {
-        if self.segments.is_none() {
-            let mut segments = Vec::new();
-            let mut current = self.history.head.as_deref();
-            while let Some(segment) = current {
-                let previous_len = segment.previous.as_ref().map_or(0, |previous| previous.len);
-                segments.push(segment);
-                if self.start >= previous_len {
-                    self.item_index = self.start - previous_len;
-                    break;
-                }
-                current = segment.previous.as_deref();
-            }
-            segments.reverse();
-            self.segments = Some(segments);
-        }
-        self.segments.as_deref().unwrap_or_default()
-    }
 }
 
 impl<'a> Iterator for ResponseHistoryIter<'a> {
@@ -538,21 +549,12 @@ impl<'a> Iterator for ResponseHistoryIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let index = self.segment_index;
-            let Some(&segment) = self.segments().get(index) else {
-                break;
-            };
-            if let Some(item) = segment.items.get(self.item_index) {
-                self.item_index += 1;
+            if let Some(item) = self.current.next() {
                 self.remaining -= 1;
                 return Some(item);
             }
-            self.segment_index += 1;
-            self.item_index = 0;
+            self.current = self.slices.next()?.iter();
         }
-        let item = self.tail.next()?;
-        self.remaining -= 1;
-        Some(item)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -582,9 +584,9 @@ impl<'a> Iterator for ResponseHistoryRevIter<'a> {
                 self.remaining -= 1;
                 return Some(item);
             }
-            let segment = self.segment.take()?;
-            self.segment = segment.previous.as_deref();
-            self.segment_items = Some(segment.items.iter().rev());
+            let seg = self.segment.take()?;
+            self.segment = seg.previous.as_deref();
+            self.segment_items = Some(seg.items.iter().rev());
         }
     }
 
@@ -633,13 +635,7 @@ impl<'a> ResponsesInput<'a> {
         history: &'a ResponseHistory,
         tail: Option<&'a ResponseItem>,
     ) -> Self {
-        Self {
-            first,
-            second: &[],
-            history: Some(history),
-            history_start: 0,
-            tail,
-        }
+        Self::history_suffix(first, history, 0, tail)
     }
 
     #[must_use]
@@ -666,12 +662,12 @@ impl<'a> ResponsesInput<'a> {
             first: self
                 .first
                 .get(first..)
-                .filter(|rest| !rest.is_empty())
+                .filter(|r| !r.is_empty())
                 .unwrap_or(&[]),
             second: self
                 .second
                 .get(second..)
-                .filter(|rest| !rest.is_empty())
+                .filter(|r| !r.is_empty())
                 .unwrap_or(&[]),
             history: self.history,
             history_start: self.history_start + (sent - first - second),
@@ -684,9 +680,7 @@ impl<'a> ResponsesInput<'a> {
         ResponsesInputIter {
             first: self.first.iter(),
             second: self.second.iter(),
-            history: self
-                .history
-                .map(|history| history.iter_from(self.history_start)),
+            history: self.history.map(|h| h.iter_from(self.history_start)),
             tail: self.tail.into_iter(),
         }
     }
@@ -695,9 +689,9 @@ impl<'a> ResponsesInput<'a> {
     pub fn len(self) -> usize {
         self.first.len()
             + self.second.len()
-            + self.history.map_or(0, |history| {
-                history.len().saturating_sub(self.history_start)
-            })
+            + self
+                .history
+                .map_or(0, |h| h.len().saturating_sub(self.history_start))
             + usize::from(self.tail.is_some())
     }
 
@@ -727,154 +721,194 @@ impl<'a> Iterator for ResponsesInputIter<'a> {
 }
 
 impl Serialize for ResponsesInput<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let mut sequence = serializer.serialize_seq(Some(self.len()))?;
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.len()))?;
+        let plain = Rewrite::default();
         for item in self.iter() {
-            sequence.serialize_element(&RequestResponseItem {
-                item,
-                strip_image_detail: false,
-                custom_tools_as_functions: false,
-            })?;
+            seq.serialize_element(&plain.element(item))?;
         }
-        sequence.end()
+        seq.end()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Rewrite {
+    strip_image_detail: bool,
+    custom_tools_as_functions: bool,
+    reasoning_effort_updates: bool,
+    top_level_tools: bool,
+}
+
+impl Rewrite {
+    const fn supports(self, item: &ResponseItem) -> bool {
+        (self.reasoning_effort_updates || !matches!(item, ResponseItem::ConfigurationUpdate { .. }))
+            && !(self.top_level_tools && matches!(item, ResponseItem::AdditionalTools { .. }))
+    }
+
+    const fn element(self, item: &ResponseItem) -> RequestResponseItem<'_> {
+        RequestResponseItem {
+            item,
+            rewrite: self,
+        }
+    }
+
+    fn flags(self) -> usize {
+        usize::from(self.strip_image_detail)
+            | (usize::from(self.custom_tools_as_functions) << 1)
+            | (usize::from(self.reasoning_effort_updates) << 2)
+            | (usize::from(self.top_level_tools) << 3)
+    }
+
+    fn measure<'a>(
+        self,
+        items: impl IntoIterator<Item = &'a ResponseItem>,
+    ) -> Result<(u64, u64), serde_json::Error> {
+        struct Measure(u64);
+        impl std::io::Write for Measure {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0 += b.len() as u64;
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut count, mut bytes) = (0_u64, 0_u64);
+        for item in items.into_iter().filter(|i| self.supports(i)) {
+            let mut m = Measure(0);
+            serde_json::to_writer(&mut m, &self.element(item))?;
+            count += 1;
+            bytes += m.0;
+        }
+        Ok((count, bytes))
+    }
+}
+
+#[derive(Default)]
+struct WireMemo(nanocode_sync::SwapOption<(Weak<HistorySegment>, usize, (u64, u64))>);
+
+impl WireMemo {
+    fn committed(
+        &self,
+        head: &Arc<HistorySegment>,
+        rewrite: Rewrite,
+    ) -> Result<(u64, u64), serde_json::Error> {
+        let flags = rewrite.flags();
+        let known = self
+            .0
+            .load_full()
+            .filter(|m| m.1 == flags)
+            .and_then(|m| m.0.upgrade().map(|s| (s, m.2)));
+        let mut pending = Vec::new();
+        let mut base = (0_u64, 0_u64);
+        let mut cur = Some(head);
+        while let Some(seg) = cur {
+            if let Some((k, span)) = &known
+                && Arc::ptr_eq(k, seg)
+            {
+                base = *span;
+                break;
+            }
+            pending.push(seg);
+            cur = seg.previous.as_ref();
+        }
+        for seg in pending.into_iter().rev() {
+            let (n, b) = rewrite.measure(seg.items.iter())?;
+            base = (base.0 + n, base.1 + b);
+        }
+        self.0
+            .store(Some(Arc::new((Arc::downgrade(head), flags, base))));
+        Ok(base)
     }
 }
 
 #[derive(Clone, Copy)]
 struct RequestInput<'a> {
     input: ResponsesInput<'a>,
-    strip_image_detail: bool,
-    reasoning_effort_updates: bool,
-    custom_tools_as_functions: bool,
-    top_level_tools: bool,
+    rewrite: Rewrite,
     prefix: Option<&'a [Arc<str>]>,
 }
 
 impl RequestInput<'_> {
-    const fn rewrite(&self) -> plan::Rewrite {
-        plan::Rewrite {
-            strip_image_detail: self.strip_image_detail,
-            custom_tools_as_functions: self.custom_tools_as_functions,
-            reasoning_effort_updates: self.reasoning_effort_updates,
-            top_level_tools: self.top_level_tools,
-        }
-    }
-
-    const fn supports(&self, item: &ResponseItem) -> bool {
-        self.rewrite().supports(item)
-    }
-
-    fn flags(&self) -> usize {
-        self.rewrite().flags()
-    }
-
-    fn encode_prefix(&self, shared: &SharedPrefix) -> Option<Box<[Arc<str>]>> {
-        shared
-            .prefix
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| self.supports(item))
-            .map(|(index, item)| match self.element(item).rewritten() {
-                Some(item) => record(&item),
-                None => shared.record(index).cloned(),
-            })
-            .collect()
-    }
-
-    const fn element<'b>(&self, item: &'b ResponseItem) -> RequestResponseItem<'b> {
-        self.rewrite().element(item)
-    }
-
-    fn write_input<W: std::io::Write>(&self, out: &mut W) -> Result<(), serde_json::Error> {
-        let mut first = true;
-        let mut separate = |out: &mut W| {
-            if !std::mem::take(&mut first) {
-                out.write_all(b",").map_err(serde_json::Error::io)?;
+    fn write_input(&self, out: &mut Vec<u8>) -> Result<(), serde_json::Error> {
+        let mut sep = false;
+        let mut comma = |out: &mut Vec<u8>| {
+            if std::mem::replace(&mut sep, true) {
+                out.push(b',');
             }
-            Ok::<_, serde_json::Error>(())
         };
         match self.prefix {
             Some(prefix) => {
-                for record in prefix {
-                    separate(out)?;
-                    out.write_all(record[1..].as_bytes())
-                        .map_err(serde_json::Error::io)?;
+                for rec in prefix {
+                    comma(out);
+                    out.extend_from_slice(rec[1..].as_bytes());
                 }
             }
             None => {
-                for item in self.input.first.iter().filter(|item| self.supports(item)) {
-                    separate(out)?;
-                    serde_json::to_writer(&mut *out, &self.element(item))?;
+                for item in self.input.first.iter().filter(|i| self.rewrite.supports(i)) {
+                    comma(out);
+                    serde_json::to_writer(&mut *out, &self.rewrite.element(item))?;
                 }
             }
         }
         let history = self
             .input
             .history
-            .map(|history| history.iter_from(self.input.history_start));
+            .map(|h| h.iter_from(self.input.history_start));
         for item in self
             .input
             .second
             .iter()
             .chain(history.into_iter().flatten())
             .chain(self.input.tail)
-            .filter(|item| self.supports(item))
+            .filter(|i| self.rewrite.supports(i))
         {
-            separate(out)?;
-            serde_json::to_writer(&mut *out, &self.element(item))?;
+            comma(out);
+            serde_json::to_writer(&mut *out, &self.rewrite.element(item))?;
         }
         Ok(())
     }
 }
 
 impl Serialize for RequestInput<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_seq(Some(0))?.end()
     }
 }
 
 struct RequestResponseItem<'a> {
     item: &'a ResponseItem,
-    strip_image_detail: bool,
-    custom_tools_as_functions: bool,
+    rewrite: Rewrite,
 }
 
 impl RequestResponseItem<'_> {
     fn rewritten(&self) -> Option<ResponseItem> {
-        let function = self
+        let func = self
+            .rewrite
             .custom_tools_as_functions
             .then(|| crate::client::transport::freeform::function_item(self.item))
             .flatten();
-        let function = functions_namespace(function.as_ref().unwrap_or(self.item)).or(function);
-        let source = function.as_ref().unwrap_or(self.item);
-        let unprefixed_id = source.id().is_some_and(|id| !id.is_prefixed());
-        let strip_image_detail = self.strip_image_detail && has_image_detail(source);
-        if unprefixed_id || strip_image_detail {
-            let mut item = function.unwrap_or_else(|| self.item.clone());
-            if unprefixed_id {
+        let func = functions_namespace(func.as_ref().unwrap_or(self.item)).or(func);
+        let src = func.as_ref().unwrap_or(self.item);
+        let drop_id = src.id().is_some_and(|id| !id.is_prefixed());
+        let strip_detail = self.rewrite.strip_image_detail && image_stats(src).1;
+        if drop_id || strip_detail {
+            let mut item = func.unwrap_or_else(|| self.item.clone());
+            if drop_id {
                 item.set_id(None);
             }
-            if strip_image_detail {
+            if strip_detail {
                 item.strip_image_details();
             }
             Some(item)
         } else {
-            function
+            func
         }
     }
 }
 
 impl Serialize for RequestResponseItem<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.rewritten() {
             Some(item) => item.serialize(serializer),
             None => self.item.serialize(serializer),
@@ -897,17 +931,15 @@ fn functions_namespace(item: &ResponseItem) -> Option<ResponseItem> {
             }
             ToolDefinition::Namespace {
                 name,
-                description: namespace_description,
+                description: ns_desc,
                 tools: children,
             } if &**name == DEFAULT_FUNCTION_NAMESPACE => {
-                if !namespace_description.trim().is_empty() {
-                    description = Arc::clone(namespace_description);
+                if !ns_desc.trim().is_empty() {
+                    description = Arc::clone(ns_desc);
                 }
                 functions.extend(children.iter().cloned());
             }
-            ToolDefinition::Namespace { .. }
-            | ToolDefinition::ToolSearch { .. }
-            | ToolDefinition::WebSearch { .. } => {
+            _ => {
                 rest.push(tool.clone());
                 continue;
             }
@@ -926,73 +958,39 @@ fn functions_namespace(item: &ResponseItem) -> Option<ResponseItem> {
     })
 }
 
-fn image_count(item: &ResponseItem) -> usize {
+fn image_stats(item: &ResponseItem) -> (usize, bool) {
+    let (mut count, mut detail) = (0, false);
     match item {
-        ResponseItem::Message { content, .. } => content
-            .iter()
-            .filter(|part| {
-                matches!(
-                    part,
-                    ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. }
-                )
-            })
-            .count(),
+        ResponseItem::Message { content, .. } => {
+            for p in content {
+                if let ContentItem::InputImage { detail: d, .. }
+                | ContentItem::InputImageFile { detail: d, .. } = p
+                {
+                    count += 1;
+                    detail |= d.is_some();
+                }
+            }
+        }
         ResponseItem::FunctionCallOutput {
-            output: FunctionOutputBody::Content(content),
+            output: FunctionOutputBody::Content(c),
             ..
         }
         | ResponseItem::CustomToolCallOutput {
-            output: FunctionOutputBody::Content(content),
+            output: FunctionOutputBody::Content(c),
             ..
-        } => content
-            .iter()
-            .filter(|part| {
-                matches!(
-                    part,
-                    FunctionOutputContent::InputImage { .. }
-                        | FunctionOutputContent::InputImageFile { .. }
-                )
-            })
-            .count(),
-        _ => 0,
-    }
-}
-
-fn has_image_detail(item: &ResponseItem) -> bool {
-    match item {
-        ResponseItem::Message { content, .. } => content.iter().any(|part| {
-            matches!(
-                part,
-                ContentItem::InputImage {
-                    detail: Some(_),
-                    ..
-                } | ContentItem::InputImageFile {
-                    detail: Some(_),
-                    ..
+        } => {
+            for p in c {
+                if let FunctionOutputContent::InputImage { detail: d, .. }
+                | FunctionOutputContent::InputImageFile { detail: d, .. } = p
+                {
+                    count += 1;
+                    detail |= d.is_some();
                 }
-            )
-        }),
-        ResponseItem::FunctionCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
+            }
         }
-        | ResponseItem::CustomToolCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        } => content.iter().any(|part| {
-            matches!(
-                part,
-                FunctionOutputContent::InputImage {
-                    detail: Some(_),
-                    ..
-                } | FunctionOutputContent::InputImageFile {
-                    detail: Some(_),
-                    ..
-                }
-            )
-        }),
-        _ => false,
+        _ => {}
     }
+    (count, detail)
 }
 
 fn top_level_tools(
@@ -1003,7 +1001,7 @@ fn top_level_tools(
         .first
         .iter()
         .chain(canonical.second)
-        .find(|item| matches!(item, ResponseItem::AdditionalTools { .. }))?;
+        .find(|i| matches!(i, ResponseItem::AdditionalTools { .. }))?;
     let converted = custom_tools_as_functions
         .then(|| crate::client::transport::freeform::function_item(item))
         .flatten();
@@ -1021,82 +1019,66 @@ fn top_level_tools(
 
 #[must_use]
 pub fn tool_schemas_canonicalized() -> bool {
-    !crate::sim::mutated(crate::sim::Mutation::UnsortedToolSchemaKeys)
+    !mutated(Mutation::UnsortedToolSchemaKeys)
 }
 
 #[must_use]
 pub fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
-    if !tool_schemas_canonicalized() {
-        return value;
+    if tool_schemas_canonicalized() {
+        sorted(value)
+    } else {
+        value
     }
-    sorted(value)
 }
 
-fn canonicalize_json_schema(schema: crate::responses::JsonSchema) -> crate::responses::JsonSchema {
-    crate::responses::JsonSchema::from(std::sync::Arc::new(sorted(schema.as_value().clone())))
+fn canonicalize_json_schema(schema: &JsonSchema) -> JsonSchema {
+    JsonSchema::from(Arc::new(sorted(schema.as_value().clone())))
 }
 
 #[must_use]
-pub fn canonicalize_tool_definition(tool: ToolDefinition) -> ToolDefinition {
+pub fn canonicalize_tool_definition(mut tool: ToolDefinition) -> ToolDefinition {
     if !tool_schemas_canonicalized() {
         return tool;
     }
-    match tool {
+    match &mut tool {
         ToolDefinition::Function {
-            name,
-            description,
-            strict,
-            defer_loading,
-            asynchronous,
             parameters,
             output_schema,
-        } => ToolDefinition::Function {
-            name,
-            description,
-            strict,
-            defer_loading,
-            asynchronous,
-            parameters: canonicalize_json_schema(parameters),
-            output_schema: output_schema.map(canonicalize_json_schema),
-        },
-        ToolDefinition::ToolSearch {
-            execution,
-            description,
-            parameters,
-        } => ToolDefinition::ToolSearch {
-            execution,
-            description,
-            parameters: canonicalize_json_schema(parameters),
-        },
-        ToolDefinition::Namespace {
-            name,
-            description,
-            tools,
-        } => ToolDefinition::Namespace {
-            name,
-            description,
-            tools: tools
+            ..
+        } => {
+            *parameters = canonicalize_json_schema(parameters);
+            if let Some(schema) = output_schema {
+                *schema = canonicalize_json_schema(schema);
+            }
+        }
+        ToolDefinition::ToolSearch { parameters, .. } => {
+            *parameters = canonicalize_json_schema(parameters);
+        }
+        ToolDefinition::Namespace { tools, .. } => {
+            *tools = std::mem::take(tools)
                 .into_iter()
                 .map(canonicalize_tool_definition)
-                .collect(),
-        },
-        other => other,
+                .collect();
+        }
+        _ => {}
     }
+    tool
 }
 
 #[must_use]
 pub fn canonicalize_tool_definitions(tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
-    if !tool_schemas_canonicalized() {
-        return tools;
+    if tool_schemas_canonicalized() {
+        tools
+            .into_iter()
+            .map(canonicalize_tool_definition)
+            .collect()
+    } else {
+        tools
     }
-    tools
-        .into_iter()
-        .map(canonicalize_tool_definition)
-        .collect()
 }
 
 fn canonicalize_strict_json_schema(
-    schema: &crate::responses::StrictJsonSchema,
+    schema: &StrictJsonSchema,
 ) -> Result<Box<RawValue>, serde_json::Error> {
     if !tool_schemas_canonicalized() {
         return to_raw_value(schema);
@@ -1109,8 +1091,8 @@ fn canonicalize_strict_json_schema(
 }
 
 fn sort_tool_parameters(tool: &mut serde_json::Value) {
-    if let Some(parameters) = tool.get_mut("parameters") {
-        *parameters = sorted(parameters.take());
+    if let Some(p) = tool.get_mut("parameters") {
+        *p = sorted(p.take());
     }
     if let Some(nested) = tool
         .get_mut("tools")
@@ -1125,14 +1107,9 @@ fn sort_tool_parameters(tool: &mut serde_json::Value) {
 fn sorted(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
-            let mut entries = map.into_iter().collect::<Vec<_>>();
-            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
-            serde_json::Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key, sorted(value)))
-                    .collect(),
-            )
+            let mut entries: Vec<_> = map.into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            serde_json::Value::Object(entries.into_iter().map(|(k, v)| (k, sorted(v))).collect())
         }
         serde_json::Value::Array(items) => {
             serde_json::Value::Array(items.into_iter().map(sorted).collect())
@@ -1153,9 +1130,9 @@ pub struct RenderTemplate {
     max_output_tokens: Option<u64>,
     prompt_cache_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
+    prompt_cache_retention: Option<PromptCacheRetention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prompt_cache_ttl: Option<crate::client::PromptCacheTtl>,
+    prompt_cache_ttl: Option<PromptCacheTtl>,
     verbosity: Option<String>,
     format: Option<Box<RawValue>>,
     service_tier: Option<String>,
@@ -1177,12 +1154,12 @@ impl RenderTemplate {
     }
 
     #[must_use]
-    pub const fn prompt_cache_retention(&self) -> Option<crate::client::PromptCacheRetention> {
+    pub const fn prompt_cache_retention(&self) -> Option<PromptCacheRetention> {
         self.prompt_cache_retention
     }
 
     #[must_use]
-    pub const fn prompt_cache_ttl(&self) -> Option<crate::client::PromptCacheTtl> {
+    pub const fn prompt_cache_ttl(&self) -> Option<PromptCacheTtl> {
         self.prompt_cache_ttl
     }
 
@@ -1218,122 +1195,94 @@ impl RenderTemplate {
 
     pub fn resolve(
         config: &ModelConfig,
-        model: crate::client::Model,
+        model: Model,
         thinking: Thinking,
         service_tier: impl Into<ServiceTier>,
         profile: &RequestProfile,
     ) -> Result<Self, serde_json::Error> {
-        Self::new(
-            config,
-            CreatePolicy::new(
-                config.responses_transport,
-                model,
-                thinking,
-                service_tier.into(),
-            ),
-            profile,
-        )
+        let policy = CreatePolicy::new(
+            config.responses_transport,
+            model,
+            thinking,
+            service_tier.into(),
+        );
+        Self::new(config, policy, profile)
     }
 
     fn new(
-        config: &ModelConfig,
-        policy: CreatePolicy,
+        cfg: &ModelConfig,
+        p: CreatePolicy,
         profile: &RequestProfile,
     ) -> Result<Self, serde_json::Error> {
-        let retained = profile.retained_config.as_ref();
-        let model = retained.map_or_else(
-            || config.wire_model_id(policy.model),
-            |retained| {
-                crate::client::openai::prefixed_model_id(
-                    retained.model_id_prefix.as_deref(),
-                    policy.model,
-                )
-            },
+        let ret = profile.retained_config.as_ref();
+        let model = ret.map_or_else(
+            || cfg.wire_model_id(p.model),
+            |(pfx, _, _)| crate::client::openai::prefixed_model_id(pfx.as_deref(), p.model),
         );
-        let reasoning_mode =
-            retained.map_or(config.reasoning_mode, |retained| retained.reasoning_mode);
-        let prompt_cache_retention =
-            (!crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped))
-                .then(|| config.effective_prompt_cache_retention(policy.model, &model))
-                .flatten();
-        let prompt_cache_ttl = (!crate::sim::mutated(crate::sim::Mutation::PromptCacheTtlDropped))
-            .then(|| config.effective_prompt_cache_ttl(policy.model, &model))
-            .flatten();
+        let rmode = ret.map_or(cfg.reasoning_mode, |(_, m, _)| *m);
+        let gw = cfg.responses_gateway.as_deref();
         Ok(Self {
-            websocket: matches!(
-                policy.transport,
-                crate::client::ResponsesTransport::WebSocket
-            ),
-            model: model.into_owned(),
-            reasoning_mode: policy
+            websocket: matches!(p.transport, ResponsesTransport::WebSocket),
+            model: model.as_ref().to_owned(),
+            reasoning_mode: p
                 .model
-                .supports_reasoning_mode(reasoning_mode)
-                .then(|| reasoning_mode.request_value())
+                .supports_reasoning_mode(rmode)
+                .then(|| rmode.request_value())
                 .flatten()
                 .map(str::to_owned),
-            effort: policy
-                .model
-                .wire_thinking(policy.thinking)
-                .request_value()
-                .to_owned(),
-            summary: config
+            effort: p.model.wire_thinking(p.thinking).request_value().to_owned(),
+            summary: cfg
                 .reasoning_summary
-                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ReasoningSummaryDropped))
-                .map(|summary| summary.as_str().to_owned())
+                .filter(|_| !mutated(Mutation::ReasoningSummaryDropped))
+                .map(|s| s.as_str().to_owned())
                 .or_else(|| {
-                    policy
-                        .model
+                    p.model
                         .requests_reasoning_summary()
                         .then(|| "auto".to_owned())
                 }),
-            lite: policy.model.uses_responses_lite(),
-            store: retained.map_or(config.store_responses, |retained| retained.store_responses),
-            max_output_tokens: config.max_output_tokens,
-            prompt_cache_key: profile.prompt_cache_key().to_owned(),
-            prompt_cache_retention,
-            prompt_cache_ttl,
-            verbosity: policy.model.supports_verbosity().then(|| "low".to_owned()),
-            format: config
+            lite: p.model.uses_responses_lite(),
+            store: ret.map_or(cfg.store_responses, |(_, _, s)| *s),
+            max_output_tokens: cfg.max_output_tokens,
+            prompt_cache_key: profile.prompt_cache_key.clone(),
+            prompt_cache_retention: (!mutated(Mutation::PromptCacheRetentionDropped))
+                .then(|| cfg.effective_prompt_cache_retention(p.model, &model))
+                .flatten(),
+            prompt_cache_ttl: (!mutated(Mutation::PromptCacheTtlDropped))
+                .then(|| cfg.effective_prompt_cache_ttl(p.model, &model))
+                .flatten(),
+            verbosity: p.model.supports_verbosity().then(|| "low".to_owned()),
+            format: cfg
                 .strict_json_schema
                 .as_ref()
                 .map(canonicalize_strict_json_schema)
                 .transpose()?,
-            service_tier: policy
-                .service_tier
-                .request_value(policy.model)
-                .map(str::to_owned),
-            session_id: profile.session_id().to_owned(),
-            thread_id: profile.thread_id().to_owned(),
-            reasoning_effort: policy.thinking.as_str().to_owned(),
-            access_programs: config
-                .cyber_access_program_for(policy.model)
-                .map(|cyber| to_raw_value(&AccessPrograms { cyber }))
+            service_tier: p.service_tier.request_value(p.model).map(str::to_owned),
+            session_id: profile.session_id.clone(),
+            thread_id: profile.thread_id.clone(),
+            reasoning_effort: p.thinking.as_str().to_owned(),
+            access_programs: cfg
+                .cyber_access_program_for(p.model)
+                .map(|cyber| to_raw_value(&serde_json::json!({ "cyber": cyber })))
                 .transpose()?,
-            provider: config
-                .responses_gateway
-                .as_deref()
-                .and_then(crate::client::transport::ResponsesGateway::openrouter_provider)
+            provider: gw
+                .and_then(ResponsesGateway::openrouter_provider)
                 .map(to_raw_value)
                 .transpose()?,
-            provider_options: config
-                .responses_gateway
-                .as_deref()
-                .and_then(crate::client::transport::ResponsesGateway::vercel_provider_options)
-                .map(|options| to_raw_value(&options))
+            provider_options: gw
+                .and_then(ResponsesGateway::vercel_provider_options)
+                .map(|o| to_raw_value(&o))
                 .transpose()?,
-            reasoning_effort_updates: policy.model.supports_reasoning_effort_updates()
-                && retained.map_or(config.model_id_prefix.is_none(), |retained| {
-                    retained.model_id_prefix.is_none()
-                }),
-            custom_tools_as_functions: config.sends_custom_tools_as_functions(policy.model),
+            reasoning_effort_updates: p.model.supports_reasoning_effort_updates()
+                && ret.map_or(cfg.model_id_prefix.is_none(), |(pfx, _, _)| pfx.is_none()),
+            custom_tools_as_functions: cfg.sends_custom_tools_as_functions(p.model),
             strip_image_detail: matches!(
-                policy.model,
-                crate::client::Model::Sol
-                    | crate::client::Model::Terra
-                    | crate::client::Model::Luna
-                    | crate::client::Model::Astra
-                    | crate::client::Model::DaybreakBlue
-                    | crate::client::Model::DaybreakRed
+                p.model,
+                Model::Sol
+                    | Model::Terra
+                    | Model::Luna
+                    | Model::Astra
+                    | Model::DaybreakBlue
+                    | Model::DaybreakRed
             ),
         })
     }
@@ -1344,18 +1293,19 @@ impl RenderTemplate {
         continuation: Option<(&str, usize)>,
         logical_turn: u64,
     ) -> Result<String, serde_json::Error> {
-        let wire = plan::WireMemo::default();
+        let wire = WireMemo::default();
+        let cont = continuation
+            .filter(|_| self.store)
+            .map(|(previous_response_id, sent)| Continuation {
+                previous_response_id,
+                sent,
+            });
         ResponseCreate::from_template(
             Cow::Borrowed(self),
             canonical,
-            continuation
-                .filter(|_| self.store)
-                .map(|(previous_response_id, sent)| Continuation {
-                    previous_response_id,
-                    sent,
-                }),
+            cont,
             None,
-            turn_id(&self.thread_id, logical_turn),
+            format!("{}:{logical_turn}", self.thread_id),
             None,
             false,
             &wire,
@@ -1376,12 +1326,12 @@ pub(crate) struct ResponseCreate<'a> {
     turn_id: String,
     turn_state: Option<&'a str>,
     hedge: bool,
-    wire: &'a plan::WireMemo,
+    wire: &'a WireMemo,
 }
 
 #[derive(Serialize)]
 struct PromptCacheOptionsWire {
-    ttl: crate::client::PromptCacheTtl,
+    ttl: PromptCacheTtl,
 }
 
 #[derive(Serialize)]
@@ -1404,7 +1354,7 @@ struct WireCreate<'a> {
     max_output_tokens: Option<u64>,
     prompt_cache_key: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
+    prompt_cache_retention: Option<PromptCacheRetention>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_options: Option<PromptCacheOptionsWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1423,63 +1373,60 @@ struct WireCreate<'a> {
 }
 
 impl Serialize for ResponseCreate<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let template = &*self.template;
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let t = &*self.template;
+        let text = (t.verbosity.is_some() || t.format.is_some()).then(|| TextControls {
+            verbosity: t.verbosity.as_deref(),
+            format: t.format.as_deref(),
+        });
+        let turn_metadata = serde_json::to_string(&TurnMetadata {
+            session_id: &t.session_id,
+            thread_id: &t.thread_id,
+            turn_id: &self.turn_id,
+            request_kind: if self.generate == Some(false) {
+                "prewarm"
+            } else {
+                "turn"
+            },
+            model: &t.model,
+            reasoning_effort: &t.reasoning_effort,
+        })
+        .map_err(serde::ser::Error::custom)?;
         WireCreate {
-            kind: template.websocket.then_some("response.create"),
-            model: &template.model,
+            kind: t.websocket.then_some("response.create"),
+            model: &t.model,
             previous_response_id: self.previous_response_id,
             input: &self.input,
             tools: self.tools.as_deref(),
             tool_choice: self.tool_choice,
             parallel_tool_calls: self.parallel_tool_calls,
             reasoning: ReasoningControls {
-                mode: template.reasoning_mode.as_deref(),
-                effort: &template.effort,
-                summary: template.summary.as_deref(),
-                context: template.lite.then_some("all_turns"),
+                mode: t.reasoning_mode.as_deref(),
+                effort: &t.effort,
+                summary: t.summary.as_deref(),
+                context: t.lite.then_some("all_turns"),
             },
-            store: template.store,
+            store: t.store,
             stream: true,
             include: ["reasoning.encrypted_content"],
-            max_output_tokens: template.max_output_tokens,
-            prompt_cache_key: &template.prompt_cache_key,
-            prompt_cache_retention: template.prompt_cache_retention,
-            prompt_cache_options: template
-                .prompt_cache_ttl
-                .map(|ttl| PromptCacheOptionsWire { ttl }),
-            text: TextControls {
-                verbosity: template.verbosity.as_deref(),
-                format: template.format.as_deref(),
-            }
-            .present(),
-            service_tier: template.service_tier.as_deref(),
+            max_output_tokens: t.max_output_tokens,
+            prompt_cache_key: &t.prompt_cache_key,
+            prompt_cache_retention: t.prompt_cache_retention,
+            prompt_cache_options: t.prompt_cache_ttl.map(|ttl| PromptCacheOptionsWire { ttl }),
+            text,
+            service_tier: t.service_tier.as_deref(),
             generate: self.generate,
             client_metadata: ClientMetadata {
-                session_id: &template.session_id,
-                thread_id: &template.thread_id,
-                responses_lite: (template.websocket && template.lite).then_some("true"),
-                turn_state: template.websocket.then_some(self.turn_state).flatten(),
-                turn_metadata: Some(SerializedTurnMetadata(TurnMetadata {
-                    session_id: &template.session_id,
-                    thread_id: &template.thread_id,
-                    turn_id: &self.turn_id,
-                    request_kind: if self.generate == Some(false) {
-                        "prewarm"
-                    } else {
-                        "turn"
-                    },
-                    model: &template.model,
-                    reasoning_effort: &template.reasoning_effort,
-                })),
+                session_id: &t.session_id,
+                thread_id: &t.thread_id,
+                responses_lite: (t.websocket && t.lite).then_some("true"),
+                turn_state: t.websocket.then_some(self.turn_state).flatten(),
+                turn_metadata: Some(&turn_metadata),
                 hedge: self.hedge.then_some("1"),
             },
-            access_programs: template.access_programs.as_deref(),
-            provider: template.provider.as_deref(),
-            provider_options: template.provider_options.as_deref(),
+            access_programs: t.access_programs.as_deref(),
+            provider: t.provider.as_deref(),
+            provider_options: t.provider_options.as_deref(),
         }
         .serialize(serializer)
     }
@@ -1488,8 +1435,8 @@ impl Serialize for ResponseCreate<'_> {
 impl<'a> ResponseCreate<'a> {
     pub(crate) const fn responses_lite(&self) -> bool {
         match &self.template {
-            Cow::Borrowed(template) => template.lite,
-            Cow::Owned(template) => template.lite,
+            Cow::Borrowed(t) => t.lite,
+            Cow::Owned(t) => t.lite,
         }
     }
 
@@ -1500,42 +1447,38 @@ impl<'a> ResponseCreate<'a> {
     }
 
     pub(crate) fn encode(&self) -> Result<String, serde_json::Error> {
-        match self.plan()? {
-            Some(plan) => plan.materialize(),
-            None => self.encode_measured(),
+        if let Some(plan) = self.plan()? {
+            return plan.materialize();
         }
-    }
-
-    fn encode_measured(&self) -> Result<String, serde_json::Error> {
-        let mut inserted = plan::Measure(0);
-        self.input.write_input(&mut inserted)?;
         let frame = serde_json::to_vec(self)?;
         let at = input_at(&frame)?;
-        let mut json =
-            Vec::with_capacity(frame.len() + usize::try_from(inserted.0).unwrap_or_default());
+        let mut json = Vec::with_capacity(frame.len());
         json.extend_from_slice(&frame[..at]);
         self.input.write_input(&mut json)?;
         json.extend_from_slice(&frame[at..]);
-        String::from_utf8(json).map_err(<serde_json::Error as serde::ser::Error>::custom)
+        utf8_json(json)
     }
 
     pub(crate) fn warmup(
         config: &'a ModelConfig,
-        model: crate::client::Model,
+        model: Model,
         thinking: Thinking,
         service_tier: ServiceTier,
         profile: &'a RequestProfile,
         turn_state: Option<&'a str>,
     ) -> Result<Self, serde_json::Error> {
-        Self::new(
-            config,
-            CreatePolicy::new(config.responses_transport, model, thinking, service_tier),
+        let policy = CreatePolicy::new(config.responses_transport, model, thinking, service_tier);
+        Ok(Self::from_template(
+            Cow::Owned(RenderTemplate::new(config, policy, profile)?),
             ResponsesInput::new(profile.prefix(), &[], None),
             None,
             Some(false),
-            profile,
+            profile.turn_id(),
             turn_state,
-        )
+            policy.hedge,
+            &profile.wire,
+            Some(profile),
+        ))
     }
 
     pub(crate) fn render(
@@ -1546,42 +1489,22 @@ impl<'a> ResponseCreate<'a> {
         profile: &'a RequestProfile,
         turn_state: Option<&'a str>,
     ) -> Result<Self, serde_json::Error> {
-        Self::new(
-            config,
-            policy,
-            canonical,
-            continuation,
-            None,
-            profile,
-            turn_state,
-        )
-    }
-
-    pub(crate) const fn with_tool_choice_none(mut self) -> Self {
-        self.tool_choice = "none";
-        self
-    }
-
-    fn new(
-        config: &'a ModelConfig,
-        policy: CreatePolicy,
-        canonical: ResponsesInput<'a>,
-        continuation: Option<Continuation<'a>>,
-        generate: Option<bool>,
-        profile: &'a RequestProfile,
-        turn_state: Option<&'a str>,
-    ) -> Result<Self, serde_json::Error> {
         Ok(Self::from_template(
             Cow::Owned(RenderTemplate::new(config, policy, profile)?),
             canonical,
             continuation,
-            generate,
+            None,
             profile.turn_id(),
             turn_state,
             policy.hedge,
             &profile.wire,
             Some(profile),
         ))
+    }
+
+    pub(crate) const fn with_tool_choice_none(mut self) -> Self {
+        self.tool_choice = "none";
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1593,34 +1516,34 @@ impl<'a> ResponseCreate<'a> {
         turn_id: String,
         turn_state: Option<&'a str>,
         hedge: bool,
-        wire: &'a plan::WireMemo,
+        wire: &'a WireMemo,
         profile: Option<&'a RequestProfile>,
     ) -> Self {
         let (input, previous_response_id) = match continuation {
-            Some(continuation) => (
-                canonical.after(continuation.sent),
-                Some(continuation.previous_response_id),
-            ),
+            Some(c) => (canonical.after(c.sent), Some(c.previous_response_id)),
             None => (canonical, None),
         };
-        let mut request_input = RequestInput {
-            input,
-            reasoning_effort_updates: template.reasoning_effort_updates,
-            custom_tools_as_functions: template.custom_tools_as_functions,
+        let rewrite = Rewrite {
             strip_image_detail: template.strip_image_detail,
+            custom_tools_as_functions: template.custom_tools_as_functions,
+            reasoning_effort_updates: template.reasoning_effort_updates,
             top_level_tools: !template.lite,
+        };
+        let mut req_input = RequestInput {
+            input,
+            rewrite,
             prefix: None,
         };
-        request_input.prefix = profile.and_then(|profile| profile.encoded_prefix(&request_input));
-        let tools = request_input
+        req_input.prefix = profile.and_then(|p| p.encoded_prefix(&req_input));
+        let tools = rewrite
             .top_level_tools
-            .then(|| top_level_tools(canonical, request_input.custom_tools_as_functions))
+            .then(|| top_level_tools(canonical, rewrite.custom_tools_as_functions))
             .flatten();
         let parallel_tool_calls = !template.lite;
         Self {
             template,
             previous_response_id,
-            input: request_input,
+            input: req_input,
             tools,
             tool_choice: "auto",
             parallel_tool_calls,
@@ -1642,15 +1565,269 @@ fn input_at(frame: &[u8]) -> Result<usize, serde_json::Error> {
         })
 }
 
-#[derive(Clone, Copy, Serialize)]
-struct AccessPrograms {
-    cyber: crate::client::CyberAccessProgram,
+fn utf8_json(bytes: Vec<u8>) -> Result<String, serde_json::Error> {
+    String::from_utf8(bytes).map_err(<serde_json::Error as serde::ser::Error>::custom)
+}
+
+pub(crate) struct RequestPlan {
+    head: Box<[u8]>,
+    tail: Box<[u8]>,
+    rewrite: Rewrite,
+    records: Box<[Arc<str>]>,
+    segments: Box<[Arc<HistorySegment>]>,
+    seg_start: usize,
+    hist_tail: Option<(Arc<Vec<ResponseItem>>, usize)>,
+    trailing: Option<ResponseItem>,
+    input_len: u64,
+}
+
+impl RequestPlan {
+    fn new(
+        frame: &[u8],
+        at: usize,
+        input: &RequestInput<'_>,
+        memo: &WireMemo,
+    ) -> Result<Option<Self>, serde_json::Error> {
+        let rewrite = input.rewrite;
+        let records: Box<[Arc<str>]> = match input.prefix {
+            Some(records) => records.into(),
+            None if input.input.first.is_empty() => Box::default(),
+            None => return Ok(None),
+        };
+        if !input.input.second.is_empty() {
+            return Ok(None);
+        }
+        let (mut items, mut bytes) = (0_u64, 0_u64);
+        for rec in &records {
+            assert!(rec.starts_with('='));
+            items += 1;
+            bytes += rec.len() as u64 - 1;
+        }
+        let (segments, seg_start, hist_tail) = match input.input.history {
+            Some(h) => {
+                let start = input.input.history_start.min(h.len());
+                let (segs, first, tail_start) = h.plan_segments(start);
+                let (n, b) = if let (0, Some(head)) = (start, h.head.as_ref()) {
+                    let (cn, cb) = memo.committed(head, rewrite)?;
+                    let (tn, tb) = rewrite.measure(h.tail.iter())?;
+                    (cn + tn, cb + tb)
+                } else {
+                    rewrite.measure(h.iter_from(start))?
+                };
+                items += n;
+                bytes += b;
+                (segs, first, Some((Arc::clone(&h.tail), tail_start)))
+            }
+            None => (Box::default(), 0, None),
+        };
+        let trailing = input.input.tail.filter(|i| rewrite.supports(i)).cloned();
+        let (tn, tb) = rewrite.measure(trailing.iter())?;
+        items += tn;
+        bytes += tb;
+        let (head, tail) = frame.split_at(at);
+        assert!(head.ends_with(b"[") && tail.starts_with(b"]"));
+        Ok(Some(Self {
+            head: head.into(),
+            tail: tail.into(),
+            rewrite,
+            records,
+            segments,
+            seg_start,
+            hist_tail,
+            trailing,
+            input_len: bytes + items.saturating_sub(1),
+        }))
+    }
+
+    fn item_slice(&self, chunk: usize) -> Option<&[ResponseItem]> {
+        if let Some(seg) = self.segments.get(chunk) {
+            Some(
+                seg.items
+                    .get(if chunk == 0 { self.seg_start } else { 0 }..)
+                    .unwrap_or_default(),
+            )
+        } else if chunk == self.segments.len() {
+            Some(
+                self.hist_tail
+                    .as_ref()
+                    .and_then(|(t, s)| t.get(*s..))
+                    .unwrap_or_default(),
+            )
+        } else if chunk == self.segments.len() + 1 {
+            Some(self.trailing.as_slice())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn length(&self) -> u64 {
+        self.head.len() as u64 + self.input_len + self.tail.len() as u64
+    }
+
+    pub(crate) fn head(&self) -> &[u8] {
+        &self.head
+    }
+
+    pub(crate) fn materialize(&self) -> Result<String, serde_json::Error> {
+        let len = self.length();
+        let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or_default());
+        let mut cursor = Cursor::default();
+        while cursor.step(self, &mut out)? {}
+        assert_eq!(out.len() as u64, len);
+        assert_eq!(cursor.written, len);
+        utf8_json(out)
+    }
+
+    pub(crate) fn chunks(self: &Arc<Self>) -> Chunks {
+        Chunks {
+            plan: Arc::clone(self),
+            cursor: Cursor::default(),
+        }
+    }
+
+    pub(crate) fn input_json(&self) -> Result<String, serde_json::Error> {
+        let len = self.input_len + 2;
+        let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or_default());
+        out.push(b'[');
+        let mut cursor = Cursor {
+            stage: Stage::Record(0),
+            ..Cursor::default()
+        };
+        while cursor.stage != Stage::Tail {
+            cursor.write_next(self, &mut out)?;
+        }
+        out.push(b']');
+        assert_eq!(out.len() as u64, len);
+        utf8_json(out)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Head,
+    Record(usize),
+    Item(usize, usize),
+    Tail,
+    Done,
+}
+
+#[derive(Default)]
+struct Cursor {
+    stage: Stage,
+    separate: bool,
+    written: u64,
+}
+
+impl Cursor {
+    fn step(&mut self, plan: &RequestPlan, out: &mut Vec<u8>) -> Result<bool, serde_json::Error> {
+        let start = out.len();
+        let more = self.write_next(plan, out)?;
+        self.written += (out.len() - start) as u64;
+        assert!(self.written <= plan.length());
+        Ok(more)
+    }
+
+    fn write_next(
+        &mut self,
+        plan: &RequestPlan,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, serde_json::Error> {
+        loop {
+            match self.stage {
+                Stage::Head => {
+                    out.extend_from_slice(&plan.head);
+                    self.stage = Stage::Record(0);
+                    return Ok(true);
+                }
+                Stage::Record(i) => {
+                    let Some(rec) = plan.records.get(i) else {
+                        self.stage = Stage::Item(0, 0);
+                        continue;
+                    };
+                    self.stage = Stage::Record(i + 1);
+                    if std::mem::replace(&mut self.separate, true) {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(rec.get(1..).unwrap_or_default().as_bytes());
+                    return Ok(true);
+                }
+                Stage::Item(chunk, index) => {
+                    let Some(part) = plan.item_slice(chunk) else {
+                        self.stage = Stage::Tail;
+                        continue;
+                    };
+                    let Some(item) = part.get(index) else {
+                        self.stage = Stage::Item(chunk + 1, 0);
+                        continue;
+                    };
+                    self.stage = Stage::Item(chunk, index + 1);
+                    if plan.rewrite.supports(item) {
+                        if std::mem::replace(&mut self.separate, true) {
+                            out.push(b',');
+                        }
+                        serde_json::to_writer(&mut *out, &plan.rewrite.element(item))?;
+                        return Ok(true);
+                    }
+                }
+                Stage::Tail => {
+                    out.extend_from_slice(&plan.tail);
+                    self.stage = Stage::Done;
+                    return Ok(true);
+                }
+                Stage::Done => return Ok(false),
+            }
+        }
+    }
+}
+
+pub(crate) struct Chunks {
+    plan: Arc<RequestPlan>,
+    cursor: Cursor,
+}
+
+impl Iterator for Chunks {
+    type Item = Result<Bytes, serde_json::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut out = Vec::new();
+        loop {
+            match self.cursor.step(&self.plan, &mut out) {
+                Ok(true) if out.is_empty() => {}
+                Ok(true) => return Some(Ok(Bytes::from(out))),
+                Ok(false) => {
+                    assert_eq!(self.cursor.written, self.plan.length());
+                    return None;
+                }
+                Err(error) => {
+                    self.cursor.stage = Stage::Done;
+                    return Some(Err(error));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct PlanSource(pub(crate) Arc<RequestPlan>);
+
+impl BodySource for PlanSource {
+    fn length(&self) -> u64 {
+        self.0.length()
+    }
+
+    fn open(&self) -> BodyChunks {
+        Box::pin(nanocode_sync::stream::iter(self.0.chunks().map(|chunk| {
+            chunk.map_err(|e| {
+                nanocode_http::layer::Error::new(format!("encode a Responses request: {e}"))
+            })
+        })))
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct CreatePolicy {
-    transport: crate::client::ResponsesTransport,
-    model: crate::client::Model,
+    transport: ResponsesTransport,
+    model: Model,
     thinking: Thinking,
     service_tier: ServiceTier,
     hedge: bool,
@@ -1658,8 +1835,8 @@ pub(crate) struct CreatePolicy {
 
 impl CreatePolicy {
     pub(crate) const fn new(
-        transport: crate::client::ResponsesTransport,
-        model: crate::client::Model,
+        transport: ResponsesTransport,
+        model: Model,
         thinking: Thinking,
         service_tier: ServiceTier,
     ) -> Self {
@@ -1697,15 +1874,6 @@ struct TextControls<'a> {
     format: Option<&'a RawValue>,
 }
 
-impl<'a> TextControls<'a> {
-    const fn present(self) -> Option<Self> {
-        match (self.verbosity, self.format) {
-            (None, None) => None,
-            _ => Some(self),
-        }
-    }
-}
-
 #[derive(Clone, Serialize)]
 struct ClientMetadata<'a> {
     session_id: &'a str,
@@ -1713,14 +1881,14 @@ struct ClientMetadata<'a> {
     #[serde(rename = "ws_request_header_x_openai_internal_codex_responses_lite")]
     #[serde(skip_serializing_if = "Option::is_none")]
     responses_lite: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "x-codex-turn-state")]
+    #[serde(skip_serializing_if = "Option::is_none", rename = "x-codex-turn-state")]
     turn_state: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "x-codex-turn-metadata")]
-    turn_metadata: Option<SerializedTurnMetadata<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "x-nanocode-hedge")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        rename = "x-codex-turn-metadata"
+    )]
+    turn_metadata: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "x-nanocode-hedge")]
     hedge: Option<&'static str>,
 }
 
@@ -1734,159 +1902,132 @@ struct TurnMetadata<'a> {
     reasoning_effort: &'a str,
 }
 
-#[derive(Clone)]
-struct SerializedTurnMetadata<'a>(TurnMetadata<'a>);
-
-impl Serialize for SerializedTurnMetadata<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let value = serde_json::to_string(&self.0).map_err(serde::ser::Error::custom)?;
-        serializer.serialize_str(&value)
+fn render_sim_json(
+    config: &ModelConfig,
+    model: Model,
+    canonical: ResponsesInput<'_>,
+    continuation: Option<Continuation<'_>>,
+    profile: &RequestProfile,
+    tool_choice_none: bool,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let policy = CreatePolicy::new(
+        ResponsesTransport::Https,
+        model,
+        Thinking::Medium,
+        ServiceTier::default(),
+    );
+    let mut c = ResponseCreate::render(config, policy, canonical, continuation, profile, None)?;
+    if tool_choice_none {
+        c = c.with_tool_choice_none();
     }
+    serde_json::from_str(&c.encode()?)
 }
 
 #[doc(hidden)]
 pub fn render_json_for_sim(
     config: &ModelConfig,
-    model: crate::client::Model,
+    model: Model,
     canonical: ResponsesInput<'_>,
     continuation: Option<Continuation<'_>>,
     profile: &RequestProfile,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    let policy = CreatePolicy::new(
-        crate::client::ResponsesTransport::Https,
-        model,
-        Thinking::Medium,
-        ServiceTier::default(),
-    );
-    let create = ResponseCreate::render(config, policy, canonical, continuation, profile, None)?;
-    let body = create.encode()?;
-    serde_json::from_str(&body)
+    render_sim_json(config, model, canonical, continuation, profile, false)
 }
 
 #[doc(hidden)]
 pub fn render_local_compaction_json_for_sim(
     config: &ModelConfig,
-    model: crate::client::Model,
+    model: Model,
     canonical: ResponsesInput<'_>,
     profile: &RequestProfile,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    let policy = CreatePolicy::new(
-        crate::client::ResponsesTransport::Https,
-        model,
-        Thinking::Medium,
-        ServiceTier::default(),
-    );
-    let create = ResponseCreate::render(config, policy, canonical, None, profile, None)?
-        .with_tool_choice_none();
-    let body = create.encode()?;
-    serde_json::from_str(&body)
+    render_sim_json(config, model, canonical, None, profile, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::__private::shared_request_prefix;
-    use crate::client::{MessageRole, Model};
+    use crate::{__private::shared_request_prefix, client::MessageRole};
     use nanocode_types::responses::CustomToolFormat;
+    use serde_json::{Value, from_str, json};
 
-    fn render_parallel_tool_calls(model: Model, tools: Vec<ToolDefinition>) -> bool {
-        let config = ModelConfig::for_sim(model);
-        let prefix =
-            shared_request_prefix("cache-key", tools, "system prompt").expect("prefix serializes");
-        let profile = RequestProfile::new("session-1", "cache-key", prefix);
-        let template = RenderTemplate::resolve(
-            &config,
-            model,
-            config.thinking,
-            config.service_tier,
-            &profile,
-        )
-        .expect("template resolves");
+    fn render(
+        model: Model,
+        thinking: Thinking,
+        tools: Vec<ToolDefinition>,
+        text: &str,
+        cont: Option<(&str, usize)>,
+        turn: u64,
+    ) -> (RequestProfile, String) {
+        let mut cfg = ModelConfig::for_sim(model);
+        cfg.thinking = thinking;
+        let pfx = shared_request_prefix("cache-key", tools, "system").unwrap();
+        let prof = RequestProfile::new("session-1", "cache-key", pfx);
+        let tpl = RenderTemplate::resolve(&cfg, model, thinking, cfg.service_tier, &prof).unwrap();
         let user = [ResponseItem::message(
             MessageRole::User,
-            [ContentItem::input_text("hello")],
+            [ContentItem::input_text(text)],
         )];
-        let encoded = template
-            .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
-            .expect("request renders");
-        let payload: serde_json::Value = serde_json::from_str(&encoded).expect("valid json");
-        let first = payload["parallel_tool_calls"]
+        let body = tpl
+            .render(ResponsesInput::new(prof.prefix(), &user, None), cont, turn)
+            .unwrap();
+        (prof, body)
+    }
+
+    fn parallel_calls(model: Model, tools: Vec<ToolDefinition>) -> bool {
+        let th = ModelConfig::for_sim(model).thinking;
+        let (prof, first) = render(model, th, tools.clone(), "hello", None, 1);
+        let val = from_str::<Value>(&first).unwrap()["parallel_tool_calls"]
             .as_bool()
-            .expect("parallel_tool_calls boolean");
-        let continued = template
-            .render(
-                ResponsesInput::new(profile.prefix(), &user, None),
-                Some(("resp_prev", profile.prefix().len())),
-                2,
-            )
-            .expect("continuation request renders");
-        let continued_payload: serde_json::Value =
-            serde_json::from_str(&continued).expect("valid json");
-        assert_eq!(
-            continued_payload["parallel_tool_calls"].as_bool(),
-            Some(first)
+            .unwrap();
+        let (_, cont) = render(
+            model,
+            th,
+            tools,
+            "hello",
+            Some(("resp_prev", prof.prefix().len())),
+            2,
         );
-        first
+        assert_eq!(
+            from_str::<Value>(&cont).unwrap()["parallel_tool_calls"].as_bool(),
+            Some(val)
+        );
+        val
     }
 
     #[test]
     fn lite_models_always_disable_parallel_tool_calls() {
-        let code_mode_tools = vec![
-            ToolDefinition::custom(
-                "exec",
-                "run js",
-                CustomToolFormat::grammar("lark", "start: /.+/"),
-            ),
-            ToolDefinition::function(
-                "wait",
-                "wait for cell",
-                serde_json::json!({"type": "object", "properties": {}}),
-            ),
+        let empty = json!({"type": "object", "properties": {}});
+        let g = CustomToolFormat::grammar("lark", "start: /.+/");
+        let code = vec![
+            ToolDefinition::custom("exec", "run js", g.clone()),
+            ToolDefinition::function("wait", "wait for cell", empty.clone()),
         ];
-        let direct_mode_tools = vec![
-            ToolDefinition::function(
-                "exec_command",
-                "run command",
-                serde_json::json!({"type": "object", "properties": {}}),
-            ),
-            ToolDefinition::custom(
-                "apply_patch",
-                "edit files",
-                CustomToolFormat::grammar("lark", "start: /.+/"),
-            ),
+        let direct = vec![
+            ToolDefinition::function("exec_command", "run command", empty),
+            ToolDefinition::custom("apply_patch", "edit files", g),
         ];
-        let namespaced_code_mode = vec![ToolDefinition::namespace(
-            DEFAULT_FUNCTION_NAMESPACE,
-            "",
-            code_mode_tools.clone(),
-        )];
-        let namespaced_direct_mode = vec![ToolDefinition::namespace(
-            DEFAULT_FUNCTION_NAMESPACE,
-            "",
-            direct_mode_tools.clone(),
-        )];
-
-        for model in [Model::Sol62, Model::Astra62, Model::Astra63] {
-            assert!(!render_parallel_tool_calls(model, code_mode_tools.clone()));
-            assert!(!render_parallel_tool_calls(
-                model,
-                namespaced_code_mode.clone()
-            ));
-            assert!(!render_parallel_tool_calls(
-                model,
-                direct_mode_tools.clone()
-            ));
-            assert!(!render_parallel_tool_calls(
-                model,
-                namespaced_direct_mode.clone()
-            ));
-            assert!(!render_parallel_tool_calls(model, Vec::new()));
+        let cases = [
+            code.clone(),
+            vec![ToolDefinition::namespace(
+                DEFAULT_FUNCTION_NAMESPACE,
+                "",
+                code,
+            )],
+            direct.clone(),
+            vec![ToolDefinition::namespace(
+                DEFAULT_FUNCTION_NAMESPACE,
+                "",
+                direct.clone(),
+            )],
+            Vec::new(),
+        ];
+        for m in [Model::Sol62, Model::Astra62, Model::Astra63] {
+            for tools in &cases {
+                assert!(!parallel_calls(m, tools.clone()));
+            }
         }
-        let custom: Model = "gpt-5.4".parse().expect("custom model");
-        assert!(render_parallel_tool_calls(custom, direct_mode_tools));
+        assert!(parallel_calls("gpt-5.4".parse().unwrap(), direct));
     }
 
     #[test]
@@ -1896,75 +2037,33 @@ mod tests {
             (Thinking::High, "high"),
             (Thinking::Xhigh, "xhigh"),
         ];
-        let user = [ResponseItem::message(
-            MessageRole::User,
-            [ContentItem::input_text("solve the task")],
-        )];
-
-        for model in [Model::Astra62, Model::Sol62] {
-            for (thinking, expected) in levels {
-                assert!(model.supports_thinking(thinking));
-                let mut config = ModelConfig::for_sim(model);
-                config.thinking = thinking;
-                let prefix = shared_request_prefix("cache-key", Vec::new(), "system")
-                    .expect("prefix serializes");
-                let profile = RequestProfile::new("sess-effort", "cache-key", prefix);
-                let template = RenderTemplate::resolve(
-                    &config,
-                    model,
-                    thinking,
-                    config.service_tier,
-                    &profile,
-                )
-                .expect("template resolves");
-                let encoded = template
-                    .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
-                    .expect("request renders");
-                let payload: serde_json::Value =
-                    serde_json::from_str(&encoded).expect("valid json");
-                assert_eq!(payload["model"], model.as_str());
-                assert_eq!(payload["reasoning"]["effort"], expected);
+        for m in [Model::Astra62, Model::Sol62] {
+            for (th, exp) in levels {
+                assert!(m.supports_thinking(th));
+                let (_, body) = render(m, th, Vec::new(), "solve the task", None, 1);
+                let v: Value = from_str(&body).unwrap();
+                assert_eq!(v["model"], m.as_str());
+                assert_eq!(v["reasoning"]["effort"], exp);
             }
         }
-
-        for model_id in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
-            let model: Model = model_id.parse().expect("custom model parses");
-            for (thinking, expected) in levels {
-                assert!(model.supports_thinking(thinking));
-                let mut config = ModelConfig::for_sim(model);
-                config.thinking = thinking;
-                let prefix = shared_request_prefix("cache-key", Vec::new(), "system")
-                    .expect("prefix serializes");
-                let profile = RequestProfile::new("sess-effort", "cache-key", prefix);
-                let template = RenderTemplate::resolve(
-                    &config,
-                    model,
-                    thinking,
-                    config.service_tier,
-                    &profile,
-                )
-                .expect("template resolves");
-                let encoded = template
-                    .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
-                    .expect("request renders");
-                let responses_payload: serde_json::Value =
-                    serde_json::from_str(&encoded).expect("valid json");
-                assert_eq!(responses_payload["reasoning"]["effort"], expected);
-
-                for subscription in [false, true] {
-                    let (anthropic_json, _, _) =
-                        crate::client::transport::anthropic::translate_request(
-                            &encoded,
-                            subscription,
-                        )
-                        .expect("translates to anthropic");
-                    let payload: serde_json::Value =
-                        serde_json::from_str(&anthropic_json).expect("valid json");
-                    assert_eq!(payload["model"], model_id);
-                    assert_eq!(payload["output_config"]["effort"], expected);
-                    assert_eq!(payload["thinking"]["type"], "adaptive");
+        for id in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+            let m: Model = id.parse().unwrap();
+            for (th, exp) in levels {
+                assert!(m.supports_thinking(th));
+                let (_, body) = render(m, th, Vec::new(), "solve the task", None, 1);
+                assert_eq!(
+                    from_str::<Value>(&body).unwrap()["reasoning"]["effort"],
+                    exp
+                );
+                for sub in [false, true] {
+                    let (aj, _, _) =
+                        crate::client::transport::anthropic::translate_request(&body, sub).unwrap();
+                    let v: Value = from_str(&aj).unwrap();
+                    assert_eq!(v["model"], id);
+                    assert_eq!(v["output_config"]["effort"], exp);
+                    assert_eq!(v["thinking"]["type"], "adaptive");
                     assert_eq!(
-                        payload["context_management"]["edits"][0]["type"],
+                        v["context_management"]["edits"][0]["type"],
                         "clear_thinking_20251015"
                     );
                 }

@@ -78,21 +78,18 @@ pub struct RemoteCatalogs {
 impl RemoteCatalogs {
     #[must_use]
     pub fn lease(&self, catalog_hash: &str) -> Option<CatalogLease> {
-        self.held(catalog_hash).map(|definitions| CatalogLease {
-            catalog_hash: catalog_hash.to_owned(),
-            definitions,
-        })
-    }
-
-    fn held(&self, catalog_hash: &str) -> Option<Arc<Vec<ToolDefinition>>> {
         self.held
             .read(|held| held.get(catalog_hash).and_then(Weak::upgrade))
+            .map(|definitions| CatalogLease {
+                catalog_hash: catalog_hash.to_owned(),
+                definitions,
+            })
     }
 
     fn keep(&self, catalog_hash: &str, parsed: Vec<ToolDefinition>) -> Arc<Vec<ToolDefinition>> {
         let parsed = Arc::new(parsed);
         self.held.update(|held| {
-            held.retain(|_, definitions| definitions.strong_count() > 0);
+            held.retain(|_, defs| defs.strong_count() > 0);
             if let Some(kept) = held.get(catalog_hash).and_then(Weak::upgrade) {
                 return kept;
             }
@@ -114,32 +111,30 @@ impl RemoteCatalogs {
         let claimed = fields.remove(CATALOG_HASH);
         let lease = match fields.remove(DEFINITIONS) {
             Some(raw) => {
-                let catalog_hash = digest(raw.get());
-                match offered
-                    .filter(|offered| offered.catalog_hash == catalog_hash)
-                    .or_else(|| self.lease(&catalog_hash))
-                {
-                    Some(lease) => lease,
-                    None => CatalogLease {
-                        definitions: self.keep(
-                            &catalog_hash,
-                            serde_json::from_str(raw.get()).map_err(error)?,
-                        ),
-                        catalog_hash,
-                    },
-                }
+                let hash = digest(raw.get());
+                offered
+                    .filter(|o| o.catalog_hash == hash)
+                    .or_else(|| self.lease(&hash))
+                    .map_or_else(
+                        || {
+                            Ok(CatalogLease {
+                                definitions: self
+                                    .keep(&hash, serde_json::from_str(raw.get()).map_err(error)?),
+                                catalog_hash: hash,
+                            })
+                        },
+                        Ok,
+                    )?
             }
             None => {
-                let catalog_hash: String = claimed
+                let hash: String = claimed
                     .ok_or_else(|| error("missing field `definitions`"))
                     .and_then(|raw| serde_json::from_str(raw.get()).map_err(error))?;
-                offered
-                    .filter(|offered| offered.catalog_hash == catalog_hash)
-                    .ok_or_else(|| {
-                        error(format!(
-                            "catalog {catalog_hash} came without definitions the brain did not offer to hold"
-                        ))
-                    })?
+                offered.filter(|o| o.catalog_hash == hash).ok_or_else(|| {
+                    error(format!(
+                        "catalog {hash} came without definitions the brain did not offer to hold"
+                    ))
+                })?
             }
         };
         let kind = fields

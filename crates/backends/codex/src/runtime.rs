@@ -8,9 +8,11 @@ use nanocode_agent_core::{
     backend::BackendFuture,
 };
 use std::sync::Arc;
+
 type Hook = Arc<dyn Fn(CodexBuilder) -> Result<CodexBuilder> + Send + Sync>;
 type Route = Arc<dyn Fn(&HarnessRequest) -> Option<OpenAi> + Send + Sync>;
 type Direct = Arc<dyn Fn(&HarnessRequest) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct CodexHarness {
     client: OpenAi,
@@ -80,6 +82,7 @@ impl CodexHarness {
         self.settings.tools = Some(AgentTools::Shared(tools));
         self
     }
+
     #[must_use]
     pub fn tools_factory<F>(mut self, factory: F) -> Self
     where
@@ -177,19 +180,18 @@ impl RuntimeBackend for CodexHarness {
         let client = self
             .client_for
             .as_ref()
-            .and_then(|client_for| client_for(&spec))
+            .and_then(|f| f(&spec))
             .unwrap_or_else(|| self.client.clone());
         let settings = settings.or(&self.settings.clone().or(&defaults));
         let configure = self.configure.clone();
-        let direct = self
-            .direct_tools_for
-            .as_ref()
-            .is_some_and(|direct_tools_for| direct_tools_for(&spec));
-        let direct_subagents = self.direct_subagents;
-        let headless = self.headless;
-        let codesign = self.codesign;
-        let deadline = self.deadline;
-        let reasoning_summary = self.reasoning_summary;
+        let direct = self.direct_tools_for.as_ref().is_some_and(|f| f(&spec));
+        let (direct_subagents, headless, codesign, deadline, reasoning_summary) = (
+            self.direct_subagents,
+            self.headless,
+            self.codesign,
+            self.deadline,
+            self.reasoning_summary,
+        );
         Box::pin(async move {
             let remote = settings
                 .tools
@@ -218,18 +220,18 @@ impl RuntimeBackend for CodexHarness {
                 .headless(headless)
                 .codesign(codesign)
                 .workspace(workspace.to_path_buf());
-            if let Some(deadline) = deadline {
-                builder = builder.deadline(deadline);
+            if let Some(d) = deadline {
+                builder = builder.deadline(d);
             }
-            if let Some(reasoning_summary) = reasoning_summary {
-                builder = builder.reasoning_summary(reasoning_summary);
+            if let Some(s) = reasoning_summary {
+                builder = builder.reasoning_summary(s);
             }
-            if let Some(instructions) = settings.instructions {
-                builder = builder.instructions(instructions);
+            if let Some(i) = settings.instructions {
+                builder = builder.instructions(i);
             }
-            for (model, instructions) in &settings.model_instructions {
-                if let Some(model) = model.as_codex() {
-                    builder = builder.model_instructions(model, Arc::clone(instructions));
+            for (m, i) in &settings.model_instructions {
+                if let Some(m) = m.as_codex() {
+                    builder = builder.model_instructions(m, Arc::clone(i));
                 }
             }
             if let Some(images) = settings.images {
@@ -245,84 +247,88 @@ impl RuntimeBackend for CodexHarness {
                         .normalize_reasoning_mode(preferred),
                 );
             }
-            {
+            #[cfg(not(target_family = "wasm"))]
+            let providers = settings.providers;
+            let tools = settings
+                .tools
+                .unwrap_or_else(|| AgentTools::Shared(nanocode_tool_host::Tools::default()));
+            let process_store = spec.durable_state.as_ref().map(|s| s.shared_store());
+            builder = builder.tools_factory(move |handle| {
                 #[cfg(not(target_family = "wasm"))]
-                let providers = settings.providers;
-                let tools = settings
-                    .tools
-                    .unwrap_or_else(|| AgentTools::Shared(nanocode_tool_host::Tools::default()));
-                let process_store = spec
-                    .durable_state
-                    .as_ref()
-                    .map(|state| state.shared_store());
-                builder = builder.tools_factory(move |handle| {
-                    #[cfg(not(target_family = "wasm"))]
-                    let workspace = placement.working_directory(handle.session_id())
-                        .map_err(|error| nanocode_tool_host::ToolsBuildError::HostInitialization(error.to_string()))?
-                        .map_or_else(|| Arc::clone(&workspace), Arc::from);
-                    let mut selected = tools.materialize(handle.clone())?;
-                    selected = services.prepare_tools(&handle, selected, process_store.clone())?;
-                    #[cfg(not(target_family = "wasm"))]
-                    if !selected.has_code_mode_host()
-                        && selected.workspace_enabled()
-                        && selected.workspace_source().is_none()
-                    {
-                        selected = selected.with_workspace_source(
-                            crate::builtin_tools::WorkspaceTools::with_process_executors(
-                                workspace.to_path_buf(),
-                                services.process_executors(),
-                            )
-                            .into_source(),
-                        );
-                    }
-                    use nanocode_tools::ToolCollection as _;
-                    selected = selected.add_shared_tools(
-                        subagents
-                            .as_ref()
-                            .map(|subagents| {
-                                let authority = nanocode_agent_config::configuration::DelegationAuthority::Session;
-                                match direct {
-                                    true => subagents.direct_tools(handle, authority),
-                                    false => subagents.tools(handle, authority),
-                                }
-                            })
-                            .into_iter()
-                            .flatten()
-                            .chain(shared.iter().cloned()),
-                    )?;
-                    let builder = selected.into_builder();
-                    let builder = match direct {
-                        true => builder
-                            .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
-                            .web_search(false)
-                            .image_generation(false),
-                        false => builder,
-                    };
-                    #[cfg(not(target_family = "wasm"))]
-                    let builder = providers.iter().fold(builder, |builder, provider| {
-                        builder.shared_provider(provider.clone())
-                    });
-                    builder.build()
-                });
-            }
+                let workspace = placement
+                    .working_directory(handle.session_id())
+                    .map_err(|e| {
+                        nanocode_tool_host::ToolsBuildError::HostInitialization(e.to_string())
+                    })?
+                    .map_or_else(|| Arc::clone(&workspace), Arc::from);
+                let mut selected = services.prepare_tools(
+                    &handle,
+                    tools.materialize(handle.clone())?,
+                    process_store.clone(),
+                )?;
+                #[cfg(not(target_family = "wasm"))]
+                if !selected.has_code_mode_host()
+                    && selected.workspace_enabled()
+                    && selected.workspace_source().is_none()
+                {
+                    selected = selected.with_workspace_source(
+                        crate::builtin_tools::WorkspaceTools::with_process_executors(
+                            workspace.to_path_buf(),
+                            services.process_executors(),
+                        )
+                        .into_source(),
+                    );
+                }
+                use nanocode_tools::ToolCollection as _;
+                selected = selected.add_shared_tools(
+                    subagents
+                        .as_ref()
+                        .map(|s| {
+                            let auth =
+                                nanocode_agent_config::configuration::DelegationAuthority::Session;
+                            if direct {
+                                s.direct_tools(handle, auth)
+                            } else {
+                                s.tools(handle, auth)
+                            }
+                        })
+                        .into_iter()
+                        .flatten()
+                        .chain(shared.iter().cloned()),
+                )?;
+                let mut tb = selected.into_builder();
+                if direct {
+                    tb = tb
+                        .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+                        .web_search(false)
+                        .image_generation(false);
+                }
+                #[cfg(not(target_family = "wasm"))]
+                for p in &providers {
+                    tb = tb.shared_provider(p.clone());
+                }
+                tb.build()
+            });
             if spec.options.stateless_http {
                 builder = builder.stateless_http();
             }
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
             }
-
+            let parse_id = |raw: &str, label: &str| {
+                raw.parse().map_err(|e| {
+                    NanocodeError::InvalidRequest(format!(
+                        "invalid {label} Codex session identity: {e}"
+                    ))
+                })
+            };
             if let Some(state) = spec.durable_state {
                 use nanocode_durability::DurableAgentExt as _;
-                let session_id = state.state_id().parse().map_err(|error| {
-                    NanocodeError::InvalidRequest(format!(
-                        "invalid durable Codex session identity: {error}"
-                    ))
-                })?;
+                let session_id = parse_id(state.state_id(), "durable")?;
                 if fold_notice
                     && let Some(record) = state
                         .described_record()
-                        .filter(|record| record.initial.is_none())
+                        .filter(|r| r.initial.is_none())
                         .cloned()
                     && let Some(text) = host.initial_notice(
                         state.state_id(),
@@ -351,12 +357,9 @@ impl RuntimeBackend for CodexHarness {
                 )
                 .await?;
             } else if let Some(requested) = spec.options.session_id.as_deref() {
-                let session_id = requested.parse().map_err(|error| {
-                    NanocodeError::InvalidRequest(format!(
-                        "invalid Codex session identity: {error}"
-                    ))
-                })?;
-                builder = builder.session_id(session_id);
+                builder = builder.session_id(requested.parse().map_err(|e| {
+                    NanocodeError::InvalidRequest(format!("invalid Codex session identity: {e}"))
+                })?);
             }
             nanocode_trace::info_span!("codex.session.build").in_scope(|| builder.build())
         })

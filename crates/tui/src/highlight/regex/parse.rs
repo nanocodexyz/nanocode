@@ -1,1560 +1,947 @@
 use super::{
-    Anchor, CharType, Class, Emptiness, Error, LookBehindLength, Node, Repeat, class::CodePointSet,
-    fold, unicode,
+    Anchor, Class, CodePointSet, Error, Node, Repeat, fold_class, unicode, unravel_ignore_case,
 };
 
-const PARSE_DEPTH_MAX: u32 = 4_096;
-const HEXADECIMAL_RADIX: u32 = 16;
-const OCTAL_RADIX: u32 = 8;
-const DECIMAL_RADIX: u32 = 10;
-const SINGLE_DIGIT_BACKREF_MAX: u32 = 9;
-const POSIX_BRACKET_CLOSE: &str = ":]";
-const REPEAT_COUNT_MAX: u32 = 100_000;
-const BACKREF_NUMBER_MAX: u32 = 1_000;
-const HEX_DIGITS_BRACED_MAX: usize = 8;
-const HEX_DIGITS_BYTE_MAX: usize = 2;
-const HEX_DIGITS_UNICODE: usize = 4;
-const OCTAL_DIGITS_MAX: usize = 3;
-const OCTAL_DIGITS_AFTER_ZERO_MAX: usize = 2;
-const ASCII_LIMIT: u32 = 0x80;
-const CONTROL_MASK: u32 = 0x9f;
-const META_BIT: u32 = 0x80;
-const DELETE: u32 = 0x7f;
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Options {
     ignore_case: bool,
     extend: bool,
     multiline: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RepeatKind {
-    Operator,
-    Interval,
-}
-
 #[derive(Clone, Copy)]
-struct RepeatToken {
+struct RepeatSpec {
     lower: u32,
     upper: Option<u32>,
     greedy: bool,
     possessive: bool,
-    kind: RepeatKind,
-}
-
-#[derive(Clone, Copy)]
-enum Token {
-    End,
-    Char(char),
-    CodePoint(char),
-    CrudeByte(u8),
-    Repeat(RepeatToken),
-    Alternation,
-    GroupOpen,
-    GroupClose,
-    CharType { kind: CharType, negated: bool },
-    Property { negated: bool },
-    Anchor(Anchor),
-    Backref(usize),
-    ClassOpen,
-    AnyChar,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ClassToken {
-    End,
-    Char(char, bool),
-    CodePoint(char),
-    CrudeByte(u8),
-    Close,
-    Range,
-    CharType { kind: CharType, negated: bool },
-    Property { negated: bool },
-    PosixOpen,
-    Open,
-    And,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClassState {
     Start,
-    Value,
-    Range,
+    Value(u32),
+    Prop,
+    Range(u32),
     Complete,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ClassValue {
-    Undefined,
-    Single,
-    Multi,
-    Property,
-}
-
-pub(super) struct Parsed {
-    pub(super) root: Node,
-    pub(super) groups: usize,
+enum EscAtom {
+    Char(char),
+    Set(CodePointSet, bool),
+    Word(bool),
 }
 
 struct Parser<'a> {
     pattern: &'a str,
-    position: usize,
+    pos: usize,
     options: Options,
-    token: Token,
+    lb_neg: Option<bool>,
     groups: usize,
     names: Vec<(&'a str, Vec<usize>)>,
     depth: u32,
 }
 
-pub(super) fn parse(pattern: &str) -> Result<Parsed, Error> {
-    let mut parser = Parser {
+pub(super) fn parse(pattern: &str) -> Result<(Node, usize), Error> {
+    let mut p = Parser {
         pattern,
-        position: 0,
-        options: Options {
-            ignore_case: false,
-            extend: false,
-            multiline: false,
-        },
-        token: Token::End,
+        pos: 0,
+        options: Options::default(),
+        lb_neg: None,
         groups: 0,
         names: Vec::new(),
         depth: 0,
     };
-    parser.fetch()?;
-    let root = parser.alternatives(Terminator::End)?;
-    Ok(Parsed {
-        root,
-        groups: parser.groups,
-    })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Terminator {
-    End,
-    GroupClose,
-}
-
-impl Terminator {
-    const fn matches(self, token: Token) -> bool {
-        match self {
-            Self::End => matches!(token, Token::End),
-            Self::GroupClose => matches!(token, Token::GroupClose),
-        }
+    let root = p.alternatives(false)?;
+    if p.pos < p.pattern.len() {
+        return Err(Error("unmatched close parenthesis"));
     }
-}
-
-enum Bag {
-    Group(Node),
-    OptionsOnly(Options),
-    Node(Node),
+    Ok((root, p.groups))
 }
 
 impl<'a> Parser<'a> {
-    const fn at_end(&self) -> bool {
-        self.position >= self.pattern.len()
-    }
-
     fn peek(&self) -> Option<char> {
-        self.pattern[self.position..].chars().next()
+        self.pattern[self.pos..].chars().next()
     }
 
-    fn peek_is(&self, expected: char) -> bool {
-        self.peek() == Some(expected)
+    fn eat(&mut self, expected: char) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += expected.len_utf8();
+            true
+        } else {
+            false
+        }
     }
 
     fn next_char(&mut self) -> Option<char> {
-        let character = self.peek()?;
-        self.position += character.len_utf8();
-        Some(character)
-    }
-
-    const fn unfetch(&mut self, character: char) {
-        self.position -= character.len_utf8();
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
     }
 
     const fn enter(&mut self) -> Result<(), Error> {
         self.depth += 1;
-        if self.depth > PARSE_DEPTH_MAX {
-            return Err(Error::ParseDepthLimit);
+        if self.depth > 4_096 {
+            return Err(Error("parse depth limit"));
         }
         Ok(())
     }
 
-    fn leave(&mut self) {
-        assert!(self.depth > 0, "parse depth is entered before it is left");
-        self.depth -= 1;
-    }
-
-    fn scan_number(&mut self) -> Result<Option<u32>, Error> {
-        let start = self.position;
-        let mut value: u32 = 0;
-        while let Some(character) = self.peek() {
-            let Some(digit) = character.to_digit(DECIMAL_RADIX) else {
-                break;
-            };
-            self.position += 1;
-            value = value
-                .checked_mul(DECIMAL_RADIX)
-                .and_then(|value| value.checked_add(digit))
-                .filter(|value| i32::try_from(*value).is_ok())
-                .ok_or(Error::NumberTooBig)?;
+    fn skip_ignored(&mut self) -> Result<(), Error> {
+        loop {
+            if self.pattern[self.pos..].starts_with("(?#") {
+                self.pos += 3;
+                loop {
+                    match self.next_char() {
+                        None => return Err(Error("end pattern in group")),
+                        Some('\\') => _ = self.next_char(),
+                        Some(')') => break,
+                        Some(_) => {}
+                    }
+                }
+                continue;
+            }
+            if !self.options.extend {
+                return Ok(());
+            }
+            match self.peek() {
+                Some(' ' | '\t' | '\n' | '\r' | '\u{c}') => self.pos += 1,
+                Some('#') => while self.next_char().is_some_and(|c| c != '\n') {},
+                _ => return Ok(()),
+            }
         }
-        Ok((self.position > start).then_some(value))
     }
 
     fn scan_radix(
         &mut self,
         radix: u32,
-        minimum: usize,
-        maximum: usize,
+        min: usize,
+        max: usize,
+        i32_cap: bool,
     ) -> Result<(u32, usize), Error> {
-        let mut value: u32 = 0;
-        let mut digits = 0;
-        while digits < maximum {
-            let Some(character) = self.peek() else {
+        let (mut val, mut n) = (0_u32, 0);
+        while n < max {
+            let Some(d) = self
+                .peek()
+                .filter(char::is_ascii)
+                .and_then(|c| c.to_digit(radix))
+            else {
                 break;
             };
-            let Some(digit) = character.to_digit(radix).filter(|_| character.is_ascii()) else {
-                break;
-            };
-            self.position += 1;
-            digits += 1;
-            value = value
+            self.pos += 1;
+            n += 1;
+            val = val
                 .checked_mul(radix)
-                .and_then(|value| value.checked_add(digit))
-                .ok_or(Error::NumberTooBig)?;
+                .and_then(|v| v.checked_add(d))
+                .filter(|&v| !i32_cap || i32::try_from(v).is_ok())
+                .ok_or(Error("number too big"))?;
         }
-        if digits < minimum {
-            return Err(Error::InvalidCodePoint);
+        if n < min {
+            return Err(Error("invalid code point"));
         }
-        Ok((value, digits))
+        Ok((val, n))
     }
 
-    fn fetch(&mut self) -> Result<(), Error> {
-        self.token = self.fetch_token()?;
-        Ok(())
+    fn scan_number(&mut self) -> Result<Option<u32>, Error> {
+        let (v, n) = self.scan_radix(10, 0, usize::MAX, true)?;
+        Ok((n > 0).then_some(v))
     }
 
-    fn fetch_token(&mut self) -> Result<Token, Error> {
-        loop {
-            let Some(character) = self.next_char() else {
-                return Ok(Token::End);
-            };
-            if character == '\\' {
-                return self.fetch_escape();
-            }
-            let token = match character {
-                '.' => Token::AnyChar,
-                '*' => self.repeat(0, None, RepeatKind::Operator),
-                '+' => self.repeat(1, None, RepeatKind::Operator),
-                '?' => self.repeat(0, Some(1), RepeatKind::Operator),
-                '{' => match self.fetch_interval()? {
-                    Some(token) => token,
-                    None => Token::Char('{'),
-                },
-                '|' => Token::Alternation,
-                '(' => {
-                    if self.peek_is('?') {
-                        let saved = self.position;
-                        self.position += 1;
-                        if self.peek_is('#') {
-                            self.position += 1;
-                            loop {
-                                let Some(character) = self.next_char() else {
-                                    return Err(Error::EndPatternInGroup);
-                                };
-                                if character == '\\' {
-                                    self.next_char();
-                                } else if character == ')' {
-                                    break;
-                                }
-                            }
-                            continue;
-                        }
-                        self.position = saved;
-                    }
-                    Token::GroupOpen
-                }
-                ')' => Token::GroupClose,
-                '^' => Token::Anchor(Anchor::BeginLine),
-                '$' => Token::Anchor(Anchor::EndLine),
-                '[' => Token::ClassOpen,
-                '#' if self.options.extend => {
-                    while let Some(character) = self.next_char() {
-                        if character == '\n' {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                ' ' | '\t' | '\n' | '\r' | '\u{c}' if self.options.extend => continue,
-                other => Token::Char(other),
-            };
-            return Ok(token);
-        }
-    }
-
-    fn repeat(&mut self, lower: u32, upper: Option<u32>, kind: RepeatKind) -> Token {
-        let mut token = RepeatToken {
-            lower,
-            upper,
-            greedy: true,
-            possessive: false,
-            kind,
-        };
-        self.greedy_check(&mut token, true);
-        Token::Repeat(token)
-    }
-
-    fn greedy_check(&mut self, token: &mut RepeatToken, lazy_allowed: bool) {
-        if lazy_allowed && self.peek_is('?') && !token.possessive {
-            self.position += 1;
-            token.greedy = false;
-            token.possessive = false;
-            return;
-        }
-        token.greedy = true;
-        if self.peek_is('+') && token.kind == RepeatKind::Operator && !token.possessive {
-            self.position += 1;
-            token.possessive = true;
-        }
-    }
-
-    fn fetch_interval(&mut self) -> Result<Option<Token>, Error> {
-        let start = self.position;
-        if self.at_end() {
-            return Ok(None);
-        }
-        let mut abbreviated_lower = false;
-        let lower = match self.scan_number()? {
-            Some(lower) if lower > REPEAT_COUNT_MAX => return Err(Error::RepeatRangeTooBig),
-            Some(lower) => lower,
-            None => {
-                abbreviated_lower = true;
-                0
-            }
-        };
-        let invalid = |parser: &mut Self| {
-            parser.position = start;
-            Ok(None)
-        };
-        let Some(character) = self.next_char() else {
-            return invalid(self);
-        };
-        let mut fixed = false;
-        let upper = if character == ',' {
-            match self.scan_number()? {
-                Some(upper) if upper > REPEAT_COUNT_MAX => return Err(Error::RepeatRangeTooBig),
-                Some(upper) => Some(upper),
-                None if abbreviated_lower => return invalid(self),
-                None => None,
-            }
-        } else {
-            if abbreviated_lower {
-                return invalid(self);
-            }
-            self.unfetch(character);
-            fixed = true;
-            Some(lower)
-        };
-        if self.next_char() != Some('}') {
-            return invalid(self);
-        }
-        let mut token = RepeatToken {
-            lower,
-            upper,
-            greedy: true,
-            possessive: false,
-            kind: RepeatKind::Interval,
-        };
-        if let Some(upper) = upper
-            && lower > upper
-        {
-            token.possessive = true;
-            token.lower = upper;
-            token.upper = Some(lower);
-        }
-        self.greedy_check(&mut token, !fixed);
-        Ok(Some(Token::Repeat(token)))
-    }
-
-    fn fetch_escape(&mut self) -> Result<Token, Error> {
-        let Some(character) = self.next_char() else {
-            return Err(Error::EndPatternAtEscape);
-        };
-        let token = match character {
-            'w' => Token::CharType {
-                kind: CharType::Word,
-                negated: false,
-            },
-            'W' => Token::CharType {
-                kind: CharType::Word,
-                negated: true,
-            },
-            'b' => Token::Anchor(Anchor::WordBoundary),
-            'B' => Token::Anchor(Anchor::NotWordBoundary),
-            's' => Token::CharType {
-                kind: CharType::Space,
-                negated: false,
-            },
-            'S' => Token::CharType {
-                kind: CharType::Space,
-                negated: true,
-            },
-            'd' => Token::CharType {
-                kind: CharType::Digit,
-                negated: false,
-            },
-            'D' => Token::CharType {
-                kind: CharType::Digit,
-                negated: true,
-            },
-            'h' => Token::CharType {
-                kind: CharType::HexDigit,
-                negated: false,
-            },
-            'H' => Token::CharType {
-                kind: CharType::HexDigit,
-                negated: true,
-            },
-            'A' => Token::Anchor(Anchor::BeginBuffer),
-            'Z' => Token::Anchor(Anchor::SemiEndBuffer),
-            'z' => Token::Anchor(Anchor::EndBuffer),
-            'G' => Token::Anchor(Anchor::BeginPosition),
-            'y' | 'Y' | 'K' | 'R' | 'N' | 'O' | 'X' | 'g' => {
-                return Err(Error::Unsupported("escape"));
-            }
-            'o' if self.peek_is('{') => return Err(Error::Unsupported("braced octal escape")),
-            'x' if !self.at_end() => {
-                if self.peek_is('{') {
-                    self.position += 1;
-                    return self
-                        .braced_code_point(HEXADECIMAL_RADIX, HEX_DIGITS_BRACED_MAX)
-                        .map(Token::CodePoint);
-                }
-                let (code, _) = self.scan_radix(HEXADECIMAL_RADIX, 0, HEX_DIGITS_BYTE_MAX)?;
-                Token::CrudeByte(u8::try_from(code).expect("two hexadecimal digits fit a byte"))
-            }
-            'u' if !self.at_end() => {
-                let (code, _) =
-                    self.scan_radix(HEXADECIMAL_RADIX, HEX_DIGITS_UNICODE, HEX_DIGITS_UNICODE)?;
-                Token::CodePoint(char::from_u32(code).ok_or(Error::InvalidCodePoint)?)
-            }
-            '1'..='9' => {
-                self.unfetch(character);
-                let before = self.position;
-                match self.scan_number() {
-                    Ok(Some(number))
-                        if number <= BACKREF_NUMBER_MAX
-                            && (number as usize <= self.groups
-                                || number <= SINGLE_DIGIT_BACKREF_MAX) =>
-                    {
-                        Token::Backref(number as usize)
-                    }
-                    _ => {
-                        self.position = before;
-                        if matches!(character, '8' | '9') {
-                            self.position += 1;
-                            Token::Char(character)
-                        } else {
-                            self.octal(OCTAL_DIGITS_MAX)?
-                        }
-                    }
-                }
-            }
-            '0' => self.octal(OCTAL_DIGITS_AFTER_ZERO_MAX)?,
-            'k' if !self.at_end() => {
-                let next = self.peek().expect("not at end");
-                if next == '<' || next == '\'' {
-                    self.position += 1;
-                    return self.named_backref(next);
-                }
-                Token::Char('k')
-            }
-            'p' | 'P' if self.peek_is('{') => {
-                self.position += 1;
-                let mut negated = character == 'P';
-                if self.peek_is('^') {
-                    self.position += 1;
-                    negated = !negated;
-                }
-                Token::Property { negated }
-            }
-            other => {
-                self.unfetch(other);
-                let value = self.escaped_value()?;
-                if value == other as u32 {
-                    Token::Char(other)
-                } else {
-                    Token::CodePoint(char::from_u32(value).ok_or(Error::InvalidCodePoint)?)
-                }
-            }
-        };
-        Ok(token)
-    }
-
-    fn octal(&mut self, maximum: usize) -> Result<Token, Error> {
-        let (code, _) = self.scan_radix(OCTAL_RADIX, 0, maximum)?;
-        let byte = u8::try_from(code).map_err(|_| Error::NumberTooBig)?;
-        Ok(Token::CrudeByte(byte))
-    }
-
-    fn braced_code_point(&mut self, radix: u32, maximum: usize) -> Result<char, Error> {
-        let (code, digits) = self.scan_radix(radix, 0, maximum)?;
-        if let Some(next) = self.peek()
-            && next.is_digit(radix)
-            && next.is_ascii()
-        {
-            return Err(Error::TooLongWideCharValue);
-        }
-        if digits == 0 || !self.peek_is('}') {
-            return Err(Error::Unsupported("code point sequence"));
-        }
-        self.position += 1;
-        char::from_u32(code).ok_or(Error::InvalidCodePoint)
-    }
-
-    fn escaped_value(&mut self) -> Result<u32, Error> {
-        let Some(character) = self.next_char() else {
-            return Err(Error::EndPatternAtEscape);
-        };
-        let value = match character {
-            'M' => {
-                if self.next_char().ok_or(Error::EndPatternAtMeta)? != '-' {
-                    return Err(Error::MetaCodeSyntax);
-                }
-                let mut code = self.next_char().ok_or(Error::EndPatternAtMeta)? as u32;
-                if code == '\\' as u32 {
-                    code = self.escaped_value()?;
-                }
-                (code & 0xff) | META_BIT
-            }
-            'C' => {
-                if self.next_char().ok_or(Error::EndPatternAtControl)? != '-' {
-                    return Err(Error::ControlCodeSyntax);
-                }
-                self.control()?
-            }
-            'c' => self.control()?,
-            other => backslash_value(other) as u32,
-        };
-        Ok(value)
-    }
-
-    fn control(&mut self) -> Result<u32, Error> {
-        let character = self.next_char().ok_or(Error::EndPatternAtControl)?;
-        if character == '?' {
-            return Ok(DELETE);
-        }
-        let mut code = character as u32;
-        if character == '\\' {
-            code = self.escaped_value()?;
-        }
-        Ok(code & CONTROL_MASK)
-    }
-
-    fn named_backref(&mut self, opening: char) -> Result<Token, Error> {
+    fn scan_delimited(&mut self, opening: char) -> Result<&'a str, Error> {
         let closing = if opening == '<' { '>' } else { '\'' };
-        let start = self.position;
+        let start = self.pos;
         loop {
             match self.next_char() {
-                None => return Err(Error::InvalidGroupName),
-                Some(character) if character == closing => break,
+                None => return Err(Error("invalid group name")),
+                Some(c) if c == closing => {
+                    return Ok(&self.pattern[start..self.pos - closing.len_utf8()]);
+                }
                 Some(_) => {}
             }
         }
-        let name = &self.pattern[start..self.position - closing.len_utf8()];
-        if name.is_empty() {
-            return Err(Error::InvalidGroupName);
-        }
-        if let Ok(number) = name.parse::<usize>() {
-            if number == 0 {
-                return Err(Error::InvalidBackref);
-            }
-            return Ok(Token::Backref(number));
-        }
-        let Some((_, groups)) = self.names.iter().find(|(known, _)| *known == name) else {
-            return Err(Error::UndefinedNameReference);
-        };
-        if groups.len() != 1 {
-            return Err(Error::Unsupported("backreference to a multiplex name"));
-        }
-        Ok(Token::Backref(groups[0]))
     }
 
-    fn alternatives(&mut self, terminator: Terminator) -> Result<Node, Error> {
+    fn alternatives(&mut self, in_group: bool) -> Result<Node, Error> {
         self.enter()?;
         let saved = self.options;
-        let first = self.branch(terminator)?;
-        let node = if terminator.matches(self.token) {
-            first
-        } else if matches!(self.token, Token::Alternation) {
-            let mut branches = vec![first];
-            while matches!(self.token, Token::Alternation) {
-                self.fetch()?;
-                branches.push(self.branch(terminator)?);
+        let mut branches = vec![self.branch(in_group)?];
+        loop {
+            self.skip_ignored()?;
+            if !self.eat('|') {
+                break;
             }
-            if !terminator.matches(self.token) {
-                return Err(unmatched(terminator));
-            }
-            Node::Alternation(branches)
-        } else {
-            return Err(unmatched(terminator));
-        };
-        self.options = saved;
-        self.leave();
-        Ok(node)
-    }
-
-    const fn branch_ends(&self, terminator: Terminator) -> bool {
-        matches!(self.token, Token::End | Token::Alternation) || terminator.matches(self.token)
-    }
-
-    fn branch(&mut self, terminator: Terminator) -> Result<Node, Error> {
-        self.enter()?;
-        let first = self.expression(terminator)?;
-        if self.branch_ends(terminator) {
-            self.leave();
-            return Ok(first);
+            branches.push(self.branch(in_group)?);
         }
-        let mut nodes = vec![first];
-        while !self.branch_ends(terminator) {
-            match self.expression(terminator)? {
-                Node::Concat(inner) => nodes.extend(inner),
+        if in_group && !self.eat(')') {
+            return Err(Error("unmatched parenthesis"));
+        }
+        self.options = saved;
+        self.depth -= 1;
+        Ok(if branches.len() == 1 {
+            branches.pop().expect("one")
+        } else {
+            Node::Alt(branches)
+        })
+    }
+
+    fn flush_ic(&self, ic_buf: &mut String, nodes: &mut Vec<Node>) -> Result<(), Error> {
+        if !ic_buf.is_empty() {
+            match unravel_ignore_case(&std::mem::take(ic_buf), self.lb_neg.is_some())? {
+                Node::Concat(parts) => nodes.extend(parts),
                 other => nodes.push(other),
             }
         }
-        self.leave();
-        Ok(Node::Concat(nodes))
+        Ok(())
     }
 
-    fn expression(&mut self, terminator: Terminator) -> Result<Node, Error> {
-        if terminator.matches(self.token) || matches!(self.token, Token::Alternation | Token::End) {
-            return Ok(Node::Empty);
-        }
-        let mut group = false;
-        let mut node = match self.token {
-            Token::End | Token::Alternation => unreachable!("handled above"),
-            Token::GroupOpen => match self.bag()? {
-                Bag::Group(node) => {
-                    group = true;
-                    node
-                }
-                Bag::OptionsOnly(options) => {
-                    let saved = self.options;
-                    self.options = options;
-                    self.fetch()?;
-                    let body = self.alternatives(terminator)?;
-                    self.options = saved;
-                    return Ok(Node::Options(Box::new(body)));
-                }
-                Bag::Node(node) => node,
-            },
-            Token::GroupClose => return Err(Error::UnmatchedCloseParenthesis),
-            Token::Char(character) => {
-                let mut text = String::new();
-                text.push(character);
-                loop {
-                    self.fetch()?;
-                    let Token::Char(character) = self.token else {
-                        break;
-                    };
-                    text.push(character);
-                }
-                let node = self.string(text);
-                return self.quantifiers(node, false);
-            }
-            Token::CrudeByte(byte) => {
-                if byte >= ASCII_LIMIT as u8 {
-                    return Err(Error::Unsupported("byte escape above ASCII"));
-                }
-                self.string(char::from(byte).to_string())
-            }
-            Token::CodePoint(character) => self.string(character.to_string()),
-            Token::CharType { kind, negated } => match kind {
-                CharType::Word => Node::Word { negated },
-                other => Node::Class(Class {
-                    set: char_type_set(other),
-                    negated,
-                }),
-            },
-            Token::Property { negated } => {
-                let set = self.property()?;
-                match set {
-                    PropertySet::Word => Node::Word { negated },
-                    PropertySet::Ranges(set) => Node::Class(Class { set, negated }),
-                }
-            }
-            Token::ClassOpen => {
-                let class = self.class()?;
-                if self.options.ignore_case {
-                    fold::fold_class(class)
-                } else {
-                    Node::Class(class)
-                }
-            }
-            Token::AnyChar => Node::Any {
-                multiline: self.options.multiline,
-            },
-            Token::Backref(group) => Node::Backref {
-                group,
-                ignore_case: self.options.ignore_case,
-            },
-            Token::Anchor(anchor) => Node::Anchor(anchor),
-            Token::Repeat(_) => return Err(Error::RepeatTargetMissing),
-        };
-        self.fetch()?;
-        if group {
-            return self.quantifiers(node, true);
-        }
-        node = self.quantifiers(node, false)?;
-        Ok(node)
-    }
-
-    const fn string(&self, text: String) -> Node {
-        Node::String {
-            text,
-            ignore_case: self.options.ignore_case,
-            expanded: false,
-        }
-    }
-
-    fn quantifiers(&mut self, mut node: Node, mut group: bool) -> Result<Node, Error> {
-        let mut prefix: Vec<Node> = Vec::new();
-        while let Token::Repeat(token) = self.token {
-            self.enter()?;
-            if invalid_quantifier_target(&node) {
-                return Err(Error::RepeatTargetInvalid);
-            }
-            let quantified = assign_quantifier(token, node, group, &mut prefix)?;
-            node = if token.possessive {
-                Node::Atomic(Box::new(quantified))
-            } else {
-                quantified
-            };
-            group = false;
-            self.leave();
-            self.fetch()?;
-        }
-        if prefix.is_empty() {
-            Ok(node)
-        } else {
-            prefix.push(node);
-            Ok(Node::Concat(prefix))
-        }
-    }
-
-    fn property(&mut self) -> Result<PropertySet, Error> {
-        let start = self.position;
+    fn branch(&mut self, in_group: bool) -> Result<Node, Error> {
+        self.enter()?;
+        let (mut nodes, mut ic_buf) = (Vec::<Node>::new(), String::new());
         loop {
-            match self.next_char() {
-                None => return Err(Error::EndPatternWithUnmatchedParenthesis),
-                Some('}') => break,
-                Some('(' | ')' | '{' | '|') => {
-                    return Err(Error::EndPatternWithUnmatchedParenthesis);
+            self.skip_ignored()?;
+            match self.peek() {
+                None | Some('|') => break,
+                Some(')') if in_group => break,
+                Some(')') => return Err(Error("unmatched close parenthesis")),
+                _ => {}
+            }
+            let prev_ic = self.options.ignore_case;
+            let Some((atom, is_lit)) = self.atom()? else {
+                if self.options.ignore_case != prev_ic {
+                    self.flush_ic(&mut ic_buf, &mut nodes)?;
                 }
-                Some(_) => {}
+                continue;
+            };
+            self.skip_ignored()?;
+            let mut q = self.try_quantifier()?;
+            if is_lit
+                && self.options.ignore_case
+                && q.is_none()
+                && let Node::Lit(s) = atom
+            {
+                ic_buf.push_str(&s);
+                continue;
+            }
+            self.flush_ic(&mut ic_buf, &mut nodes)?;
+            let mut node = if is_lit
+                && self.options.ignore_case
+                && let Node::Lit(s) = atom
+            {
+                unravel_ignore_case(&s, self.lb_neg.is_some())?
+            } else {
+                atom
+            };
+            while let Some(spec) = q {
+                self.enter()?;
+                if invalid_quantifier_target(&node) {
+                    return Err(Error("repeat target invalid"));
+                }
+                let r = assign_quantifier(spec, node)?;
+                node = if spec.possessive {
+                    Node::Atomic(Box::new(r))
+                } else {
+                    r
+                };
+                self.depth -= 1;
+                self.skip_ignored()?;
+                q = self.try_quantifier()?;
+            }
+            if let (Some(Node::Lit(prev)), Node::Lit(s)) = (nodes.last_mut(), &node) {
+                prev.push_str(s);
+            } else {
+                nodes.push(node);
             }
         }
-        let name = &self.pattern[start..self.position - 1];
-        property_set(name)
+        self.flush_ic(&mut ic_buf, &mut nodes)?;
+        self.depth -= 1;
+        Ok(match nodes.len() {
+            0 => Node::Empty,
+            1 => nodes.pop().expect("one"),
+            _ => Node::Concat(nodes),
+        })
     }
 
-    fn bag(&mut self) -> Result<Bag, Error> {
-        if self.at_end() {
-            return Err(Error::EndPatternWithUnmatchedParenthesis);
-        }
-        if self.peek_is('?') {
-            self.position += 1;
-            let character = self.next_char().ok_or(Error::EndPatternInGroup)?;
-            let node = match character {
-                ':' => {
-                    self.fetch()?;
-                    let body = self.alternatives(Terminator::GroupClose)?;
-                    return Ok(Bag::Group(body));
+    fn atom(&mut self) -> Result<Option<(Node, bool)>, Error> {
+        let ch = self.next_char().expect("peeked");
+        Ok(Some(match ch {
+            '\\' => return self.escape().map(Some),
+            '.' => (Node::Any(self.options.multiline), false),
+            '^' => (Node::Anchor(Anchor::BeginLine), false),
+            '$' => (Node::Anchor(Anchor::EndLine), false),
+            '[' => {
+                let c = self.class()?;
+                (
+                    if self.options.ignore_case {
+                        fold_class(c)
+                    } else {
+                        Node::Class(c)
+                    },
+                    false,
+                )
+            }
+            '(' => return Ok(self.group()?.map(|n| (n, false))),
+            '*' | '+' | '?' => return Err(Error("repeat target missing")),
+            '{' => {
+                let start = self.pos;
+                if self.try_interval()?.is_some() {
+                    return Err(Error("repeat target missing"));
                 }
-                '=' => self.look(false, false)?,
-                '!' => self.look(false, true)?,
-                '>' => {
-                    self.fetch()?;
-                    Node::Atomic(Box::new(self.alternatives(Terminator::GroupClose)?))
-                }
-                '\'' => self.named_group('\'')?,
-                '<' => {
-                    let next = self
-                        .next_char()
-                        .ok_or(Error::EndPatternWithUnmatchedParenthesis)?;
-                    match next {
-                        '=' => self.look(true, false)?,
-                        '!' => self.look(true, true)?,
-                        other => {
-                            self.unfetch(other);
-                            self.named_group('<')?
-                        }
-                    }
-                }
-                '-' | 'i' | 'm' | 'x' => return self.option_group(character),
-                _ => return Err(Error::Unsupported("group kind")),
-            };
-            return Ok(Bag::Node(node));
-        }
-        if self.peek_is('*') {
-            return Err(Error::Unsupported("callout"));
-        }
-        self.groups += 1;
-        let group = self.groups;
-        self.fetch()?;
-        let body = self.alternatives(Terminator::GroupClose)?;
-        Ok(Bag::Node(Node::Capture {
-            group,
-            body: Box::new(body),
+                self.pos = start;
+                (Node::Lit("{".to_owned()), true)
+            }
+            other => (Node::Lit(other.to_string()), true),
         }))
     }
 
-    fn look(&mut self, behind: bool, negated: bool) -> Result<Node, Error> {
-        self.fetch()?;
-        let body = Box::new(self.alternatives(Terminator::GroupClose)?);
-        Ok(if behind {
-            Node::LookBehind {
-                negated,
-                length: LookBehindLength::Unknown,
-                body,
+    fn try_quantifier(&mut self) -> Result<Option<RepeatSpec>, Error> {
+        let (lower, upper) = match self.peek() {
+            Some('*') => (0, None),
+            Some('+') => (1, None),
+            Some('?') => (0, Some(1)),
+            Some('{') => {
+                self.pos += 1;
+                if let Some(spec) = self.try_interval()? {
+                    return Ok(Some(spec));
+                }
+                self.pos -= 1;
+                return Ok(None);
             }
+            _ => return Ok(None),
+        };
+        self.pos += 1;
+        let greedy = !self.eat('?');
+        let possessive = greedy && self.eat('+');
+        Ok(Some(RepeatSpec {
+            lower,
+            upper,
+            greedy,
+            possessive,
+        }))
+    }
+
+    fn try_interval(&mut self) -> Result<Option<RepeatSpec>, Error> {
+        let start = self.pos;
+        let lo_opt = self.scan_number()?;
+        if lo_opt.is_some_and(|v| v > 100_000) {
+            return Err(Error("repeat range too big"));
+        }
+        let lower = lo_opt.unwrap_or(0);
+        let (upper, fixed) = if self.eat(',') {
+            match self.scan_number()? {
+                Some(u) if u > 100_000 => return Err(Error("repeat range too big")),
+                Some(u) => (Some(u), false),
+                None if lo_opt.is_none() => {
+                    self.pos = start;
+                    return Ok(None);
+                }
+                None => (None, false),
+            }
+        } else if lo_opt.is_none() {
+            self.pos = start;
+            return Ok(None);
         } else {
-            Node::LookAhead { negated, body }
-        })
+            (Some(lower), true)
+        };
+        if !self.eat('}') {
+            self.pos = start;
+            return Ok(None);
+        }
+        let (lower, upper, possessive) = match upper {
+            Some(u) if lower > u => (u, Some(lower), true),
+            _ => (lower, upper, false),
+        };
+        let greedy = !(!fixed && !possessive && self.eat('?'));
+        Ok(Some(RepeatSpec {
+            lower,
+            upper,
+            greedy,
+            possessive,
+        }))
+    }
+
+    fn group(&mut self) -> Result<Option<Node>, Error> {
+        if self.pos >= self.pattern.len() {
+            return Err(Error("unmatched parenthesis"));
+        }
+        if self.eat('?') {
+            let ch = self.next_char().ok_or(Error("end pattern in group"))?;
+            let node = match ch {
+                ':' => self.alternatives(true)?,
+                '=' | '!' => {
+                    if self.lb_neg.is_some() {
+                        return Err(Error("invalid look-behind"));
+                    }
+                    Node::LookAhead(ch == '!', Box::new(self.alternatives(true)?))
+                }
+                '>' => Node::Atomic(Box::new(self.alternatives(true)?)),
+                '\'' => self.named_group('\'')?,
+                '<' => match self.next_char().ok_or(Error("unmatched parenthesis"))? {
+                    c @ ('=' | '!') => {
+                        let neg = c == '!';
+                        if neg && self.lb_neg == Some(false) {
+                            return Err(Error("invalid look-behind"));
+                        }
+                        let saved = self.lb_neg;
+                        self.lb_neg = Some(neg);
+                        let body = self.alternatives(true);
+                        self.lb_neg = saved;
+                        Node::LookBehind(neg, 0, Box::new(body?))
+                    }
+                    other => {
+                        self.pos -= other.len_utf8();
+                        self.named_group('<')?
+                    }
+                },
+                '-' | 'i' | 'm' | 'x' => return self.option_group(ch),
+                _ => return Err(Error("unsupported group kind")),
+            };
+            return Ok(Some(node));
+        }
+        if self.peek() == Some('*') {
+            return Err(Error("unsupported callout"));
+        }
+        if self.lb_neg == Some(true) {
+            return Err(Error("invalid look-behind"));
+        }
+        self.groups += 1;
+        let group = self.groups;
+        Ok(Some(Node::Capture(
+            group,
+            Box::new(self.alternatives(true)?),
+        )))
     }
 
     fn named_group(&mut self, opening: char) -> Result<Node, Error> {
-        let closing = if opening == '<' { '>' } else { '\'' };
-        let start = self.position;
-        let first = self.next_char().ok_or(Error::EmptyGroupName)?;
-        if first == closing {
-            return Err(Error::EmptyGroupName);
+        if self.lb_neg == Some(true) {
+            return Err(Error("invalid look-behind"));
         }
-        if first.is_ascii_digit() || !is_name_character(first) {
-            return Err(Error::InvalidGroupName);
+        let name = self.scan_delimited(opening)?;
+        let Some(first) = name.chars().next() else {
+            return Err(Error("empty group name"));
+        };
+        if first.is_ascii_digit() || !name.chars().all(|c| c == '_' || c.is_alphanumeric()) {
+            return Err(Error("invalid group name"));
         }
-        loop {
-            match self.next_char() {
-                None => return Err(Error::InvalidGroupName),
-                Some(character) if character == closing => break,
-                Some(character) if is_name_character(character) => {}
-                Some(_) => return Err(Error::InvalidGroupName),
-            }
-        }
-        let name = &self.pattern[start..self.position - closing.len_utf8()];
         self.groups += 1;
         let group = self.groups;
-        match self.names.iter_mut().find(|(known, _)| *known == name) {
-            Some((_, groups)) => groups.push(group),
+        match self.names.iter_mut().find(|(k, _)| *k == name) {
+            Some((_, gs)) => gs.push(group),
             None => self.names.push((name, vec![group])),
         }
-        self.fetch()?;
-        let body = self.alternatives(Terminator::GroupClose)?;
-        Ok(Node::Capture {
-            group,
-            body: Box::new(body),
+        Ok(Node::Capture(group, Box::new(self.alternatives(true)?)))
+    }
+
+    fn option_group(&mut self, mut ch: char) -> Result<Option<Node>, Error> {
+        let (mut opts, mut negated) = (self.options, false);
+        loop {
+            match ch {
+                ')' => {
+                    self.options = opts;
+                    return Ok(None);
+                }
+                ':' => {
+                    let saved = self.options;
+                    self.options = opts;
+                    let body = self.alternatives(true);
+                    self.options = saved;
+                    return Ok(Some(body?));
+                }
+                '-' => negated = true,
+                'x' => opts.extend = !negated,
+                'i' => opts.ignore_case = !negated,
+                'm' => opts.multiline = !negated,
+                _ => return Err(Error("unsupported group option")),
+            }
+            ch = self.next_char().ok_or(Error("end pattern in group"))?;
+        }
+    }
+
+    fn scan_escape_atom(&mut self, ch: char, in_class: bool) -> Result<EscAtom, Error> {
+        let neg = ch.is_ascii_uppercase();
+        match ch.to_ascii_lowercase() {
+            'w' => return Ok(EscAtom::Word(neg)),
+            'd' => {
+                return Ok(EscAtom::Set(
+                    CodePointSet::from_iter(unicode::DECIMAL_NUMBER),
+                    neg,
+                ));
+            }
+            's' => {
+                return Ok(EscAtom::Set(
+                    CodePointSet::from_iter(unicode::WHITE_SPACE),
+                    neg,
+                ));
+            }
+            'h' => return Ok(EscAtom::Set(hex_set(), neg)),
+            'p' if self.eat('{') => {
+                let negated = neg ^ self.eat('^');
+                return Ok(match self.property()? {
+                    None => EscAtom::Word(negated),
+                    Some(set) => EscAtom::Set(set, negated),
+                });
+            }
+            _ => {}
+        }
+        let code = match ch {
+            'o' if self.peek() == Some('{') => {
+                return Err(Error("unsupported braced octal escape"));
+            }
+            'x' if self.pos < self.pattern.len() => {
+                if self.eat('{') {
+                    let (c, n) = self.scan_radix(16, 0, 8, false)?;
+                    if self.peek().is_some_and(|ch| ch.is_ascii_hexdigit()) {
+                        return Err(Error("too long wide char value"));
+                    }
+                    if n == 0 || !self.eat('}') {
+                        return Err(Error("unsupported code point sequence"));
+                    }
+                    c
+                } else {
+                    let (c, _) = self.scan_radix(16, 0, 2, false)?;
+                    if c >= 0x80 {
+                        return Err(Error("byte escape above ASCII"));
+                    }
+                    c
+                }
+            }
+            'u' if self.pos < self.pattern.len() => self.scan_radix(16, 4, 4, false)?.0,
+            '0'..='7' if in_class => {
+                self.pos -= 1;
+                self.octal(3)?
+            }
+            '0' => self.octal(2)?,
+            other => self.escaped_value(other)?,
+        };
+        Ok(EscAtom::Char(
+            char::from_u32(code).ok_or(Error("invalid code point"))?,
+        ))
+    }
+
+    fn octal(&mut self, max: usize) -> Result<u32, Error> {
+        let (code, _) = self.scan_radix(8, 0, max, false)?;
+        if code > 0xFF {
+            return Err(Error("number too big"));
+        }
+        if code >= 0x80 {
+            return Err(Error("byte escape above ASCII"));
+        }
+        Ok(code)
+    }
+
+    fn backref_node(&self, group: usize) -> Result<Node, Error> {
+        if self.lb_neg.is_some() {
+            return Err(Error("backreference in look-behind"));
+        }
+        if self.options.ignore_case {
+            return Err(Error("ignore-case backreference"));
+        }
+        Ok(Node::Backref(group))
+    }
+
+    fn escape(&mut self) -> Result<(Node, bool), Error> {
+        let ch = self.next_char().ok_or(Error("end pattern at escape"))?;
+        match ch {
+            'b' => return Ok((Node::Anchor(Anchor::WordBoundary), false)),
+            'B' => return Ok((Node::Anchor(Anchor::NotWordBoundary), false)),
+            'A' => return Ok((Node::Anchor(Anchor::BeginBuffer), false)),
+            'G' => return Ok((Node::Anchor(Anchor::BeginPosition), false)),
+            'Z' | 'z' => {
+                if self.lb_neg.is_some() {
+                    return Err(Error("invalid look-behind"));
+                }
+                return Ok((
+                    Node::Anchor(if ch == 'z' {
+                        Anchor::EndBuffer
+                    } else {
+                        Anchor::SemiEndBuffer
+                    }),
+                    false,
+                ));
+            }
+            'y' | 'Y' | 'K' | 'R' | 'N' | 'O' | 'X' | 'g' => {
+                return Err(Error("unsupported escape"));
+            }
+            '1'..='9' => {
+                self.pos -= 1;
+                let before = self.pos;
+                if let Ok(Some(n)) = self.scan_number()
+                    && n <= 1_000
+                    && (n as usize <= self.groups || n <= 9)
+                {
+                    return Ok((self.backref_node(n as usize)?, false));
+                }
+                self.pos = before;
+                if matches!(ch, '8' | '9') {
+                    self.pos += 1;
+                    return Ok((Node::Lit(ch.to_string()), true));
+                }
+                let c = char::from(self.octal(3)? as u8);
+                return Ok((Node::Lit(c.to_string()), true));
+            }
+            'k' if matches!(self.peek(), Some('<' | '\'')) => {
+                let opening = self.next_char().expect("delim");
+                let name = self.scan_delimited(opening)?;
+                if name.is_empty() {
+                    return Err(Error("invalid group name"));
+                }
+                let group = if let Ok(n) = name.parse::<usize>() {
+                    (n != 0).then_some(n).ok_or(Error("invalid backref"))?
+                } else {
+                    let Some((_, gs)) = self.names.iter().find(|(k, _)| *k == name) else {
+                        return Err(Error("undefined name reference"));
+                    };
+                    if gs.len() != 1 {
+                        return Err(Error("multiplex name backref"));
+                    }
+                    gs[0]
+                };
+                return Ok((self.backref_node(group)?, false));
+            }
+            _ => {}
+        }
+        Ok(match self.scan_escape_atom(ch, false)? {
+            EscAtom::Char(c) => (Node::Lit(c.to_string()), true),
+            EscAtom::Word(neg) => (Node::Word(neg), false),
+            EscAtom::Set(set, negated) => (Node::Class(Class { set, negated }), false),
         })
     }
 
-    fn option_group(&mut self, first: char) -> Result<Bag, Error> {
-        let mut options = self.options;
-        let mut negated = false;
-        let mut character = first;
-        loop {
-            match character {
-                ')' => return Ok(Bag::OptionsOnly(options)),
-                ':' => {
-                    let saved = self.options;
-                    self.options = options;
-                    self.fetch()?;
-                    let body = self.alternatives(Terminator::GroupClose);
-                    self.options = saved;
-                    return Ok(Bag::Node(Node::Options(Box::new(body?))));
-                }
-                '-' => negated = true,
-                'x' => options.extend = !negated,
-                'i' => options.ignore_case = !negated,
-                'm' => options.multiline = !negated,
-                _ => return Err(Error::Unsupported("group option")),
-            }
-            character = self.next_char().ok_or(Error::EndPatternInGroup)?;
+    fn next_escaped_code(&mut self, msg: &'static str) -> Result<u32, Error> {
+        let c = self.next_char().ok_or(Error(msg))?;
+        if c == '\\' {
+            let e = self.next_char().ok_or(Error("end pattern at escape"))?;
+            self.escaped_value(e)
+        } else {
+            Ok(c as u32)
         }
+    }
+
+    fn escaped_value(&mut self, ch: char) -> Result<u32, Error> {
+        let ctrl = |p: &mut Self| -> Result<u32, Error> {
+            if p.eat('?') {
+                return Ok(0x7f);
+            }
+            Ok(p.next_escaped_code("end pattern at control")? & 0x9f)
+        };
+        Ok(match ch {
+            'M' => {
+                if self.next_char().ok_or(Error("end pattern at meta"))? != '-' {
+                    return Err(Error("meta code syntax"));
+                }
+                (self.next_escaped_code("end pattern at meta")? & 0xff) | 0x80
+            }
+            'C' => {
+                if self.next_char().ok_or(Error("end pattern at control"))? != '-' {
+                    return Err(Error("control code syntax"));
+                }
+                ctrl(self)?
+            }
+            'c' => ctrl(self)?,
+            'n' => 0x0a,
+            't' => 0x09,
+            'r' => 0x0d,
+            'f' => 0x0c,
+            'a' => 0x07,
+            'b' => 0x08,
+            'e' => 0x1b,
+            'v' => 0x0b,
+            other => other as u32,
+        })
+    }
+
+    fn property(&mut self) -> Result<Option<CodePointSet>, Error> {
+        let start = self.pos;
+        loop {
+            match self.next_char() {
+                None | Some('(' | ')' | '{' | '|') => return Err(Error("unmatched parenthesis")),
+                Some('}') => break,
+                Some(_) => {}
+            }
+        }
+        let name = &self.pattern[start..self.pos - 1];
+        if !name.is_ascii() {
+            return Err(Error("invalid char property name"));
+        }
+        let norm: String = name
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '_'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let table = match norm.as_str() {
+            "word" => return Ok(None),
+            "l" | "letter" => unicode::LETTER,
+            "lu" | "uppercaseletter" => unicode::UPPERCASE_LETTER,
+            "ll" | "lowercaseletter" => unicode::LOWERCASE_LETTER,
+            "lt" | "titlecaseletter" => unicode::TITLECASE_LETTER,
+            "lo" | "otherletter" => unicode::OTHER_LETTER,
+            "m" | "mark" | "combiningmark" => unicode::MARK,
+            "n" | "number" => unicode::NUMBER,
+            "nd" | "decimalnumber" | "digit" => unicode::DECIMAL_NUMBER,
+            "nl" | "letternumber" => unicode::LETTER_NUMBER,
+            "s" | "symbol" => unicode::SYMBOL,
+            "sm" | "mathsymbol" => unicode::MATH_SYMBOL,
+            "so" | "othersymbol" => unicode::OTHER_SYMBOL,
+            "space" | "whitespace" => unicode::WHITE_SPACE,
+            _ => return Err(Error("unsupported character property")),
+        };
+        Ok(Some(CodePointSet::from_iter(table)))
     }
 
     fn class(&mut self) -> Result<Class, Error> {
         self.enter()?;
-        let mut token = self.fetch_class_token()?;
-        let negated = if token == ClassToken::Char('^', false) {
-            token = self.fetch_class_token()?;
-            true
-        } else {
-            false
-        };
-        if token == ClassToken::Close {
-            if !close_exists(&self.pattern[self.position..]) {
-                return Err(Error::EmptyCharClass);
-            }
-            token = ClassToken::Char(']', false);
-        }
-        let mut set = CodePointSet::new();
-        let mut previous: Option<CodePointSet> = None;
-        let mut state = ClassState::Start;
-        let mut current_code: u32 = 0;
-        let mut current_type = ClassValue::Undefined;
-        loop {
-            if token == ClassToken::Close {
-                break;
-            }
-            let mut fetched = false;
-            match token {
-                ClassToken::Char(character, _) => {
-                    let value = character as u32;
-                    let kind = value_kind(value);
-                    char_next(
-                        &mut set,
-                        &mut current_code,
-                        value,
-                        kind,
-                        &mut current_type,
-                        &mut state,
-                    )?;
-                }
-                ClassToken::CrudeByte(byte) => {
-                    if u32::from(byte) >= ASCII_LIMIT {
-                        return Err(Error::Unsupported("byte escape above ASCII"));
+        let negated = self.eat('^');
+        let (mut set, mut prev, mut state) =
+            (CodePointSet::new(), None::<CodePointSet>, ClassState::Start);
+        let add_ch =
+            |set: &mut CodePointSet, state: &mut ClassState, val: u32| -> Result<(), Error> {
+                match *state {
+                    ClassState::Value(p) => {
+                        set.add(p);
+                        *state = ClassState::Value(val);
                     }
-                    char_next(
-                        &mut set,
-                        &mut current_code,
-                        u32::from(byte),
-                        ClassValue::Single,
-                        &mut current_type,
-                        &mut state,
-                    )?;
-                }
-                ClassToken::CodePoint(character) => {
-                    let value = character as u32;
-                    char_next(
-                        &mut set,
-                        &mut current_code,
-                        value,
-                        value_kind(value),
-                        &mut current_type,
-                        &mut state,
-                    )?;
-                }
-                ClassToken::PosixOpen => {
-                    let posix = self.posix_bracket()?;
-                    set.union_with(&posix);
-                    property_next(&mut set, &mut current_code, &mut current_type, &mut state)?;
-                }
-                ClassToken::CharType { kind, negated } => {
-                    let mut added = match kind {
-                        CharType::Word => CodePointSet::from_ranges(unicode::WORD),
-                        other => char_type_set(other),
-                    };
-                    if negated {
-                        added = added.complement();
-                    }
-                    set.union_with(&added);
-                    property_next(&mut set, &mut current_code, &mut current_type, &mut state)?;
-                }
-                ClassToken::Property { negated } => {
-                    let mut added = match self.property()? {
-                        PropertySet::Word => CodePointSet::from_ranges(unicode::WORD),
-                        PropertySet::Ranges(ranges) => ranges,
-                    };
-                    if negated {
-                        added = added.complement();
-                    }
-                    set.union_with(&added);
-                    property_next(&mut set, &mut current_code, &mut current_type, &mut state)?;
-                }
-                ClassToken::Range => match state {
-                    ClassState::Value => {
-                        let next = self.fetch_class_token()?;
-                        fetched = true;
-                        token = next;
-                        if next == ClassToken::Close || next == ClassToken::And {
-                            char_next(
-                                &mut set,
-                                &mut current_code,
-                                '-' as u32,
-                                ClassValue::Single,
-                                &mut current_type,
-                                &mut state,
-                            )?;
-                        } else if current_type == ClassValue::Property {
-                            return Err(Error::UnmatchedRangeSpecifierInCharClass);
-                        } else {
-                            state = ClassState::Range;
+                    ClassState::Range(lo) => {
+                        if lo > val {
+                            return Err(Error("empty range in char class"));
                         }
+                        set.add_range(lo, val);
+                        *state = ClassState::Complete;
                     }
-                    ClassState::Start => {
-                        let next = self.fetch_class_token()?;
-                        fetched = true;
-                        token = next;
-                        char_next(
-                            &mut set,
-                            &mut current_code,
-                            '-' as u32,
-                            ClassValue::Single,
-                            &mut current_type,
-                            &mut state,
-                        )?;
+                    _ => *state = ClassState::Value(val),
+                }
+                Ok(())
+            };
+        let add_set = |set: &mut CodePointSet,
+                       state: &mut ClassState,
+                       added: &CodePointSet|
+         -> Result<(), Error> {
+            if matches!(*state, ClassState::Range(_)) {
+                return Err(Error("value at end of range"));
+            }
+            if let ClassState::Value(p) = *state {
+                set.add(p);
+            }
+            set.union_with(added);
+            *state = ClassState::Prop;
+            Ok(())
+        };
+        if self.eat(']') {
+            if !close_exists(&self.pattern[self.pos..]) {
+                return Err(Error("empty char class"));
+            }
+            add_ch(&mut set, &mut state, ']' as u32)?;
+        }
+        loop {
+            match self
+                .next_char()
+                .ok_or(Error("premature end of char class"))?
+            {
+                ']' => break,
+                '&' if self.eat('&') => {
+                    if let ClassState::Value(c) = state {
+                        set.add(c);
                     }
-                    ClassState::Range => {
-                        char_next(
-                            &mut set,
-                            &mut current_code,
-                            '-' as u32,
-                            ClassValue::Single,
-                            &mut current_type,
-                            &mut state,
-                        )?;
+                    state = ClassState::Start;
+                    let fin = std::mem::take(&mut set);
+                    prev = Some(match prev {
+                        Some(p) => p.intersection(&fin),
+                        None => fin,
+                    });
+                }
+                '[' => {
+                    if let Some(posix) = self.try_posix_bracket()? {
+                        add_set(&mut set, &mut state, &posix)?;
+                        continue;
                     }
-                    ClassState::Complete => {
-                        let next = self.fetch_class_token()?;
-                        fetched = true;
-                        token = next;
-                        char_next(
-                            &mut set,
-                            &mut current_code,
-                            '-' as u32,
-                            ClassValue::Single,
-                            &mut current_type,
-                            &mut state,
-                        )?;
-                    }
-                },
-                ClassToken::Open => {
-                    if state == ClassState::Value {
-                        flush_value(&mut set, current_code, current_type);
+                    if let ClassState::Value(c) = state {
+                        set.add(c);
                     }
                     state = ClassState::Complete;
                     let nested = self.class()?;
-                    let nested_set = if nested.negated {
+                    set.union_with(&if nested.negated {
                         nested.set.complement()
                     } else {
                         nested.set
-                    };
-                    set.union_with(&nested_set);
-                }
-                ClassToken::And => {
-                    if state == ClassState::Value {
-                        flush_value(&mut set, current_code, current_type);
-                    }
-                    state = ClassState::Start;
-                    current_type = ClassValue::Undefined;
-                    let finished = std::mem::replace(&mut set, CodePointSet::new());
-                    previous = Some(match previous {
-                        Some(previous) => previous.intersection(&finished),
-                        None => finished,
                     });
                 }
-                ClassToken::End => return Err(Error::PrematureEndOfCharClass),
-                ClassToken::Close => unreachable!("loop exits on close"),
+                '-' => {
+                    let at_end = self.pattern[self.pos..].starts_with(']')
+                        || self.pattern[self.pos..].starts_with("&&");
+                    match state {
+                        ClassState::Value(lo) if !at_end => state = ClassState::Range(lo),
+                        ClassState::Value(lo) => {
+                            set.add(lo);
+                            state = ClassState::Value('-' as u32);
+                        }
+                        ClassState::Prop if !at_end => {
+                            return Err(Error("unmatched range specifier"));
+                        }
+                        ClassState::Range(_) => add_ch(&mut set, &mut state, '-' as u32)?,
+                        _ => state = ClassState::Value('-' as u32),
+                    }
+                }
+                '\\' => {
+                    let esc = self.next_char().ok_or(Error("end pattern at escape"))?;
+                    match self.scan_escape_atom(esc, true)? {
+                        EscAtom::Char(c) => add_ch(&mut set, &mut state, c as u32)?,
+                        EscAtom::Word(neg) => {
+                            let s = CodePointSet::from_iter(unicode::WORD);
+                            add_set(&mut set, &mut state, &if neg { s.complement() } else { s })?;
+                        }
+                        EscAtom::Set(s, neg) => {
+                            add_set(&mut set, &mut state, &if neg { s.complement() } else { s })?;
+                        }
+                    }
+                }
+                other => add_ch(&mut set, &mut state, other as u32)?,
             }
-            if !fetched {
-                token = self.fetch_class_token()?;
-            }
         }
-        if state == ClassState::Value {
-            flush_value(&mut set, current_code, current_type);
+        if let ClassState::Value(c) = state {
+            set.add(c);
         }
-        if let Some(previous) = previous {
-            set = previous.intersection(&set);
+        if let Some(p) = prev {
+            set = p.intersection(&set);
         }
-        self.leave();
+        self.depth -= 1;
         Ok(Class { set, negated })
     }
 
-    fn posix_bracket(&mut self) -> Result<CodePointSet, Error> {
-        let negated = if self.peek_is('^') {
-            self.position += 1;
-            true
-        } else {
-            false
+    fn try_posix_bracket(&mut self) -> Result<Option<CodePointSet>, Error> {
+        let Some(rest) = self.pattern[self.pos..].strip_prefix(':') else {
+            return Ok(None);
         };
-        const NAMES: [&str; 14] = [
-            "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct",
-            "space", "upper", "xdigit", "ascii", "word",
-        ];
-        let rest = &self.pattern[self.position..];
-        for name in NAMES {
-            if let Some(after) = rest.strip_prefix(name) {
-                if !after.starts_with(POSIX_BRACKET_CLOSE) {
-                    break;
-                }
-                let set = posix_set(name)?;
-                self.position += name.len() + POSIX_BRACKET_CLOSE.len();
-                return Ok(if negated { set.complement() } else { set });
-            }
-        }
-        Err(Error::InvalidPosixBracketType)
-    }
-
-    fn fetch_class_token(&mut self) -> Result<ClassToken, Error> {
-        let Some(character) = self.next_char() else {
-            return Ok(ClassToken::End);
+        let Some((body, _)) = rest.split_once(":]") else {
+            return Ok(None);
         };
-        let token = match character {
-            ']' => ClassToken::Close,
-            '-' => ClassToken::Range,
-            '\\' => {
-                let Some(escaped) = self.next_char() else {
-                    return Err(Error::EndPatternAtEscape);
-                };
-                match escaped {
-                    'w' | 'W' | 'd' | 'D' | 's' | 'S' | 'h' | 'H' => ClassToken::CharType {
-                        kind: match escaped.to_ascii_lowercase() {
-                            'w' => CharType::Word,
-                            'd' => CharType::Digit,
-                            's' => CharType::Space,
-                            _ => CharType::HexDigit,
-                        },
-                        negated: escaped.is_ascii_uppercase(),
-                    },
-                    'p' | 'P' if self.peek_is('{') => {
-                        self.position += 1;
-                        let mut negated = escaped == 'P';
-                        if self.peek_is('^') {
-                            self.position += 1;
-                            negated = !negated;
-                        }
-                        ClassToken::Property { negated }
-                    }
-                    'o' if self.peek_is('{') => {
-                        return Err(Error::Unsupported("braced octal escape"));
-                    }
-                    'x' if !self.at_end() => {
-                        if self.peek_is('{') {
-                            self.position += 1;
-                            return self
-                                .braced_code_point(HEXADECIMAL_RADIX, HEX_DIGITS_BRACED_MAX)
-                                .map(ClassToken::CodePoint);
-                        }
-                        let (code, _) =
-                            self.scan_radix(HEXADECIMAL_RADIX, 0, HEX_DIGITS_BYTE_MAX)?;
-                        ClassToken::CrudeByte(
-                            u8::try_from(code).expect("two hexadecimal digits fit a byte"),
-                        )
-                    }
-                    'u' if !self.at_end() => {
-                        let (code, _) = self.scan_radix(
-                            HEXADECIMAL_RADIX,
-                            HEX_DIGITS_UNICODE,
-                            HEX_DIGITS_UNICODE,
-                        )?;
-                        ClassToken::CodePoint(char::from_u32(code).ok_or(Error::InvalidCodePoint)?)
-                    }
-                    '0'..='7' => {
-                        self.unfetch(escaped);
-                        let (code, _) = self.scan_radix(OCTAL_RADIX, 0, OCTAL_DIGITS_MAX)?;
-                        let byte = u8::try_from(code).map_err(|_| Error::NumberTooBig)?;
-                        ClassToken::CrudeByte(byte)
-                    }
-                    other => {
-                        self.unfetch(other);
-                        let value = self.escaped_value()?;
-                        if value == other as u32 {
-                            ClassToken::Char(other, true)
-                        } else {
-                            ClassToken::CodePoint(
-                                char::from_u32(value).ok_or(Error::InvalidCodePoint)?,
-                            )
-                        }
-                    }
-                }
-            }
-            '[' => {
-                if self.peek_is(':') {
-                    let saved = self.position;
-                    self.position += 1;
-                    if posix_bracket_start(&self.pattern[self.position..]) {
-                        return Ok(ClassToken::PosixOpen);
-                    }
-                    self.position = saved;
-                }
-                ClassToken::Open
-            }
-            '&' if self.peek_is('&') => {
-                self.position += 1;
-                ClassToken::And
-            }
-            other => ClassToken::Char(other, false),
+        let (negated, name) = body.strip_prefix('^').map_or((false, body), |s| (true, s));
+        if name.is_empty() || !name.chars().all(char::is_alphabetic) {
+            return Ok(None);
+        }
+        let set = match name {
+            "ascii" => CodePointSet::from_ranges(&[(0, 0x7F)]),
+            "xdigit" => hex_set(),
+            "word" => CodePointSet::from_iter(unicode::WORD),
+            "space" => CodePointSet::from_iter(unicode::WHITE_SPACE),
+            "digit" => CodePointSet::from_iter(unicode::DECIMAL_NUMBER),
+            "alnum" | "alpha" | "blank" | "cntrl" | "graph" | "lower" | "print" | "punct"
+            | "upper" => return Err(Error("unsupported POSIX bracket")),
+            _ => return Err(Error("invalid POSIX bracket type")),
         };
-        Ok(token)
+        self.pos += 3 + body.len();
+        Ok(Some(if negated { set.complement() } else { set }))
     }
 }
 
-enum PropertySet {
-    Word,
-    Ranges(CodePointSet),
-}
-
-fn property_set(name: &str) -> Result<PropertySet, Error> {
-    if !name.is_ascii() {
-        return Err(Error::InvalidCharPropertyName);
-    }
-    let normalized: String = name
-        .chars()
-        .filter(|character| !matches!(character, ' ' | '-' | '_'))
-        .map(|character| character.to_ascii_lowercase())
-        .collect();
-    let ranges = match normalized.as_str() {
-        "word" => return Ok(PropertySet::Word),
-        "l" | "letter" => unicode::LETTER,
-        "lu" | "uppercaseletter" => unicode::UPPERCASE_LETTER,
-        "ll" | "lowercaseletter" => unicode::LOWERCASE_LETTER,
-        "lt" | "titlecaseletter" => unicode::TITLECASE_LETTER,
-        "lo" | "otherletter" => unicode::OTHER_LETTER,
-        "m" | "mark" | "combiningmark" => unicode::MARK,
-        "n" | "number" => unicode::NUMBER,
-        "nd" | "decimalnumber" | "digit" => unicode::DECIMAL_NUMBER,
-        "nl" | "letternumber" => unicode::LETTER_NUMBER,
-        "s" | "symbol" => unicode::SYMBOL,
-        "sm" | "mathsymbol" => unicode::MATH_SYMBOL,
-        "so" | "othersymbol" => unicode::OTHER_SYMBOL,
-        "space" | "whitespace" => unicode::WHITE_SPACE,
-        _ => return Err(Error::Unsupported("character property")),
-    };
-    Ok(PropertySet::Ranges(CodePointSet::from_ranges(ranges)))
-}
-
-fn posix_set(name: &str) -> Result<CodePointSet, Error> {
-    Ok(match name {
-        "ascii" => CodePointSet::from_ranges(&[(0, ASCII_LIMIT - 1)]),
-        "xdigit" => char_type_set(CharType::HexDigit),
-        "word" => CodePointSet::from_ranges(unicode::WORD),
-        "space" => CodePointSet::from_ranges(unicode::WHITE_SPACE),
-        "digit" => CodePointSet::from_ranges(unicode::DECIMAL_NUMBER),
-        _ => return Err(Error::Unsupported("POSIX bracket")),
-    })
-}
-
-pub(super) fn char_type_set(kind: CharType) -> CodePointSet {
-    match kind {
-        CharType::Word => CodePointSet::from_ranges(unicode::WORD),
-        CharType::Space => CodePointSet::from_ranges(unicode::WHITE_SPACE),
-        CharType::Digit => CodePointSet::from_ranges(unicode::DECIMAL_NUMBER),
-        CharType::HexDigit => CodePointSet::from_ranges(&[
-            ('0' as u32, '9' as u32),
-            ('A' as u32, 'F' as u32),
-            ('a' as u32, 'f' as u32),
-        ]),
-    }
-}
-
-fn posix_bracket_start(rest: &str) -> bool {
-    let mut count = 0;
-    let mut characters = rest.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character == ':' {
-            return characters.peek() == Some(&']') && count > 0;
-        }
-        if character == '^' && count == 0 {
-        } else if !character.is_alphabetic() {
-            break;
-        }
-        count += 1;
-    }
-    false
+fn hex_set() -> CodePointSet {
+    CodePointSet::from_ranges(&[(48, 57), (65, 70), (97, 102)])
 }
 
 fn close_exists(rest: &str) -> bool {
     let mut escaped = false;
-    for character in rest.chars() {
+    for ch in rest.chars() {
         if escaped {
             escaped = false;
-            continue;
-        }
-        if character == ']' {
+        } else if ch == ']' {
             return true;
-        }
-        if character == '\\' {
+        } else if ch == '\\' {
             escaped = true;
         }
     }
     false
 }
 
-const fn value_kind(value: u32) -> ClassValue {
-    if value < ASCII_LIMIT {
-        ClassValue::Single
-    } else {
-        ClassValue::Multi
-    }
-}
-
-fn flush_value(set: &mut CodePointSet, code: u32, kind: ClassValue) {
-    if matches!(kind, ClassValue::Single | ClassValue::Multi) {
-        set.add_range(code, code);
-    }
-}
-
-fn char_next(
-    set: &mut CodePointSet,
-    from: &mut u32,
-    to: u32,
-    kind: ClassValue,
-    current_type: &mut ClassValue,
-    state: &mut ClassState,
-) -> Result<(), Error> {
-    match *state {
-        ClassState::Value => flush_value(set, *from, *current_type),
-        ClassState::Range => {
-            if *from > to {
-                return Err(Error::EmptyRangeInCharClass);
-            }
-            set.add_range(*from, to);
-            *state = ClassState::Complete;
-        }
-        ClassState::Complete | ClassState::Start => *state = ClassState::Value,
-    }
-    *from = to;
-    *current_type = kind;
-    Ok(())
-}
-
-fn property_next(
-    set: &mut CodePointSet,
-    from: &mut u32,
-    current_type: &mut ClassValue,
-    state: &mut ClassState,
-) -> Result<(), Error> {
-    if *state == ClassState::Range {
-        return Err(Error::CharClassValueAtEndOfRange);
-    }
-    if *state == ClassState::Value {
-        flush_value(set, *from, *current_type);
-    }
-    *state = ClassState::Value;
-    *current_type = ClassValue::Property;
-    Ok(())
-}
-
-const fn backslash_value(character: char) -> char {
-    match character {
-        'n' => '\n',
-        't' => '\t',
-        'r' => '\r',
-        'f' => '\u{c}',
-        'a' => '\u{7}',
-        'b' => '\u{8}',
-        'e' => '\u{1b}',
-        'v' => '\u{b}',
-        other => other,
-    }
-}
-
-fn is_name_character(character: char) -> bool {
-    character == '_' || character.is_alphanumeric()
-}
-
-const fn unmatched(terminator: Terminator) -> Error {
-    match terminator {
-        Terminator::GroupClose => Error::EndPatternWithUnmatchedParenthesis,
-        Terminator::End => Error::UnmatchedCloseParenthesis,
-    }
-}
-
 fn invalid_quantifier_target(node: &Node) -> bool {
     match node {
-        Node::Anchor(_) | Node::LookAhead { .. } | Node::LookBehind { .. } => true,
-        Node::Alternation(branches) => branches.iter().any(invalid_quantifier_target),
+        Node::Anchor(_) | Node::LookAhead(..) | Node::LookBehind(..) => true,
+        Node::Alt(bs) => bs.iter().any(invalid_quantifier_target),
         _ => false,
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Popular {
-    Optional,
-    Star,
-    Plus,
-    LazyOptional,
-    LazyStar,
-    LazyPlus,
-}
-
-const fn popular(lower: u32, upper: Option<u32>, greedy: bool) -> Option<Popular> {
+const fn popular(lower: u32, upper: Option<u32>, greedy: bool) -> Option<usize> {
     match (greedy, lower, upper) {
-        (true, 0, Some(1)) => Some(Popular::Optional),
-        (true, 0, None) => Some(Popular::Star),
-        (true, 1, None) => Some(Popular::Plus),
-        (false, 0, Some(1)) => Some(Popular::LazyOptional),
-        (false, 0, None) => Some(Popular::LazyStar),
-        (false, 1, None) => Some(Popular::LazyPlus),
+        (true, 0, Some(1)) => Some(0),
+        (true, 0, None) => Some(1),
+        (true, 1, None) => Some(2),
+        (false, 0, Some(1)) => Some(3),
+        (false, 0, None) => Some(4),
+        (false, 1, None) => Some(5),
         _ => None,
     }
 }
 
-#[derive(Clone, Copy)]
-enum Reduction {
-    AsIs,
-    Delete,
-    Star,
-    Plus,
-    LazyStar,
-    LazyOptional,
-    PlusLazyOptional,
-}
+const REDUCTION: [[u8; 6]; 6] = [
+    [1, 2, 2, 5, 4, 0],
+    [1, 1, 1, 6, 6, 1],
+    [2, 2, 1, 0, 6, 1],
+    [1, 4, 4, 1, 4, 4],
+    [1, 1, 1, 1, 1, 1],
+    [0, 2, 3, 4, 4, 1],
+];
 
-const fn reduction(child: Popular, parent: Popular) -> Reduction {
-    use Popular::*;
-    use Reduction as R;
-    let row = match child {
-        Optional => [
-            R::Delete,
-            R::Star,
-            R::Star,
-            R::LazyOptional,
-            R::LazyStar,
-            R::AsIs,
-        ],
-        Star => [
-            R::Delete,
-            R::Delete,
-            R::Delete,
-            R::PlusLazyOptional,
-            R::PlusLazyOptional,
-            R::Delete,
-        ],
-        Plus => [
-            R::Star,
-            R::Star,
-            R::Delete,
-            R::AsIs,
-            R::PlusLazyOptional,
-            R::Delete,
-        ],
-        LazyOptional => [
-            R::Delete,
-            R::LazyStar,
-            R::LazyStar,
-            R::Delete,
-            R::LazyStar,
-            R::LazyStar,
-        ],
-        LazyStar => [R::Delete; 6],
-        LazyPlus => [
-            R::AsIs,
-            R::Star,
-            R::Plus,
-            R::LazyStar,
-            R::LazyStar,
-            R::Delete,
-        ],
-    };
-    row[parent as usize]
-}
-
-fn assign_quantifier(
-    token: RepeatToken,
-    target: Node,
-    group: bool,
-    prefix: &mut Vec<Node>,
-) -> Result<Node, Error> {
-    if token.lower == 1 && token.upper == Some(1) {
-        return Ok(target);
-    }
-    let mut repeat = Repeat {
-        lower: token.lower,
-        upper: token.upper,
-        greedy: token.greedy,
-        emptiness: Emptiness::NotEmpty,
-        head_exact: None,
-        next_head_exact: None,
-        body: Box::new(Node::Empty),
-    };
-    match target {
-        Node::String {
-            text,
-            ignore_case,
-            expanded,
-        } if !group && text.chars().nth(1).is_some() => {
-            let last = text.chars().next_back().expect("string has two characters");
-            let head = text[..text.len() - last.len_utf8()].to_owned();
-            prefix.push(Node::String {
-                text: head,
-                ignore_case,
-                expanded,
-            });
-            repeat.body = Box::new(Node::String {
-                text: last.to_string(),
-                ignore_case,
-                expanded,
-            });
-            Ok(Node::Repeat(repeat))
-        }
-        Node::Repeat(mut child) => {
-            let parent_kind = popular(repeat.lower, repeat.upper, repeat.greedy);
-            let child_kind = popular(child.lower, child.upper, child.greedy);
-            if let (Some(_), None) = (child_kind, parent_kind) {
-                if matches!(child_kind, Some(Popular::Star | Popular::Plus))
-                    && repeat.upper.is_some_and(|upper| upper > 1)
-                    && repeat.greedy
-                {
-                    repeat.upper = Some(if repeat.lower == 0 { 1 } else { repeat.lower });
-                }
-                repeat.body = Box::new(Node::Repeat(child));
-                return Ok(Node::Repeat(repeat));
-            }
-            let (Some(parent_kind), Some(child_kind)) = (parent_kind, child_kind) else {
-                if repeat.upper == Some(repeat.lower) && child.upper == Some(child.lower) {
-                    let count = repeat
-                        .lower
-                        .checked_mul(child.lower)
-                        .filter(|count| i32::try_from(*count).is_ok())
-                        .ok_or(Error::RepeatRangeTooBig)?;
-                    repeat.lower = count;
-                    repeat.upper = Some(count);
-                    repeat.body = child.body;
-                    return Ok(Node::Repeat(repeat));
-                }
-                repeat.body = Box::new(Node::Repeat(child));
-                return Ok(Node::Repeat(repeat));
-            };
-            match reduction(child_kind, parent_kind) {
-                Reduction::AsIs => {
-                    repeat.body = Box::new(Node::Repeat(child));
-                    Ok(Node::Repeat(repeat))
-                }
-                Reduction::Delete => Ok(Node::Repeat(child)),
-                Reduction::Star => Ok(reduced(child, 0, None, true)),
-                Reduction::Plus => Ok(reduced(child, 1, None, true)),
-                Reduction::LazyStar => Ok(reduced(child, 0, None, false)),
-                Reduction::LazyOptional => Ok(reduced(child, 0, Some(1), false)),
-                Reduction::PlusLazyOptional => {
-                    child.lower = 1;
-                    child.upper = None;
-                    child.greedy = true;
-                    repeat.lower = 0;
-                    repeat.upper = Some(1);
-                    repeat.greedy = false;
-                    repeat.body = Box::new(Node::Repeat(child));
-                    Ok(Node::Repeat(repeat))
-                }
-            }
-        }
-        other => {
-            repeat.body = Box::new(other);
-            Ok(Node::Repeat(repeat))
-        }
-    }
-}
-
-fn reduced(child: Repeat, lower: u32, upper: Option<u32>, greedy: bool) -> Node {
+fn rep(lower: u32, upper: Option<u32>, greedy: bool, body: Box<Node>) -> Node {
     Node::Repeat(Repeat {
         lower,
         upper,
         greedy,
-        emptiness: Emptiness::NotEmpty,
-        head_exact: None,
-        next_head_exact: None,
-        body: child.body,
+        body,
+    })
+}
+
+fn assign_quantifier(spec: RepeatSpec, target: Node) -> Result<Node, Error> {
+    if spec.lower == 1 && spec.upper == Some(1) {
+        return Ok(target);
+    }
+    let Node::Repeat(mut child) = target else {
+        return Ok(rep(spec.lower, spec.upper, spec.greedy, Box::new(target)));
+    };
+    let (p, c) = (
+        popular(spec.lower, spec.upper, spec.greedy),
+        popular(child.lower, child.upper, child.greedy),
+    );
+    if let (Some(ck), None) = (c, p) {
+        let upper = if matches!(ck, 1 | 2) && spec.upper.is_some_and(|u| u > 1) && spec.greedy {
+            Some(spec.lower.max(1))
+        } else {
+            spec.upper
+        };
+        return Ok(rep(
+            spec.lower,
+            upper,
+            spec.greedy,
+            Box::new(Node::Repeat(child)),
+        ));
+    }
+    let (Some(pk), Some(ck)) = (p, c) else {
+        if spec.upper == Some(spec.lower) && child.upper == Some(child.lower) {
+            let n = spec
+                .lower
+                .checked_mul(child.lower)
+                .filter(|&v| i32::try_from(v).is_ok())
+                .ok_or(Error("repeat range too big"))?;
+            return Ok(rep(n, Some(n), spec.greedy, child.body));
+        }
+        return Ok(rep(
+            spec.lower,
+            spec.upper,
+            spec.greedy,
+            Box::new(Node::Repeat(child)),
+        ));
+    };
+    Ok(match REDUCTION[ck][pk] {
+        0 => rep(
+            spec.lower,
+            spec.upper,
+            spec.greedy,
+            Box::new(Node::Repeat(child)),
+        ),
+        1 => Node::Repeat(child),
+        2 => rep(0, None, true, child.body),
+        3 => rep(1, None, true, child.body),
+        4 => rep(0, None, false, child.body),
+        5 => rep(0, Some(1), false, child.body),
+        _ => {
+            (child.lower, child.upper, child.greedy) = (1, None, true);
+            rep(0, Some(1), false, Box::new(Node::Repeat(child)))
+        }
     })
 }

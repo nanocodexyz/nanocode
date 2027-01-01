@@ -1715,6 +1715,25 @@ struct Outcome {
     wrong: Option<String>,
 }
 
+struct AntigravityMutationReset;
+
+impl Drop for AntigravityMutationReset {
+    fn drop(&mut self) {
+        nanocode_backend_antigravity::sim::mutate(Production::None);
+        nanocode_backend_antigravity_client::sim::mutate(
+            nanocode_backend_antigravity_client::sim::Mutation::None,
+        );
+        nanocode_agent_types::sim::mutate(Types::None);
+        nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
+        nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
+        nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::None);
+        nanocode::router_sim::mutate(nanocode::router_sim::Mutation::None);
+        nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::None);
+        crate::turn_spans::set_omit_first_event(false);
+    }
+}
+
 fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_backend_antigravity::sim::mutate(mutation.production());
     nanocode_backend_antigravity_client::sim::mutate(mutation.client());
@@ -1733,6 +1752,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     crate::turn_spans::set_omit_first_event(
         mutation == AntigravityMutation::FirstEventLatencyMissing,
     );
+    let _reset = AntigravityMutationReset;
+    let early = mutation != AntigravityMutation::None;
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
         seeds: 1,
@@ -1740,6 +1761,17 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
+    macro_rules! bail_early {
+        () => {
+            if early && !wrong.is_empty() {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
+        };
+    }
     let mut transcript = Rng::derive(seed, "transcript");
     let prefix = "x".repeat(transcript.range(1, 204_801) as usize);
     for (old, new) in [
@@ -1757,6 +1789,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
                 "transcript prefix was {offset:?}, expected {}",
                 prefix.len()
             ));
+            bail_early!();
         }
     }
     let stores = vec![Store::Kv, Store::GateLog];
@@ -1781,6 +1814,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
             );
             if !run.wrong.is_empty() {
                 wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
+                bail_early!();
             }
         }
     }
@@ -1790,46 +1824,54 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = cancel::simulate(seed);
     stats.cases += 4;
     stats.epochs += 6;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = cells::simulate(seed);
     stats.cases += cells::CASES;
     stats.epochs += cells::CASES;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = code_output::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = workspace::simulate(seed);
     stats.cases += 3;
     stats.epochs += 3;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = placement::simulate(seed, mutation);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let errors = close::simulate(seed);
     stats.cases += 2;
     stats.epochs += 2;
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = notices::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     for subscription in [false, true] {
         let (calls, errors) = defaults::simulate(seed, subscription);
         stats.cases += 1;
@@ -1837,6 +1879,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
         stats.model_calls += calls;
         digest = fnv(digest, &calls.to_le_bytes());
         wrong.extend(errors);
+        bail_early!();
     }
     let (calls, errors) = streak::simulate(seed);
     stats.cases += 4;
@@ -1844,79 +1887,95 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = steers::simulate(seed);
     stats.cases += 4;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, error) = late_steer::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(error);
+    bail_early!();
     let (calls, error) = acknowledged_steer::simulate(seed);
     stats.cases += 1;
     stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(error);
+    bail_early!();
     let (calls, errors) = retry::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = telemetry::simulate(seed);
     stats.cases += 3;
     stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = prefix::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = user_rules::simulate(seed);
     stats.cases += 11;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = clearing::simulate(seed);
     stats.cases += 2;
     stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = compact_resume::simulate(seed);
     stats.cases += 1;
     stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = compact_overflow::simulate(seed);
     stats.cases += 3;
     stats.epochs += 3;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     wrong.extend(check_levels(seed, &mut stats, &mut digest));
+    bail_early!();
     wrong.extend(priority::simulate(seed, &mut stats, &mut digest));
+    bail_early!();
     let (polls, errors) = output::simulate(seed, &mut digest);
     stats.output_polls += polls;
     wrong.extend(errors);
+    bail_early!();
     stats.cases += 1;
     stats.epochs += 1;
     wrong.extend(environment::simulate(seed));
+    bail_early!();
     let (calls, errors) = read_image::simulate(seed);
     stats.cases += 5;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     let (calls, errors) = unsent_cell::simulate(seed);
     stats.cases += unsent_cell::CASES;
     stats.epochs += unsent_cell::CASES * 2;
@@ -1924,24 +1983,17 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    bail_early!();
     wrong.extend(check_pricing());
+    bail_early!();
     wrong.extend(subscription::simulate(seed));
+    bail_early!();
     wrong.extend(subscription_auth::simulate(seed));
+    bail_early!();
     wrong.extend(providers::simulate(
         seed,
         mutation == AntigravityMutation::ConfiguredProvidersMissing,
     ));
-    nanocode_backend_antigravity::sim::mutate(Production::None);
-    nanocode_backend_antigravity_client::sim::mutate(
-        nanocode_backend_antigravity_client::sim::Mutation::None,
-    );
-    nanocode_agent_types::sim::mutate(Types::None);
-    nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
-    nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
-    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
-    nanocode::router_sim::mutate(nanocode::router_sim::Mutation::None);
-    nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::None);
-    crate::turn_spans::set_omit_first_event(false);
     Outcome {
         digest,
         stats,

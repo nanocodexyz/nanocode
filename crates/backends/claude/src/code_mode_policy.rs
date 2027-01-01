@@ -1,20 +1,13 @@
-use std::sync::{Arc, LazyLock};
-
+use crate::tools::bash::{MAX_TIMEOUT_MS, timeout_ms};
 use nanocode_tool_host::{CodeModeToolPolicy, FileAccess, WorkspaceToolRouting};
 use serde_json::Value;
-
-use crate::tools::bash::{MAX_TIMEOUT_MS, timeout_ms};
-
+use std::sync::{Arc, LazyLock};
 pub const HAND_TOOLS: [&str; 6] = ["Bash", "Edit", "Read", "TaskOutput", "TaskStop", "Write"];
-
 static POLICY: LazyLock<Arc<dyn CodeModeToolPolicy>> = LazyLock::new(|| Arc::new(ClaudeToolPolicy));
-
 pub(crate) fn claude_tool_policy() -> Arc<dyn CodeModeToolPolicy> {
     Arc::clone(&POLICY)
 }
-
 struct ClaudeToolPolicy;
-
 impl CodeModeToolPolicy for ClaudeToolPolicy {
     fn workspace_routing(&self, name: &str) -> Option<WorkspaceToolRouting> {
         if name == "Bash" {
@@ -24,7 +17,6 @@ impl CodeModeToolPolicy for ClaudeToolPolicy {
             .contains(&name)
             .then_some(WorkspaceToolRouting::File)
     }
-
     fn file_access(&self, name: &str, input: &Value) -> Vec<FileAccess> {
         let Some(path) = input.get("file_path").and_then(Value::as_str) else {
             return Vec::new();
@@ -36,11 +28,9 @@ impl CodeModeToolPolicy for ClaudeToolPolicy {
             _ => Vec::new(),
         }
     }
-
     fn hidden_host_tool(&self, name: &str) -> bool {
         nanocode_process_contracts::JOB_TOOLS.contains(&name)
     }
-
     fn returns_within(&self, name: &str, input: &Value) -> Option<std::time::Duration> {
         if name != "Bash" || input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
             return None;

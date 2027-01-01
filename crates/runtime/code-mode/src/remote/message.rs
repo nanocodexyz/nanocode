@@ -6,9 +6,7 @@ use std::{
     },
 };
 
-use nanocode_sync::{OnceCell, Slot};
-use nanocode_sync::{Sink, SinkExt, Stream, StreamExt};
-use nanocode_sync::{mpsc, oneshot};
+use nanocode_sync::{OnceCell, Sink, SinkExt, Slot, Stream, StreamExt, mpsc, oneshot};
 
 #[cfg(not(target_family = "wasm"))]
 use super::wire::WireDecoder;
@@ -46,42 +44,42 @@ fn write_failed() -> CodeModeHostError {
     CodeModeHostError::new("socket write failed")
 }
 
-async fn feed_batch<Si, M>(
+async fn feed_batch<Si: Sink<M> + Unpin, M>(
     sink: &mut Si,
     codec: &mut FrameCodec<M>,
     batch: &mut Vec<String>,
-) -> bool
-where
-    Si: Sink<M> + Unpin,
-{
-    let ok = match codec {
+    wrote: &mut bool,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    if !*wrote {
+        batch.clear();
+        return;
+    }
+    match codec {
         FrameCodec::Text(to_text) => {
-            let mut ok = true;
             for frame in batch.drain(..) {
                 if sink.feed(to_text(frame)).await.is_err() {
-                    ok = false;
+                    *wrote = false;
                     break;
                 }
             }
-            ok
         }
         FrameCodec::Zstd {
             encoder,
             to_binary,
             max_chunk_bytes,
         } => {
-            let mut ok = true;
             for bytes in encoder.encode_batch_chunks(batch, *max_chunk_bytes) {
                 if sink.feed(to_binary(bytes)).await.is_err() {
-                    ok = false;
+                    *wrote = false;
                     break;
                 }
             }
-            ok
         }
-    };
+    }
     batch.clear();
-    ok
 }
 
 enum FrameCodec<M> {
@@ -94,21 +92,18 @@ enum FrameCodec<M> {
 }
 
 impl<M: Send + 'static> MessageWriter<M> {
-    pub fn new<Si>(sink: Si, to_binary: fn(Vec<u8>) -> M) -> (Self, impl Future<Output = ()> + Send)
-    where
-        Si: Sink<M> + Unpin + Send + 'static,
-    {
+    pub fn new<Si: Sink<M> + Unpin + Send + 'static>(
+        sink: Si,
+        to_binary: fn(Vec<u8>) -> M,
+    ) -> (Self, impl Future<Output = ()> + Send) {
         Self::new_bounded(sink, to_binary, WIRE_CHUNK_BYTES_MAX)
     }
 
-    pub fn new_bounded<Si>(
+    pub fn new_bounded<Si: Sink<M> + Unpin + Send + 'static>(
         sink: Si,
         to_binary: fn(Vec<u8>) -> M,
         max_chunk_bytes: usize,
-    ) -> (Self, impl Future<Output = ()> + Send)
-    where
-        Si: Sink<M> + Unpin + Send + 'static,
-    {
+    ) -> (Self, impl Future<Output = ()> + Send) {
         Self::with_codec(
             sink,
             FrameCodec::Zstd {
@@ -119,21 +114,19 @@ impl<M: Send + 'static> MessageWriter<M> {
         )
     }
 
-    pub fn new_text<Si>(sink: Si) -> (Self, impl Future<Output = ()> + Send)
+    pub fn new_text<Si: Sink<M> + Unpin + Send + 'static>(
+        sink: Si,
+    ) -> (Self, impl Future<Output = ()> + Send)
     where
-        Si: Sink<M> + Unpin + Send + 'static,
         M: From<String>,
     {
         Self::with_codec(sink, FrameCodec::Text(M::from))
     }
 
-    fn with_codec<Si>(
+    fn with_codec<Si: Sink<M> + Unpin + Send + 'static>(
         mut sink: Si,
         mut codec: FrameCodec<M>,
-    ) -> (Self, impl Future<Output = ()> + Send)
-    where
-        Si: Sink<M> + Unpin + Send + 'static,
-    {
+    ) -> (Self, impl Future<Output = ()> + Send) {
         let (writes, mut written) =
             mpsc::unbounded_channel::<(Queued<M>, Option<oneshot::Sender<bool>>)>();
         let failed = Arc::new(AtomicBool::new(false));
@@ -148,15 +141,9 @@ impl<M: Send + 'static> MessageWriter<M> {
                     match queued {
                         Queued::Frames(frames) => batch.extend(frames),
                         Queued::Raw(messages) => {
-                            if !batch.is_empty() {
-                                if wrote {
-                                    wrote = feed_batch(&mut sink, &mut codec, &mut batch).await;
-                                } else {
-                                    batch.clear();
-                                }
-                            }
-                            for message in messages {
-                                if wrote && sink.feed(message).await.is_err() {
+                            feed_batch(&mut sink, &mut codec, &mut batch, &mut wrote).await;
+                            for msg in messages {
+                                if wrote && sink.feed(msg).await.is_err() {
                                     wrote = false;
                                 }
                             }
@@ -165,13 +152,7 @@ impl<M: Send + 'static> MessageWriter<M> {
                     waiting.extend(done);
                     next = written.try_recv().ok();
                 }
-                if !batch.is_empty() {
-                    if wrote {
-                        wrote = feed_batch(&mut sink, &mut codec, &mut batch).await;
-                    } else {
-                        batch.clear();
-                    }
-                }
+                feed_batch(&mut sink, &mut codec, &mut batch, &mut wrote).await;
                 wrote = wrote && sink.flush().await.is_ok();
                 for done in waiting.drain(..) {
                     let _ = done.send(wrote);
@@ -187,27 +168,27 @@ impl<M: Send + 'static> MessageWriter<M> {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub fn spawn<Si>(sink: Si, to_binary: fn(Vec<u8>) -> M) -> Self
-    where
-        Si: Sink<M> + Unpin + Send + 'static,
-    {
+    pub fn spawn<Si: Sink<M> + Unpin + Send + 'static>(
+        sink: Si,
+        to_binary: fn(Vec<u8>) -> M,
+    ) -> Self {
         Self::spawn_bounded(sink, to_binary, WIRE_CHUNK_BYTES_MAX)
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub fn spawn_bounded<Si>(sink: Si, to_binary: fn(Vec<u8>) -> M, max_chunk_bytes: usize) -> Self
-    where
-        Si: Sink<M> + Unpin + Send + 'static,
-    {
+    pub fn spawn_bounded<Si: Sink<M> + Unpin + Send + 'static>(
+        sink: Si,
+        to_binary: fn(Vec<u8>) -> M,
+        max_chunk_bytes: usize,
+    ) -> Self {
         let (writer, writing) = Self::new_bounded(sink, to_binary, max_chunk_bytes);
         nanocode_platform::spawn_task(writing);
         writer
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub fn spawn_text<Si>(sink: Si) -> Self
+    pub fn spawn_text<Si: Sink<M> + Unpin + Send + 'static>(sink: Si) -> Self
     where
-        Si: Sink<M> + Unpin + Send + 'static,
         M: From<String>,
     {
         let (writer, writing) = Self::new_text(sink);
@@ -215,19 +196,23 @@ impl<M: Send + 'static> MessageWriter<M> {
         writer
     }
 
-    pub async fn send(&self, message: M) -> Result<(), CodeModeHostError> {
-        self.write_raw(vec![message]).await
-    }
-
-    pub async fn write_frames(&self, frames: Vec<String>) -> Result<(), CodeModeHostError> {
+    async fn write_queued(&self, queued: Queued<M>) -> Result<(), CodeModeHostError> {
         let (done, written) = oneshot::channel();
         self.writes
-            .send((Queued::Frames(frames), Some(done)))
+            .send((queued, Some(done)))
             .map_err(|_| write_failed())?;
         match written.await {
             Ok(true) => Ok(()),
             _ => Err(write_failed()),
         }
+    }
+
+    pub async fn send(&self, message: M) -> Result<(), CodeModeHostError> {
+        self.write_queued(Queued::Raw(vec![message])).await
+    }
+
+    pub async fn write_frames(&self, frames: Vec<String>) -> Result<(), CodeModeHostError> {
+        self.write_queued(Queued::Frames(frames)).await
     }
 
     pub fn post_frames(&self, frames: Vec<String>) -> Result<(), CodeModeHostError> {
@@ -237,17 +222,6 @@ impl<M: Send + 'static> MessageWriter<M> {
         self.writes
             .send((Queued::Frames(frames), None))
             .map_err(|_| write_failed())
-    }
-
-    async fn write_raw(&self, messages: Vec<M>) -> Result<(), CodeModeHostError> {
-        let (done, written) = oneshot::channel();
-        self.writes
-            .send((Queued::Raw(messages), Some(done)))
-            .map_err(|_| write_failed())?;
-        match written.await {
-            Ok(true) => Ok(()),
-            _ => Err(write_failed()),
-        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -319,16 +293,15 @@ impl<St, M> MessageLink<St, M> {
         }
     }
 
-    async fn receive_texts<E>(&self) -> Result<Vec<String>, CodeModeHostError>
+    async fn receive_texts<E: Display + 'static>(&self) -> Result<Vec<String>, CodeModeHostError>
     where
         St: Stream<Item = Result<String, E>> + Unpin + Send + 'static,
-        E: Display + 'static,
     {
         let reader = self
             .reader
             .get_or_try_init(|| std::future::ready(start_reader(self.stream.take())))
             .await
-            .map_err(|error| CodeModeHostError::new(error.to_string()))?;
+            .map_err(|e| CodeModeHostError::new(e.to_string()))?;
         if let Some(error) = reader.pending_error.take() {
             return Err(CodeModeHostError::new(error));
         }
@@ -371,10 +344,7 @@ where
         frames: Vec<RemoteFrame>,
         delivery: RemoteDelivery,
     ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
-        self.send_encoded(
-            frames.into_iter().map(|frame| (frame, None)).collect(),
-            delivery,
-        )
+        self.send_encoded(frames.into_iter().map(|f| (f, None)).collect(), delivery)
     }
 
     fn send_encoded(
@@ -386,13 +356,12 @@ where
             let limit = self.max_frame_bytes.unwrap_or(usize::MAX);
             let mut texts = Vec::with_capacity(frames.len());
             for (frame, text) in frames {
-                let text = match text {
+                texts.push(match text {
                     Some(text) => text,
                     None => frame
                         .encode(limit)
-                        .map_err(|error| CodeModeHostError::unsent(error.to_string()))?,
-                };
-                texts.push(text);
+                        .map_err(|e| CodeModeHostError::unsent(e.to_string()))?,
+                });
             }
             match delivery {
                 RemoteDelivery::Immediate => self.writer.post_frames(texts),
@@ -404,12 +373,11 @@ where
     fn receive(&self) -> HostFuture<'_, Result<Vec<RemoteFrame>, CodeModeHostError>> {
         Box::pin(async move {
             let limit = self.max_frame_bytes.unwrap_or(usize::MAX);
-            let texts = self.receive_texts().await?;
-            let mut frames = Vec::with_capacity(texts.len());
-            for text in texts {
-                frames.push(RemoteFrame::decode(&text, limit)?);
-            }
-            Ok(frames)
+            self.receive_texts()
+                .await?
+                .iter()
+                .map(|t| RemoteFrame::decode(t, limit))
+                .collect()
         })
     }
 
@@ -435,9 +403,15 @@ where
     St: Stream<Item = Result<String, E>> + Unpin + Send + 'static,
     E: Display + 'static,
 {
-    let stream = stream.ok_or_else(|| std::io::Error::other(STREAM_LOST))?;
+    let mut stream = stream.ok_or_else(|| std::io::Error::other(STREAM_LOST))?;
     let (tx, rx) = mpsc::unbounded_channel();
-    spawn_reader(read(stream, tx))?;
+    spawn_reader(async move {
+        while let Some(item) = stream.next().await {
+            if tx.send(item.map_err(|e| e.to_string())).is_err() {
+                return;
+            }
+        }
+    })?;
     Ok(ReaderState {
         rx: Slot::new(Some(rx)),
         pending_error: Slot::new(None),
@@ -456,19 +430,6 @@ fn spawn_reader(reading: impl Future<Output = ()> + Send + 'static) -> std::io::
 fn spawn_reader(reading: impl Future<Output = ()> + 'static) -> std::io::Result<()> {
     nanocode_platform::spawn_local(reading);
     Ok(())
-}
-
-async fn read<St, E>(mut stream: St, tx: mpsc::UnboundedSender<Received>)
-where
-    St: Stream<Item = Result<String, E>> + Unpin,
-    E: Display,
-{
-    while let Some(item) = stream.next().await {
-        let mapped = item.map_err(|error| error.to_string());
-        if tx.send(mapped).is_err() {
-            return;
-        }
-    }
 }
 
 pub enum SocketMessage<M> {
@@ -500,10 +461,7 @@ where
     St: Stream<Item = Result<M, E>> + Send + 'static,
     M: Send + 'static,
 {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
+    use std::sync::atomic::AtomicU64;
 
     let mut decoder = decoder.into();
     let start = nanocode_platform::now();
@@ -513,63 +471,50 @@ where
     nanocode_platform::spawn_task(async move {
         let mut stream = std::pin::pin!(stream);
         while let Some(item) = stream.next().await {
-            let message = item.map(classify).map_err(drop);
-            match message {
-                Ok(SocketMessage::Text(text)) => match decoder.as_ref() {
-                    Some(_) => {
-                        let _ = tx.send(Err("hand wire requires zstd-stream binary frames".into()));
+            let err: String = match item.map(classify).map_err(drop) {
+                Ok(SocketMessage::Text(text)) if decoder.is_none() => {
+                    if tx.send(Ok(text)).is_err() {
                         return;
                     }
-                    None => {
-                        if tx.send(Ok(text)).is_err() {
-                            return;
-                        }
-                    }
-                },
+                    continue;
+                }
+                Ok(SocketMessage::Text(_)) => "hand wire requires zstd-stream binary frames".into(),
                 Ok(SocketMessage::Binary(bytes)) => match decoder.as_mut() {
-                    Some(decoder) => match decoder.decode(&bytes) {
+                    Some(dec) => match dec.decode(&bytes) {
                         Ok(frames) => {
                             for frame in frames {
                                 if tx.send(Ok(frame)).is_err() {
                                     return;
                                 }
                             }
+                            continue;
                         }
-                        Err(err) => {
-                            let _ = tx.send(Err(err.to_string()));
-                            return;
-                        }
+                        Err(e) => e.to_string(),
                     },
-                    None => {
-                        let _ = tx.send(Err("text required".into()));
-                        return;
-                    }
+                    None => "text required".into(),
                 },
-                Ok(SocketMessage::Ping(reply)) => replies.post(reply),
+                Ok(SocketMessage::Ping(reply)) => {
+                    replies.post(reply);
+                    continue;
+                }
                 Ok(SocketMessage::Pong) => {
                     let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                     pong.store(elapsed, Ordering::Relaxed);
+                    continue;
                 }
-                Ok(SocketMessage::Invalid(error)) => {
-                    let _ = tx.send(Err(error.into()));
-                    return;
-                }
-                Ok(SocketMessage::Close) => {
-                    let _ = tx.send(Err(PEER_CLOSED.into()));
-                    return;
-                }
-                Err(()) => {
-                    let _ = tx.send(Err("socket read failed".into()));
-                    return;
-                }
-            }
+                Ok(SocketMessage::Invalid(e)) => e.into(),
+                Ok(SocketMessage::Close) => PEER_CLOSED.into(),
+                Err(()) => "socket read failed".into(),
+            };
+            let _ = tx.send(Err(err));
+            return;
         }
     });
     let link = MessageLink::from_channel(rx, writer.clone(), max_frame_bytes, resumes);
     let heartbeat = async move {
-        let mut heartbeat = nanocode_platform::interval(interval);
+        let mut tick = nanocode_platform::interval(interval);
         loop {
-            heartbeat.tick().await;
+            tick.tick().await;
             let last = start + std::time::Duration::from_millis(answered.load(Ordering::Relaxed));
             if last.elapsed() >= timeout {
                 return "heartbeat lost";

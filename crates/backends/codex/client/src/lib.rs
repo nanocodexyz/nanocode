@@ -8,96 +8,73 @@ compile_error!(
 use crate as client;
 
 pub mod auth;
-
-pub mod events;
-
 mod openai;
-
-pub mod pricing;
-
 pub mod responses;
-
 mod route;
-
+pub mod session;
 #[doc(hidden)]
 pub mod sim;
+pub mod tower;
+pub mod transport;
+
+pub mod events {
+    pub use nanocode_types::events::stream::EventSink;
+    pub use nanocode_types::events::*;
+}
+
+pub mod pricing {
+    pub use nanocode_types::pricing::*;
+}
 
 #[cfg(not(target_family = "wasm"))]
-pub mod tls;
+pub mod tls {
+    pub use nanocode_tls::*;
+}
 
-pub mod session;
-
-pub mod tools;
-
-pub mod tower;
-
-pub mod transport;
+pub mod tools {
+    pub use nanocode_types::tools::*;
+}
 
 #[doc(hidden)]
 pub use auth::{OpenAiAuth, OpenAiAuthError, OpenAiAuthMode, OpenAiAuthSnapshot};
-
+pub use client::session::compaction::auto_compact_token_limit;
 #[doc(hidden)]
-pub use events::stream::EventSink;
-
+pub use events::{AgentEventKind, EventError, monotonic_now_ns, stream::EventSink};
+pub use nanocode_types::*;
+pub use openai::{
+    CyberAccessProgram, OpenAiError, PromptCacheRetention, PromptCacheTtl, ReasoningSummary,
+};
 #[doc(hidden)]
-pub use events::{AgentEventKind, EventError, monotonic_now_ns};
-
-#[doc(hidden)]
-pub use openai::ModelConfig;
-#[doc(hidden)]
-pub use openai::PersistentTurnBudget;
-
-pub use openai::OpenAiError;
-
-pub use openai::{CyberAccessProgram, PromptCacheRetention, PromptCacheTtl, ReasoningSummary};
-
+pub use openai::{ModelConfig, PersistentTurnBudget};
 #[doc(hidden)]
 pub use pricing::{CostStatus, EstimatedUsdCost};
-pub use responses::ResponseEvent;
-pub use responses::ResponseItem;
-pub use route::ModelRoute;
-
 pub use responses::{
     ContentItem, FunctionOutputBody, FunctionOutputContent, MessagePhase, MessageRole,
-    ResponseItemId, ToolDefinition, Usage,
+    ResponseEvent, ResponseItem, ResponseItemId, ToolDefinition, Usage,
 };
-
+pub use route::ModelRoute;
 pub use session::{
     CompletedResponse, Response, ResponseError, ResponseErrorKind, ResponseTurn, Session,
     SessionBuildError, SessionBuilder,
 };
-
-#[doc(hidden)]
-pub use tower::attempt::{
-    ResponsesAttempt, ResponsesAttemptFactory, ResponsesOutput, ResponsesServiceResponse,
-    TransportStats,
-};
-
-#[doc(hidden)]
-pub use tower::service::ResponsesService;
-
 #[doc(hidden)]
 pub use tower::{
     DefaultResponsesService, ResponsesClient, ResponsesRetryPolicy, ResponsesServiceError,
+    attempt::{
+        ResponsesAttempt, ResponsesAttemptFactory, ResponsesOutput, ResponsesServiceResponse,
+        TransportStats,
+    },
+    service::ResponsesService,
 };
-
-#[doc(hidden)]
-pub use transport::EncodedRequest;
-
 #[doc(hidden)]
 pub use transport::{
-    ResponsesError, ResponsesHistory, ResponsesTransport, RetryAdvice, RetryAfter,
+    EncodedRequest, ResponsesError, ResponsesHistory, ResponsesTransport, RetryAdvice, RetryAfter,
 };
 
 pub(crate) use tower::{attempt, call, middleware, service, service_error, stream};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use transport::connector;
-
-pub use client::session::compaction::auto_compact_token_limit;
-
-pub(crate) use transport::http;
-
-pub(crate) use transport::{socket, telemetry};
+pub(crate) use transport::{http, socket, telemetry};
 
 #[doc(hidden)]
 pub mod __private {
@@ -129,7 +106,5 @@ pub mod __private {
         };
     }
 }
-
-pub use nanocode_types::*;
 
 pub const COMPACT_PROMPT: &str = include_str!("../prompts/compact.md");

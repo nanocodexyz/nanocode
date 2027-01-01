@@ -2,36 +2,34 @@
 
 #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
 compile_error!(
-    "nanocode-runtime supports browser/JavaScript WebAssembly \
-     (`wasm32-unknown-unknown`), not WASI targets"
+    "nanocode-runtime supports browser/JavaScript WebAssembly      (`wasm32-unknown-unknown`), not WASI targets"
 );
 
 extern crate self as nanocode_runtime;
 
 mod agent;
+pub mod builtin_tools;
+pub mod client;
+pub mod durability;
 mod error;
-mod harness;
-mod reasoning;
-
-mod registration;
-
-mod service_tier_serde;
-pub use harness::{ClaudeModel, HarnessFamily, ModelCapabilities, ModelSelection, ModelTransport};
-
+pub mod formats;
 mod model;
-
 mod prompt_cache;
+mod reasoning;
+mod registration;
+mod runtime;
+mod service_tier_serde;
+pub mod session;
+#[doc(hidden)]
+pub mod sim;
+
+pub mod usage {
+    pub use nanocode_agent_core::usage::*;
+}
 
 pub mod execution {
     pub use crate::agent::execution::*;
 }
-
-pub mod session;
-
-#[doc(hidden)]
-pub mod sim;
-
-pub mod usage;
 
 #[doc(hidden)]
 pub mod backend {
@@ -41,28 +39,23 @@ pub mod backend {
 }
 
 pub use crate::client::{
-    Model, PromptCacheRetention, PromptCacheTtl, ReasoningMode, ReasoningSummary, Thinking,
-    events::AgentEvents,
+    Model, OpenAi, OpenAi as Codex, PromptCacheRetention, PromptCacheTtl, ReasoningMode,
+    ReasoningSummary, ResponseError, ResponseErrorKind, Thinking, events::AgentEvents,
+    transport::anthropic::is_anthropic_model,
 };
-
-pub use crate::client::transport::anthropic::is_anthropic_model;
-pub use crate::client::{OpenAi, ResponseError, ResponseErrorKind};
-
 pub use agent::{
-    Agent, AgentHandle, AgentSessionContext, BuilderBackend, PromptRequest, PromptRoute,
-    SpawnOptions, Turn, TurnControl, TurnResult, WeakAgent,
+    Agent, AgentHandle, AgentSessionContext, BuilderBackend, CodexBuilder, ExecutionEnvironment,
+    PromptRequest, PromptRoute, SpawnOptions, Turn, TurnControl, TurnResult, WeakAgent,
+    checkpoint::CodexCheckpointExt,
 };
+pub use error::{CompactionRecovery, ErrorExt, ExecutionPolicyDisposition, NanocodeError, Result};
 #[doc(hidden)]
 pub use model::developer_context_for_sim;
-
-pub use agent::{CodexBuilder, ExecutionEnvironment};
-
-pub use error::CompactionRecovery;
-pub use error::{ExecutionPolicyDisposition, NanocodeError, Result};
-pub use nanocode_tool_host::deadline::Deadline;
-pub use nanocode_tool_host::tool;
-
-pub use nanocode_tool_host::{Tool, Tools};
+pub use nanocode_agent_core::{
+    ClaudeModel, HarnessFamily, ModelCapabilities, ModelSelection, ModelTransport,
+};
+pub use nanocode_tool_host::{Tool, Tools, deadline::Deadline, tool};
+pub use runtime::CodexHarness;
 pub use session::{
     Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin, Persistence,
     SessionCheckpoint, SessionInfo,
@@ -72,20 +65,16 @@ pub use usage::{
 };
 
 pub mod events {
-
-    pub use crate::client::events::OpenAiEvent;
     pub use crate::client::events::{
-        AcceptedInput, AgentEventData, AssistantDelta, AssistantEvent, AssistantMessage,
-        CompactionCompleted, CompactionFailed, CompactionStarted, ContextEvent, EventUsage,
-        ModelCallCompleted, ModelCallContextWindow, ModelCallFailed, ModelCallPipeline,
+        AcceptedInput, AgentEvent, AgentEventData, AgentEventKind, AgentEventPublisher,
+        AgentEventTiming, AgentEvents, AssistantDelta, AssistantEvent, AssistantMessage,
+        CompactionCompleted, CompactionFailed, CompactionStarted, ContextEvent, EventError,
+        EventUsage, ModelCallCompleted, ModelCallContextWindow, ModelCallFailed, ModelCallPipeline,
         ModelCallStarted, ModelCallTiming, ModelEvent, ModelWarmupCompleted, ModelWarmupFailed,
-        ModelWarmupStarted, ReasoningEvent, ReasoningSummaryDelta, RunError, RunEvent, RunMetrics,
-        RunNotice, RunStarted, RunStatus, RunSteered, RunTerminal, ToolCall, ToolEvent,
-        ToolInputDelta, ToolNotification, ToolResultEvent, ToolStatus, TransportEvent,
-    };
-    pub use crate::client::events::{
-        AgentEvent, AgentEventKind, AgentEventPublisher, AgentEventTiming, AgentEvents, EventError,
-        TimedAgentEvent, monotonic_now_ns,
+        ModelWarmupStarted, OpenAiEvent, ReasoningEvent, ReasoningSummaryDelta, RunError, RunEvent,
+        RunMetrics, RunNotice, RunStarted, RunStatus, RunSteered, RunTerminal, TimedAgentEvent,
+        ToolCall, ToolEvent, ToolInputDelta, ToolNotification, ToolResultEvent, ToolStatus,
+        TransportEvent, monotonic_now_ns,
     };
     pub use crate::client::responses::AgentMessageContent;
 }
@@ -157,17 +146,3 @@ pub mod __private {
         Ok((definitions, summaries))
     }
 }
-
-pub mod client;
-
-pub mod builtin_tools;
-pub mod durability;
-pub mod formats;
-pub use error::ErrorExt;
-
-pub use agent::checkpoint::CodexCheckpointExt;
-
-pub use crate::client::OpenAi as Codex;
-
-mod runtime;
-pub use runtime::CodexHarness;

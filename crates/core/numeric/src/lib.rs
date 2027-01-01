@@ -21,39 +21,27 @@ pub use traits::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseBigIntError {
-    kind: ParseBigIntErrorKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParseBigIntErrorKind {
-    Empty,
-    InvalidDigit,
+    empty: bool,
 }
 
 impl ParseBigIntError {
     pub(crate) const fn empty() -> Self {
-        Self {
-            kind: ParseBigIntErrorKind::Empty,
-        }
+        Self { empty: true }
     }
 
     pub(crate) const fn invalid() -> Self {
-        Self {
-            kind: ParseBigIntErrorKind::InvalidDigit,
-        }
-    }
-
-    const fn description(&self) -> &'static str {
-        match self.kind {
-            ParseBigIntErrorKind::Empty => "cannot parse integer from empty string",
-            ParseBigIntErrorKind::InvalidDigit => "invalid digit found in string",
-        }
+        Self { empty: false }
     }
 }
 
 impl core::fmt::Display for ParseBigIntError {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.description().fmt(formatter)
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let message = if self.empty {
+            "cannot parse integer from empty string"
+        } else {
+            "invalid digit found in string"
+        };
+        message.fmt(f)
     }
 }
 
@@ -75,8 +63,8 @@ impl<T> TryFromBigIntError<T> {
 }
 
 impl<T> core::fmt::Display for TryFromBigIntError<T> {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        "out of range conversion regarding big integer attempted".fmt(formatter)
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        "out of range conversion regarding big integer attempted".fmt(f)
     }
 }
 

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use super::checked;
+use super::{checked, checked_unit};
 
 pub const WAKE_TOKEN: u64 = u64::MAX;
 
@@ -21,21 +21,25 @@ pub struct Event {
     pub error: bool,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn timeout_ms(timeout: Option<Duration>) -> libc::c_int {
-    timeout.map_or(-1, |timeout| {
-        let rounded = timeout
-            .as_nanos()
-            .div_ceil(Duration::from_millis(1).as_nanos());
-        libc::c_int::try_from(rounded).unwrap_or(libc::c_int::MAX)
-    })
+fn wait_count(filled: libc::c_int, max: usize) -> io::Result<usize> {
+    if filled < 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::Interrupted {
+            Ok(0)
+        } else {
+            Err(error)
+        };
+    }
+    let count = usize::try_from(filled).expect("poller wait returns a count");
+    assert!(count <= max, "poller wait fills at most the buffer");
+    Ok(count)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod system {
     use super::{
         AsFd, AsRawFd, BorrowedFd, Duration, Event, FromRawFd, MaybeUninit, OwnedFd, WAKE_TOKEN,
-        checked, io, timeout_ms,
+        checked, checked_unit, io, wait_count,
     };
     use crate::libc;
 
@@ -61,17 +65,17 @@ mod system {
 
         pub fn iter(&self) -> impl Iterator<Item = Event> + '_ {
             self.raw[..self.filled].iter().map(|raw| {
-                let flags = raw.events.cast_signed();
+                let f = raw.events.cast_signed();
                 Event {
                     token: raw.u64,
-                    readable: flags & (libc::EPOLLIN | libc::EPOLLPRI) != 0,
-                    writable: flags & libc::EPOLLOUT != 0,
-                    read_closed: flags & libc::EPOLLHUP != 0
-                        || (flags & libc::EPOLLIN != 0 && flags & libc::EPOLLRDHUP != 0),
-                    write_closed: flags & libc::EPOLLHUP != 0
-                        || (flags & libc::EPOLLOUT != 0 && flags & libc::EPOLLERR != 0)
-                        || flags == libc::EPOLLERR,
-                    error: flags & libc::EPOLLERR != 0,
+                    readable: f & (libc::EPOLLIN | libc::EPOLLPRI) != 0,
+                    writable: f & libc::EPOLLOUT != 0,
+                    read_closed: f & libc::EPOLLHUP != 0
+                        || (f & libc::EPOLLIN != 0 && f & libc::EPOLLRDHUP != 0),
+                    write_closed: f & libc::EPOLLHUP != 0
+                        || (f & libc::EPOLLOUT != 0 && f & libc::EPOLLERR != 0)
+                        || f == libc::EPOLLERR,
+                    error: f & libc::EPOLLERR != 0,
                 }
             })
         }
@@ -79,11 +83,14 @@ mod system {
 
     impl Poller {
         pub fn new() -> io::Result<Self> {
-            let queue = checked(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
-            let queue = unsafe { OwnedFd::from_raw_fd(queue) };
-            let wake =
-                checked(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
-            let wake = unsafe { OwnedFd::from_raw_fd(wake) };
+            let queue =
+                unsafe { OwnedFd::from_raw_fd(checked(libc::epoll_create1(libc::EPOLL_CLOEXEC))?) };
+            let wake = unsafe {
+                OwnedFd::from_raw_fd(checked(libc::eventfd(
+                    0,
+                    libc::EFD_CLOEXEC | libc::EFD_NONBLOCK,
+                ))?)
+            };
             let poller = Self { queue, wake };
             poller.control(
                 libc::EPOLL_CTL_ADD,
@@ -96,7 +103,7 @@ mod system {
 
         fn control(
             &self,
-            operation: libc::c_int,
+            op: libc::c_int,
             fd: BorrowedFd<'_>,
             token: u64,
             flags: libc::c_int,
@@ -105,15 +112,9 @@ mod system {
                 events: flags.cast_unsigned(),
                 u64: token,
             };
-            checked(unsafe {
-                libc::epoll_ctl(
-                    self.queue.as_raw_fd(),
-                    operation,
-                    fd.as_raw_fd(),
-                    &raw mut event,
-                )
+            checked_unit(unsafe {
+                libc::epoll_ctl(self.queue.as_raw_fd(), op, fd.as_raw_fd(), &raw mut event)
             })
-            .map(drop)
         }
 
         pub fn register(&self, fd: BorrowedFd<'_>, token: u64) -> io::Result<()> {
@@ -128,27 +129,14 @@ mod system {
 
         pub fn wait(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<()> {
             events.filled = 0;
-            let capacity = libc::c_int::try_from(events.raw.len()).unwrap_or(libc::c_int::MAX);
+            let ms = timeout.map_or(-1, |t| {
+                libc::c_int::try_from(t.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX)
+            });
+            let cap = libc::c_int::try_from(events.raw.len()).unwrap_or(libc::c_int::MAX);
             let filled = unsafe {
-                libc::epoll_wait(
-                    self.queue.as_raw_fd(),
-                    events.raw.as_mut_ptr(),
-                    capacity,
-                    timeout_ms(timeout),
-                )
+                libc::epoll_wait(self.queue.as_raw_fd(), events.raw.as_mut_ptr(), cap, ms)
             };
-            if filled < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    return Ok(());
-                }
-                return Err(error);
-            }
-            events.filled = usize::try_from(filled).expect("epoll_wait returns a count");
-            assert!(
-                events.filled <= events.raw.len(),
-                "epoll_wait fills at most the buffer"
-            );
+            events.filled = wait_count(filled, events.raw.len())?;
             if events.raw[..events.filled]
                 .iter()
                 .any(|raw| raw.u64 == WAKE_TOKEN)
@@ -167,19 +155,18 @@ mod system {
 
         pub fn wake(&self) -> io::Result<()> {
             let one = 1_u64;
-            let written = unsafe {
+            if unsafe {
                 libc::write(
                     self.wake.as_raw_fd(),
                     (&raw const one).cast(),
                     size_of::<u64>(),
                 )
-            };
-            if written < 0 {
+            } < 0
+            {
                 let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::WouldBlock {
-                    return Ok(());
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    return Err(error);
                 }
-                return Err(error);
             }
             Ok(())
         }
@@ -190,6 +177,7 @@ mod system {
 mod system {
     use super::{
         AsRawFd, BorrowedFd, Duration, Event, FromRawFd, OwnedFd, WAKE_TOKEN, checked, io,
+        wait_count,
     };
     use crate::libc;
 
@@ -228,14 +216,13 @@ mod system {
         pub fn iter(&self) -> impl Iterator<Item = Event> + '_ {
             self.raw[..self.filled].iter().map(|raw| {
                 let eof = raw.flags & libc::EV_EOF != 0;
-                let error = raw.flags & libc::EV_ERROR != 0 || (eof && raw.fflags != 0);
                 Event {
                     token: raw.udata as usize as u64,
                     readable: raw.filter == libc::EVFILT_READ,
                     writable: raw.filter == libc::EVFILT_WRITE,
                     read_closed: raw.filter == libc::EVFILT_READ && eof,
                     write_closed: raw.filter == libc::EVFILT_WRITE && eof,
-                    error,
+                    error: raw.flags & libc::EV_ERROR != 0 || (eof && raw.fflags != 0),
                 }
             })
         }
@@ -243,8 +230,7 @@ mod system {
 
     impl Poller {
         pub fn new() -> io::Result<Self> {
-            let queue = checked(unsafe { libc::kqueue() })?;
-            let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+            let queue = unsafe { OwnedFd::from_raw_fd(checked(libc::kqueue())?) };
             checked(unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
             let poller = Self { queue };
             poller.apply(&mut [change(
@@ -271,9 +257,7 @@ mod system {
             for answer in changes.iter() {
                 let code = i32::try_from(answer.data).unwrap_or(0);
                 if answer.flags & libc::EV_ERROR != 0
-                    && code != 0
-                    && code != libc::ENOENT
-                    && code != libc::EPIPE
+                    && ![0, libc::ENOENT, libc::EPIPE].contains(&code)
                 {
                     return Err(io::Error::from_raw_os_error(code));
                 }
@@ -281,57 +265,43 @@ mod system {
             Ok(())
         }
 
-        pub fn register(&self, fd: BorrowedFd<'_>, token: u64) -> io::Result<()> {
-            assert_ne!(token, WAKE_TOKEN, "the wake token is the poller's own");
+        fn update(&self, fd: BorrowedFd<'_>, flags: u16, token: u64) -> io::Result<()> {
             let ident =
                 libc::uintptr_t::try_from(fd.as_raw_fd()).expect("a descriptor is not negative");
-            let flags = libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT;
             self.apply(&mut [
                 change(ident, libc::EVFILT_READ, flags, token),
                 change(ident, libc::EVFILT_WRITE, flags, token),
             ])
         }
 
+        pub fn register(&self, fd: BorrowedFd<'_>, token: u64) -> io::Result<()> {
+            assert_ne!(token, WAKE_TOKEN, "the wake token is the poller's own");
+            self.update(fd, libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT, token)
+        }
+
         pub fn deregister(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
-            let ident =
-                libc::uintptr_t::try_from(fd.as_raw_fd()).expect("a descriptor is not negative");
-            let flags = libc::EV_DELETE | libc::EV_RECEIPT;
-            self.apply(&mut [
-                change(ident, libc::EVFILT_READ, flags, 0),
-                change(ident, libc::EVFILT_WRITE, flags, 0),
-            ])
+            self.update(fd, libc::EV_DELETE | libc::EV_RECEIPT, 0)
         }
 
         pub fn wait(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<()> {
             events.filled = 0;
-            let spec = timeout.map(|timeout| libc::timespec {
-                tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
-                tv_nsec: libc::c_long::from(timeout.subsec_nanos()),
+            let spec = timeout.map(|t| libc::timespec {
+                tv_sec: libc::time_t::try_from(t.as_secs()).unwrap_or(libc::time_t::MAX),
+                tv_nsec: libc::c_long::from(t.subsec_nanos()),
             });
             let spec_ptr = spec.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-            let capacity = libc::c_int::try_from(events.raw.len()).unwrap_or(libc::c_int::MAX);
+            let cap = libc::c_int::try_from(events.raw.len()).unwrap_or(libc::c_int::MAX);
             let filled = unsafe {
                 libc::kevent(
                     self.queue.as_raw_fd(),
                     std::ptr::null(),
                     0,
                     events.raw.as_mut_ptr(),
-                    capacity,
+                    cap,
                     spec_ptr,
                 )
             };
-            if filled < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    return Ok(());
-                }
-                return Err(error);
-            }
-            events.filled = usize::try_from(filled).expect("kevent returns a count");
-            assert!(
-                events.filled <= events.raw.len(),
-                "kevent fills at most the buffer"
-            );
+            events.filled = wait_count(filled, events.raw.len())?;
             Ok(())
         }
 
@@ -356,9 +326,8 @@ fn socket_address(address: &SocketAddr) -> (libc::sockaddr_storage, libc::sockle
         SocketAddr::V4(v4) => {
             let raw = libc::sockaddr_in {
                 #[cfg(target_vendor = "apple")]
-                sin_len: u8::try_from(size_of::<libc::sockaddr_in>())
-                    .expect("sockaddr_in is short"),
-                sin_family: libc::sa_family_t::try_from(libc::AF_INET).expect("AF_INET fits"),
+                sin_len: size_of::<libc::sockaddr_in>() as u8,
+                sin_family: libc::AF_INET as libc::sa_family_t,
                 sin_port: v4.port().to_be(),
                 sin_addr: libc::in_addr {
                     s_addr: u32::from_ne_bytes(v4.ip().octets()),
@@ -371,9 +340,8 @@ fn socket_address(address: &SocketAddr) -> (libc::sockaddr_storage, libc::sockle
         SocketAddr::V6(v6) => {
             let raw = libc::sockaddr_in6 {
                 #[cfg(target_vendor = "apple")]
-                sin6_len: u8::try_from(size_of::<libc::sockaddr_in6>())
-                    .expect("sockaddr_in6 is short"),
-                sin6_family: libc::sa_family_t::try_from(libc::AF_INET6).expect("AF_INET6 fits"),
+                sin6_len: size_of::<libc::sockaddr_in6>() as u8,
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
                 sin6_port: v6.port().to_be(),
                 sin6_flowinfo: v6.flowinfo(),
                 sin6_addr: libc::in6_addr {
@@ -385,10 +353,7 @@ fn socket_address(address: &SocketAddr) -> (libc::sockaddr_storage, libc::sockle
             size_of::<libc::sockaddr_in6>()
         }
     };
-    (
-        storage,
-        libc::socklen_t::try_from(length).expect("a socket address is short"),
-    )
+    (storage, length as libc::socklen_t)
 }
 
 pub enum Connecting {
@@ -397,25 +362,23 @@ pub enum Connecting {
 }
 
 pub fn connect_nonblocking(address: &SocketAddr) -> io::Result<Connecting> {
-    let family = match address {
-        SocketAddr::V4(_) => libc::AF_INET,
-        SocketAddr::V6(_) => libc::AF_INET6,
+    let family = if address.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let socket = {
-        let raw = checked(unsafe {
-            libc::socket(
-                family,
-                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            )
-        })?;
-        unsafe { OwnedFd::from_raw_fd(raw) }
+    let socket = unsafe {
+        OwnedFd::from_raw_fd(checked(libc::socket(
+            family,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        ))?)
     };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let socket = {
-        let raw = checked(unsafe { libc::socket(family, libc::SOCK_STREAM, 0) })?;
-        let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+        let socket =
+            unsafe { OwnedFd::from_raw_fd(checked(libc::socket(family, libc::SOCK_STREAM, 0))?) };
         super::set_close_on_exec(&socket, true)?;
         super::set_nonblocking(&socket, true)?;
         let one: libc::c_int = 1;
@@ -425,15 +388,13 @@ pub fn connect_nonblocking(address: &SocketAddr) -> io::Result<Connecting> {
                 libc::SOL_SOCKET,
                 libc::SO_NOSIGPIPE,
                 (&raw const one).cast(),
-                libc::socklen_t::try_from(size_of::<libc::c_int>()).expect("an int is short"),
+                size_of::<libc::c_int>() as libc::socklen_t,
             )
         })?;
         socket
     };
     let (storage, length) = socket_address(address);
-    let connected =
-        unsafe { libc::connect(socket.as_raw_fd(), (&raw const storage).cast(), length) };
-    if connected == 0 {
+    if unsafe { libc::connect(socket.as_raw_fd(), (&raw const storage).cast(), length) } == 0 {
         return Ok(Connecting::Connected(socket));
     }
     let error = io::Error::last_os_error();
@@ -444,8 +405,7 @@ pub fn connect_nonblocking(address: &SocketAddr) -> io::Result<Connecting> {
 }
 
 pub fn socket_error(fd: impl AsFd) -> io::Result<Option<io::Error>> {
-    let mut code: libc::c_int = 0;
-    let mut length = libc::socklen_t::try_from(size_of::<libc::c_int>()).expect("an int is short");
+    let (mut code, mut length): (libc::c_int, libc::socklen_t) = (0, size_of::<libc::c_int>() as _);
     checked(unsafe {
         libc::getsockopt(
             fd.as_fd().as_raw_fd(),

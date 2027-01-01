@@ -1,34 +1,38 @@
-mod history;
-pub(crate) mod schema;
-pub(crate) mod wire;
-
-use std::time::Duration;
-
-use crate::client::auth::{OpenAiAuth, OpenAiAuthError, OpenAiAuthMode, OpenAiAuthSnapshot};
-use nanocode_http::header::{AUTHORIZATION, USER_AGENT};
-use nanocode_platform::{sleep, timeout};
-use nanocode_tools::ToolDefinition;
-use serde_json::json;
-
-use self::{
-    history::recent_input,
-    schema::commands_schema,
-    wire::{SearchCommands, SearchRequest, SearchResponse, SearchSettings},
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
 };
-use super::{Tool, ToolContext, ToolInput, ToolOutput, ToolResult, WebSearchConfig};
 
-const DESCRIPTION: &str = include_str!("web_run_description.md");
-const ERROR_BODY_LIMIT: usize = 4_096;
+use crate::client::{
+    auth::{OpenAiAuth, OpenAiAuthSnapshot},
+    responses::{ContentItem, MessageRole, ResponseItem},
+};
+use nanocode_platform::{sleep, timeout};
+use nanocode_tools::{ToolCallFuture, ToolDefinition};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    HttpRequestFailure, Tool, ToolContext, ToolInput, ToolOutput, ToolResult, WebSearchConfig,
+    web_search_host::{DESCRIPTION, SearchCommands, commands_schema},
+};
+
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-const MAX_ATTEMPTS: usize = 2;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(45);
 const RETRY_DELAY: Duration = Duration::from_millis(200);
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    output: String,
+    #[serde(default)]
+    results: Option<Vec<Value>>,
+}
 
 pub struct WebSearchHandler {
     client: nanocode_http::Client,
     endpoint: String,
     auth: OpenAiAuth,
-    http_layer: Option<std::sync::Arc<dyn nanocode_http::layer::Layer>>,
+    http_layer: Option<Arc<dyn nanocode_http::layer::Layer>>,
 }
 
 impl WebSearchHandler {
@@ -41,255 +45,258 @@ impl WebSearchHandler {
         }
     }
 
-    async fn run(&self, input: &str, context: ToolContext<'_>) -> ToolOutput {
-        match timeout(TOOL_TIMEOUT, self.run_inner(input, context)).await {
-            Ok(execution) => execution,
-            Err(_) => ToolOutput::error(format!(
-                "standalone web search timed out after {} seconds",
-                TOOL_TIMEOUT.as_secs()
-            )),
-        }
-    }
-
     async fn run_inner(&self, input: &str, context: ToolContext<'_>) -> ToolOutput {
-        let commands = if input.trim().is_empty() {
+        let commands: SearchCommands = if input.trim().is_empty() {
             SearchCommands::default()
         } else {
             match serde_json::from_str(input) {
-                Ok(commands) => commands,
-                Err(error) => {
-                    return ToolOutput::error(format!(
-                        "failed to parse web.run arguments: {error}"
-                    ));
+                Ok(c) => c,
+                Err(e) => {
+                    return ToolOutput::error(format!("failed to parse web.run arguments: {e}"));
                 }
             }
         };
-        let input = recent_input(context.history());
-        let request = SearchRequest {
-            id: context.session_id(),
-            model: context.model(),
-            input: input.as_deref(),
-            commands: &commands,
-            settings: SearchSettings {
-                allowed_callers: ["direct"],
-                external_web_access: true,
-            },
-            max_output_tokens: (context.output_token_budget() != usize::MAX)
-                .then(|| u64::try_from(context.output_token_budget()).unwrap_or(u64::MAX)),
-        };
-        match self.search(&request).await {
-            Ok(response) => {
-                let mut output = ToolOutput::text(response.output);
-                if let Some(results) = response.results {
-                    output = output.with_metadata(json!({ "results": results }));
+        let mut req = json!({
+            "id": context.session_id(),
+            "model": context.model(),
+            "commands": commands,
+            "settings": { "allowed_callers": ["direct"], "external_web_access": true },
+        });
+        if let Some(history) = recent_input(context.history()) {
+            req["input"] = json!(history);
+        }
+        if context.output_token_budget() != usize::MAX {
+            req["max_output_tokens"] =
+                json!(u64::try_from(context.output_token_budget()).unwrap_or(u64::MAX));
+        }
+        match self.search(&req).await {
+            Ok(resp) => {
+                let out = ToolOutput::text(resp.output);
+                match resp.results {
+                    Some(r) => out.with_metadata(json!({ "results": r })),
+                    None => out,
                 }
-                output
             }
-            Err(error) => ToolOutput::error(error),
+            Err(err) => ToolOutput::error(err),
         }
     }
 
-    async fn search(&self, request: &SearchRequest<'_>) -> Result<SearchResponse, String> {
-        for attempt in 1..=MAX_ATTEMPTS {
+    async fn search(&self, request: &Value) -> Result<SearchResponse, String> {
+        for attempt in 1..=2 {
             let (status, body) = match self.send(request).await {
-                Ok(response) => response,
-                Err(error) => {
-                    if error.retryable && attempt < MAX_ATTEMPTS {
-                        sleep(RETRY_DELAY).await;
-                        continue;
-                    }
-                    return Err(error.message);
+                Ok(r) => r,
+                Err(e) if e.retryable && attempt < 2 => {
+                    sleep(RETRY_DELAY).await;
+                    continue;
                 }
+                Err(e) => return Err(e.message),
             };
-            let retryable = status.is_server_error();
-            if retryable && attempt < MAX_ATTEMPTS {
+            if status.is_server_error() && attempt < 2 {
                 sleep(RETRY_DELAY).await;
                 continue;
             }
             if !status.is_success() {
+                let text = String::from_utf8_lossy(&body);
+                let end = text.floor_char_boundary(4_096);
+                let suffix = if end < text.len() { "…" } else { "" };
                 return Err(format!(
-                    "standalone web search returned HTTP {status}: {}",
-                    body_preview(&body)
+                    "standalone web search returned HTTP {status}: {}{suffix}",
+                    &text[..end]
                 ));
             }
-            return serde_json::from_slice(&body).map_err(|error| {
-                format!("failed to decode standalone web search response: {error}")
-            });
+            return serde_json::from_slice(&body)
+                .map_err(|e| format!("failed to decode standalone web search response: {e}"));
         }
         Err("standalone web search exhausted its retry attempts".to_owned())
     }
 
     async fn send(
         &self,
-        request: &SearchRequest<'_>,
-    ) -> Result<(nanocode_http::StatusCode, Vec<u8>), RequestFailure> {
-        let auth = self
-            .auth
-            .snapshot()
-            .await
-            .map_err(|error| auth_failure(&error))?;
-        let response = self.send_authorized(request, &auth).await?;
-        if response.status() == nanocode_http::StatusCode::UNAUTHORIZED
-            && auth.mode() == OpenAiAuthMode::ChatGpt
+        request: &Value,
+    ) -> Result<(nanocode_http::StatusCode, Vec<u8>), HttpRequestFailure> {
+        let (mut resp, used) = super::send_authorized_json(
+            &self.client,
+            self.http_layer.as_deref(),
+            &self.auth,
+            &self.endpoint,
+            request,
+            "standalone web search request failed",
+        )
+        .await?;
+        let status = resp.status();
+        let too_large = || HttpRequestFailure {
+            message: format!(
+                "standalone web search response exceeded the {MAX_RESPONSE_BYTES}-byte limit"
+            ),
+            retryable: status.is_server_error(),
+        };
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
         {
-            self.auth
-                .recover_unauthorized(&auth)
-                .await
-                .map_err(|error| auth_failure(&error))?;
-            let refreshed = self
-                .auth
-                .snapshot()
-                .await
-                .map_err(|error| auth_failure(&error))?;
-            return self
-                .read_response(
-                    self.send_authorized(request, &refreshed).await?,
-                    &[&auth, &refreshed],
-                )
-                .await;
+            return Err(too_large());
         }
-        self.read_response(response, &[&auth]).await
-    }
-
-    async fn send_authorized(
-        &self,
-        body: &SearchRequest<'_>,
-        auth: &OpenAiAuthSnapshot,
-    ) -> Result<nanocode_http::Response, RequestFailure> {
-        let mut request = self
-            .client
-            .post(&self.endpoint)
-            .header(USER_AGENT, concat!("nanocode/", env!("CARGO_PKG_VERSION")))
-            .header(AUTHORIZATION, format!("Bearer {}", auth.bearer()));
-        if let Some(account_id) = auth.account_id() {
-            request = request.header("ChatGPT-Account-ID", account_id);
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| HttpRequestFailure {
+            message: format!("failed to read standalone web search response: {e}"),
+            retryable: true,
+        })? {
+            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
         }
-        if auth.is_fedramp() {
-            request = request.header("X-OpenAI-Fedramp", "true");
-        }
-        let request = request.json(body).build().map_err(|error| RequestFailure {
-            message: format!("standalone web search request failed: {error}"),
-            retryable: false,
-        })?;
-        nanocode_http::execute(&self.client, self.http_layer.as_deref(), request)
-            .await
-            .map_err(|error| RequestFailure {
-                message: format!("standalone web search request failed: {error}"),
-                retryable: error.is_retryable() || error.is_unsent(),
-            })
-    }
-
-    async fn read_response(
-        &self,
-        response: nanocode_http::Response,
-        used: &[&OpenAiAuthSnapshot],
-    ) -> Result<(nanocode_http::StatusCode, Vec<u8>), RequestFailure> {
-        let status = response.status();
-        let body = read_response_body(response).await.map_err(|mut failure| {
-            failure.retryable |= status.is_server_error();
-            failure
-        })?;
-        if status.is_success() {
-            return Ok((status, body));
-        }
-        Ok((status, redact_credentials(body, used)))
-    }
-}
-
-fn redact_credentials(body: Vec<u8>, used: &[&OpenAiAuthSnapshot]) -> Vec<u8> {
-    let mut text = match String::from_utf8_lossy(&body) {
-        text if used
-            .iter()
-            .any(|auth| auth.sends_bearer() && text.contains(auth.bearer())) =>
-        {
-            text.into_owned()
-        }
-        _ => return body,
-    };
-    for auth in used.iter().filter(|auth| auth.sends_bearer()) {
-        text = text.replace(auth.bearer(), "[redacted]");
-    }
-    text.into_bytes()
-}
-
-fn auth_failure(error: &OpenAiAuthError) -> RequestFailure {
-    RequestFailure {
-        message: error.to_string(),
-        retryable: false,
+        Ok((
+            status,
+            if status.is_success() {
+                body
+            } else {
+                redact_credentials(body, &used)
+            },
+        ))
     }
 }
 
 impl Tool for WebSearchHandler {
     fn definition(&self) -> ToolDefinition {
-        static DEFINITION: std::sync::LazyLock<ToolDefinition> = std::sync::LazyLock::new(|| {
-            ToolDefinition::function("web__run", DESCRIPTION, commands_schema())
-        });
-        DEFINITION.clone()
+        static DEF: LazyLock<ToolDefinition> =
+            LazyLock::new(|| ToolDefinition::function("web__run", DESCRIPTION, commands_schema()));
+        DEF.clone()
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
         true
     }
 
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
+    fn execute<'a, 'b, 'c>(
+        &'a self,
         input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = ToolResult> + Send + 'async_trait>>
+        context: ToolContext<'b>,
+    ) -> ToolCallFuture<'c, ToolResult>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
     {
         Box::pin(async move {
-            let output: ToolResult = {
-                let input = input.function_json()?;
-                Ok(self.run(input.get(), context).await)
-            };
-            output
+            let input = input.function_json()?;
+            Ok(timeout(TOOL_TIMEOUT, self.run_inner(input.get(), context))
+                .await
+                .unwrap_or_else(|_| {
+                    ToolOutput::error(format!(
+                        "standalone web search timed out after {} seconds",
+                        TOOL_TIMEOUT.as_secs()
+                    ))
+                }))
         })
     }
 }
 
-fn body_preview(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
-    let end = text.floor_char_boundary(ERROR_BODY_LIMIT);
-    let suffix = if end < text.len() { "…" } else { "" };
-    format!("{}{suffix}", &text[..end])
-}
-
-struct RequestFailure {
-    message: String,
-    retryable: bool,
-}
-
-async fn read_response_body(
-    mut response: nanocode_http::Response,
-) -> Result<Vec<u8>, RequestFailure> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+fn redact_credentials(body: Vec<u8>, used: &[OpenAiAuthSnapshot]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(&body);
+    if !used
+        .iter()
+        .any(|a| a.sends_bearer() && text.contains(a.bearer()))
     {
-        return Err(response_too_large());
+        return body;
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| RequestFailure {
-        message: format!("failed to read standalone web search response: {error}"),
-        retryable: true,
-    })? {
-        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(response_too_large());
-        }
-        body.extend_from_slice(&chunk);
+    let mut text = text.into_owned();
+    for auth in used.iter().filter(|a| a.sends_bearer()) {
+        text = text.replace(auth.bearer(), "[redacted]");
     }
-    Ok(body)
+    text.into_bytes()
 }
 
-fn response_too_large() -> RequestFailure {
-    RequestFailure {
-        message: format!(
-            "standalone web search response exceeded the {MAX_RESPONSE_BYTES}-byte limit"
-        ),
-        retryable: false,
-    }
+fn recent_input(history: &[ResponseItem]) -> Option<Vec<ResponseItem>> {
+    let mut msgs: Vec<ResponseItem> = history
+        .iter()
+        .filter_map(|item| match item {
+            ResponseItem::Message {
+                role: MessageRole::Assistant,
+                ..
+            } => {
+                let mut m = item.clone();
+                m.strip_id();
+                Some(m)
+            }
+            ResponseItem::Message {
+                role: MessageRole::User,
+                ..
+            } => {
+                let mut m = item.clone();
+                let ResponseItem::Message { id, content, .. } = &mut m else {
+                    return None;
+                };
+                content.retain(|p| matches!(p, ContentItem::InputText { .. }));
+                let only_ctx = content.iter().all(|p| {
+                    matches!(p, ContentItem::InputText { text } if {
+                        let t = text.trim_start();
+                        t.starts_with("# AGENTS.md instructions for ") || t.starts_with("<environment_context>")
+                    })
+                });
+                let keep = !content.is_empty() && !only_ctx;
+                if keep {
+                    *id = None;
+                    Some(m)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    let latest_user = msgs.iter().rposition(ResponseItem::is_user_message)?;
+    msgs.truncate(latest_user + 1);
+    let first = msgs
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.is_user_message())
+        .take(2)
+        .last()
+        .map_or(latest_user, |(i, _)| i);
+    msgs.drain(..first);
+    let mut rem = 1_000usize;
+    let approx = |b: usize| b.saturating_add(3) / 4;
+    msgs.retain_mut(|msg| {
+        let ResponseItem::Message {
+            role: MessageRole::Assistant,
+            content,
+            ..
+        } = msg
+        else {
+            return true;
+        };
+        content.retain_mut(|part| {
+            let (ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text }) =
+                part
+            else {
+                return true;
+            };
+            if rem == 0 {
+                return false;
+            }
+            let tokens = approx(text.len());
+            if tokens <= rem {
+                rem -= tokens;
+                return true;
+            }
+            let max_bytes = rem.saturating_mul(4);
+            let left = text.floor_char_boundary(max_bytes / 2);
+            let right = text
+                .ceil_char_boundary(text.len().saturating_sub(max_bytes - max_bytes / 2))
+                .max(left);
+            *text = format!(
+                "{}…{} tokens truncated…{}",
+                &text[..left],
+                approx(right.saturating_sub(left)),
+                &text[right..]
+            )
+            .into_boxed_str();
+            rem = 0;
+            true
+        });
+        !content.is_empty()
+    });
+    (!msgs.is_empty()).then_some(msgs)
 }

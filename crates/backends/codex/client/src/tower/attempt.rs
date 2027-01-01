@@ -8,35 +8,51 @@ use std::{
     time::Duration,
 };
 
-use crate::client::{
-    AgentEventKind, EventError, EventSink, Model, ResponseEvent, ResponseItem, ResponsesTransport,
-    Thinking,
-    pricing::ServiceTier,
-    responses::{Continuation, RequestProfile, ResponseHistory, ResponsesInput, WarmupResponse},
-    session::state::RequestHistory,
-    tower::transport_policy::SessionTransport,
-};
 use nanocode_http::layer::retry;
 use nanocode_platform::Instant;
 use nanocode_sync::mpsc;
 use serde::Serialize;
 
-use crate::client::stream::{CompactionOutput, GenerationOutput};
+use crate::client::{
+    AgentEventKind, EventError, EventSink, Model, ModelConfig, ReasoningMode, ResponseEvent,
+    ResponseItem, ResponsesTransport, Thinking,
+    pricing::ServiceTier,
+    responses::{Continuation, RequestProfile, ResponseHistory, ResponsesInput, WarmupResponse},
+    session::state::RequestHistory,
+    stream::{CompactionOutput, GenerationOutput},
+    transport::freeform::FreeformCalls,
+};
+use crate::sim::{Mutation, mutated};
 
 const RESPONSE_MAX_ATTEMPTS: NonZeroU32 = NonZeroU32::new(5).unwrap();
-
 const COMPACTION_MAX_ATTEMPTS: u32 = 3;
+
+#[derive(Debug, Default)]
+struct SessionTransport(AtomicBool);
+
+impl SessionTransport {
+    fn effective(&self, preferred: ResponsesTransport) -> ResponsesTransport {
+        if matches!(preferred, ResponsesTransport::WebSocket) && self.0.load(Ordering::Acquire) {
+            ResponsesTransport::Https
+        } else {
+            preferred
+        }
+    }
+
+    fn activate_https_fallback(&self) -> bool {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ResponsesAttemptKind {
     Warmup,
-
     Generation,
-
     Compaction,
-
     Connect,
 }
 
@@ -100,58 +116,49 @@ pub struct TransportStatsSnapshot {
     retry_backoff_duration_ns: u64,
 }
 
-impl TransportStats {
-    #[must_use]
-    pub fn snapshot(&self) -> TransportStatsSnapshot {
-        TransportStatsSnapshot {
-            connection_attempts: self.connection_attempts.load(Ordering::Relaxed),
-            websocket_reconnects: self.websocket_reconnects.load(Ordering::Relaxed),
-            response_attempts: self.response_attempts.load(Ordering::Relaxed),
-            response_retries: self.response_retries.load(Ordering::Relaxed),
-            connection_duration_ns: self.connection_duration_ns.load(Ordering::Relaxed),
-            retry_backoff_duration_ns: self.retry_backoff_duration_ns.load(Ordering::Relaxed),
-        }
-    }
-
-    #[must_use]
-    pub fn since(&self, before: TransportStatsSnapshot) -> TransportStatsDelta {
-        let after = self.snapshot();
-        TransportStatsDelta {
-            connection_attempts: after
-                .connection_attempts
-                .saturating_sub(before.connection_attempts),
-            websocket_reconnects: after
-                .websocket_reconnects
-                .saturating_sub(before.websocket_reconnects),
-            response_attempts: after
-                .response_attempts
-                .saturating_sub(before.response_attempts),
-            response_retries: after
-                .response_retries
-                .saturating_sub(before.response_retries),
-            connection_duration_ns: after
-                .connection_duration_ns
-                .saturating_sub(before.connection_duration_ns),
-            retry_backoff_duration_ns: after
-                .retry_backoff_duration_ns
-                .saturating_sub(before.retry_backoff_duration_ns),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct TransportStatsDelta {
     pub connection_attempts: u32,
-
     pub websocket_reconnects: u32,
-
     pub response_attempts: u32,
-
     pub response_retries: u32,
-
     pub connection_duration_ns: u64,
-
     pub retry_backoff_duration_ns: u64,
+}
+
+impl TransportStats {
+    #[must_use]
+    pub fn snapshot(&self) -> TransportStatsSnapshot {
+        let u = |v: &AtomicU32| v.load(Ordering::Relaxed);
+        let d = |v: &AtomicU64| v.load(Ordering::Relaxed);
+        TransportStatsSnapshot {
+            connection_attempts: u(&self.connection_attempts),
+            websocket_reconnects: u(&self.websocket_reconnects),
+            response_attempts: u(&self.response_attempts),
+            response_retries: u(&self.response_retries),
+            connection_duration_ns: d(&self.connection_duration_ns),
+            retry_backoff_duration_ns: d(&self.retry_backoff_duration_ns),
+        }
+    }
+
+    #[must_use]
+    pub fn since(&self, b: TransportStatsSnapshot) -> TransportStatsDelta {
+        let a = self.snapshot();
+        TransportStatsDelta {
+            connection_attempts: a.connection_attempts.saturating_sub(b.connection_attempts),
+            websocket_reconnects: a
+                .websocket_reconnects
+                .saturating_sub(b.websocket_reconnects),
+            response_attempts: a.response_attempts.saturating_sub(b.response_attempts),
+            response_retries: a.response_retries.saturating_sub(b.response_retries),
+            connection_duration_ns: a
+                .connection_duration_ns
+                .saturating_sub(b.connection_duration_ns),
+            retry_backoff_duration_ns: a
+                .retry_backoff_duration_ns
+                .saturating_sub(b.retry_backoff_duration_ns),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -186,15 +193,6 @@ enum Replay {
     Full,
 }
 
-impl Replay {
-    fn after(previous_response_id: Option<&str>) -> Self {
-        match previous_response_id {
-            Some(previous) => Self::Incremental(Some(previous.to_owned())),
-            None => Self::Full,
-        }
-    }
-}
-
 #[derive(Clone)]
 struct InputTrace {
     span: nanocode_trace::Span,
@@ -203,119 +201,6 @@ struct InputTrace {
 }
 
 impl ResponsesAttempt {
-    fn warmup(
-        model: Model,
-        thinking: Thinking,
-        service_tier: ServiceTier,
-        profile: Arc<RequestProfile>,
-        observer: ResponsesObserver,
-        session_transport: Arc<SessionTransport>,
-    ) -> Self {
-        Self {
-            kind: ResponsesAttemptKind::Warmup,
-            call_index: None,
-            full_history: ResponseHistory::default(),
-            incremental_start: 0,
-            tail: None,
-            replay: Replay::Incremental(None),
-            model,
-            thinking,
-            service_tier,
-            profile,
-            observer,
-            attempt: 1,
-            max_attempts: 1,
-            reconnects: 0,
-            stalled: false,
-            logical_turn: 0,
-            session_transport,
-            host_recovery: false,
-            model_call_started_at: None,
-            first_attempt_at: Instant::now(),
-            input_trace: None,
-            origin: nanocode_http::layer::origin::captured(),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn generation(
-        call_index: u32,
-        full_history: ResponseHistory,
-        incremental_start: usize,
-        previous_response_id: Option<&str>,
-        model: Model,
-        thinking: Thinking,
-        service_tier: ServiceTier,
-        profile: Arc<RequestProfile>,
-        observer: ResponsesObserver,
-        session_transport: Arc<SessionTransport>,
-    ) -> Self {
-        Self {
-            kind: ResponsesAttemptKind::Generation,
-            call_index: Some(call_index),
-            full_history,
-            incremental_start,
-            tail: None,
-            replay: Replay::after(previous_response_id),
-            model,
-            thinking,
-            service_tier,
-            profile,
-            observer,
-            attempt: 1,
-            max_attempts: RESPONSE_MAX_ATTEMPTS.get(),
-            reconnects: 0,
-            stalled: false,
-            logical_turn: 0,
-            session_transport,
-            host_recovery: false,
-            model_call_started_at: None,
-            first_attempt_at: Instant::now(),
-            input_trace: None,
-            origin: nanocode_http::layer::origin::captured(),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn compaction(
-        call_index: u32,
-        full_history: ResponseHistory,
-        incremental_start: usize,
-        previous_response_id: Option<&str>,
-        trigger: ResponseItem,
-        model: Model,
-        thinking: Thinking,
-        service_tier: ServiceTier,
-        profile: Arc<RequestProfile>,
-        observer: ResponsesObserver,
-        session_transport: Arc<SessionTransport>,
-    ) -> Self {
-        Self {
-            kind: ResponsesAttemptKind::Compaction,
-            call_index: Some(call_index),
-            full_history,
-            incremental_start,
-            tail: Some(trigger),
-            replay: Replay::after(previous_response_id),
-            model,
-            thinking,
-            service_tier,
-            profile,
-            observer,
-            attempt: 1,
-            max_attempts: COMPACTION_MAX_ATTEMPTS,
-            reconnects: 0,
-            stalled: false,
-            logical_turn: 0,
-            session_transport,
-            host_recovery: false,
-            model_call_started_at: None,
-            first_attempt_at: Instant::now(),
-            input_trace: None,
-            origin: nanocode_http::layer::origin::captured(),
-        }
-    }
-
     #[must_use]
     pub const fn with_host_recovery(mut self, enabled: bool) -> Self {
         self.host_recovery = enabled;
@@ -339,6 +224,25 @@ impl ResponsesAttempt {
         self
     }
 
+    fn with_history(
+        mut self,
+        call_index: u32,
+        history: &RequestHistory,
+        tail: Option<ResponseItem>,
+        max_attempts: u32,
+    ) -> Self {
+        self.call_index = Some(call_index);
+        self.full_history = history.full.clone();
+        self.incremental_start = history.incremental_start;
+        self.tail = tail;
+        self.max_attempts = max_attempts;
+        self.replay = match history.previous_response_id.as_deref() {
+            Some(prev) => Replay::Incremental(Some(prev.to_owned())),
+            None => Replay::Full,
+        };
+        self
+    }
+
     pub(crate) fn trace_encoded_input(&self, request: &str) {
         self.trace_input(encoded_input(request));
     }
@@ -346,7 +250,7 @@ impl ResponsesAttempt {
     pub(crate) fn traces_input(&self) -> bool {
         self.input_trace
             .as_ref()
-            .is_some_and(|trace| !trace.traced.load(Ordering::Relaxed))
+            .is_some_and(|t| !t.traced.load(Ordering::Relaxed))
     }
 
     pub(crate) fn trace_input(&self, encoded: Option<&str>) {
@@ -359,22 +263,22 @@ impl ResponsesAttempt {
         let input = if trace.full_replay == self.is_full_replay() {
             encoded.map(Cow::Borrowed)
         } else {
-            serde_json::to_string(&self.canonical_input().after(self.sent()))
+            let sent = self.profile.prefix().len() + self.incremental_start;
+            serde_json::to_string(&self.canonical_input().after(sent))
                 .ok()
                 .map(Cow::Owned)
         };
-        let Some(input) = input else {
-            return;
-        };
-        trace.span.record("model.input.bytes", input.len());
-        trace.span.in_scope(|| {
-            nanocode_trace::info!(
-                target: "nanocode",
-                content_kind = "model.input",
-                content = &*input,
-                "trace content"
-            );
-        });
+        if let Some(input) = input {
+            trace.span.record("model.input.bytes", input.len());
+            trace.span.in_scope(|| {
+                nanocode_trace::info!(
+                    target: "nanocode",
+                    content_kind = "model.input",
+                    content = &*input,
+                    "trace content"
+                );
+            });
+        }
     }
 
     pub(crate) fn canonical_input(&self) -> ResponsesInput<'_> {
@@ -391,31 +295,24 @@ impl ResponsesAttempt {
         )
     }
 
-    fn sent(&self) -> usize {
-        self.profile.prefix().len() + self.incremental_start
-    }
-
     pub(crate) fn continuation(&self) -> Option<Continuation<'_>> {
         self.previous_response_id()
             .map(|previous_response_id| Continuation {
                 previous_response_id,
-                sent: self.sent(),
+                sent: self.profile.prefix().len() + self.incremental_start,
             })
     }
 
     pub(crate) fn input(&self) -> ResponsesInput<'_> {
         let canonical = self.canonical_input();
         self.continuation()
-            .map_or(canonical, |continuation| canonical.after(continuation.sent))
+            .map_or(canonical, |c| canonical.after(c.sent))
     }
 
-    pub(crate) fn freeform_calls(
-        &self,
-        config: &crate::client::ModelConfig,
-    ) -> Option<crate::client::transport::freeform::FreeformCalls> {
-        config.sends_custom_tools_as_functions(self.model).then(|| {
-            crate::client::transport::freeform::FreeformCalls::new(self.canonical_input().iter())
-        })
+    pub(crate) fn freeform_calls(&self, config: &ModelConfig) -> Option<FreeformCalls> {
+        config
+            .sends_custom_tools_as_functions(self.model)
+            .then(|| FreeformCalls::new(self.canonical_input().iter()))
     }
 
     #[must_use]
@@ -499,7 +396,7 @@ impl ResponsesAttempt {
     }
 
     pub(crate) fn patient_delay(&self, delay: Duration) -> Duration {
-        if self.attempt == 1 && !crate::sim::mutated(crate::sim::Mutation::FirstRetryPatientFloor) {
+        if self.attempt == 1 && !mutated(Mutation::FirstRetryPatientFloor) {
             return delay;
         }
         retry::patient_delay(
@@ -526,9 +423,7 @@ impl ResponsesAttempt {
 
     pub(crate) fn prepare_transport_fallback(&mut self, store_responses: bool) {
         self.attempt = 1;
-        if !store_responses
-            || crate::sim::mutated(crate::sim::Mutation::StoredWsRenewalDropsContinuation)
-        {
+        if !store_responses || mutated(Mutation::StoredWsRenewalDropsContinuation) {
             self.force_full_replay();
         }
     }
@@ -558,19 +453,16 @@ impl ResponsesAttempt {
 pub(crate) fn encoded_input(request: &str) -> Option<&str> {
     const INPUT_KEY: &str = "\"input\":";
     let start = request.find(INPUT_KEY)? + INPUT_KEY.len();
-    let mut deserializer = serde_json::Deserializer::from_str(&request[start..]);
-    <&serde_json::value::RawValue as serde::Deserialize>::deserialize(&mut deserializer)
+    let mut de = serde_json::Deserializer::from_str(&request[start..]);
+    <&serde_json::value::RawValue as serde::Deserialize>::deserialize(&mut de)
         .ok()
         .map(serde_json::value::RawValue::get)
 }
 
 pub enum ResponsesOutput {
     Warmup(WarmupResponse),
-
     Generation(GenerationOutput),
-
     Compaction(CompactionOutput),
-
     Connected,
 }
 
@@ -659,7 +551,7 @@ impl ResponsesAttemptFactory {
                 response_events: None,
             },
             logical_turn: 0,
-            session_transport: Arc::new(SessionTransport::new()),
+            session_transport: Arc::default(),
         }
     }
 
@@ -667,21 +559,25 @@ impl ResponsesAttemptFactory {
         self.observer.events = events;
     }
 
-    pub(crate) fn with_response_events(
-        mut self,
-        response_events: mpsc::Sender<ResponseEvent>,
-    ) -> Self {
-        self.observer.response_events = Some(response_events);
+    pub(crate) fn with_response_events(mut self, tx: mpsc::Sender<ResponseEvent>) -> Self {
+        self.observer.response_events = Some(tx);
         self
     }
 
-    pub fn for_logical_turn(&self, logical_turn: u64) -> Self {
+    fn with_profile(&self, profile: RequestProfile, logical_turn: u64) -> Self {
         Self {
-            profile: Arc::new((*self.profile).clone().with_logical_turn(logical_turn)),
+            profile: Arc::new(profile),
             observer: self.observer.clone(),
             logical_turn,
             session_transport: Arc::clone(&self.session_transport),
         }
+    }
+
+    pub fn for_logical_turn(&self, logical_turn: u64) -> Self {
+        self.with_profile(
+            (*self.profile).clone().with_logical_turn(logical_turn),
+            logical_turn,
+        )
     }
 
     #[must_use]
@@ -695,20 +591,49 @@ impl ResponsesAttemptFactory {
         prompt_cache_key: String,
         prefix: Arc<[ResponseItem]>,
         model_id_prefix: Option<String>,
-        reasoning_mode: crate::client::ReasoningMode,
+        reasoning_mode: ReasoningMode,
         store_responses: bool,
     ) -> Self {
-        Self {
-            profile: Arc::new((*self.profile).clone().with_request_content(
-                prompt_cache_key,
-                prefix,
-                model_id_prefix,
-                reasoning_mode,
-                store_responses,
-            )),
+        let profile = (*self.profile).clone().with_request_content(
+            prompt_cache_key,
+            prefix,
+            model_id_prefix,
+            reasoning_mode,
+            store_responses,
+        );
+        self.with_profile(profile, self.logical_turn)
+    }
+
+    fn build(
+        &self,
+        kind: ResponsesAttemptKind,
+        model: Model,
+        thinking: Thinking,
+        service_tier: impl Into<ServiceTier>,
+    ) -> ResponsesAttempt {
+        ResponsesAttempt {
+            kind,
+            call_index: None,
+            full_history: ResponseHistory::default(),
+            incremental_start: 0,
+            tail: None,
+            replay: Replay::Incremental(None),
+            model,
+            thinking,
+            service_tier: service_tier.into(),
+            profile: Arc::clone(&self.profile),
             observer: self.observer.clone(),
+            attempt: 1,
+            max_attempts: 1,
+            reconnects: 0,
+            stalled: false,
             logical_turn: self.logical_turn,
             session_transport: Arc::clone(&self.session_transport),
+            host_recovery: false,
+            model_call_started_at: None,
+            first_attempt_at: Instant::now(),
+            input_trace: None,
+            origin: nanocode_http::layer::origin::captured(),
         }
     }
 
@@ -719,16 +644,7 @@ impl ResponsesAttemptFactory {
         thinking: Thinking,
         service_tier: impl Into<ServiceTier>,
     ) -> ResponsesAttempt {
-        let mut attempt = ResponsesAttempt::warmup(
-            model,
-            thinking,
-            service_tier.into(),
-            Arc::clone(&self.profile),
-            self.observer.clone(),
-            Arc::clone(&self.session_transport),
-        );
-        attempt.logical_turn = self.logical_turn;
-        attempt
+        self.build(ResponsesAttemptKind::Warmup, model, thinking, service_tier)
     }
 
     #[must_use]
@@ -738,9 +654,7 @@ impl ResponsesAttemptFactory {
         thinking: Thinking,
         service_tier: impl Into<ServiceTier>,
     ) -> ResponsesAttempt {
-        let mut attempt = self.warmup(model, thinking, service_tier);
-        attempt.kind = ResponsesAttemptKind::Connect;
-        attempt
+        self.build(ResponsesAttemptKind::Connect, model, thinking, service_tier)
     }
 
     #[must_use]
@@ -752,20 +666,13 @@ impl ResponsesAttemptFactory {
         thinking: Thinking,
         service_tier: impl Into<ServiceTier>,
     ) -> ResponsesAttempt {
-        let mut attempt = ResponsesAttempt::generation(
-            call_index,
-            history.full.clone(),
-            history.incremental_start,
-            history.previous_response_id.as_deref(),
+        self.build(
+            ResponsesAttemptKind::Generation,
             model,
             thinking,
-            service_tier.into(),
-            Arc::clone(&self.profile),
-            self.observer.clone(),
-            Arc::clone(&self.session_transport),
-        );
-        attempt.logical_turn = self.logical_turn;
-        attempt
+            service_tier,
+        )
+        .with_history(call_index, history, None, RESPONSE_MAX_ATTEMPTS.get())
     }
 
     #[must_use]
@@ -778,20 +685,12 @@ impl ResponsesAttemptFactory {
         thinking: Thinking,
         service_tier: impl Into<ServiceTier>,
     ) -> ResponsesAttempt {
-        let mut attempt = ResponsesAttempt::compaction(
-            call_index,
-            history.full.clone(),
-            history.incremental_start,
-            history.previous_response_id.as_deref(),
-            trigger,
+        self.build(
+            ResponsesAttemptKind::Compaction,
             model,
             thinking,
-            service_tier.into(),
-            Arc::clone(&self.profile),
-            self.observer.clone(),
-            Arc::clone(&self.session_transport),
-        );
-        attempt.logical_turn = self.logical_turn;
-        attempt
+            service_tier,
+        )
+        .with_history(call_index, history, Some(trigger), COMPACTION_MAX_ATTEMPTS)
     }
 }

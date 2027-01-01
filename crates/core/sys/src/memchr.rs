@@ -13,24 +13,16 @@ const VECTOR_MIN: usize = swar::LANES;
 
 #[inline]
 pub fn find<const N: usize>(bytes: [u8; N], haystack: &[u8]) -> Option<usize> {
-    const {
-        assert!(
-            N >= 1 && N <= 3,
-            "a byte search looks for one to three bytes"
-        )
-    };
-    if haystack.len() < VECTOR_MIN {
-        return swar::forward_short(bytes, haystack);
-    }
-    #[cfg(target_arch = "x86_64")]
-    if haystack.len() < x86::AVX_LANES {
-        return unsafe { x86::forward_sse2(bytes, haystack) };
-    }
-    vector_forward(bytes, haystack)
+    search_entry::<N, false>(bytes, haystack)
 }
 
 #[inline]
 pub fn rfind<const N: usize>(bytes: [u8; N], haystack: &[u8]) -> Option<usize> {
+    search_entry::<N, true>(bytes, haystack)
+}
+
+#[inline]
+fn search_entry<const N: usize, const REV: bool>(bytes: [u8; N], haystack: &[u8]) -> Option<usize> {
     const {
         assert!(
             N >= 1 && N <= 3,
@@ -38,60 +30,41 @@ pub fn rfind<const N: usize>(bytes: [u8; N], haystack: &[u8]) -> Option<usize> {
         )
     };
     if haystack.len() < VECTOR_MIN {
-        return swar::reverse_short(bytes, haystack);
+        return swar::short::<N, REV>(bytes, haystack);
     }
     #[cfg(target_arch = "x86_64")]
     if haystack.len() < x86::AVX_LANES {
-        return unsafe { x86::reverse_sse2(bytes, haystack) };
+        return unsafe { x86::search_sse2::<N, REV>(bytes, haystack) };
     }
-    vector_reverse(bytes, haystack)
+    vector_search::<N, REV>(bytes, haystack)
 }
 
 #[inline(never)]
-fn vector_forward<const N: usize>(bytes: [u8; N], haystack: &[u8]) -> Option<usize> {
+fn vector_search<const N: usize, const REV: bool>(
+    bytes: [u8; N],
+    haystack: &[u8],
+) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
         if haystack.len() >= x86::AVX_LANES && x86::avx2() {
-            return unsafe { x86::forward_avx2(bytes, haystack) };
+            return unsafe { x86::search_avx2::<N, REV>(bytes, haystack) };
         }
-        unsafe { x86::forward_sse2(bytes, haystack) }
+        unsafe { x86::search_sse2::<N, REV>(bytes, haystack) }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        unsafe { arm::forward_neon(bytes, haystack) }
+        unsafe { arm::search_neon::<N, REV>(bytes, haystack) }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        unsafe { forward::<u64, N>(bytes, haystack) }
-    }
-}
-
-#[inline(never)]
-fn vector_reverse<const N: usize>(bytes: [u8; N], haystack: &[u8]) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if haystack.len() >= x86::AVX_LANES && x86::avx2() {
-            return unsafe { x86::reverse_avx2(bytes, haystack) };
-        }
-        unsafe { x86::reverse_sse2(bytes, haystack) }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe { arm::reverse_neon(bytes, haystack) }
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        unsafe { reverse::<u64, N>(bytes, haystack) }
+        unsafe { search::<u64, N, REV>(bytes, haystack) }
     }
 }
 
 #[inline]
 pub fn count(byte: u8, haystack: &[u8]) -> usize {
     if haystack.len() < VECTOR_MIN {
-        return haystack
-            .iter()
-            .filter(|&&candidate| candidate == byte)
-            .count();
+        return haystack.iter().filter(|&&b| b == byte).count();
     }
     vector_count(byte, haystack)
 }
@@ -127,18 +100,7 @@ pub fn find_pair(
         return None;
     }
     let kernel = PairKernel::detect();
-    let lanes = kernel.lanes;
-    let end = haystack.len() - reach;
-    let mut forward_from = |at: usize, mut mask: u64| {
-        while mask != 0 {
-            let lane = mask.trailing_zeros() / kernel.lane_bits;
-            if stop(at + lane as usize) {
-                return Some(at + lane as usize);
-            }
-            mask &= !(kernel.lane_ones() << (lane * kernel.lane_bits));
-        }
-        None
-    };
+    let (lanes, end) = (kernel.lanes, haystack.len() - reach);
     let mut at = start;
     while at + lanes <= end {
         let (chunk, mask) = unsafe { (kernel.forward)(haystack, at, end, first, second) };
@@ -146,8 +108,8 @@ pub fn find_pair(
             at = chunk;
             break;
         }
-        if let Some(position) = forward_from(chunk, mask) {
-            return Some(position);
+        if let Some(pos) = kernel.check_mask::<false>(chunk, mask, &mut stop) {
+            return Some(pos);
         }
         at = chunk + lanes;
     }
@@ -158,9 +120,9 @@ pub fn find_pair(
         let last = end - lanes;
         let seen = (at - last) as u32 * kernel.lane_bits;
         let (_, mask) = unsafe { (kernel.forward)(haystack, last, end, first, second) };
-        return forward_from(last, mask & (u64::MAX << seen));
+        return kernel.check_mask::<false>(last, mask & (u64::MAX << seen), &mut stop);
     }
-    (at..end).find(|&position| probes_match(haystack, position, first, second) && stop(position))
+    (at..end).find(|&pos| probes_match(haystack, pos, first, second) && stop(pos))
 }
 
 pub fn rfind_pair(
@@ -179,18 +141,7 @@ pub fn rfind_pair(
         return None;
     }
     let kernel = PairKernel::detect();
-    let lanes = kernel.lanes;
-    let limit = end - reach;
-    let mut backward_from = |at: usize, mut mask: u64| {
-        while mask != 0 {
-            let lane = (u64::BITS - 1 - mask.leading_zeros()) / kernel.lane_bits;
-            if stop(at + lane as usize) {
-                return Some(at + lane as usize);
-            }
-            mask &= !(kernel.lane_ones() << (lane * kernel.lane_bits));
-        }
-        None
-    };
+    let (lanes, limit) = (kernel.lanes, end - reach);
     let mut at = limit;
     while at >= lanes {
         let (chunk, mask) = unsafe { (kernel.backward)(haystack, at, first, second) };
@@ -198,8 +149,8 @@ pub fn rfind_pair(
             at = chunk;
             break;
         }
-        if let Some(position) = backward_from(chunk, mask) {
-            return Some(position);
+        if let Some(pos) = kernel.check_mask::<true>(chunk, mask, &mut stop) {
+            return Some(pos);
         }
         at = chunk;
     }
@@ -209,11 +160,11 @@ pub fn rfind_pair(
     if limit >= lanes {
         let unseen = (1 << (at as u32 * kernel.lane_bits)) - 1;
         let (_, mask) = unsafe { (kernel.backward)(haystack, lanes, first, second) };
-        return backward_from(0, mask & unseen);
+        return kernel.check_mask::<true>(0, mask & unseen, &mut stop);
     }
     (0..at)
         .rev()
-        .find(|&position| probes_match(haystack, position, first, second) && stop(position))
+        .find(|&pos| probes_match(haystack, pos, first, second) && stop(pos))
 }
 
 type Scan = unsafe fn(&[u8], usize, usize, Probe, Probe) -> (usize, u64);
@@ -261,8 +212,26 @@ impl PairKernel {
     }
 
     #[inline(always)]
-    const fn lane_ones(&self) -> u64 {
-        u64::MAX >> (u64::BITS - self.lane_bits)
+    fn check_mask<const REV: bool>(
+        self,
+        at: usize,
+        mut mask: u64,
+        stop: &mut impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        let ones = u64::MAX >> (u64::BITS - self.lane_bits);
+        while mask != 0 {
+            let bit = if REV {
+                u64::BITS - 1 - mask.leading_zeros()
+            } else {
+                mask.trailing_zeros()
+            };
+            let lane = bit / self.lane_bits;
+            if stop(at + lane as usize) {
+                return Some(at + lane as usize);
+            }
+            mask &= !(ones << (lane * self.lane_bits));
+        }
+        None
     }
 }
 
@@ -283,13 +252,13 @@ const fn unrolled(needles: usize) -> usize {
 }
 
 #[inline(always)]
-const fn first_lane<V: Vector>(mask: u64) -> usize {
-    (mask.trailing_zeros() / V::LANE_BITS) as usize
-}
-
-#[inline(always)]
-const fn last_lane<V: Vector>(mask: u64) -> usize {
-    ((u64::BITS - 1 - mask.leading_zeros()) / V::LANE_BITS) as usize
+const fn lane_of<V: Vector, const REV: bool>(mask: u64) -> usize {
+    let bit = if REV {
+        u64::BITS - 1 - mask.leading_zeros()
+    } else {
+        mask.trailing_zeros()
+    };
+    (bit / V::LANE_BITS) as usize
 }
 
 #[inline(always)]
@@ -304,145 +273,86 @@ unsafe fn hits<V: Vector, const N: usize>(needles: &[V; N], haystack: &[u8], at:
 }
 
 #[inline(always)]
-fn first_in_group<V: Vector, const G: usize>(group: &[V; G]) -> usize {
-    for (index, hit) in group.iter().enumerate() {
-        let mask = unsafe { hit.mask() };
-        if mask != 0 {
-            return index * V::LANES + first_lane::<V>(mask);
-        }
-    }
-    unreachable!("a group whose union has a hit has a vector with a hit")
-}
-
-#[inline(always)]
-fn last_in_group<V: Vector, const G: usize>(group: &[V; G]) -> usize {
-    for (index, hit) in group.iter().enumerate().rev() {
-        let mask = unsafe { hit.mask() };
-        if mask != 0 {
-            return index * V::LANES + last_lane::<V>(mask);
-        }
-    }
-    unreachable!("a group whose union has a hit has a vector with a hit")
-}
-
-#[inline(always)]
-unsafe fn union<V: Vector, const G: usize>(group: &[V; G]) -> u64 {
-    let mut all = group[0];
-    for hit in &group[1..] {
-        all = unsafe { all.or(*hit) };
-    }
-    unsafe { all.mask() }
-}
-
-#[inline(always)]
-unsafe fn forward<V: Vector, const N: usize>(bytes: [u8; N], haystack: &[u8]) -> Option<usize> {
-    let lanes = V::LANES;
-    let len = haystack.len();
-    assert!(len >= lanes, "a vector search reads at least one vector");
-    let needles: [V; N] = array::from_fn(|index| unsafe { V::splat(bytes[index]) });
-    let mask = unsafe { hits(&needles, haystack, 0).mask() };
-    if mask != 0 {
-        return Some(first_lane::<V>(mask));
-    }
-    let mut at = lanes - (haystack.as_ptr() as usize & (lanes - 1));
-    if N == 1 {
-        if let Some(found) =
-            unsafe { forward_groups::<V, N, { unrolled(1) }>(&needles, haystack, &mut at) }
-        {
-            return Some(found);
-        }
-    } else if let Some(found) =
-        unsafe { forward_groups::<V, N, { unrolled(2) }>(&needles, haystack, &mut at) }
-    {
-        return Some(found);
-    }
-    while at + lanes <= len {
-        let mask = unsafe { hits(&needles, haystack, at).mask() };
-        if mask != 0 {
-            return Some(at + first_lane::<V>(mask));
-        }
-        at += lanes;
-    }
-    if at < len {
-        let start = len - lanes;
-        let mask = unsafe { hits(&needles, haystack, start).mask() };
-        if mask != 0 {
-            return Some(start + first_lane::<V>(mask));
-        }
-    }
-    None
-}
-
-#[inline(always)]
-unsafe fn forward_groups<V: Vector, const N: usize, const G: usize>(
+unsafe fn search_groups<V: Vector, const N: usize, const G: usize, const REV: bool>(
     needles: &[V; N],
     haystack: &[u8],
     at: &mut usize,
 ) -> Option<usize> {
     let step = V::LANES * G;
-    while *at + step <= haystack.len() {
-        let group: [V; G] =
-            array::from_fn(|index| unsafe { hits(needles, haystack, *at + index * V::LANES) });
-        if unsafe { union(&group) } != 0 {
-            return Some(*at + first_in_group(&group));
+    while if REV {
+        *at >= step
+    } else {
+        *at + step <= haystack.len()
+    } {
+        if REV {
+            *at -= step;
         }
-        *at += step;
+        let group: [V; G] =
+            array::from_fn(|i| unsafe { hits(needles, haystack, *at + i * V::LANES) });
+        let mut all = group[0];
+        for hit in &group[1..] {
+            all = unsafe { all.or(*hit) };
+        }
+        if unsafe { all.mask() } != 0 {
+            for step_i in 0..G {
+                let idx = if REV { G - 1 - step_i } else { step_i };
+                let mask = unsafe { group[idx].mask() };
+                if mask != 0 {
+                    return Some(*at + idx * V::LANES + lane_of::<V, REV>(mask));
+                }
+            }
+            unreachable!();
+        }
+        if !REV {
+            *at += step;
+        }
     }
     None
 }
 
 #[inline(always)]
-unsafe fn reverse<V: Vector, const N: usize>(bytes: [u8; N], haystack: &[u8]) -> Option<usize> {
-    let lanes = V::LANES;
-    let len = haystack.len();
+unsafe fn search<V: Vector, const N: usize, const REV: bool>(
+    bytes: [u8; N],
+    haystack: &[u8],
+) -> Option<usize> {
+    let (lanes, len) = (V::LANES, haystack.len());
     assert!(len >= lanes, "a vector search reads at least one vector");
-    let needles: [V; N] = array::from_fn(|index| unsafe { V::splat(bytes[index]) });
-    let start = len - lanes;
-    let mask = unsafe { hits(&needles, haystack, start).mask() };
+    let needles: [V; N] = array::from_fn(|i| unsafe { V::splat(bytes[i]) });
+    let edge = if REV { len - lanes } else { 0 };
+    let mask = unsafe { hits(&needles, haystack, edge).mask() };
     if mask != 0 {
-        return Some(start + last_lane::<V>(mask));
+        return Some(edge + lane_of::<V, REV>(mask));
     }
-    let mut at = len - ((haystack.as_ptr() as usize + len) & (lanes - 1));
-    if N == 1 {
-        if let Some(found) =
-            unsafe { reverse_groups::<V, N, { unrolled(1) }>(&needles, haystack, &mut at) }
-        {
-            return Some(found);
+    let mut at = if REV {
+        len - ((haystack.as_ptr() as usize + len) & (lanes - 1))
+    } else {
+        lanes - (haystack.as_ptr() as usize & (lanes - 1))
+    };
+    let found = if N == 1 {
+        unsafe { search_groups::<V, N, { unrolled(1) }, REV>(&needles, haystack, &mut at) }
+    } else {
+        unsafe { search_groups::<V, N, { unrolled(2) }, REV>(&needles, haystack, &mut at) }
+    };
+    if found.is_some() {
+        return found;
+    }
+    while if REV { at >= lanes } else { at + lanes <= len } {
+        if REV {
+            at -= lanes;
         }
-    } else if let Some(found) =
-        unsafe { reverse_groups::<V, N, { unrolled(2) }>(&needles, haystack, &mut at) }
-    {
-        return Some(found);
-    }
-    while at >= lanes {
-        at -= lanes;
         let mask = unsafe { hits(&needles, haystack, at).mask() };
         if mask != 0 {
-            return Some(at + last_lane::<V>(mask));
+            return Some(at + lane_of::<V, REV>(mask));
+        }
+        if !REV {
+            at += lanes;
         }
     }
-    if at > 0 {
-        let mask = unsafe { hits(&needles, haystack, 0).mask() };
+    if if REV { at > 0 } else { at < len } {
+        let tail = if REV { 0 } else { len - lanes };
+        let mask = unsafe { hits(&needles, haystack, tail).mask() };
         if mask != 0 {
-            return Some(last_lane::<V>(mask));
-        }
-    }
-    None
-}
-
-#[inline(always)]
-unsafe fn reverse_groups<V: Vector, const N: usize, const G: usize>(
-    needles: &[V; N],
-    haystack: &[u8],
-    at: &mut usize,
-) -> Option<usize> {
-    let step = V::LANES * G;
-    while *at >= step {
-        *at -= step;
-        let group: [V; G] =
-            array::from_fn(|index| unsafe { hits(needles, haystack, *at + index * V::LANES) });
-        if unsafe { union(&group) } != 0 {
-            return Some(*at + last_in_group(&group));
+            return Some(tail + lane_of::<V, REV>(mask));
         }
     }
     None
@@ -453,12 +363,11 @@ unsafe fn tally<V: Vector>(byte: u8, haystack: &[u8]) -> usize {
     let lanes = V::LANES;
     let needle = [unsafe { V::splat(byte) }];
     let lanes_set = |hit: V| (unsafe { hit.mask() }.count_ones() / V::SET_BITS) as usize;
-    let mut total = 0;
-    let mut at = 0;
+    let (mut total, mut at) = (0, 0);
     let step = lanes * unrolled(1);
     while at + step <= haystack.len() {
-        for index in 0..unrolled(1) {
-            total += lanes_set(unsafe { hits(&needle, haystack, at + index * lanes) });
+        for i in 0..unrolled(1) {
+            total += lanes_set(unsafe { hits(&needle, haystack, at + i * lanes) });
         }
         at += step;
     }
@@ -466,11 +375,7 @@ unsafe fn tally<V: Vector>(byte: u8, haystack: &[u8]) -> usize {
         total += lanes_set(unsafe { hits(&needle, haystack, at) });
         at += lanes;
     }
-    total
-        + haystack[at..]
-            .iter()
-            .filter(|&&candidate| candidate == byte)
-            .count()
+    total + haystack[at..].iter().filter(|&&b| b == byte).count()
 }
 
 #[inline(always)]
@@ -483,9 +388,8 @@ unsafe fn candidates<V: Vector>(haystack: &[u8], at: usize, first: Probe, second
     }
 }
 
-const fn probes_match(haystack: &[u8], position: usize, first: Probe, second: Probe) -> bool {
-    haystack[position + first.offset] == first.byte
-        && haystack[position + second.offset] == second.byte
+const fn probes_match(haystack: &[u8], pos: usize, first: Probe, second: Probe) -> bool {
+    haystack[pos + first.offset] == first.byte && haystack[pos + second.offset] == second.byte
 }
 
 #[inline(always)]
@@ -525,15 +429,10 @@ unsafe fn scan_back<V: Vector>(
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use core::arch::x86_64::{
-        __m128i, __m256i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
-        _mm_or_si128, _mm_set1_epi8, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256,
-        _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
-    };
+    use core::arch::x86_64::*;
 
-    use super::{Probe, Vector, forward, reverse, scan, scan_back, tally};
+    use super::{Probe, Vector, scan, scan_back, search, tally};
 
-    pub(super) const SSE_LANES: usize = 16;
     pub(super) const AVX_LANES: usize = 32;
 
     #[inline(always)]
@@ -546,98 +445,76 @@ mod x86 {
         std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt")
     }
 
-    impl Vector for __m128i {
-        const LANES: usize = SSE_LANES;
-        const LANE_BITS: u32 = 1;
-        const SET_BITS: u32 = 1;
-        #[inline(always)]
-        unsafe fn splat(byte: u8) -> Self {
-            unsafe { _mm_set1_epi8(byte as i8) }
-        }
-        #[inline(always)]
-        unsafe fn load(haystack: &[u8], at: usize) -> Self {
-            unsafe { _mm_loadu_si128(haystack.as_ptr().add(at).cast()) }
-        }
-        #[inline(always)]
-        unsafe fn equal(self, other: Self) -> Self {
-            unsafe { _mm_cmpeq_epi8(self, other) }
-        }
-        #[inline(always)]
-        unsafe fn or(self, other: Self) -> Self {
-            unsafe { _mm_or_si128(self, other) }
-        }
-        #[inline(always)]
-        unsafe fn and(self, other: Self) -> Self {
-            unsafe { _mm_and_si128(self, other) }
-        }
-        #[inline(always)]
-        unsafe fn mask(self) -> u64 {
-            u64::from(unsafe { _mm_movemask_epi8(self) } as u32)
-        }
+    macro_rules! impl_x86_vector {
+        ($ty:ty, $lanes:expr, $set1:ident, $loadu:ident, $cmpeq:ident, $or:ident, $and:ident, $mask:ident) => {
+            impl Vector for $ty {
+                const LANES: usize = $lanes;
+                const LANE_BITS: u32 = 1;
+                const SET_BITS: u32 = 1;
+                #[inline(always)]
+                unsafe fn splat(byte: u8) -> Self {
+                    unsafe { $set1(byte as i8) }
+                }
+                #[inline(always)]
+                unsafe fn load(haystack: &[u8], at: usize) -> Self {
+                    unsafe { $loadu(haystack.as_ptr().add(at).cast()) }
+                }
+                #[inline(always)]
+                unsafe fn equal(self, other: Self) -> Self {
+                    unsafe { $cmpeq(self, other) }
+                }
+                #[inline(always)]
+                unsafe fn or(self, other: Self) -> Self {
+                    unsafe { $or(self, other) }
+                }
+                #[inline(always)]
+                unsafe fn and(self, other: Self) -> Self {
+                    unsafe { $and(self, other) }
+                }
+                #[inline(always)]
+                unsafe fn mask(self) -> u64 {
+                    u64::from(unsafe { $mask(self) } as u32)
+                }
+            }
+        };
     }
 
-    impl Vector for __m256i {
-        const LANES: usize = AVX_LANES;
-        const LANE_BITS: u32 = 1;
-        const SET_BITS: u32 = 1;
-        #[inline(always)]
-        unsafe fn splat(byte: u8) -> Self {
-            unsafe { _mm256_set1_epi8(byte as i8) }
-        }
-        #[inline(always)]
-        unsafe fn load(haystack: &[u8], at: usize) -> Self {
-            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at).cast()) }
-        }
-        #[inline(always)]
-        unsafe fn equal(self, other: Self) -> Self {
-            unsafe { _mm256_cmpeq_epi8(self, other) }
-        }
-        #[inline(always)]
-        unsafe fn or(self, other: Self) -> Self {
-            unsafe { _mm256_or_si256(self, other) }
-        }
-        #[inline(always)]
-        unsafe fn and(self, other: Self) -> Self {
-            unsafe { _mm256_and_si256(self, other) }
-        }
-        #[inline(always)]
-        unsafe fn mask(self) -> u64 {
-            u64::from(unsafe { _mm256_movemask_epi8(self) } as u32)
-        }
-    }
+    impl_x86_vector!(
+        __m128i,
+        16,
+        _mm_set1_epi8,
+        _mm_loadu_si128,
+        _mm_cmpeq_epi8,
+        _mm_or_si128,
+        _mm_and_si128,
+        _mm_movemask_epi8
+    );
+    impl_x86_vector!(
+        __m256i,
+        AVX_LANES,
+        _mm256_set1_epi8,
+        _mm256_loadu_si256,
+        _mm256_cmpeq_epi8,
+        _mm256_or_si256,
+        _mm256_and_si256,
+        _mm256_movemask_epi8
+    );
 
     #[target_feature(enable = "sse2")]
     #[inline(never)]
-    pub(super) unsafe fn forward_sse2<const N: usize>(
+    pub(super) unsafe fn search_sse2<const N: usize, const REV: bool>(
         bytes: [u8; N],
         haystack: &[u8],
     ) -> Option<usize> {
-        unsafe { forward::<__m128i, N>(bytes, haystack) }
+        unsafe { search::<__m128i, N, REV>(bytes, haystack) }
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn forward_avx2<const N: usize>(
+    pub(super) unsafe fn search_avx2<const N: usize, const REV: bool>(
         bytes: [u8; N],
         haystack: &[u8],
     ) -> Option<usize> {
-        unsafe { forward::<__m256i, N>(bytes, haystack) }
-    }
-
-    #[target_feature(enable = "sse2")]
-    #[inline(never)]
-    pub(super) unsafe fn reverse_sse2<const N: usize>(
-        bytes: [u8; N],
-        haystack: &[u8],
-    ) -> Option<usize> {
-        unsafe { reverse::<__m128i, N>(bytes, haystack) }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn reverse_avx2<const N: usize>(
-        bytes: [u8; N],
-        haystack: &[u8],
-    ) -> Option<usize> {
-        unsafe { reverse::<__m256i, N>(bytes, haystack) }
+        unsafe { search::<__m256i, N, REV>(bytes, haystack) }
     }
 
     #[target_feature(enable = "sse2")]
@@ -699,20 +576,14 @@ mod x86 {
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use core::arch::aarch64::{
-        uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8,
-        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
-    };
+    use core::arch::aarch64::*;
 
-    use super::{Probe, Vector, forward, reverse, scan, scan_back, tally};
-
-    const LANES: usize = 16;
-    const NARROW_SHIFT: i32 = 4;
+    use super::{Probe, Vector, scan, scan_back, search, tally};
 
     impl Vector for uint8x16_t {
-        const LANES: usize = LANES;
-        const LANE_BITS: u32 = NARROW_SHIFT as u32;
-        const SET_BITS: u32 = NARROW_SHIFT as u32;
+        const LANES: usize = 16;
+        const LANE_BITS: u32 = 4;
+        const SET_BITS: u32 = 4;
         #[inline(always)]
         unsafe fn splat(byte: u8) -> Self {
             unsafe { vdupq_n_u8(byte) }
@@ -736,27 +607,19 @@ mod arm {
         #[inline(always)]
         unsafe fn mask(self) -> u64 {
             unsafe {
-                vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<NARROW_SHIFT>(
-                    vreinterpretq_u16_u8(self),
-                )))
+                vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
+                    self,
+                ))))
             }
         }
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn forward_neon<const N: usize>(
+    pub(super) unsafe fn search_neon<const N: usize, const REV: bool>(
         bytes: [u8; N],
         haystack: &[u8],
     ) -> Option<usize> {
-        unsafe { forward::<uint8x16_t, N>(bytes, haystack) }
-    }
-
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn reverse_neon<const N: usize>(
-        bytes: [u8; N],
-        haystack: &[u8],
-    ) -> Option<usize> {
-        unsafe { reverse::<uint8x16_t, N>(bytes, haystack) }
+        unsafe { search::<uint8x16_t, N, REV>(bytes, haystack) }
     }
 
     #[target_feature(enable = "neon")]
@@ -799,50 +662,46 @@ mod swar {
     }
 
     #[inline(always)]
-    fn word(haystack: &[u8], at: usize) -> u64 {
-        u64::from_le_bytes(
-            haystack[at..at + LANES]
-                .try_into()
-                .expect("a word holds eight bytes"),
-        )
-    }
-
-    #[inline(always)]
-    fn word_hits<const N: usize>(bytes: [u8; N], word: u64) -> u64 {
-        bytes.iter().fold(0, |hits, &byte| {
-            hits | zero_bytes(word ^ (ONES * u64::from(byte)))
+    fn word_hits<const N: usize>(bytes: [u8; N], haystack: &[u8], at: usize) -> u64 {
+        let word = u64::from_le_bytes(haystack[at..at + LANES].try_into().unwrap());
+        bytes.iter().fold(0, |hits, &b| {
+            hits | zero_bytes(word ^ (ONES * u64::from(b)))
         })
     }
 
     #[inline(always)]
-    pub(super) fn forward_short<const N: usize>(bytes: [u8; N], haystack: &[u8]) -> Option<usize> {
+    pub(super) fn short<const N: usize, const REV: bool>(
+        bytes: [u8; N],
+        haystack: &[u8],
+    ) -> Option<usize> {
         let len = haystack.len();
         if len < LANES {
-            return haystack.iter().position(|byte| bytes.contains(byte));
+            return if REV {
+                haystack.iter().rposition(|b| bytes.contains(b))
+            } else {
+                haystack.iter().position(|b| bytes.contains(b))
+            };
         }
-        let hits = word_hits(bytes, word(haystack, 0));
-        if hits != 0 {
-            return Some((hits.trailing_zeros() / u8::BITS) as usize);
+        let lane = |hits: u64| {
+            let bit = if REV {
+                u64::BITS - 1 - hits.leading_zeros()
+            } else {
+                hits.trailing_zeros()
+            };
+            (bit / u8::BITS) as usize
+        };
+        let (first, second) = if REV {
+            (len - LANES, 0)
+        } else {
+            (0, len - LANES)
+        };
+        for start in [first, second] {
+            let hits = word_hits(bytes, haystack, start);
+            if hits != 0 {
+                return Some(start + lane(hits));
+            }
         }
-        let start = len - LANES;
-        let hits = word_hits(bytes, word(haystack, start));
-        (hits != 0).then(|| start + (hits.trailing_zeros() / u8::BITS) as usize)
-    }
-
-    #[inline(always)]
-    pub(super) fn reverse_short<const N: usize>(bytes: [u8; N], haystack: &[u8]) -> Option<usize> {
-        let len = haystack.len();
-        if len < LANES {
-            return haystack.iter().rposition(|byte| bytes.contains(byte));
-        }
-        let last = |hits: u64| ((u64::BITS - 1 - hits.leading_zeros()) / u8::BITS) as usize;
-        let start = len - LANES;
-        let hits = word_hits(bytes, word(haystack, start));
-        if hits != 0 {
-            return Some(start + last(hits));
-        }
-        let hits = word_hits(bytes, word(haystack, 0));
-        (hits != 0).then(|| last(hits))
+        None
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

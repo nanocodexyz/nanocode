@@ -15,10 +15,7 @@ pub struct Span<'a> {
 
 impl<'a> Span<'a> {
     pub fn raw(content: impl Into<Cow<'a, str>>) -> Self {
-        Self {
-            content: content.into(),
-            style: Style::default(),
-        }
+        Self::styled(content, Style::default())
     }
 
     pub fn styled(content: impl Into<Cow<'a, str>>, style: impl Into<Style>) -> Self {
@@ -72,16 +69,16 @@ impl Widget for &Span<'_> {
             if next > area.right() {
                 break;
             }
-            let (position, append) = if index == 0 {
-                (Position::new(x, y), false)
+            let (px, append) = if index == 0 {
+                (x, false)
             } else if x == area.x {
-                (Position::new(x, y), true)
+                (x, true)
             } else if width == 0 {
-                (Position::new(x - 1, y), true)
+                (x - 1, true)
             } else {
-                (Position::new(x, y), false)
+                (x, false)
             };
-            render_symbol(buffer, position, symbol, append).set_style(style);
+            render_symbol(buffer, Position::new(px, y), symbol, append).set_style(style);
             for hidden in (x + 1)..next {
                 buffer[(hidden, y)].reset();
             }
@@ -100,26 +97,28 @@ pub struct Line<'a> {
 fn spans_of<'a>(content: impl Into<Cow<'a, str>>) -> Vec<Span<'a>> {
     match content.into() {
         Cow::Borrowed(text) => text.lines().map(Span::raw).collect(),
-        Cow::Owned(text) => text
-            .lines()
-            .map(|line| Span::raw(line.to_owned()))
-            .collect(),
+        Cow::Owned(text) => text.lines().map(|l| Span::raw(l.to_owned())).collect(),
+    }
+}
+
+const fn align_offset(alignment: Option<Alignment>, slack: usize) -> usize {
+    match alignment {
+        Some(Alignment::Center) => slack / 2,
+        Some(Alignment::Right) => slack,
+        Some(Alignment::Left) | None => 0,
     }
 }
 
 impl<'a> Line<'a> {
     pub fn raw(content: impl Into<Cow<'a, str>>) -> Self {
-        Self {
-            spans: spans_of(content),
-            ..Self::default()
-        }
+        Self::styled(content, Style::default())
     }
 
     pub fn styled(content: impl Into<Cow<'a, str>>, style: impl Into<Style>) -> Self {
         Self {
             spans: spans_of(content),
             style: style.into(),
-            ..Self::default()
+            alignment: None,
         }
     }
 
@@ -162,38 +161,26 @@ impl<'a> Line<'a> {
 
     fn render_aligned(&self, area: Rect, buffer: &mut Buffer, parent: Option<Alignment>) {
         let area = area.intersection(buffer.area);
-        if area.is_empty() {
+        let line_width = self.width();
+        if area.is_empty() || line_width == 0 {
             return;
         }
         let area = Rect { height: 1, ..area };
-        let line_width = self.width();
-        if line_width == 0 {
-            return;
-        }
         buffer.set_style(area, self.style);
         let alignment = self.alignment.or(parent);
         let area_width = usize::from(area.width);
         if line_width <= area_width {
-            let indent = match alignment {
-                Some(Alignment::Center) => area_width.saturating_sub(line_width) / 2,
-                Some(Alignment::Right) => area_width.saturating_sub(line_width),
-                Some(Alignment::Left) | None => 0,
-            };
-            let indent = u16::try_from(indent).expect("the indent is within the area width");
+            let indent = align_offset(alignment, area_width - line_width) as u16;
             render_spans(&self.spans, area.indent_x(indent), buffer, 0);
         } else {
-            let skip = match alignment {
-                Some(Alignment::Center) => line_width.saturating_sub(area_width) / 2,
-                Some(Alignment::Right) => line_width.saturating_sub(area_width),
-                Some(Alignment::Left) | None => 0,
-            };
+            let skip = align_offset(alignment, line_width - area_width);
             render_spans(&self.spans, area, buffer, skip);
         }
     }
 }
 
 fn saturating_u16(value: usize) -> u16 {
-    u16::try_from(value.min(usize::from(u16::MAX))).expect("the value is at most u16::MAX")
+    value.min(usize::from(u16::MAX)) as u16
 }
 
 fn render_spans(spans: &[Span<'_>], mut area: Rect, buffer: &mut Buffer, mut skip: usize) {
@@ -205,7 +192,7 @@ fn render_spans(spans: &[Span<'_>], mut area: Rect, buffer: &mut Buffer, mut ski
         }
         let available = span_width - skip;
         skip = 0;
-        let (span, span_width, offset) = if span_width <= available {
+        let (span, width, offset) = if span_width <= available {
             (Cow::Borrowed(span), span_width, 0)
         } else {
             let (content, width) = truncate_start(&span.content, available);
@@ -220,7 +207,7 @@ fn render_spans(spans: &[Span<'_>], mut area: Rect, buffer: &mut Buffer, mut ski
             break;
         }
         span.as_ref().render(area, buffer);
-        area = area.indent_x(saturating_u16(span_width));
+        area = area.indent_x(saturating_u16(width));
     }
 }
 
@@ -243,7 +230,6 @@ fn truncate_start(text: &str, width_max: usize) -> (&str, usize) {
 impl<'a> IntoIterator for &'a Line<'a> {
     type Item = &'a Span<'a>;
     type IntoIter = std::slice::Iter<'a, Span<'a>>;
-
     fn into_iter(self) -> Self::IntoIter {
         self.spans.iter()
     }
@@ -296,7 +282,7 @@ impl Widget for &Line<'_> {
 
 impl Widget for Line<'_> {
     fn render(self, area: Rect, buffer: &mut Buffer) {
-        self.render_aligned(area, buffer, None);
+        (&self).render(area, buffer);
     }
 }
 
@@ -313,10 +299,7 @@ impl<'a> Text<'a> {
             Cow::Borrowed("") => vec![Line::from("")],
             Cow::Borrowed(text) => text.lines().map(Line::from).collect(),
             Cow::Owned(text) if text.is_empty() => vec![Line::from("")],
-            Cow::Owned(text) => text
-                .lines()
-                .map(|line| Line::from(line.to_owned()))
-                .collect(),
+            Cow::Owned(text) => text.lines().map(|l| Line::from(l.to_owned())).collect(),
         };
         Self::from(lines)
     }

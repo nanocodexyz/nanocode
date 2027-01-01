@@ -1,413 +1,342 @@
+use std::hash::{Hash, Hasher};
+
 use memchr::memchr;
 
+use super::case_fold::case_fold;
 use super::entities;
 use super::parse::HtmlScanGuard;
-pub(super) use super::punctuation::{is_ascii_punctuation, is_punctuation};
-use super::text::CowStr;
-use super::{Alignment, BlockQuoteKind, HeadingLevel, LinkType};
+use super::{Alignment, BlockQuoteKind, CowStr, HeadingLevel, LinkType};
 
-pub(super) const TAB_STOP_COLUMNS: usize = 4;
 pub(super) const CODE_INDENT_COLUMNS: usize = 4;
 pub(super) const BLOCK_INDENT_COLUMNS_MAX: usize = 3;
-const THEMATIC_BREAK_MARKERS_MIN: usize = 3;
-const FENCE_LENGTH_MIN: usize = 3;
-const ORDERED_LIST_DIGITS_MAX: usize = 9;
-const ORDERED_LIST_MARKER_BYTES_MAX: usize = ORDERED_LIST_DIGITS_MAX + 1;
-const ENTITY_HEX_DIGITS_MAX: usize = 6;
-const ENTITY_DECIMAL_DIGITS_MAX: usize = 7;
-const DECIMAL_RADIX: u32 = 10;
-const HEX_RADIX: u32 = 16;
-const URI_SCHEME_LENGTH_MIN: usize = 2;
-const URI_SCHEME_LENGTH_MAX: usize = 32;
-const EMAIL_LABEL_LENGTH_MAX: usize = 63;
-
 pub(super) type NewlineHandler<'a> = Option<&'a dyn Fn(&[u8]) -> usize>;
 
-const HTML_TAGS: [&str; 62] = [
-    "address",
-    "article",
-    "aside",
-    "base",
-    "basefont",
-    "blockquote",
-    "body",
-    "caption",
-    "center",
-    "col",
-    "colgroup",
-    "dd",
-    "details",
-    "dialog",
-    "dir",
-    "div",
-    "dl",
-    "dt",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "frame",
-    "frameset",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "head",
-    "header",
-    "hr",
-    "html",
-    "iframe",
-    "legend",
-    "li",
-    "link",
-    "main",
-    "menu",
-    "menuitem",
-    "nav",
-    "noframes",
-    "ol",
-    "optgroup",
-    "option",
-    "p",
-    "param",
-    "search",
-    "section",
-    "summary",
-    "table",
-    "tbody",
-    "td",
-    "tfoot",
-    "th",
-    "thead",
-    "title",
-    "tr",
-    "track",
-    "ul",
+const HTML_TAGS: &[u8] = b" address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul ";
+
+const PUNCTUATION_RANGES: [u32; 335] = [
+    0x28408, 0x2ac01, 0x2b803, 0x2d000, 0x2d802, 0x2ec00, 0x2fc00, 0x35c00, 0x3dc00, 0xb0803,
+    0xb480d, 0xb9406, 0xbb400, 0xbbc10, 0xdd400, 0xdf800, 0xe1001, 0xe1c00, 0xfd800, 0x120800,
+    0x156805, 0x162401, 0x163402, 0x16f800, 0x170000, 0x170c00, 0x171800, 0x17cc01, 0x181809,
+    0x186c00, 0x187402, 0x19a803, 0x1b5000, 0x1b7800, 0x1ba400, 0x1bf401, 0x1c000d, 0x1fd803,
+    0x1ff801, 0x20c00e, 0x217800, 0x222000, 0x259001, 0x25c000, 0x27c801, 0x27e801, 0x27f400,
+    0x29d800, 0x2bc001, 0x2dc000, 0x2fcc07, 0x31dc00, 0x31fc00, 0x321000, 0x353c00, 0x35e400,
+    0x37d000, 0x38fc00, 0x393c00, 0x396801, 0x3c0416, 0x3c6805, 0x3cd000, 0x3cd800, 0x3ce000,
+    0x3ce803, 0x3e1400, 0x3ef807, 0x3f1c05, 0x3f380c, 0x412805, 0x427801, 0x43ec00, 0x4d8008,
+    0x4e4009, 0x500000, 0x59b401, 0x5a6c01, 0x5bac02, 0x5cd401, 0x5f5002, 0x5f6003, 0x60000a,
+    0x650000, 0x651001, 0x677821, 0x687801, 0x6a8006, 0x6aa005, 0x6d6810, 0x6dd00a, 0x6ff003,
+    0x70ec04, 0x71f801, 0x730007, 0x734c00, 0x7ef400, 0x7efc02, 0x7f3402, 0x7f7402, 0x7fb402,
+    0x7ff401, 0x804017, 0x80c02e, 0x81e804, 0x822804, 0x828020, 0x840001, 0x840c03, 0x842001,
+    0x845000, 0x845802, 0x847805, 0x849400, 0x849c00, 0x84a400, 0x84b800, 0x84e801, 0x850004,
+    0x852803, 0x853c00, 0x862801, 0x864296, 0x91000a, 0x92704d, 0x940275, 0x9e53df, 0xadd81f,
+    0xae5c68, 0xb39405, 0xb3e403, 0xb3f801, 0xb5c000, 0xb8002e, 0xb8c02d, 0xba0019, 0xba6c58,
+    0xbc00d5, 0xbfc00f, 0xc00403, 0xc02018, 0xc0c000, 0xc0d801, 0xc0f402, 0xc26c01, 0xc28000,
+    0xc3ec00, 0xc64001, 0xc65809, 0xc70023, 0xc7bc00, 0xc8001e, 0xc8a81d, 0xc94000, 0xc9801f,
+    0xca2826, 0xcb013f, 0x137003f, 0x2924036, 0x293f801, 0x2983402, 0x299cc00, 0x299f800,
+    0x29bc805, 0x29c0016, 0x29c8001, 0x29e2401, 0x2a0a003, 0x2a0d803, 0x2a1d003, 0x2a33801,
+    0x2a3e002, 0x2a3f000, 0x2a4b801, 0x2a57c00, 0x2a7040c, 0x2a77801, 0x2a97003, 0x2a9dc02,
+    0x2ab7801, 0x2abc001, 0x2ad6c00, 0x2ada801, 0x2afac00, 0x3eca400, 0x3eec810, 0x3f4f811,
+    0x3f73c00, 0x3f7f003, 0x3f84009, 0x3f8c022, 0x3f95012, 0x3f9a003, 0x3fc040e, 0x3fc6806,
+    0x3fcec05, 0x3fd6c0a, 0x3ff8006, 0x3ffa006, 0x3fff001, 0x4040002, 0x404dc08, 0x405e410,
+    0x4063002, 0x406400c, 0x4068000, 0x407402c, 0x40e7c00, 0x40f4000, 0x415bc00, 0x4215c00,
+    0x421dc01, 0x4247c00, 0x424fc00, 0x4294008, 0x429fc00, 0x42b2000, 0x42bc006, 0x42ce406,
+    0x42e6403, 0x43ab400, 0x43d5404, 0x43e1803, 0x4411c06, 0x442ec01, 0x442f803, 0x4450003,
+    0x445d001, 0x4471403, 0x4473400, 0x4476c00, 0x4477402, 0x448e005, 0x44aa400, 0x4512c04,
+    0x4516801, 0x4517400, 0x4531800, 0x4570416, 0x4590402, 0x459800c, 0x45ae400, 0x45cf003,
+    0x460ec00, 0x4651002, 0x4678800, 0x468fc07, 0x46a6802, 0x46a7804, 0x46c0009, 0x4710404,
+    0x471c001, 0x47bdc01, 0x47d0c0c, 0x47f541c, 0x47ffc00, 0x491c004, 0x4bfc401, 0x5a9b801,
+    0x5abd400, 0x5acdc08, 0x5ad1001, 0x5ba5c03, 0x5bf8800, 0x6f27000, 0x6f27c00, 0x73d4073,
+    0x74000f5, 0x7440026, 0x744a43b, 0x745a802, 0x7460c01, 0x746301d, 0x746b83c, 0x7480041,
+    0x7491400, 0x74c0056, 0x75b0400, 0x75b6c00, 0x75bec00, 0x75c5400, 0x75cd400, 0x75d3c00,
+    0x75dbc00, 0x75e2400, 0x75ea400, 0x75f0c00, 0x76001ff, 0x768dc03, 0x769b407, 0x769d80d,
+    0x76a1406, 0x7853c00, 0x78bfc00, 0x7a57801, 0x7b2b000, 0x7b2c000, 0x7b4b800, 0x7bbc001,
+    0x7c0002b, 0x7c0c063, 0x7c2800e, 0x7c2c40e, 0x7c3040e, 0x7c34424, 0x7c434a0, 0x7c7981c,
+    0x7c8402b, 0x7c90008, 0x7c94001, 0x7c98005, 0x7cc03d7, 0x7db7010, 0x7dbc00c, 0x7dc0076,
+    0x7ddec5e, 0x7df800b, 0x7dfc000, 0x7e0000b, 0x7e04037, 0x7e14009, 0x7e18027, 0x7e2401d,
+    0x7e2c001, 0x7e40153, 0x7e9800d, 0x7e9c00c, 0x7ea0008, 0x7ea402d, 0x7eafc06, 0x7eb380d,
+    0x7eb8008, 0x7ebc008, 0x7ec0092, 0x7ee5036,
 ];
 
+pub(super) fn is_punctuation(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_ascii_punctuation();
+    }
+    let code = u32::from(ch);
+    let pos = PUNCTUATION_RANGES.partition_point(|&e| (e >> 10) + (e & 0x3ff) < code);
+    PUNCTUATION_RANGES
+        .get(pos)
+        .is_some_and(|&e| (e >> 10) <= code)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct LinkLabel<'a>(pub(super) CowStr<'a>);
+
+fn fold_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match case_fold(ch) {
+            Some(m) => out.push_str(m),
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
+impl PartialEq for LinkLabel<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.0.is_ascii() && other.0.is_ascii() {
+            self.0.eq_ignore_ascii_case(&other.0)
+        } else {
+            fold_label(&self.0) == fold_label(&other.0)
+        }
+    }
+}
+
+impl Eq for LinkLabel<'_> {}
+
+impl Hash for LinkLabel<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if self.0.is_ascii() {
+            self.0
+                .bytes()
+                .for_each(|b| state.write_u8(b.to_ascii_lowercase()));
+        } else {
+            fold_label(&self.0).bytes().for_each(|b| state.write_u8(b));
+        }
+        state.write_u8(0xff);
+    }
+}
+
+pub(super) fn scan_link_label_rest<'t>(
+    text: &'t str,
+    on_nl: &dyn Fn(&[u8]) -> Option<usize>,
+    in_table: bool,
+) -> Option<(usize, CowStr<'t>)> {
+    let bytes = text.as_bytes();
+    let (mut i, mut mark, mut cps, mut only_ws, mut label) = (0, 0, 0, true, String::new());
+    while cps < 1000 {
+        match *bytes.get(i)? {
+            b'[' => return None,
+            b']' => {
+                if only_ws {
+                    return None;
+                }
+                let trim = [' ', '\r', '\n', '\t'];
+                let s = if mark == 0 {
+                    text[..i].trim_matches(trim).into()
+                } else {
+                    label.push_str(&text[mark..i]);
+                    label.trim_matches(trim).to_owned().into()
+                };
+                return Some((i + 1, s));
+            }
+            b'|' if in_table && i != 0 && bytes[i - 1] == b'\\' => {
+                label.push_str(&text[mark..i - 1]);
+                label.push('|');
+                (i, only_ws, mark) = (i + 1, false, i + 1);
+            }
+            b'\\' if in_table && bytes.get(i + 1) == Some(&b'|') => {
+                label.push_str(&text[mark..i]);
+                label.push('|');
+                (i, cps, only_ws, mark) = (i + 2, cps + 1, false, i + 2);
+            }
+            b'\\' if bytes.get(i + 1)?.is_ascii_punctuation() => {
+                (i, cps, only_ws) = (i + 2, cps + 2, false)
+            }
+            b if is_ascii_whitespace(b) => {
+                let (mut ws, mut broke, ws_start) = (0, false, i);
+                while i < bytes.len() && is_ascii_whitespace(bytes[i]) {
+                    if let Some(eol) = scan_eol(&bytes[i..]) {
+                        if broke {
+                            return None;
+                        }
+                        broke = true;
+                        i += eol;
+                        i += on_nl(&bytes[i..])?;
+                        ws += 2;
+                    } else {
+                        ws += 1 + usize::from(bytes[i] != b' ');
+                        i += 1;
+                    }
+                }
+                if ws > 1 {
+                    label.push_str(&text[mark..ws_start]);
+                    label.push(' ');
+                    (mark, cps) = (i, cps + i - ws_start);
+                } else {
+                    cps += 1;
+                }
+            }
+            b => (only_ws, i, cps) = (false, i + 1, cps + usize::from(!b.is_ascii())),
+        }
+    }
+    None
+}
+
 #[derive(Clone)]
-pub(crate) struct LineStart<'a> {
+pub(super) struct LineStart<'a> {
     bytes: &'a [u8],
-    index: usize,
+    pub(super) index: usize,
     tab_start: usize,
-    spaces_remaining: usize,
-    min_thematic_break_offset: usize,
+    pub(super) spaces_remaining: usize,
+    min_tb_offset: usize,
 }
 
 impl<'a> LineStart<'a> {
-    pub(crate) const fn new(bytes: &[u8]) -> LineStart<'_> {
-        LineStart {
+    pub(super) const fn new(bytes: &'a [u8]) -> Self {
+        Self {
             bytes,
-            tab_start: 0,
             index: 0,
+            tab_start: 0,
             spaces_remaining: 0,
-            min_thematic_break_offset: 0,
+            min_tb_offset: 0,
         }
     }
 
-    pub(crate) fn scan_space(&mut self, spaces_wanted: usize) -> bool {
-        self.scan_space_inner(spaces_wanted) == 0
+    pub(super) fn scan_space(&mut self, wanted: usize) -> bool {
+        self.scan_space_up_to(wanted) == wanted
     }
 
-    pub(crate) fn scan_space_up_to(&mut self, spaces_wanted: usize) -> usize {
-        spaces_wanted - self.scan_space_inner(spaces_wanted)
-    }
-
-    fn scan_space_inner(&mut self, mut spaces_wanted: usize) -> usize {
-        let from_remaining = self.spaces_remaining.min(spaces_wanted);
-        self.spaces_remaining -= from_remaining;
-        spaces_wanted -= from_remaining;
-
-        while spaces_wanted > 0 && self.index < self.bytes.len() {
+    pub(super) fn scan_space_up_to(&mut self, wanted: usize) -> usize {
+        let from_rem = self.spaces_remaining.min(wanted);
+        self.spaces_remaining -= from_rem;
+        let mut left = wanted - from_rem;
+        while left > 0 && self.index < self.bytes.len() {
             match self.bytes[self.index] {
-                b' ' => {
-                    self.index += 1;
-                    spaces_wanted -= 1;
-                }
+                b' ' => (self.index, left) = (self.index + 1, left - 1),
                 b'\t' => {
-                    let spaces =
-                        TAB_STOP_COLUMNS - (self.index - self.tab_start) % TAB_STOP_COLUMNS;
+                    let spaces = 4 - (self.index - self.tab_start) % 4;
                     self.index += 1;
                     self.tab_start = self.index;
-                    let count = spaces.min(spaces_wanted);
-                    spaces_wanted -= count;
-
-                    self.spaces_remaining = spaces - count;
+                    let take = spaces.min(left);
+                    (left, self.spaces_remaining) = (left - take, spaces - take);
                 }
                 _ => break,
             }
         }
-        spaces_wanted
+        wanted - left
     }
 
-    pub(crate) fn scan_all_space(&mut self) {
+    pub(super) fn scan_all_space(&mut self) {
         self.spaces_remaining = 0;
-        self.index += self.bytes[self.index..]
-            .iter()
-            .take_while(|&&byte| byte == b' ' || byte == b'\t')
-            .count();
+        self.index += scan_while(&self.bytes[self.index..], |b| b == b' ' || b == b'\t');
     }
 
-    pub(crate) fn is_at_end_of_line(&self) -> bool {
+    pub(super) fn is_at_end_of_line(&self) -> bool {
         self.bytes
             .get(self.index)
-            .map(|&byte| byte == b'\r' || byte == b'\n')
-            .unwrap_or(true)
+            .is_none_or(|&b| b == b'\r' || b == b'\n')
     }
 
-    const fn scan_character(&mut self, byte: u8) -> bool {
-        if self.index < self.bytes.len() && self.bytes[self.index] == byte {
-            self.index += 1;
-            true
-        } else {
-            false
+    pub(super) fn scan_blockquote_tag(&mut self) -> Option<BlockQuoteKind> {
+        let rest = self.bytes.get(self.index..)?.strip_prefix(b"[!")?;
+        for (name, kind) in [
+            (b"note".as_slice(), BlockQuoteKind::Note),
+            (b"tip", BlockQuoteKind::Tip),
+            (b"important", BlockQuoteKind::Important),
+            (b"warning", BlockQuoteKind::Warning),
+            (b"caution", BlockQuoteKind::Caution),
+        ] {
+            if rest.len() > name.len()
+                && rest[..name.len()].eq_ignore_ascii_case(name)
+                && rest[name.len()] == b']'
+                && let Some(nl) = scan_blank_line(&rest[name.len() + 1..])
+            {
+                self.index += name.len() + 3 + nl;
+                return Some(kind);
+            }
         }
+        None
     }
 
-    fn scan_case_insensitive(&mut self, tag: &[u8]) -> bool {
-        if self.bytes.len() - self.index < tag.len() {
+    pub(super) fn scan_blockquote_marker(&mut self) -> bool {
+        if self.bytes.get(self.index) != Some(&b'>') {
             return false;
         }
-        let prefix = &self.bytes[self.index..self.index + tag.len()];
-        let ok = prefix.eq_ignore_ascii_case(tag);
-        if ok {
-            self.index += tag.len();
-        }
-        ok
+        self.index += 1;
+        let _ = self.scan_space(1);
+        true
     }
 
-    pub(crate) fn scan_blockquote_tag(&mut self) -> Option<BlockQuoteKind> {
-        let saved_index = self.index;
-        let tag = if self.scan_character(b'[') && self.scan_character(b'!') {
-            let tag = if self.scan_case_insensitive(b"note") {
-                Some(BlockQuoteKind::Note)
-            } else if self.scan_case_insensitive(b"tip") {
-                Some(BlockQuoteKind::Tip)
-            } else if self.scan_case_insensitive(b"important") {
-                Some(BlockQuoteKind::Important)
-            } else if self.scan_case_insensitive(b"warning") {
-                Some(BlockQuoteKind::Warning)
-            } else if self.scan_case_insensitive(b"caution") {
-                Some(BlockQuoteKind::Caution)
-            } else {
-                None
-            };
-            if tag.is_some() && self.scan_character(b']') {
-                if let Some(newline) = scan_blank_line(&self.bytes[self.index..]) {
-                    self.index += newline;
-                    tag
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if tag.is_none() {
-            self.index = saved_index;
-        }
-        tag
-    }
-
-    pub(crate) fn scan_blockquote_marker(&mut self) -> bool {
-        if self.scan_character(b'>') {
-            let _ = self.scan_space(1);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn scan_list_marker_with_indent(
-        &mut self,
-        indent: usize,
-    ) -> Option<(u8, u64, usize)> {
+    pub(super) fn scan_list_marker(&mut self, indent: usize) -> Option<(u8, u64, usize)> {
         let save = self.clone();
-        if self.index < self.bytes.len() {
-            let byte = self.bytes[self.index];
-            if byte == b'-' || byte == b'+' || byte == b'*' {
-                if self.index >= self.min_thematic_break_offset {
-                    if let Err(min_offset) = scan_thematic_break(&self.bytes[self.index..]) {
-                        self.min_thematic_break_offset = min_offset;
-                    } else {
-                        *self = save;
-                        return None;
-                    }
-                }
-                self.index += 1;
-                if self.scan_space(1) || self.is_at_end_of_line() {
-                    return self.finish_list_marker(byte, 0, indent + 2);
-                }
-            } else if byte.is_ascii_digit() {
-                let start_index = self.index;
-                let mut index = self.index + 1;
-                let mut start_number = u64::from(byte - b'0');
-                while index < self.bytes.len()
-                    && index - start_index < ORDERED_LIST_MARKER_BYTES_MAX
-                {
-                    let byte = self.bytes[index];
-                    index += 1;
-                    if byte.is_ascii_digit() {
-                        start_number = start_number * 10 + u64::from(byte - b'0');
-                    } else if byte == b')' || byte == b'.' {
-                        self.index = index;
-                        if self.scan_space(1) || self.is_at_end_of_line() {
-                            return self.finish_list_marker(
-                                byte,
-                                start_number,
-                                indent + 1 + index - start_index,
-                            );
-                        } else {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
+        let &byte = self.bytes.get(self.index)?;
+        let (marker, start_num, mut item_indent) = if matches!(byte, b'-' | b'+' | b'*') {
+            if self.index >= self.min_tb_offset {
+                self.min_tb_offset = scan_thematic_break(&self.bytes[self.index..]).err()?;
             }
+            self.index += 1;
+            (byte, 0, indent + 2)
+        } else if byte.is_ascii_digit() {
+            let (digits, num) = parse_digits(&self.bytes[self.index..], 9, 10);
+            let &delim = self
+                .bytes
+                .get(self.index + digits)
+                .filter(|b| matches!(b, b'.' | b')'))?;
+            self.index += digits + 1;
+            (delim, num as u64, indent + digits + 2)
+        } else {
+            return None;
+        };
+        if !(self.scan_space(1) || self.is_at_end_of_line()) {
+            *self = save;
+            return None;
+        }
+        if scan_blank_line(&self.bytes[self.index..]).is_none() {
+            let post_save = self.clone();
+            let post = self.scan_space_up_to(CODE_INDENT_COLUMNS);
+            if post < CODE_INDENT_COLUMNS {
+                item_indent += post;
+            } else {
+                *self = post_save;
+            }
+        }
+        Some((marker, start_num, item_indent))
+    }
+
+    pub(super) fn scan_task_list_marker(&mut self) -> Option<bool> {
+        let save = self.clone();
+        self.scan_space_up_to(BLOCK_INDENT_COLUMNS_MAX);
+        if let Some(&[b'[', mark, b']', ws, ..]) = self.bytes.get(self.index..)
+            && is_ascii_whitespace(ws)
+            && let Some(checked) = match mark {
+                b'x' | b'X' => Some(true),
+                b if is_ascii_whitespace_no_newline(b) => Some(false),
+                _ => None,
+            }
+        {
+            self.index += 3;
+            return Some(checked);
         }
         *self = save;
         None
     }
-
-    fn finish_list_marker(
-        &mut self,
-        byte: u8,
-        start: u64,
-        mut indent: usize,
-    ) -> Option<(u8, u64, usize)> {
-        let save = self.clone();
-
-        if scan_blank_line(&self.bytes[self.index..]).is_some() {
-            return Some((byte, start, indent));
-        }
-
-        let post_indent = self.scan_space_up_to(CODE_INDENT_COLUMNS);
-        if post_indent < CODE_INDENT_COLUMNS {
-            indent += post_indent;
-        } else {
-            *self = save;
-        }
-        Some((byte, start, indent))
-    }
-
-    pub(crate) fn scan_task_list_marker(&mut self) -> Option<bool> {
-        let save = self.clone();
-        self.scan_space_up_to(BLOCK_INDENT_COLUMNS_MAX);
-
-        if !self.scan_character(b'[') {
-            *self = save;
-            return None;
-        }
-        let is_checked = match self.bytes.get(self.index) {
-            Some(&byte) if is_ascii_whitespace_no_newline(byte) => {
-                self.index += 1;
-                false
-            }
-            Some(b'x') | Some(b'X') => {
-                self.index += 1;
-                true
-            }
-            _ => {
-                *self = save;
-                return None;
-            }
-        };
-        if !self.scan_character(b']') {
-            *self = save;
-            return None;
-        }
-        if !self
-            .bytes
-            .get(self.index)
-            .map(|&other_byte| is_ascii_whitespace(other_byte))
-            .unwrap_or(false)
-        {
-            *self = save;
-            return None;
-        }
-        Some(is_checked)
-    }
-
-    pub(crate) const fn bytes_scanned(&self) -> usize {
-        self.index
-    }
-
-    pub(crate) const fn remaining_space(&self) -> usize {
-        self.spaces_remaining
-    }
 }
 
-pub(crate) fn is_ascii_whitespace(byte: u8) -> bool {
-    (0x09..=0x0d).contains(&byte) || byte == b' '
+pub(super) const fn is_ascii_whitespace(b: u8) -> bool {
+    matches!(b, 0x09..=0x0d | b' ')
 }
 
-pub(crate) const fn is_ascii_whitespace_no_newline(byte: u8) -> bool {
-    byte == b'\t' || byte == 0x0b || byte == 0x0c || byte == b' '
+pub(super) const fn is_ascii_whitespace_no_newline(b: u8) -> bool {
+    matches!(b, b'\t' | 0x0b | 0x0c | b' ')
 }
 
-const fn is_ascii_alpha(byte: u8) -> bool {
-    byte.is_ascii_alphabetic()
+pub(super) fn scan_while(data: &[u8], mut pred: impl FnMut(u8) -> bool) -> usize {
+    data.iter().take_while(|&&b| pred(b)).count()
 }
 
-const fn is_ascii_alphanumeric(byte: u8) -> bool {
-    matches!(byte, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z')
+pub(super) fn scan_rev_while(data: &[u8], mut pred: impl FnMut(u8) -> bool) -> usize {
+    data.iter().rev().take_while(|&&b| pred(b)).count()
 }
 
-const fn is_ascii_letter_digit_or_dash(byte: u8) -> bool {
-    byte == b'-' || is_ascii_alphanumeric(byte)
+pub(super) fn scan_repeat(data: &[u8], byte: u8) -> usize {
+    scan_while(data, |b| b == byte)
 }
 
-const fn is_valid_unquoted_attribute_value_char(byte: u8) -> bool {
-    !matches!(
-        byte,
-        b'\'' | b'"' | b' ' | b'=' | b'>' | b'<' | b'`' | b'\n' | b'\r'
-    )
-}
-
-pub(crate) const fn scan_character(data: &[u8], byte: u8) -> usize {
-    if !data.is_empty() && data[0] == byte {
-        1
-    } else {
-        0
-    }
-}
-
-pub(crate) fn scan_while<F>(data: &[u8], mut predicate: F) -> usize
-where
-    F: FnMut(u8) -> bool,
-{
-    data.iter().take_while(|&&byte| predicate(byte)).count()
-}
-
-pub(crate) fn scan_rev_while<F>(data: &[u8], mut predicate: F) -> usize
-where
-    F: FnMut(u8) -> bool,
-{
-    data.iter()
-        .rev()
-        .take_while(|&&byte| predicate(byte))
-        .count()
-}
-
-pub(crate) fn scan_character_repeat(data: &[u8], byte: u8) -> usize {
-    scan_while(data, |offset| offset == byte)
-}
-
-pub(crate) fn scan_whitespace_no_newline(data: &[u8]) -> usize {
+pub(super) fn scan_ws(data: &[u8]) -> usize {
     scan_while(data, is_ascii_whitespace_no_newline)
 }
 
-fn scan_attribute_value_chars(data: &[u8]) -> usize {
-    scan_while(data, is_valid_unquoted_attribute_value_char)
-}
-
-pub(crate) const fn scan_end_of_line(bytes: &[u8]) -> Option<usize> {
+pub(super) const fn scan_eol(bytes: &[u8]) -> Option<usize> {
     match *bytes {
         [] => Some(0),
         [b'\n', ..] => Some(1),
@@ -417,564 +346,400 @@ pub(crate) const fn scan_end_of_line(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-pub(crate) fn scan_blank_line(bytes: &[u8]) -> Option<usize> {
-    let cursor = scan_whitespace_no_newline(bytes);
-    scan_end_of_line(&bytes[cursor..]).map(|count| cursor + count)
+pub(super) fn scan_blank_line(bytes: &[u8]) -> Option<usize> {
+    let i = scan_ws(bytes);
+    scan_eol(&bytes[i..]).map(|n| i + n)
 }
 
-pub(crate) fn scan_nextline(bytes: &[u8]) -> usize {
-    memchr(b'\n', bytes).map_or(bytes.len(), |offset| offset + 1)
+pub(super) fn scan_nextline(bytes: &[u8]) -> usize {
+    memchr(b'\n', bytes).map_or(bytes.len(), |off| off + 1)
 }
 
-pub(crate) fn scan_closing_code_fence(
-    bytes: &[u8],
-    fence_char: u8,
-    fence_length: usize,
-) -> Option<usize> {
+pub(super) fn scan_closing_code_fence(bytes: &[u8], fence: u8, len: usize) -> Option<usize> {
     if bytes.is_empty() {
         return Some(0);
     }
-    let mut cursor = 0;
-    let number_fence_chars_found = scan_character_repeat(&bytes[cursor..], fence_char);
-    if number_fence_chars_found < fence_length {
-        return None;
-    }
-    cursor += number_fence_chars_found;
-    let number_trailing_spaces = scan_character_repeat(&bytes[cursor..], b' ');
-    cursor += number_trailing_spaces;
-    scan_end_of_line(&bytes[cursor..]).map(|_| cursor)
+    let n = scan_repeat(bytes, fence);
+    let cursor = n + scan_repeat(&bytes[n..], b' ');
+    (n >= len)
+        .then(|| scan_eol(&bytes[cursor..]).map(|_| cursor))
+        .flatten()
 }
 
-pub(crate) fn calculate_indent(text: &[u8], max: usize) -> (usize, usize) {
-    let mut spaces = 0;
-    let mut offset = 0;
-
-    for (cursor, &byte) in text.iter().enumerate() {
-        offset = cursor;
-        match byte {
-            b' ' => {
-                spaces += 1;
-                if spaces == max {
-                    break;
-                }
-            }
-            b'\t' => {
-                let new_spaces = spaces + TAB_STOP_COLUMNS - spaces % TAB_STOP_COLUMNS;
-                if new_spaces > max {
-                    break;
-                }
-                spaces = new_spaces;
-            }
-            _ => break,
-        }
-    }
-
-    (offset, spaces)
-}
-
-pub(crate) fn scan_thematic_break(bytes: &[u8]) -> Result<usize, usize> {
-    if bytes.len() < THEMATIC_BREAK_MARKERS_MIN {
+pub(super) fn scan_thematic_break(bytes: &[u8]) -> Result<usize, usize> {
+    let Some(&byte) = bytes
+        .first()
+        .filter(|b| bytes.len() >= 3 && matches!(b, b'*' | b'-' | b'_'))
+    else {
         return Err(0);
-    }
-    let byte = bytes[0];
-    if !(byte == b'*' || byte == b'-' || byte == b'_') {
-        return Err(0);
-    }
-    let mut count = 0;
-    let mut cursor = 0;
-
-    while cursor < bytes.len() {
-        match bytes[cursor] {
+    };
+    let (mut count, mut i) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
             b'\n' | b'\r' => {
-                cursor += scan_end_of_line(&bytes[cursor..]).unwrap_or(0);
+                i += scan_eol(&bytes[i..]).unwrap_or(0);
                 break;
             }
-            c2 if c2 == byte => {
-                count += 1;
-            }
-            b' ' | b'\t' => (),
-            _ => return Err(cursor),
+            b if b == byte => count += 1,
+            b' ' | b'\t' => {}
+            _ => return Err(i),
         }
-        cursor += 1;
+        i += 1;
     }
-    if count >= THEMATIC_BREAK_MARKERS_MIN {
-        Ok(cursor)
-    } else {
-        Err(cursor)
-    }
+    if count >= 3 { Ok(i) } else { Err(i) }
 }
 
-pub(crate) fn scan_atx_heading(data: &[u8]) -> Option<HeadingLevel> {
-    let level = scan_character_repeat(data, b'#');
-    if data.get(level).copied().is_none_or(is_ascii_whitespace) {
-        heading_level(level)
-    } else {
-        None
-    }
+pub(super) fn scan_atx_heading(data: &[u8]) -> Option<HeadingLevel> {
+    const LEVELS: [HeadingLevel; 6] = [
+        HeadingLevel::H1,
+        HeadingLevel::H2,
+        HeadingLevel::H3,
+        HeadingLevel::H4,
+        HeadingLevel::H5,
+        HeadingLevel::H6,
+    ];
+    let n = scan_repeat(data, b'#');
+    data.get(n)
+        .copied()
+        .is_none_or(is_ascii_whitespace)
+        .then(|| LEVELS.get(n.wrapping_sub(1)).copied())
+        .flatten()
 }
 
-const fn heading_level(level: usize) -> Option<HeadingLevel> {
-    match level {
-        1 => Some(HeadingLevel::H1),
-        2 => Some(HeadingLevel::H2),
-        3 => Some(HeadingLevel::H3),
-        4 => Some(HeadingLevel::H4),
-        5 => Some(HeadingLevel::H5),
-        6 => Some(HeadingLevel::H6),
-        _ => None,
-    }
-}
-
-pub(crate) fn scan_setext_heading(data: &[u8]) -> Option<(usize, HeadingLevel)> {
+pub(super) fn scan_setext_heading(data: &[u8]) -> Option<(usize, HeadingLevel)> {
     let byte = *data.first()?;
-    let level = if byte == b'=' {
-        HeadingLevel::H1
-    } else if byte == b'-' {
-        HeadingLevel::H2
-    } else {
-        return None;
+    let level = match byte {
+        b'=' => HeadingLevel::H1,
+        b'-' => HeadingLevel::H2,
+        _ => return None,
     };
-    let mut cursor = 1 + scan_character_repeat(&data[1..], byte);
-    cursor += scan_blank_line(&data[cursor..])?;
-    Some((cursor, level))
+    let i = 1 + scan_repeat(&data[1..], byte);
+    Some((i + scan_blank_line(&data[i..])?, level))
 }
 
-pub(crate) fn scan_table_head(data: &[u8]) -> (usize, Vec<Alignment>) {
-    let (mut cursor, spaces) = calculate_indent(data, CODE_INDENT_COLUMNS);
-    if spaces > BLOCK_INDENT_COLUMNS_MAX || cursor == data.len() {
-        return (0, vec![]);
+pub(super) fn scan_table_head(data: &[u8]) -> (usize, Vec<Alignment>) {
+    let mut ls = LineStart::new(data);
+    if ls.scan_space_up_to(CODE_INDENT_COLUMNS) == CODE_INDENT_COLUMNS || ls.index == data.len() {
+        return (0, Vec::new());
     }
-    let mut columns = vec![];
-    let mut active_col = Alignment::None;
-    let mut start_col = true;
-    let mut found_pipe = false;
-    let mut found_hyphen = false;
-    let mut found_hyphen_in_col = false;
-    if data[cursor] == b'|' {
-        cursor += 1;
-        found_pipe = true;
+    let mut i = ls.index;
+    let (mut cols, mut active) = (Vec::new(), Alignment::None);
+    let (mut start_col, mut pipe, mut hyphen, mut col_hyphen) = (true, false, false, false);
+    if data[i] == b'|' {
+        (i, pipe) = (i + 1, true);
     }
-    for byte in &data[cursor..] {
-        if let Some(count) = scan_end_of_line(&data[cursor..]) {
-            cursor += count;
+    for &b in &data[i..] {
+        if let Some(eol) = scan_eol(&data[i..]) {
+            i += eol;
             break;
         }
-        match *byte {
-            b' ' => (),
+        match b {
+            b' ' => {}
             b':' => {
-                active_col = match (start_col, active_col) {
+                active = match (start_col, active) {
                     (true, Alignment::None) => Alignment::Left,
                     (false, Alignment::Left) => Alignment::Center,
                     (false, Alignment::None) => Alignment::Right,
-                    _ => active_col,
+                    _ => active,
                 };
                 start_col = false;
             }
-            b'-' => {
-                start_col = false;
-                found_hyphen = true;
-                found_hyphen_in_col = true;
+            b'-' => (start_col, hyphen, col_hyphen) = (false, true, true),
+            b'|' if col_hyphen => {
+                cols.push(active);
+                (active, start_col, pipe, col_hyphen) = (Alignment::None, true, true, false);
             }
-            b'|' => {
-                start_col = true;
-                found_pipe = true;
-                columns.push(active_col);
-                active_col = Alignment::None;
-                if !found_hyphen_in_col {
-                    return (0, vec![]);
-                }
-                found_hyphen_in_col = false;
-            }
-            _ => {
-                return (0, vec![]);
-            }
+            _ => return (0, Vec::new()),
         }
-        cursor += 1;
+        i += 1;
     }
-
     if !start_col {
-        columns.push(active_col);
+        cols.push(active);
     }
-    if !found_pipe || !found_hyphen {
-        return (0, vec![]);
-    }
-
-    (cursor, columns)
-}
-
-pub(crate) fn scan_code_fence(data: &[u8]) -> Option<(usize, u8)> {
-    let byte = *data.first()?;
-    if !(byte == b'`' || byte == b'~') {
-        return None;
-    }
-    let cursor = 1 + scan_character_repeat(&data[1..], byte);
-    if cursor >= FENCE_LENGTH_MIN {
-        if byte == b'`' {
-            let suffix = &data[cursor..];
-            let next_line = cursor + scan_nextline(suffix);
-
-            if suffix[..(next_line - cursor)].contains(&b'`') {
-                return None;
-            }
-        }
-        Some((cursor, byte))
+    if pipe && hyphen {
+        (i, cols)
     } else {
-        None
+        (0, Vec::new())
     }
 }
 
-pub(crate) fn scan_blockquote_start(data: &[u8]) -> Option<usize> {
-    if data.first().copied() == Some(b'>') {
-        let space = if data.get(1).copied() == Some(b' ') {
-            1
-        } else {
-            0
-        };
-        Some(1 + space)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn scan_list_item(bytes: &[u8]) -> Option<(usize, u8, usize, usize)> {
-    let mut byte = *bytes.first()?;
-    let (marker_width, start) = match byte {
-        b'-' | b'+' | b'*' => (1, 0),
-        b'0'..=b'9' => {
-            let (length, start) = parse_decimal(bytes, ORDERED_LIST_DIGITS_MAX);
-            byte = *bytes.get(length)?;
-            if !(byte == b'.' || byte == b')') {
-                return None;
-            }
-            (length + 1, start)
-        }
-        _ => {
-            return None;
-        }
-    };
-
-    let (mut post_bytes, mut post_columns) =
-        calculate_indent(&bytes[marker_width..], CODE_INDENT_COLUMNS + 1);
-    if post_columns == 0 {
-        scan_end_of_line(&bytes[marker_width..])?;
-        post_columns += 1;
-    } else if post_columns > CODE_INDENT_COLUMNS {
-        post_bytes = 1;
-        post_columns = 1;
-    }
-    if scan_blank_line(&bytes[marker_width..]).is_some() {
-        post_bytes = 0;
-        post_columns = 1;
-    }
-    Some((
-        marker_width + post_bytes,
-        byte,
-        start,
-        marker_width + post_columns,
-    ))
-}
-
-fn parse_decimal(bytes: &[u8], limit: usize) -> (usize, usize) {
-    parse_digits(bytes, limit, DECIMAL_RADIX)
-}
-
-fn parse_hex(bytes: &[u8], limit: usize) -> (usize, usize) {
-    parse_digits(bytes, limit, HEX_RADIX)
+pub(super) fn scan_code_fence(data: &[u8]) -> Option<(usize, u8)> {
+    let &b = data.first().filter(|b| matches!(b, b'`' | b'~'))?;
+    let n = 1 + scan_repeat(&data[1..], b);
+    (n >= 3 && (b != b'`' || !data[n..n + scan_nextline(&data[n..])].contains(&b'`')))
+        .then_some((n, b))
 }
 
 fn parse_digits(bytes: &[u8], limit: usize, radix: u32) -> (usize, usize) {
-    let mut count = 0;
-    let mut accumulated = 0_usize;
-    for &byte in bytes.iter().take(limit) {
-        let Some(digit) = char::from(byte).to_digit(radix) else {
-            break;
-        };
-        let Some(number) = accumulated
-            .checked_mul(radix as usize)
-            .and_then(|scaled| scaled.checked_add(digit as usize))
+    let (mut count, mut acc) = (0, 0_usize);
+    for &b in bytes.iter().take(limit) {
+        let Some(next) = char::from(b)
+            .to_digit(radix)
+            .and_then(|d| acc.checked_mul(radix as usize)?.checked_add(d as usize))
         else {
             break;
         };
-        accumulated = number;
-        count += 1;
+        (acc, count) = (next, count + 1);
     }
-    (count, accumulated)
+    (count, acc)
 }
 
-fn character_from_code_point(input: usize) -> Option<char> {
-    let code_point = input.try_into().ok()?;
-    if code_point == 0 {
-        return None;
+pub(super) fn scan_entity(bytes: &[u8]) -> (usize, Option<CowStr<'static>>) {
+    if bytes.get(1) == Some(&b'#') {
+        let hex = bytes.get(2).is_some_and(|b| b.eq_ignore_ascii_case(&b'x'));
+        let start = 2 + usize::from(hex);
+        let (count, code) = parse_digits(
+            &bytes[start..],
+            if hex { 6 } else { 7 },
+            if hex { 16 } else { 10 },
+        );
+        let end = start + count;
+        if count == 0 || bytes.get(end) != Some(&b';') {
+            return (0, None);
+        }
+        let ch = (code != 0)
+            .then(|| u32::try_from(code).ok().and_then(char::from_u32))
+            .flatten()
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+        return (end + 1, Some(ch.into()));
     }
-    char::from_u32(code_point)
-}
-
-pub(crate) fn scan_entity(bytes: &[u8]) -> (usize, Option<CowStr<'static>>) {
-    let mut end = 1;
-    if bytes.get(end) == Some(&b'#') {
-        end += 1;
-        let (byte_count, code_point) =
-            if end < bytes.len() && bytes[end].eq_ignore_ascii_case(&b'x') {
-                end += 1;
-                parse_hex(&bytes[end..], ENTITY_HEX_DIGITS_MAX)
-            } else {
-                parse_decimal(&bytes[end..], ENTITY_DECIMAL_DIGITS_MAX)
-            };
-        end += byte_count;
-        return if byte_count == 0 || bytes.get(end) != Some(&b';') {
-            (0, None)
-        } else {
-            (
-                end + 1,
-                Some(
-                    character_from_code_point(code_point)
-                        .unwrap_or(char::REPLACEMENT_CHARACTER)
-                        .into(),
-                ),
-            )
-        };
-    }
-    end += scan_while(&bytes[end..], is_ascii_alphanumeric);
+    let end = 1 + scan_while(&bytes[1..], |b| b.is_ascii_alphanumeric());
     if bytes.get(end) == Some(&b';')
-        && let Some(value) = entities::entity(&bytes[1..end])
+        && let Some(val) = entities::entity(&bytes[1..end])
     {
-        return (end + 1, Some(value.into()));
+        return (end + 1, Some(val.into()));
     }
     (0, None)
 }
 
-pub(crate) fn scan_link_destination(
+pub(super) fn scan_link_destination(
     data: &str,
-    start_index: usize,
-    max_next: usize,
+    start: usize,
+    max_nest: usize,
 ) -> Option<(usize, &str)> {
-    let bytes = &data.as_bytes()[start_index..];
-    let mut cursor = scan_character(bytes, b'<');
-
-    if cursor != 0 {
-        while cursor < bytes.len() {
-            match bytes[cursor] {
+    let bytes = &data.as_bytes()[start..];
+    if bytes.first() == Some(&b'<') {
+        let mut i = 1;
+        while i < bytes.len() {
+            match bytes[i] {
                 b'\n' | b'\r' | b'<' => return None,
-                b'>' => {
-                    return Some((cursor + 1, &data[(start_index + 1)..(start_index + cursor)]));
-                }
-                b'\\' if cursor + 1 < bytes.len() && is_ascii_punctuation(bytes[cursor + 1]) => {
-                    cursor += 1;
-                }
+                b'>' => return Some((i + 1, &data[start + 1..start + i])),
+                b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 1,
                 _ => {}
             }
-            cursor += 1;
+            i += 1;
         }
-        None
-    } else {
-        let mut nest = 0;
-        while cursor < bytes.len() {
-            match bytes[cursor] {
-                0x0..=0x20 => {
-                    break;
-                }
-                b'(' => {
-                    if nest > max_next {
-                        return None;
-                    }
-                    nest += 1;
-                }
-                b')' => {
-                    if nest == 0 {
-                        break;
-                    }
-                    nest -= 1;
-                }
-                b'\\' if cursor + 1 < bytes.len() && is_ascii_punctuation(bytes[cursor + 1]) => {
-                    cursor += 1;
-                }
-                _ => {}
-            }
-            cursor += 1;
+        return None;
+    }
+    let (mut i, mut nest) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            0x0..=0x20 => break,
+            b'(' if nest > max_nest => return None,
+            b'(' => nest += 1,
+            b')' if nest == 0 => break,
+            b')' => nest -= 1,
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 1,
+            _ => {}
         }
-        if nest != 0 {
+        i += 1;
+    }
+    (nest == 0).then(|| (i, &data[start..start + i]))
+}
+
+pub(super) fn scan_title<'t>(
+    text: &'t str,
+    start: usize,
+    in_table: bool,
+    on_nl: impl Fn(&[u8], usize) -> Option<Option<usize>>,
+) -> Option<(usize, CowStr<'t>)> {
+    let bytes = text.as_bytes();
+    let &open = bytes
+        .get(start)
+        .filter(|b| matches!(b, b'\'' | b'"' | b'('))?;
+    let close = if open == b'(' { b')' } else { open };
+    let (mut i, mut mark, mut buf) = (start + 1, start + 1, None::<String>);
+    while let Some(&byte) = bytes.get(i) {
+        if byte == close {
+            let raw: CowStr<'t> = match buf {
+                Some(mut b) => {
+                    b.push_str(&text[mark..i]);
+                    b.into()
+                }
+                None => text[mark..i].into(),
+            };
+            return Some((i - start + 1, unescape(raw, in_table)));
+        }
+        if byte == open {
             return None;
         }
-        Some((cursor, &data[start_index..(start_index + cursor)]))
-    }
-}
-
-fn scan_attribute_name(data: &[u8]) -> Option<usize> {
-    let (&byte, tail) = data.split_first()?;
-    if is_ascii_alpha(byte) || byte == b'_' || byte == b':' {
-        Some(
-            1 + scan_while(tail, |byte| {
-                is_ascii_alphanumeric(byte)
-                    || byte == b'_'
-                    || byte == b'.'
-                    || byte == b':'
-                    || byte == b'-'
-            }),
-        )
-    } else {
-        None
-    }
-}
-
-fn scan_attribute(
-    data: &[u8],
-    mut index: usize,
-    newline_handler: NewlineHandler<'_>,
-    buffer: &mut Vec<u8>,
-    buffer_index: &mut usize,
-) -> Option<usize> {
-    index += scan_attribute_name(&data[index..])?;
-    let index_after_attribute = index;
-    index = scan_whitespace_with_newline_handler_without_buffer(data, index, newline_handler)?;
-    if data.get(index) == Some(&b'=') {
-        index = scan_whitespace_with_newline_handler(
-            data,
-            index_after_attribute,
-            newline_handler,
-            buffer,
-            buffer_index,
-        )?;
-        index += 1;
-        index = scan_whitespace_with_newline_handler(
-            data,
-            index,
-            newline_handler,
-            buffer,
-            buffer_index,
-        )?;
-        index = scan_attribute_value(data, index, newline_handler, buffer, buffer_index)?;
-        Some(index)
-    } else {
-        Some(index_after_attribute)
-    }
-}
-
-fn scan_whitespace_with_newline_handler(
-    data: &[u8],
-    mut cursor: usize,
-    newline_handler: NewlineHandler<'_>,
-    buffer: &mut Vec<u8>,
-    buffer_index: &mut usize,
-) -> Option<usize> {
-    while cursor < data.len() {
-        if !is_ascii_whitespace(data[cursor]) {
-            return Some(cursor);
-        }
-        if let Some(end_of_line_bytes) = scan_end_of_line(&data[cursor..]) {
-            let handler = newline_handler?;
-            cursor += end_of_line_bytes;
-            let skipped_bytes = handler(&data[cursor..]);
-
-            if skipped_bytes > 0 {
-                buffer.extend(&data[*buffer_index..cursor]);
-                *buffer_index = cursor + skipped_bytes;
+        if matches!(byte, b'\n' | b'\r') {
+            if let Some(next_i) = on_nl(bytes, i)? {
+                let b = buf.get_or_insert_with(String::new);
+                b.push_str(&text[mark..i]);
+                b.push('\n');
+                (i, mark) = (next_i, next_i);
+                continue;
             }
-
-            cursor += skipped_bytes;
+            i += 1;
+        } else if byte == b'\\' {
+            i += 1 + usize::from(bytes.get(i + 1).is_some_and(|&b| b != b'\r' && b != b'\n'));
         } else {
-            cursor += 1;
+            i += 1;
         }
     }
-
-    Some(cursor)
+    None
 }
 
-fn scan_whitespace_with_newline_handler_without_buffer(
-    data: &[u8],
-    mut cursor: usize,
-    newline_handler: NewlineHandler<'_>,
-) -> Option<usize> {
-    while cursor < data.len() {
-        if !is_ascii_whitespace(data[cursor]) {
-            return Some(cursor);
+struct HtmlScanner<'a> {
+    data: &'a [u8],
+    i: usize,
+    on_nl: NewlineHandler<'a>,
+    buf: Vec<u8>,
+    last: usize,
+}
+
+impl HtmlScanner<'_> {
+    fn nl(&mut self, eol: usize) -> Option<()> {
+        let handler = (eol > 0).then_some(self.on_nl)??;
+        self.i += eol;
+        let skipped = handler(&self.data[self.i..]);
+        assert!(skipped <= self.data.len() - self.i);
+        if skipped > 0 {
+            self.buf.extend(&self.data[self.last..self.i]);
+            self.last = self.i + skipped;
+            self.i += skipped;
         }
-        if let Some(end_of_line_bytes) = scan_end_of_line(&data[cursor..]) {
-            let handler = newline_handler?;
-            cursor += end_of_line_bytes;
-            let skipped_bytes = handler(&data[cursor..]);
-            cursor += skipped_bytes;
-        } else {
-            cursor += 1;
-        }
+        Some(())
     }
 
-    Some(cursor)
-}
-
-fn scan_attribute_value(
-    data: &[u8],
-    mut cursor: usize,
-    newline_handler: NewlineHandler<'_>,
-    buffer: &mut Vec<u8>,
-    buffer_index: &mut usize,
-) -> Option<usize> {
-    match *data.get(cursor)? {
-        byte @ b'"' | byte @ b'\'' => {
-            cursor += 1;
-            while cursor < data.len() {
-                if data[cursor] == byte {
-                    return Some(cursor + 1);
-                }
-                if let Some(end_of_line_bytes) = scan_end_of_line(&data[cursor..]) {
-                    let handler = newline_handler?;
-                    cursor += end_of_line_bytes;
-                    let skipped_bytes = handler(&data[cursor..]);
-
-                    if skipped_bytes > 0 {
-                        buffer.extend(&data[*buffer_index..cursor]);
-                        *buffer_index = cursor + skipped_bytes;
-                    }
-                    cursor += skipped_bytes;
-                } else {
-                    cursor += 1;
-                }
+    fn ws(&mut self) -> Option<()> {
+        while self.i < self.data.len() && is_ascii_whitespace(self.data[self.i]) {
+            if let Some(eol) = scan_eol(&self.data[self.i..]) {
+                self.nl(eol)?;
+            } else {
+                self.i += 1;
             }
-            return None;
         }
-        b' ' | b'=' | b'>' | b'<' | b'`' | b'\n' | b'\r' => {
-            return None;
-        }
-        _ => {
-            cursor += scan_attribute_value_chars(&data[cursor..]);
-        }
+        Some(())
     }
 
-    Some(cursor)
+    fn attr(&mut self) -> Option<()> {
+        let (&first, tail) = self.data[self.i..].split_first()?;
+        if !(first.is_ascii_alphabetic() || matches!(first, b'_' | b':')) {
+            return None;
+        }
+        self.i += 1 + scan_while(tail, |b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b));
+        let (saved_i, saved_len, saved_last) = (self.i, self.buf.len(), self.last);
+        self.ws()?;
+        if self.data.get(self.i) != Some(&b'=') {
+            self.buf.truncate(saved_len);
+            (self.i, self.last) = (saved_i, saved_last);
+            return Some(());
+        }
+        self.i += 1;
+        self.ws()?;
+        match *self.data.get(self.i)? {
+            quote @ (b'"' | b'\'') => {
+                self.i += 1;
+                while self.i < self.data.len() {
+                    if self.data[self.i] == quote {
+                        self.i += 1;
+                        return Some(());
+                    }
+                    if let Some(eol) = scan_eol(&self.data[self.i..]) {
+                        self.nl(eol)?;
+                    } else {
+                        self.i += 1;
+                    }
+                }
+                None
+            }
+            b' ' | b'=' | b'>' | b'<' | b'`' | b'\n' | b'\r' => None,
+            _ => {
+                self.i += scan_while(&self.data[self.i..], |b| !b"'\" =><`\n\r".contains(&b));
+                Some(())
+            }
+        }
+    }
 }
 
-pub(crate) fn unescape<'a, I: Into<CowStr<'a>>>(input: I, is_in_table: bool) -> CowStr<'a> {
+pub(super) fn scan_html_block_inner(
+    data: &[u8],
+    on_nl: NewlineHandler<'_>,
+) -> Option<(Vec<u8>, usize)> {
+    let close = usize::from(data.get(1) == Some(&b'/'));
+    let len = scan_while(&data[1 + close..], |b| b.is_ascii_alphabetic());
+    if len == 0 {
+        return None;
+    }
+    let start = 1 + close + len;
+    let mut s = HtmlScanner {
+        data,
+        i: start + scan_while(&data[start..], |b| b.is_ascii_alphanumeric() || b == b'-'),
+        on_nl,
+        buf: Vec::new(),
+        last: 0,
+    };
+    if close == 0 {
+        loop {
+            let prev = s.i;
+            while let Some(eol) = {
+                s.i += scan_ws(&s.data[s.i..]);
+                scan_eol(&s.data[s.i..])
+            } {
+                s.nl(eol)?;
+            }
+            if matches!(s.data.get(s.i), Some(b'/' | b'>')) {
+                break;
+            }
+            if prev == s.i {
+                return None;
+            }
+            s.attr()?;
+        }
+    }
+    s.i += scan_ws(&s.data[s.i..]);
+    if close == 0 {
+        s.i += usize::from(s.data.get(s.i) == Some(&b'/'));
+    }
+    if s.data.get(s.i) != Some(&b'>') {
+        return None;
+    }
+    s.i += 1;
+    if !s.buf.is_empty() {
+        s.buf.extend(&s.data[s.last..s.i]);
+    }
+    Some((s.buf, s.i))
+}
+
+pub(super) fn unescape<'a, I: Into<CowStr<'a>>>(input: I, in_table: bool) -> CowStr<'a> {
     let input = input.into();
-    let mut result = String::new();
-    let mut mark = 0;
-    let mut cursor = 0;
     let bytes = input.as_bytes();
-    while cursor < bytes.len() {
-        match bytes[cursor..] {
-            [b'\\', b'\\', b'|', ..] if is_in_table => {
-                result.push_str(&input[mark..cursor]);
-                mark = cursor + 2;
-                cursor += 3;
+    let (mut result, mut mark, mut i) = (String::new(), 0, 0);
+    while i < bytes.len() {
+        match bytes[i..] {
+            [b'\\', b'\\', b'|', ..] if in_table => {
+                result.push_str(&input[mark..i]);
+                (mark, i) = (i + 2, i + 3);
             }
-            [b'\\', next_byte, ..] if is_ascii_punctuation(next_byte) => {
-                result.push_str(&input[mark..cursor]);
-                mark = cursor + 1;
-                cursor += 2;
+            [b'\\', next, ..] if next.is_ascii_punctuation() => {
+                result.push_str(&input[mark..i]);
+                (mark, i) = (i + 1, i + 2);
             }
-            [b'&', ..] => match scan_entity(&bytes[cursor..]) {
-                (count, Some(value)) => {
-                    result.push_str(&input[mark..cursor]);
-                    result.push_str(&value);
-                    cursor += count;
-                    mark = cursor;
+            [b'&', ..] => match scan_entity(&bytes[i..]) {
+                (n, Some(val)) => {
+                    result.push_str(&input[mark..i]);
+                    result.push_str(&val);
+                    (i, mark) = (i + n, i + n);
                 }
-                _ => cursor += 1,
+                _ => i += 1,
             },
             [b'\r', ..] => {
-                result.push_str(&input[mark..cursor]);
-                cursor += 1;
-                mark = cursor;
+                result.push_str(&input[mark..i]);
+                (i, mark) = (i + 1, i + 1);
             }
-            _ => cursor += 1,
+            _ => i += 1,
         }
     }
     if mark == 0 {
@@ -985,300 +750,152 @@ pub(crate) fn unescape<'a, I: Into<CowStr<'a>>>(input: I, is_in_table: bool) -> 
     }
 }
 
-pub(crate) fn starts_html_block_type_6(data: &[u8]) -> bool {
-    let cursor = scan_character(data, b'/');
-    let tail = &data[cursor..];
-    let count = scan_while(tail, is_ascii_alphanumeric);
-    if !is_html_tag(&tail[..count]) {
-        return false;
-    }
-
-    let tail = &tail[count..];
-    tail.is_empty()
-        || tail[0] == b' '
-        || tail[0] == b'\t'
-        || tail[0] == b'\r'
-        || tail[0] == b'\n'
-        || tail[0] == b'>'
-        || tail.len() >= 2 && &tail[..2] == b"/>"
-}
-
-fn is_html_tag(tag: &[u8]) -> bool {
-    HTML_TAGS
-        .binary_search_by(|probe| {
-            let probe_bytes_iter = probe.as_bytes().iter();
-            let tag_bytes_iter = tag.iter();
-
-            probe_bytes_iter
-                .zip(tag_bytes_iter)
-                .find_map(
-                    |(&left, &byte)| match left.cmp(&byte.to_ascii_lowercase()) {
-                        std::cmp::Ordering::Equal => None,
-                        inequality => Some(inequality),
-                    },
-                )
-                .unwrap_or_else(|| probe.len().cmp(&tag.len()))
-        })
-        .is_ok()
-}
-
-pub(crate) fn scan_html_type_7(data: &[u8]) -> Option<usize> {
-    let (_span, cursor) = scan_html_block_inner(data, None)?;
-    scan_blank_line(&data[cursor..])?;
-    Some(cursor)
-}
-
-pub(crate) fn scan_html_block_inner(
-    data: &[u8],
-    newline_handler: NewlineHandler<'_>,
-) -> Option<(Vec<u8>, usize)> {
-    let mut buffer = Vec::new();
-    let mut last_buffer_index = 0;
-
-    let close_tag_bytes = scan_character(&data[1..], b'/');
-    let length = scan_while(&data[(1 + close_tag_bytes)..], is_ascii_alpha);
-    if length == 0 {
-        return None;
-    }
-    let mut cursor = 1 + close_tag_bytes + length;
-    cursor += scan_while(&data[cursor..], is_ascii_letter_digit_or_dash);
-
-    if close_tag_bytes == 0 {
-        loop {
-            let previous_cursor = cursor;
-            loop {
-                cursor += scan_whitespace_no_newline(&data[cursor..]);
-                if let Some(end_of_line_bytes) = scan_end_of_line(&data[cursor..]) {
-                    if end_of_line_bytes == 0 {
-                        return None;
-                    }
-                    let handler = newline_handler?;
-                    cursor += end_of_line_bytes;
-                    let skipped_bytes = handler(&data[cursor..]);
-
-                    let data_length = data.len() - cursor;
-
-                    assert!(
-                        skipped_bytes <= data_length,
-                        "Handler tried to skip too many bytes, fed {}, skipped {}",
-                        data_length,
-                        skipped_bytes
-                    );
-
-                    if skipped_bytes > 0 {
-                        buffer.extend(&data[last_buffer_index..cursor]);
-                        cursor += skipped_bytes;
-                        last_buffer_index = cursor;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if let Some(b'/') | Some(b'>') = data.get(cursor) {
-                break;
-            }
-            if previous_cursor == cursor {
-                return None;
-            }
-            cursor = scan_attribute(
-                data,
-                cursor,
-                newline_handler,
-                &mut buffer,
-                &mut last_buffer_index,
-            )?;
-        }
-    }
-
-    cursor += scan_whitespace_no_newline(&data[cursor..]);
-
-    if close_tag_bytes == 0 {
-        cursor += scan_character(&data[cursor..], b'/');
-    }
-
-    if data.get(cursor) != Some(&b'>') {
-        None
-    } else {
-        cursor += 1;
-        if !buffer.is_empty() {
-            buffer.extend(&data[last_buffer_index..cursor]);
-        }
-        Some((buffer, cursor))
-    }
-}
-
-pub(crate) fn scan_autolink(
-    text: &str,
-    start_index: usize,
-) -> Option<(usize, CowStr<'_>, LinkType)> {
-    scan_uri(text, start_index)
-        .map(|(bytes, uri)| (bytes, uri, LinkType::Autolink))
-        .or_else(|| scan_email(text, start_index).map(|(bytes, uri)| (bytes, uri, LinkType::Email)))
-}
-
-fn scan_uri(text: &str, start_index: usize) -> Option<(usize, CowStr<'_>)> {
-    let bytes = &text.as_bytes()[start_index..];
-
-    if bytes.is_empty() || !is_ascii_alpha(bytes[0]) {
-        return None;
-    }
-
-    let mut cursor = 1;
-
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
-        cursor += 1;
-        match byte {
-            byte if is_ascii_alphanumeric(byte) => (),
-            b'.' | b'-' | b'+' => (),
-            b':' => break,
-            _ => return None,
-        }
-    }
-
-    if !(URI_SCHEME_LENGTH_MIN + 1..=URI_SCHEME_LENGTH_MAX + 1).contains(&cursor) {
-        return None;
-    }
-
-    while cursor < bytes.len() {
-        match bytes[cursor] {
-            b'>' => {
-                return Some((
-                    start_index + cursor + 1,
-                    text[start_index..(start_index + cursor)].into(),
-                ));
-            }
-            b'\0'..=b' ' | b'<' => return None,
-            _ => (),
-        }
-        cursor += 1;
-    }
-
-    None
-}
-
-fn scan_email(text: &str, start_index: usize) -> Option<(usize, CowStr<'_>)> {
-    let bytes = &text.as_bytes()[start_index..];
-    let mut cursor = 0;
-
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
-        cursor += 1;
-        match byte {
-            byte if is_ascii_alphanumeric(byte) => (),
-            b'.' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'/' | b'=' | b'?'
-            | b'^' | b'_' | b'`' | b'{' | b'|' | b'}' | b'~' | b'-' => (),
-            b'@' if cursor > 1 => break,
-            _ => return None,
-        }
-    }
-
-    loop {
-        let label_start_index = cursor;
-        let mut fresh_label = true;
-
-        while cursor < bytes.len() {
-            match bytes[cursor] {
-                byte if is_ascii_alphanumeric(byte) => (),
-                b'-' if fresh_label => {
-                    return None;
-                }
-                b'-' => (),
-                _ => break,
-            }
-            fresh_label = false;
-            cursor += 1;
-        }
-
-        if cursor == label_start_index
-            || cursor - label_start_index > EMAIL_LABEL_LENGTH_MAX
-            || bytes[cursor - 1] == b'-'
-        {
-            return None;
-        }
-
-        if bytes.get(cursor) != Some(&b'.') {
+pub(super) fn get_html_end_tag(bytes: &[u8]) -> Option<&'static str> {
+    for (beg, end) in [
+        (b"pre".as_slice(), "</pre>"),
+        (b"style", "</style>"),
+        (b"script", "</script>"),
+        (b"textarea", "</textarea>"),
+    ] {
+        if bytes.len() < beg.len() {
             break;
         }
-        cursor += 1;
+        if bytes[..beg.len()].eq_ignore_ascii_case(beg)
+            && bytes
+                .get(beg.len())
+                .is_none_or(|&b| is_ascii_whitespace(b) || b == b'>')
+        {
+            return Some(end);
+        }
     }
-
-    if bytes.get(cursor) != Some(&b'>') {
-        return None;
+    for (beg, end) in [
+        (b"!--".as_slice(), "-->"),
+        (b"?", "?>"),
+        (b"![CDATA[", "]]>"),
+    ] {
+        if bytes.starts_with(beg) {
+            return Some(end);
+        }
     }
-
-    Some((
-        start_index + cursor + 1,
-        text[start_index..(start_index + cursor)].into(),
-    ))
+    (bytes.len() > 1 && bytes[0] == b'!' && bytes[1].is_ascii_alphabetic()).then_some(">")
 }
 
-pub(crate) fn scan_inline_html_comment(
+pub(super) fn starts_html_block_type_6(data: &[u8]) -> bool {
+    let tail = &data[usize::from(data.first() == Some(&b'/'))..];
+    let n = scan_while(tail, |b| b.is_ascii_alphanumeric());
+    if n == 0 || n > 10 {
+        return false;
+    }
+    let mut needle = [b' '; 12];
+    for (dst, &src) in needle[1..=n].iter_mut().zip(&tail[..n]) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let rest = &tail[n..];
+    HTML_TAGS.windows(n + 2).any(|w| w == &needle[..n + 2])
+        && (rest.is_empty()
+            || matches!(rest[0], b' ' | b'\t' | b'\r' | b'\n' | b'>')
+            || rest.starts_with(b"/>"))
+}
+
+pub(super) fn scan_autolink(text: &str, start: usize) -> Option<(usize, CowStr<'_>, LinkType)> {
+    let bytes = &text.as_bytes()[start..];
+    let scheme = scan_while(bytes, |b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')
+    });
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && (2..=32).contains(&scheme)
+        && bytes.get(scheme) == Some(&b':')
+    {
+        let rest = &bytes[scheme + 1..];
+        let body = scan_while(rest, |b| b > b' ' && b != b'<' && b != b'>');
+        if rest.get(body) == Some(&b'>') {
+            let end = scheme + 1 + body;
+            return Some((
+                start + end + 1,
+                text[start..start + end].into(),
+                LinkType::Autolink,
+            ));
+        }
+    }
+    let local = scan_while(bytes, |b| {
+        b.is_ascii_alphanumeric() || b".!#$%&'*+/=?^_`{|}~-".contains(&b)
+    });
+    if local == 0 || bytes.get(local) != Some(&b'@') {
+        return None;
+    }
+    let mut i = local + 1;
+    loop {
+        let len = scan_while(&bytes[i..], |b| b.is_ascii_alphanumeric() || b == b'-');
+        if len == 0 || len > 63 || bytes[i] == b'-' || bytes[i + len - 1] == b'-' {
+            return None;
+        }
+        i += len;
+        if bytes.get(i) != Some(&b'.') {
+            break;
+        }
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b'>')).then(|| {
+        (
+            start + i + 1,
+            text[start..start + i].into(),
+            LinkType::Email,
+        )
+    })
+}
+
+pub(super) fn scan_inline_html_special(
     bytes: &[u8],
-    mut index: usize,
-    scan_guard: &mut HtmlScanGuard,
+    i: usize,
+    guard: &mut HtmlScanGuard,
 ) -> Option<usize> {
-    let byte = *bytes.get(index)?;
-    index += 1;
-    match byte {
-        b'-' if index > scan_guard.comment => {
-            if *bytes.get(index)? != b'-' {
-                return None;
+    if bytes[i] == b'?' {
+        if i + 1 <= guard.processing {
+            return None;
+        }
+        let mut p = i + 1;
+        while let Some(off) = memchr(b'?', &bytes[p..]) {
+            p += off + 1;
+            if bytes.get(p) == Some(&b'>') {
+                return Some(p + 1);
             }
-
-            index -= 1;
-
-            while let Some(offset) = memchr(b'-', &bytes[index..]) {
-                index += offset + 1;
-                scan_guard.comment = index;
-                if bytes.get(index) == Some(&b'-') && bytes.get(index + 1) == Some(&b'>') {
-                    return Some(index + 2);
+        }
+        guard.processing = p;
+        return None;
+    }
+    let mut p = i + 2;
+    match *bytes.get(i + 1)? {
+        b'-' if p > guard.comment && bytes.get(p) == Some(&b'-') => {
+            p -= 1;
+            while let Some(off) = memchr(b'-', &bytes[p..]) {
+                p += off + 1;
+                guard.comment = p;
+                if bytes.get(p..p + 2) == Some(b"->") {
+                    return Some(p + 2);
                 }
             }
             None
         }
-
-        b'[' if bytes[index..].starts_with(b"CDATA[") && index > scan_guard.cdata => {
-            index += b"CDATA[".len();
-            index = memchr(b']', &bytes[index..]).map_or(bytes.len(), |offset| index + offset);
-            let close_brackets = scan_character_repeat(&bytes[index..], b']');
-            index += close_brackets;
-
-            if close_brackets == 0 || bytes.get(index) != Some(&b'>') {
-                scan_guard.cdata = index;
-                None
+        b'[' if bytes[p..].starts_with(b"CDATA[") && p > guard.cdata => {
+            p = memchr(b']', &bytes[p + 6..]).map_or(bytes.len(), |off| p + 6 + off);
+            let close = scan_repeat(&bytes[p..], b']');
+            p += close;
+            if close > 0 && bytes.get(p) == Some(&b'>') {
+                Some(p + 1)
             } else {
-                Some(index + 1)
+                guard.cdata = p;
+                None
             }
         }
-
-        _ if byte.is_ascii_alphabetic() && index > scan_guard.declaration => {
-            index = memchr(b'>', &bytes[index..]).map_or(bytes.len(), |offset| index + offset);
-            if bytes.get(index) != Some(&b'>') {
-                scan_guard.declaration = index;
-                None
+        b if b.is_ascii_alphabetic() && p > guard.declaration => {
+            p = memchr(b'>', &bytes[p..]).map_or(bytes.len(), |off| p + off);
+            if bytes.get(p) == Some(&b'>') {
+                Some(p + 1)
             } else {
-                Some(index + 1)
+                guard.declaration = p;
+                None
             }
         }
         _ => None,
     }
-}
-
-pub(crate) fn scan_inline_html_processing(
-    bytes: &[u8],
-    mut index: usize,
-    scan_guard: &mut HtmlScanGuard,
-) -> Option<usize> {
-    if index <= scan_guard.processing {
-        return None;
-    }
-    while let Some(offset) = memchr(b'?', &bytes[index..]) {
-        index += offset + 1;
-        if bytes.get(index) == Some(&b'>') {
-            return Some(index + 1);
-        }
-    }
-    scan_guard.processing = index;
-    None
 }

@@ -1,8 +1,7 @@
 use crate::tables::{
-    CANONICAL_DECOMPOSITION_CHARACTERS, CANONICAL_DECOMPOSITIONS, CANONICAL_UNMAPPED_STARTER_BELOW,
-    COMBINING_CLASS_BLOCK_BITS, COMBINING_CLASS_BLOCKS, COMBINING_CLASSES,
-    COMPATIBILITY_DECOMPOSITION_CHARACTERS, COMPATIBILITY_DECOMPOSITIONS,
-    COMPATIBILITY_UNMAPPED_STARTER_BELOW, COMPOSITION_FIRSTS, COMPOSITION_SECONDS,
+    CANONICAL_UNMAPPED_STARTER_BELOW, COMBINING_CLASS_BLOCK_BITS, COMBINING_CLASS_BLOCKS,
+    COMBINING_CLASSES, COMPATIBILITY_UNMAPPED_STARTER_BELOW, canonical_decomposition,
+    compatibility_decomposition, compose_pair,
 };
 
 const HANGUL_SYLLABLE_FIRST: u32 = 0xAC00;
@@ -44,18 +43,6 @@ pub fn combining_class(character: char) -> u8 {
     }
 }
 
-fn mapping(
-    table: &[(char, u16, u16)],
-    characters: &'static [char],
-    character: char,
-) -> Option<&'static [char]> {
-    let row = table
-        .binary_search_by_key(&character, |entry| entry.0)
-        .ok()?;
-    let (_, start, end) = table[row];
-    Some(&characters[usize::from(start)..usize::from(end)])
-}
-
 const fn jamo(code: u32) -> char {
     char::from_u32(code).expect("a Hangul jamo is a Unicode scalar value")
 }
@@ -78,24 +65,13 @@ pub(crate) fn decompose(character: char, form: Form, mut emit: impl FnMut(char))
         }
         return;
     }
-    let canonical = || {
-        mapping(
-            &CANONICAL_DECOMPOSITIONS,
-            &CANONICAL_DECOMPOSITION_CHARACTERS,
-            character,
-        )
-    };
+    let canonical = || canonical_decomposition(character);
     let decomposition = match form {
         Form::Canonical => canonical(),
-        Form::Compatibility => mapping(
-            &COMPATIBILITY_DECOMPOSITIONS,
-            &COMPATIBILITY_DECOMPOSITION_CHARACTERS,
-            character,
-        )
-        .or_else(canonical),
+        Form::Compatibility => compatibility_decomposition(character).or_else(canonical),
     };
     match decomposition {
-        Some(characters) => characters.iter().copied().for_each(emit),
+        Some(characters) => characters.for_each(emit),
         None => emit(character),
     }
 }
@@ -120,11 +96,5 @@ pub(crate) fn compose(first: char, second: char) -> Option<char> {
     if let Some(syllable) = compose_hangul(u32::from(first), u32::from(second)) {
         return Some(syllable);
     }
-    let row = COMPOSITION_SECONDS
-        .binary_search_by_key(&second, |entry| entry.0)
-        .ok()?;
-    let (_, start, end) = COMPOSITION_SECONDS[row];
-    let firsts = &COMPOSITION_FIRSTS[usize::from(start)..usize::from(end)];
-    let column = firsts.binary_search_by_key(&first, |entry| entry.0).ok()?;
-    Some(firsts[column].1)
+    compose_pair(first, second)
 }

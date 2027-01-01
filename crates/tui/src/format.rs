@@ -1,161 +1,128 @@
 use crate::unicode;
-use std::{borrow::Cow, env, path::Path};
+use std::{borrow::Cow, env, fmt::Write as _, path::Path};
 
 pub fn normalize_line_endings(text: &str) -> Cow<'_, str> {
     if !text.contains('\r') {
         return Cow::Borrowed(text);
     }
-
-    let mut normalized = String::with_capacity(text.len());
-    let mut remaining = text;
-    while let Some(index) = remaining.find('\r') {
-        normalized.push_str(&remaining[..index]);
-        normalized.push('\n');
-        remaining = &remaining[index + 1..];
-        if let Some(after_newline) = remaining.strip_prefix('\n') {
-            remaining = after_newline;
-        }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('\r') {
+        out.push_str(&rest[..i]);
+        out.push('\n');
+        rest = rest[i + 1..].strip_prefix('\n').unwrap_or(&rest[i + 1..]);
     }
-    normalized.push_str(remaining);
-    Cow::Owned(normalized)
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Controls {
-    Strip,
-    Show,
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 pub fn sanitize_terminal_text(text: &str) -> Cow<'_, str> {
-    sanitize_terminal_text_with_break(text, '\n', "    ", Controls::Strip)
+    sanitize(text, '\n', "    ", false)
 }
 
 pub fn sanitize_terminal_text_inline(text: &str) -> Cow<'_, str> {
-    sanitize_terminal_text_with_break(text, ' ', "    ", Controls::Strip)
+    sanitize(text, ' ', "    ", false)
 }
 
 pub fn strip_terminal_controls(text: &str) -> Cow<'_, str> {
-    sanitize_terminal_text_with_break(text, '\n', "\t", Controls::Strip)
+    sanitize(text, '\n', "\t", false)
 }
 
 pub fn escape_terminal_controls(text: &str) -> Cow<'_, str> {
-    sanitize_terminal_text_with_break(text, '\n', "    ", Controls::Show)
+    sanitize(text, '\n', "    ", true)
 }
 
 pub fn escape_terminal_controls_inline(text: &str) -> Cow<'_, str> {
-    sanitize_terminal_text_with_break(text, ' ', "    ", Controls::Show)
+    sanitize(text, ' ', "    ", true)
 }
 
-fn push_escape(sanitized: &mut String, character: char) {
-    use std::fmt::Write as _;
-    let code = u32::from(character);
-    let written = if code < 0x80 {
-        write!(sanitized, "\\x{code:02x}")
-    } else {
-        write!(sanitized, "\\u{{{code:x}}}")
-    };
-    assert!(written.is_ok());
-}
-
-fn sanitize_terminal_text_with_break<'a>(
-    text: &'a str,
-    line_break: char,
-    tab: &str,
-    controls: Controls,
-) -> Cow<'a, str> {
+fn sanitize<'a>(text: &'a str, line_break: char, tab: &str, show_controls: bool) -> Cow<'a, str> {
     let mut offset = 0;
     while offset < text.len() {
         offset += crate::text::control_prefix(&text[offset..], line_break == '\n');
-        let Some(character) = text[offset..].chars().next() else {
+        let Some(ch) = text[offset..].chars().next() else {
             return Cow::Borrowed(text);
         };
-        if character.is_control() {
+        if ch.is_control() {
             break;
         }
-        offset += character.len_utf8();
+        offset += ch.len_utf8();
     }
     if offset == text.len() {
         return Cow::Borrowed(text);
     }
-    let mut sanitized = String::with_capacity(text.len());
-    sanitized.push_str(&text[..offset]);
-    let mut characters = text[offset..].chars();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..offset]);
+    let mut chars = text[offset..].chars();
     loop {
-        let remaining = characters.as_str();
-        let length = crate::text::control_prefix(remaining, line_break == '\n');
-        sanitized.push_str(&remaining[..length]);
-        characters = remaining[length..].chars();
-        let Some(character) = characters.next() else {
+        let rest = chars.as_str();
+        let len = crate::text::control_prefix(rest, line_break == '\n');
+        out.push_str(&rest[..len]);
+        chars = rest[len..].chars();
+        let Some(ch) = chars.next() else {
             break;
         };
-        match character {
-            character
-                if controls == Controls::Show
-                    && character.is_control()
-                    && !matches!(character, '\r' | '\n' | '\t') =>
-            {
-                push_escape(&mut sanitized, character);
+        match ch {
+            ch if show_controls && ch.is_control() && !matches!(ch, '\r' | '\n' | '\t') => {
+                let code = u32::from(ch);
+                let _ = if code < 0x80 {
+                    write!(out, "\\x{code:02x}")
+                } else {
+                    write!(out, "\\u{{{code:x}}}")
+                };
             }
-            '\u{1b}' => skip_escape(&mut characters),
-            '\u{9b}' => skip_control_sequence(&mut characters),
+            '\u{1b}' => skip_escape(&mut chars),
+            '\u{9b}' => skip_csi(&mut chars),
             '\r' => {
-                if characters.as_str().starts_with('\n') {
-                    characters.next();
+                if chars.as_str().starts_with('\n') {
+                    chars.next();
                 }
-                sanitized.push(line_break);
+                out.push(line_break);
             }
-            '\n' => sanitized.push(line_break),
-            '\t' => sanitized.push_str(tab),
-            character if character.is_control() => sanitized.push('�'),
-            character => sanitized.push(character),
+            '\n' => out.push(line_break),
+            '\t' => out.push_str(tab),
+            ch if ch.is_control() => out.push('\u{FFFD}'),
+            ch => out.push(ch),
         }
     }
-    Cow::Owned(sanitized)
+    Cow::Owned(out)
 }
 
-fn skip_escape(characters: &mut std::str::Chars<'_>) {
-    match characters.next() {
-        Some('[') => skip_control_sequence(characters),
+fn skip_escape(chars: &mut std::str::Chars<'_>) {
+    match chars.next() {
+        Some('[') => skip_csi(chars),
         Some(']' | 'P' | 'X' | '^' | '_') => {
-            let remaining = characters.as_str();
-            if let Some(index) = memchr::memchr2(0x07, 0x1b, remaining.as_bytes()) {
-                let mut end = index + 1;
-                if remaining.as_bytes()[index] == 0x1b
-                    && remaining.as_bytes().get(end) == Some(&b'\\')
-                {
+            let rest = chars.as_str();
+            if let Some(i) = memchr::memchr2(0x07, 0x1b, rest.as_bytes()) {
+                let mut end = i + 1;
+                if rest.as_bytes()[i] == 0x1b && rest.as_bytes().get(end) == Some(&b'\\') {
                     end += 1;
                 }
-                *characters = remaining[end..].chars();
+                *chars = rest[end..].chars();
             } else {
-                *characters = "".chars();
+                *chars = "".chars();
             }
         }
         Some(' '..='/') => {
-            while characters
-                .as_str()
-                .starts_with(|character| (' '..='/').contains(&character))
-            {
-                characters.next();
+            while chars.as_str().starts_with(|c| (' '..='/').contains(&c)) {
+                chars.next();
             }
-            characters.next();
+            chars.next();
         }
         _ => {}
     }
 }
 
-fn skip_control_sequence(characters: &mut std::str::Chars<'_>) {
-    let remaining = characters.as_str();
-    let end = remaining
+fn skip_csi(chars: &mut std::str::Chars<'_>) {
+    let rest = chars.as_str();
+    let end = rest
         .as_bytes()
         .iter()
-        .position(|byte| !(b' '..=b'?').contains(byte))
-        .unwrap_or(remaining.len());
-    *characters = remaining[end..].chars();
-    if characters
-        .as_str()
-        .starts_with(|character| ('@'..='~').contains(&character))
-    {
-        characters.next();
+        .position(|b| !(b' '..=b'?').contains(b))
+        .unwrap_or(rest.len());
+    *chars = rest[end..].chars();
+    if chars.as_str().starts_with(|c| ('@'..='~').contains(&c)) {
+        chars.next();
     }
 }
 
@@ -164,10 +131,10 @@ pub fn terminal_text_width(text: &str) -> usize {
         return text.len();
     }
     unicode::graphemes(text)
-        .map(|grapheme| match grapheme {
+        .map(|g| match g {
             "\t" => 4,
-            grapheme if grapheme.contains(char::is_control) => 1,
-            grapheme => unicode::width(grapheme),
+            g if g.contains(char::is_control) => 1,
+            g => unicode::width(g),
         })
         .sum()
 }
@@ -181,23 +148,18 @@ pub fn format_duration(nanoseconds: u64) -> String {
 }
 
 pub fn format_turn_duration(nanoseconds: u64) -> String {
-    let total_seconds = nanoseconds / 1_000_000_000;
-    let days = total_seconds / 86_400;
-    let hours = total_seconds % 86_400 / 3_600;
-    let minutes = total_seconds % 3_600 / 60;
-    let seconds = total_seconds % 60;
-
+    let secs = nanoseconds / 1_000_000_000;
     let mut parts = Vec::new();
-    if days > 0 {
-        parts.push(format!("{days}d"));
+    for (value, unit) in [
+        (secs / 86_400, "d"),
+        (secs % 86_400 / 3_600, "h"),
+        (secs % 3_600 / 60, "m"),
+    ] {
+        if value > 0 {
+            parts.push(format!("{value}{unit}"));
+        }
     }
-    if hours > 0 {
-        parts.push(format!("{hours}h"));
-    }
-    if minutes > 0 {
-        parts.push(format!("{minutes}m"));
-    }
-    parts.push(format!("{seconds}s"));
+    parts.push(format!("{}s", secs % 60));
     parts.join(" ")
 }
 
@@ -215,17 +177,17 @@ pub fn humanize_tool(name: &str) -> String {
 }
 
 pub fn shorten_home(path: &Path) -> String {
-    let home = env::var_os("HOME")
+    let Some(home) = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from);
-    let Some(home) = home else {
+        .map(std::path::PathBuf::from)
+    else {
         return path.display().to_string();
     };
     if path == home {
-        return "~".to_owned();
+        "~".to_owned()
+    } else if let Ok(rel) = path.strip_prefix(&home) {
+        format!("~/{}", rel.display())
+    } else {
+        path.display().to_string()
     }
-    let Ok(relative) = path.strip_prefix(&home) else {
-        return path.display().to_string();
-    };
-    format!("~/{}", relative.display())
 }

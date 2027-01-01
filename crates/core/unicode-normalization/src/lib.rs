@@ -3,7 +3,6 @@ use std::str::Chars;
 mod compose;
 mod decompose;
 mod lookup;
-#[rustfmt::skip]
 mod tables;
 
 pub use crate::compose::Recompositions;

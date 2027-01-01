@@ -1,23 +1,27 @@
-use nanocode_tool_host::{ToolOutput, contract::ToolOutputContent};
+use nanocode_tool_host::{ToolDefinition, ToolOutput, contract::ToolOutputContent};
 use nanocode_types::responses::JsonSchema;
 use serde_json::{Value, json};
-
 pub(super) fn media(content: Vec<ToolOutputContent>) -> ToolOutput {
     let value = json!({ "content": &content });
     ToolOutput::content(content).with_structured_result(value)
 }
-
+pub(super) fn upstream_def(name: &str, host: bool) -> ToolDefinition {
+    let upstream = nanocode_backend_claude_tools::upstream::tool(name);
+    let output = if host {
+        host_schema(name)
+    } else {
+        schema(name)
+    };
+    ToolDefinition::function(name, upstream.description.clone(), upstream.input_schema())
+        .with_output_schema(output)
+}
 pub(super) fn schema(name: &str) -> JsonSchema {
     match name {
         "Read" => {
             nanocode_tools::lazy_json_schema!(read(json!({"type": "array", "items": {"oneOf": [
-                {"type": "object", "properties": {
-                    "type": {"const": "input_text"}, "text": {"type": "string"}
-                }, "required": ["type", "text"], "additionalProperties": false},
+                {"type": "object", "properties": {"type": {"const": "input_text"}, "text": {"type": "string"}}, "required": ["type", "text"], "additionalProperties": false},
                 image(),
-                {"type": "object", "description": "a whole PDF, which the exec result shows you as a document", "properties": {
-                    "type": {"const": "input_file"}, "file_data": {"type": "string"}
-                }, "required": ["type", "file_data"], "additionalProperties": false}
+                {"type": "object", "description": "a whole PDF, which the exec result shows you as a document", "properties": {"type": {"const": "input_file"}, "file_data": {"type": "string"}}, "required": ["type", "file_data"], "additionalProperties": false}
             ]}})))
         }
         "Write" => {
@@ -37,18 +41,16 @@ pub(super) fn schema(name: &str) -> JsonSchema {
         _ => unreachable!("no Claude output schema for {name}"),
     }
 }
-
 pub(super) fn host_schema(name: &str) -> JsonSchema {
     match name {
         "Bash" => nanocode_tools::lazy_json_schema!(bash(
             "the last line says so in brackets.",
-            json!({"type": "null"}),
+            json!({"type": "null"})
         )),
         "TaskOutput" => nanocode_tools::lazy_json_schema!(task_output()),
         _ => schema(name),
     }
 }
-
 fn read(blocks: Value) -> Value {
     json!({
         "description": "Rendered file text, or media as a tool result's content blocks. Text reads are strings, not FileReadOutput objects; pass an image block to image(), as in image(result.content[0]).",
@@ -58,13 +60,11 @@ fn read(blocks: Value) -> Value {
         ]
     })
 }
-
 fn image() -> Value {
     json!({"type": "object", "properties": {
         "type": {"const": "input_image"}, "image_url": {"type": "string"}, "detail": {"const": "auto"}
     }, "required": ["type", "image_url", "detail"], "additionalProperties": false})
 }
-
 fn bash(cut: &str, output_file: Value) -> Value {
     let stdout = format!(
         "At most {} bytes of what the command printed: when it printed more, or is still running in the background, {cut}",
@@ -84,7 +84,6 @@ fn bash(cut: &str, output_file: Value) -> Value {
         "message": {"type": ["string", "null"], "description": "What a background command's `stdout` says, or that the call's `timeout` was over the maximum and was reduced to it."}
     }, "required": ["stdout", "stderr", "exit_code", "interrupted", "truncated", "background", "status", "task_id", "output_file", "output_bytes", "message"], "additionalProperties": false})
 }
-
 fn task_output() -> Value {
     json!({
         "description": "Nano SDK extension for session-owned Bash tasks. Task outcomes are returned as values; invalid tool calls reject.",

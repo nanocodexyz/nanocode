@@ -3,21 +3,20 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use crate::client::{
-    Model, Thinking,
-    pricing::ServiceTier,
-    responses::{RequestProfile, ToolDefinition},
+use crate::{
+    NanocodeError, Result,
+    client::{
+        Model, Thinking,
+        pricing::ServiceTier,
+        responses::{RequestProfile, ToolDefinition},
+    },
+    model::run::ModelCheckpoint,
 };
-use crate::model::run::ModelCheckpoint;
 use nanocode_digest::Sha256;
-use nanocode_sync::OnceCell;
-use nanocode_sync::{Swap, SwapOption};
+use nanocode_sync::{OnceCell, Swap, SwapOption};
 
-use crate::{NanocodeError, Result};
-
-type PrefixFingerprint = [u8; 32];
 type WarmupEntry = Arc<OnceCell<()>>;
-type WarmupEntries = HashMap<PrefixFingerprint, WarmupEntry>;
+type WarmupEntries = HashMap<[u8; 32], WarmupEntry>;
 
 #[derive(Clone)]
 pub(crate) struct ModelPromptCache {
@@ -53,7 +52,7 @@ impl ModelPromptCache {
     }
 
     pub(crate) fn request(&self) -> Option<(Thinking, ServiceTier)> {
-        self.request.load_full().map(|request| *request)
+        self.request.load_full().map(|r| *r)
     }
 
     pub(crate) fn publish_live(&self, checkpoint: Option<ModelCheckpoint>) {
@@ -76,7 +75,10 @@ impl ModelPromptCache {
         let derived = if model.is_custom() {
             Arc::clone(&self.seed)
         } else {
-            Arc::from(prefix_key(model, tools, instructions)?)
+            Arc::from(format!(
+                "{PREFIX_KEY_TAG}{}",
+                prefix_digest(model, tools, instructions)?
+            ))
         };
         Ok(Arc::clone(self.key.get_or_init(|| derived)))
     }
@@ -92,7 +94,9 @@ impl SharedPromptCache {
         model: Model,
         profile: &RequestProfile,
     ) -> Result<WarmupEntry> {
-        let fingerprint = prefix_fingerprint(model, profile)?;
+        let encoded = serde_json::to_vec(&(model, profile.prompt_cache_key(), profile.prefix()))
+            .map_err(NanocodeError::SerializePromptPrefix)?;
+        let fingerprint = Sha256::digest(&encoded);
         let mut entry = None;
         self.entries.rcu(|entries| {
             let mut entries = WarmupEntries::clone(entries);
@@ -109,11 +113,6 @@ const PREFIX_KEY_TAG: &str = "nanocode-prefix-";
 
 pub(crate) fn is_prefix_key(key: &str) -> bool {
     key.starts_with(PREFIX_KEY_TAG)
-}
-
-fn prefix_key(model: Model, tools: &[ToolDefinition], instructions: &str) -> Result<String> {
-    let hex = prefix_digest(model, tools, instructions)?;
-    Ok(format!("{PREFIX_KEY_TAG}{hex}"))
 }
 
 struct PrefixDigest {
@@ -138,8 +137,7 @@ fn prefix_digest(model: Model, tools: &[ToolDefinition], instructions: &str) -> 
     }
     let encoded = serde_json::to_vec(&(model.as_str(), &tools, instructions))
         .map_err(NanocodeError::SerializePromptPrefix)?;
-    let digest = Sha256::digest(&encoded);
-    let hex: Arc<str> = digest[..16]
+    let hex: Arc<str> = Sha256::digest(&encoded)[..16]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>()
@@ -153,10 +151,4 @@ fn prefix_digest(model: Model, tools: &[ToolDefinition], instructions: &str) -> 
         })));
     }
     Ok(hex)
-}
-
-fn prefix_fingerprint(model: Model, profile: &RequestProfile) -> Result<PrefixFingerprint> {
-    let encoded = serde_json::to_vec(&(model, profile.prompt_cache_key(), profile.prefix()))
-        .map_err(NanocodeError::SerializePromptPrefix)?;
-    Ok(Sha256::digest(&encoded))
 }

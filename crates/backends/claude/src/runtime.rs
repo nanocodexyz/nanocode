@@ -1,5 +1,4 @@
-use crate::claude_tools::ToolSurface;
-use crate::{ClaudeBuilder, ClaudeClient};
+use crate::{ClaudeBuilder, ClaudeClient, claude_tools::ToolSurface};
 use nanocode_agent_config::{
     HarnessRequest,
     configuration::{AgentResult, AgentTools, RuntimeBackend, RuntimeRequest, Settings},
@@ -14,7 +13,6 @@ use std::sync::Arc;
 type Hook = Arc<dyn Fn(&HarnessRequest, ClaudeBuilder) -> Result<ClaudeBuilder> + Send + Sync>;
 type Route = Arc<dyn Fn(&HarnessRequest) -> Option<ClaudeClient> + Send + Sync>;
 type Direct = Arc<dyn Fn(&HarnessRequest) -> bool + Send + Sync>;
-
 #[derive(Clone)]
 pub struct ClaudeHarness {
     client: ClaudeClient,
@@ -44,31 +42,26 @@ impl ClaudeHarness {
             deadline: None,
         }
     }
-
     #[must_use]
     pub const fn headless(mut self, headless: bool) -> Self {
         self.headless = headless;
         self
     }
-
     #[must_use]
     pub const fn host_reinvokes_root(mut self, reinvokes: bool) -> Self {
         self.host_reinvokes_root = reinvokes;
         self
     }
-
     #[must_use]
     pub const fn codesign(mut self, codesign: bool) -> Self {
         self.codesign = codesign;
         self
     }
-
     #[must_use]
     pub fn instructions(mut self, instructions: impl Into<Arc<str>>) -> Self {
         self.settings.instructions = Some(instructions.into());
         self
     }
-
     #[must_use]
     pub fn tools(mut self, tools: nanocode_tool_host::Tools) -> Self {
         self.settings.tools = Some(AgentTools::Shared(tools));
@@ -89,7 +82,6 @@ impl ClaudeHarness {
         self.settings.tools = Some(AgentTools::PerAgent(Arc::new(factory)));
         self
     }
-
     #[must_use]
     pub fn configure<F>(self, configure: F) -> Self
     where
@@ -97,7 +89,6 @@ impl ClaudeHarness {
     {
         self.configure_for(move |_, builder| configure(builder))
     }
-
     #[must_use]
     pub fn configure_for<F>(mut self, configure: F) -> Self
     where
@@ -106,7 +97,6 @@ impl ClaudeHarness {
         self.configure = Some(Arc::new(configure));
         self
     }
-
     #[must_use]
     pub fn client_for<F>(mut self, client_for: F) -> Self
     where
@@ -115,7 +105,6 @@ impl ClaudeHarness {
         self.client_for = Some(Arc::new(client_for));
         self
     }
-
     #[must_use]
     pub fn direct_tools_for<F>(mut self, direct_tools_for: F) -> Self
     where
@@ -124,7 +113,6 @@ impl ClaudeHarness {
         self.direct_tools_for = Some((Arc::new(direct_tools_for), ToolSurface::Direct));
         self
     }
-
     #[must_use]
     pub fn direct_tools_with_code_fallback_for<F>(mut self, direct_tools_for: F) -> Self
     where
@@ -136,13 +124,11 @@ impl ClaudeHarness {
         ));
         self
     }
-
     #[must_use]
     pub const fn direct_subagents(mut self, enabled: bool) -> Self {
         self.direct_subagents = enabled;
         self
     }
-
     #[must_use]
     pub const fn deadline(mut self, deadline: crate::Deadline) -> Self {
         self.deadline = Some(deadline);
@@ -154,14 +140,12 @@ impl From<ClaudeClient> for ClaudeHarness {
         Self::new(client)
     }
 }
-
 #[cfg(not(target_family = "wasm"))]
 impl Default for ClaudeHarness {
     fn default() -> Self {
         Self::new(ClaudeClient::default())
     }
 }
-
 impl RuntimeBackend for ClaudeHarness {
     fn is_harness(&self) -> bool {
         true
@@ -193,7 +177,7 @@ impl RuntimeBackend for ClaudeHarness {
         let client = self
             .client_for
             .as_ref()
-            .and_then(|client_for| client_for(&spec))
+            .and_then(|f| f(&spec))
             .unwrap_or_else(|| self.client.clone());
         let settings = settings.or(&self.settings.clone().or(&defaults));
         let configure = self.configure.clone();
@@ -201,24 +185,26 @@ impl RuntimeBackend for ClaudeHarness {
             .direct_tools_for
             .as_ref()
             .filter(|(route, _)| route(&spec))
-            .map_or(ToolSurface::CodeMode, |(_, surface)| *surface);
-        let direct = surface == ToolSurface::Direct;
-        let direct_subagents = self.direct_subagents;
-        let deadline = self.deadline;
-        let headless = self.headless;
+            .map_or(ToolSurface::CodeMode, |(_, s)| *s);
+        let (direct_subagents, deadline, headless, codesign) = (
+            self.direct_subagents,
+            self.deadline,
+            self.headless,
+            self.codesign,
+        );
         let mode = crate::claude_tools::InstallMode {
             headless,
             host_reinvokes_root: self.host_reinvokes_root,
         };
-        let codesign = self.codesign;
         Box::pin(async move {
             let remote = settings
                 .tools
                 .as_ref()
                 .is_some_and(AgentTools::has_code_mode_host);
+            let initial_direct = surface == ToolSurface::Direct;
             let subagents = subagents
-                .filter(|_| !direct || remote || direct_subagents || spec.parent.is_some());
-            let surface = if direct && remote && cfg!(not(target_family = "wasm")) {
+                .filter(|_| !initial_direct || remote || direct_subagents || spec.parent.is_some());
+            let surface = if initial_direct && remote && cfg!(not(target_family = "wasm")) {
                 ToolSurface::CodeMode
             } else {
                 surface
@@ -239,6 +225,7 @@ impl RuntimeBackend for ClaudeHarness {
                 ));
             }
             let placement = Arc::clone(&spec.spawn_factory);
+            let ws_str = workspace.to_string_lossy().into_owned();
             let mut builder = nanocode_agent_core::Agent::builder(crate::Claude::new(
                 client,
                 spec.model.as_str(),
@@ -246,7 +233,7 @@ impl RuntimeBackend for ClaudeHarness {
             .thinking(spec.thinking)?
             .spawn_factory(Arc::clone(&spec.spawn_factory))
             .host_context(spec.host_context.clone())
-            .workspace(workspace.to_string_lossy().into_owned());
+            .workspace(ws_str.clone());
             if let Some(instructions) = settings.instructions {
                 builder = builder.system(instructions.to_string());
             }
@@ -259,8 +246,7 @@ impl RuntimeBackend for ClaudeHarness {
                 builder = builder.images(images);
             }
             if let Some(configure) = configure {
-                builder =
-                    configure(&spec, builder)?.workspace(workspace.to_string_lossy().into_owned());
+                builder = configure(&spec, builder)?.workspace(ws_str.clone());
             }
             if let Some(deadline) = deadline {
                 builder = builder.deadline(deadline);
@@ -275,120 +261,109 @@ impl RuntimeBackend for ClaudeHarness {
             }
             if remote && let Some(AgentTools::Shared(hand)) = settings.tools.clone() {
                 let described = hand.clone();
-                builder = builder.hand_environment(move |session_id| {
-                    described
-                        .hand_working_directory(session_id)
-                        .map(|directory| {
-                            crate::ClaudeEnvironment::of_hand(
-                                directory,
-                                described.hand_environment(session_id),
-                            )
+                builder = builder
+                    .hand_environment(move |sid| {
+                        described.hand_working_directory(sid).map(|dir| {
+                            crate::ClaudeEnvironment::of_hand(dir, described.hand_environment(sid))
                         })
-                });
-                let fallback = workspace.to_string_lossy().into_owned();
-                builder = builder.workspace_resolver(move |session_id| {
-                    hand.hand_working_directory(session_id)
-                        .unwrap_or_else(|| fallback.clone())
-                });
+                    })
+                    .workspace_resolver(move |sid| {
+                        hand.hand_working_directory(sid)
+                            .unwrap_or_else(|| ws_str.clone())
+                    });
             }
             let tools = settings.tools;
             #[cfg(not(target_family = "wasm"))]
             let providers = settings.providers;
             let root = workspace.to_path_buf();
-            let process_store = spec
-                .durable_state
-                .as_ref()
-                .map(|state| state.shared_store());
-            builder = builder.tools_factory(move |handle| {
-                let root = placement
-                    .working_directory(handle.session_id())?
-                    .unwrap_or_else(|| root.clone());
-                let selected = tools
-                    .as_ref()
-                    .map(|tools| tools.materialize(handle.clone()))
-                    .transpose()
-                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-                let prepare = |tools| {
-                    services
-                        .prepare_tools(&handle, tools, process_store.clone())
-                        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
-                };
-                let mut additive = if selected
-                    .as_ref()
-                    .is_some_and(nanocode_tool_host::Tools::has_code_mode_host)
-                {
-                    Vec::new()
-                } else {
-                    shared.clone()
-                };
-                if let Some(subagents) = &subagents {
-                    let authority = nanocode_agent_config::configuration::DelegationAuthority::Turn;
-                    additive.extend(match direct {
-                        true => subagents.direct_tools(handle.clone(), authority),
-                        false => subagents.tools(handle.clone(), authority),
-                    });
-                }
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    crate::defaults::install_default_tools_with_providers(
-                        root.clone(),
-                        &handle,
-                        selected,
-                        prepare,
-                        additive,
-                        process_store
-                            .clone()
-                            .map(|store| services.process_routes(store)),
-                        services.runner_routing(),
-                        services.process_executors().foreground(),
-                        &providers,
-                        mode,
-                        surface,
-                    )
-                }
-                #[cfg(target_family = "wasm")]
-                {
-                    claude_tools(
-                        root.clone(),
-                        &handle,
-                        selected.map(prepare).transpose()?,
-                        additive,
-                        surface,
-                        mode,
-                    )
-                }
-            });
-            builder = builder.code_only(
-                surface == ToolSurface::CodeMode
-                    && !mixed
-                    && (cfg!(not(target_family = "wasm")) || remote),
-            );
+            let process_store = spec.durable_state.as_ref().map(|s| s.shared_store());
+            builder = builder
+                .tools_factory(move |handle| {
+                    let root = placement
+                        .working_directory(handle.session_id())?
+                        .unwrap_or_else(|| root.clone());
+                    let selected = tools
+                        .as_ref()
+                        .map(|t| t.materialize(handle.clone()))
+                        .transpose()
+                        .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
+                    let prepare = |t| {
+                        services
+                            .prepare_tools(&handle, t, process_store.clone())
+                            .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))
+                    };
+                    let mut additive = if selected
+                        .as_ref()
+                        .is_some_and(nanocode_tool_host::Tools::has_code_mode_host)
+                    {
+                        Vec::new()
+                    } else {
+                        shared.clone()
+                    };
+                    if let Some(subagents) = &subagents {
+                        let auth = nanocode_agent_config::configuration::DelegationAuthority::Turn;
+                        additive.extend(if direct {
+                            subagents.direct_tools(handle.clone(), auth)
+                        } else {
+                            subagents.tools(handle.clone(), auth)
+                        });
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        crate::defaults::install_default_tools_with_providers(
+                            root.clone(),
+                            &handle,
+                            selected,
+                            prepare,
+                            additive,
+                            process_store.clone().map(|s| services.process_routes(s)),
+                            services.runner_routing(),
+                            services.process_executors().foreground(),
+                            &providers,
+                            mode,
+                            surface,
+                        )
+                    }
+                    #[cfg(target_family = "wasm")]
+                    {
+                        claude_tools(
+                            root.clone(),
+                            &handle,
+                            selected.map(prepare).transpose()?,
+                            additive,
+                            surface,
+                            mode,
+                        )
+                    }
+                })
+                .code_only(
+                    surface == ToolSurface::CodeMode
+                        && !mixed
+                        && (cfg!(not(target_family = "wasm")) || remote),
+                );
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
             }
-
             if let Some(state) = spec.durable_state {
                 use crate::durability_rt::DurableAgentExt as _;
                 #[cfg(not(nanocode_gates_only))]
                 if fold_notice
                     && let Some(record) = state
                         .described_record()
-                        .filter(|record| state.facts_only() || record.initial.is_none())
+                        .filter(|r| state.facts_only() || r.initial.is_none())
                         .cloned()
                     && let Some(text) = host.initial_notice(
                         state.state_id(),
                         spec.parent.as_ref().map(AgentHandle::session_id),
                     )
                 {
-                    let (deferred, existing, _seed) = builder
+                    let (mut deferred, existing, _seed) = builder
                         .clone()
                         .deferred_durability(&state, record, text.clone())
                         .await?;
-                    let deferred = if spec.parent.is_some() {
-                        deferred.subagent_defaults()
-                    } else {
-                        deferred
-                    };
+                    if spec.parent.is_some() {
+                        deferred = deferred.subagent_defaults();
+                    }
                     match nanocode_agent_core::Agent::persist_created(deferred.build()).await {
                         Ok((agent, events)) => {
                             host.initial_notice_committed(&agent, text);
@@ -427,16 +402,14 @@ fn claude_tools(
 ) -> Result<crate::ClaudeTools> {
     use nanocode_tool_contracts::ToolCollection as _;
     if let Some(selected) = selected {
-        let selected = selected.add_shared_tools(additive)?;
         let selected = surface
-            .configure_tools(selected)
+            .configure_tools(selected.add_shared_tools(additive)?)
             .build()
-            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+            .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
         return crate::claude_tools::install(&selected, workspace, handle, mode);
     }
     crate::ClaudeTools::new().add_shared_tools(additive)
 }
-
 impl nanocode_agent_config::configuration::DefaultRuntimeBackend for ClaudeHarness {
     fn backend_id() -> BackendId {
         BackendId::new("claude")

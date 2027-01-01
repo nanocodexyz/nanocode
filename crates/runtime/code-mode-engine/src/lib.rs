@@ -1,10 +1,8 @@
-mod audio;
 pub mod bytes;
 mod cell;
 mod host;
 #[expect(dead_code, reason = "only the build script packs the image")]
 mod image;
-mod memory;
 mod precheck;
 mod schema;
 mod setup;

@@ -9,7 +9,6 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 static ARGUMENTS: AtomicPtr<*const libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
 
 pub const VERSION_ARGUMENTS: &[&CStr] = &[c"--version", c"-V"];
-
 pub const SHORT_LIVED_ARGUMENTS: &[&CStr] = &[
     c"--version",
     c"-V",
@@ -23,10 +22,23 @@ pub const SHORT_LIVED_ARGUMENTS: &[&CStr] = &[
     c"log",
 ];
 
+fn first_arg(exact_two: bool) -> Option<&'static CStr> {
+    let args = ARGUMENTS.load(Ordering::Acquire);
+    let count = COUNT.load(Ordering::Acquire);
+    ((exact_two && count == 2) || (!exact_two && count >= 2))
+        .then(|| unsafe { CStr::from_ptr(*args.add(1)) })
+}
+
 pub fn only_argument_in(candidates: &[&CStr]) -> bool {
-    let arguments = ARGUMENTS.load(Ordering::Acquire);
-    COUNT.load(Ordering::Acquire) == 2
-        && candidates.contains(&unsafe { CStr::from_ptr(*arguments.add(1)) })
+    first_arg(true).is_some_and(|arg| candidates.contains(&arg))
+}
+
+pub fn first_argument_is(candidate: &CStr) -> bool {
+    first_arg(false) == Some(candidate)
+}
+
+pub fn first_argument_in(candidates: &[&CStr]) -> bool {
+    first_arg(false).is_some_and(|arg| candidates.contains(&arg))
 }
 
 pub fn print(mut bytes: &[u8]) -> std::io::Result<()> {
@@ -34,9 +46,9 @@ pub fn print(mut bytes: &[u8]) -> std::io::Result<()> {
         let written =
             unsafe { libc::write(libc::STDOUT_FILENO, bytes.as_ptr().cast(), bytes.len()) };
         if written < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error);
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
             }
             continue;
         }
@@ -59,28 +71,17 @@ pub fn prepare(count: libc::c_int, arguments: *const *const libc::c_char) {
             unsafe { libc::abort() }
         }
     }
-    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-    unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
-}
-
-pub fn first_argument_is(candidate: &CStr) -> bool {
-    let arguments = ARGUMENTS.load(Ordering::Acquire);
-    COUNT.load(Ordering::Acquire) >= 2 && unsafe { CStr::from_ptr(*arguments.add(1)) } == candidate
-}
-
-pub fn first_argument_in(candidates: &[&CStr]) -> bool {
-    let arguments = ARGUMENTS.load(Ordering::Acquire);
-    COUNT.load(Ordering::Acquire) >= 2
-        && candidates.contains(&unsafe { CStr::from_ptr(*arguments.add(1)) })
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
 }
 
 pub fn split_read_only_segments() {
     if only_argument_in(VERSION_ARGUMENTS) || first_argument_in(SHORT_LIVED_ARGUMENTS) {
         return;
     }
-    unsafe {
-        libc::dl_iterate_phdr(Some(split_object), std::ptr::null_mut());
-    }
+    unsafe { libc::dl_iterate_phdr(Some(split_object), std::ptr::null_mut()) };
     release_file_pages();
 }
 
@@ -99,16 +100,6 @@ pub fn split_read_only_segments_in_background() {
 
 const SPLIT_PAGES: usize = 3;
 
-/// Drops the file pages the dynamic linker left mapped in the read-only segments of every loaded object and splits
-/// those segments into SPLIT_PAGES-page runs everywhere but nanocode's hot text (.text.hot, which build.rs lays out
-/// from text.order) and the unwind tables. A read fault maps up to 64 KiB of the page cache around it, clamped to its
-/// mapping: the hot text, which a session runs nearly all of, keeps whole windows and so takes fewer faults, while a
-/// fault in the cold text, the read-only data or a shared library maps at most SPLIT_PAGES pages instead of the window
-/// around one function or constant. The unwind tables stay whole: a run there costs a split and saves next to
-/// nothing. The runs alternate MADV_DONTDUMP, which only splits the mapping (core dumps leave file-backed text out
-/// anyway); unlike the MADV_RANDOM of split_read_only_segments it keeps readahead, so a binary not yet in the page
-/// cache still reads in large chunks. Runs before main in every dist or lite binary that links this crate on x86_64
-/// Linux (cfg nanocode_text_order), so hosts that embed nanocode get it as the CLI does.
 #[cfg(nanocode_text_order)]
 pub fn split_cold_segments() {
     unsafe extern "C" {
@@ -166,17 +157,19 @@ unsafe fn unwind_tables(object: &libc::dl_phdr_info) -> (usize, usize) {
         unsafe { std::slice::from_raw_parts(object.dlpi_phdr, usize::from(object.dlpi_phnum)) };
     let Some(frames) = headers
         .iter()
-        .find(|header| header.p_type == libc::PT_GNU_EH_FRAME)
-        .map(|header| base + header.p_vaddr as usize)
+        .find(|h| h.p_type == libc::PT_GNU_EH_FRAME)
+        .map(|h| base + h.p_vaddr as usize)
     else {
         return (0, 0);
     };
     headers
         .iter()
-        .filter(|header| header.p_type == libc::PT_LOAD)
-        .map(|header| {
-            let first = base + header.p_vaddr as usize;
-            (first, first + header.p_filesz as usize)
+        .filter(|h| h.p_type == libc::PT_LOAD)
+        .map(|h| {
+            (
+                base + h.p_vaddr as usize,
+                base + h.p_vaddr as usize + h.p_filesz as usize,
+            )
         })
         .find(|&(first, end)| (first..end).contains(&frames))
         .map_or((0, 0), |(_, end)| (frames, end))
@@ -229,23 +222,23 @@ unsafe fn each_read_only_range(
     }
     let headers =
         unsafe { std::slice::from_raw_parts(info.dlpi_phdr, usize::from(info.dlpi_phnum)) };
-    if headers.iter().any(|header| {
-        header.p_type == libc::PT_DYNAMIC
-            && unsafe {
-                relocates_text((info.dlpi_addr + header.p_vaddr) as *const libc::Elf64_Dyn)
-            }
+    if headers.iter().any(|h| {
+        h.p_type == libc::PT_DYNAMIC
+            && unsafe { relocates_text((info.dlpi_addr + h.p_vaddr) as *const libc::Elf64_Dyn) }
     }) {
         return;
     }
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .expect("the page size is positive");
-    for header in headers
+    for h in headers
         .iter()
-        .filter(|header| header.p_type == libc::PT_LOAD && header.p_flags & libc::PF_W == 0)
+        .filter(|h| h.p_type == libc::PT_LOAD && h.p_flags & libc::PF_W == 0)
     {
-        let start = (info.dlpi_addr + header.p_vaddr) as usize;
-        let first = start.next_multiple_of(page);
-        let end = (start + header.p_filesz as usize) / page * page;
+        let start = (info.dlpi_addr + h.p_vaddr) as usize;
+        let (first, end) = (
+            start.next_multiple_of(page),
+            (start + h.p_filesz as usize) / page * page,
+        );
         if end > first {
             apply(first, end, page);
         }

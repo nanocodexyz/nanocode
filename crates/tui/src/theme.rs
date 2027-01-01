@@ -1,6 +1,6 @@
 use crate::ui::style::Color;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::{fmt, str::FromStr};
+use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -9,6 +9,18 @@ pub enum ThemeMode {
     Auto,
     Light,
     Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Light, Self::Dark];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -117,11 +129,9 @@ impl Theme {
     pub const fn mode(&self) -> ThemeMode {
         self.mode
     }
-
     pub const fn set_mode(&mut self, mode: ThemeMode) {
         self.mode = mode;
     }
-
     pub fn set_system_scheme(&mut self, scheme: ColorScheme) -> bool {
         if self.system_scheme == scheme {
             return false;
@@ -129,111 +139,74 @@ impl Theme {
         self.system_scheme = scheme;
         self.mode == ThemeMode::Auto
     }
-
     pub const fn markers(&self) -> bool {
         self.markers
     }
-
     pub const fn turn_stats(&self) -> bool {
         self.turn_stats
     }
-
     pub const fn placeholder(&self) -> bool {
         self.placeholder
     }
-
     pub const fn traces(&self) -> bool {
         self.traces
     }
-
     pub const fn user_markdown(&self) -> bool {
         self.user_markdown
     }
-
     pub const fn text(&self) -> Color {
         self.palette().text.0
     }
-
     pub const fn border(&self) -> Color {
         self.palette().border.0
     }
-
     pub const fn muted(&self) -> Color {
         self.palette().muted.0
     }
-
     pub const fn accent(&self) -> Color {
         self.palette().accent.0
     }
-
     pub const fn code_text(&self) -> Color {
         self.palette().code_text.0
     }
-
     pub const fn code_background(&self) -> Color {
         self.palette().code_background.0
     }
-
     pub const fn thinking_low(&self) -> Color {
         self.palette().thinking_low.0
     }
-
     pub const fn thinking_medium(&self) -> Color {
         self.palette().thinking_medium.0
     }
-
     pub const fn thinking_high(&self) -> Color {
         self.palette().thinking_high.0
     }
-
     pub const fn thinking_xhigh(&self) -> Color {
         self.palette().thinking_xhigh.0
     }
-
     pub const fn thinking_max(&self) -> Color {
         self.palette().thinking_max.0
     }
-
     pub const fn tier(&self) -> Color {
         self.palette().tier.0
     }
-
     pub const fn user_background(&self) -> Color {
         self.palette().user_background.0
     }
-
     pub const fn tool_background(&self) -> Color {
         self.palette().tool_background.0
     }
-
     pub const fn tool_success_background(&self) -> Color {
         self.palette().tool_success_background.0
     }
-
     pub const fn tool_failure_background(&self) -> Color {
         self.palette().tool_failure_background.0
     }
 
     const fn palette(&self) -> &ThemePalette {
-        match self.mode {
-            ThemeMode::Light => &self.light,
-            ThemeMode::Dark => &self.dark,
-            ThemeMode::Auto => match self.system_scheme {
-                ColorScheme::Light => &self.light,
-                ColorScheme::Dark => &self.dark,
-            },
-        }
-    }
-}
-
-impl ThemeMode {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Light, Self::Dark];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Light => "light",
-            Self::Dark => "dark",
+        match (self.mode, self.system_scheme) {
+            (ThemeMode::Light, _) | (ThemeMode::Auto, ColorScheme::Light) => &self.light,
+            _ => &self.dark,
         }
     }
 }
@@ -262,123 +235,99 @@ impl ThemePalette {
 
     const fn light() -> Self {
         Self {
-            text: ThemeColor(Color::Reset),
-            border: ThemeColor(Color::DarkGray),
-            muted: ThemeColor(Color::DarkGray),
-            accent: ThemeColor(Color::Blue),
             code_text: ThemeColor(Color::Rgb(0x26, 0x26, 0x26)),
             code_background: ThemeColor(Color::Rgb(0xEE, 0xEE, 0xEE)),
             thinking_low: ThemeColor(Color::DarkGray),
             thinking_medium: ThemeColor(Color::Rgb(0x00, 0x78, 0x78)),
             thinking_high: ThemeColor(Color::Rgb(0x9A, 0x67, 0x00)),
             tier: ThemeColor(Color::Rgb(0x9A, 0x67, 0x00)),
-            thinking_xhigh: ThemeColor(Color::Red),
-            thinking_max: ThemeColor(Color::Magenta),
-            user_background: ThemeColor(Color::Reset),
-            tool_background: ThemeColor(Color::Reset),
-            tool_success_background: ThemeColor(Color::Reset),
-            tool_failure_background: ThemeColor(Color::Reset),
+            ..Self::dark()
         }
     }
 
-    fn apply(&mut self, fields: &PaletteFields) {
-        self.text = fields.text.unwrap_or(self.text);
-        self.border = fields.border.unwrap_or(self.border);
-        self.muted = fields.muted.unwrap_or(self.muted);
-        self.accent = fields.accent.unwrap_or(self.accent);
-        self.code_text = fields.code_text.unwrap_or(self.code_text);
-        self.code_background = fields.code_background.unwrap_or(self.code_background);
-        self.thinking_low = fields.thinking_low.unwrap_or(self.thinking_low);
-        self.thinking_medium = fields.thinking_medium.unwrap_or(self.thinking_medium);
-        self.thinking_high = fields.thinking_high.unwrap_or(self.thinking_high);
-        self.thinking_xhigh = fields.thinking_xhigh.unwrap_or(self.thinking_xhigh);
-        self.thinking_max = fields.thinking_max.unwrap_or(self.thinking_max);
-        self.tier = fields.tier.unwrap_or(self.tier);
-        self.user_background = fields.user_background.unwrap_or(self.user_background);
-        self.tool_background = fields.tool_background.unwrap_or(self.tool_background);
-        self.tool_success_background = fields
-            .tool_success_background
-            .unwrap_or(self.tool_success_background);
-        self.tool_failure_background = fields
-            .tool_failure_background
-            .unwrap_or(self.tool_failure_background);
+    fn apply(&mut self, f: &PaletteFields) {
+        let set = |dst: &mut ThemeColor, src: Option<ThemeColor>| {
+            if let Some(v) = src {
+                *dst = v;
+            }
+        };
+        set(&mut self.text, f.text);
+        set(&mut self.border, f.border);
+        set(&mut self.muted, f.muted);
+        set(&mut self.accent, f.accent);
+        set(&mut self.code_text, f.code_text);
+        set(&mut self.code_background, f.code_background);
+        set(&mut self.thinking_low, f.thinking_low);
+        set(&mut self.thinking_medium, f.thinking_medium);
+        set(&mut self.thinking_high, f.thinking_high);
+        set(&mut self.thinking_xhigh, f.thinking_xhigh);
+        set(&mut self.thinking_max, f.thinking_max);
+        set(&mut self.tier, f.tier);
+        set(&mut self.user_background, f.user_background);
+        set(&mut self.tool_background, f.tool_background);
+        set(&mut self.tool_success_background, f.tool_success_background);
+        set(&mut self.tool_failure_background, f.tool_failure_background);
     }
 }
 
 impl<'de> Deserialize<'de> for Theme {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let fields = ThemeFields::deserialize(deserializer)?;
-        let mut light = ThemePalette::light();
-        light.apply(&fields.shared);
-        light.apply(&fields.light);
-        let mut dark = ThemePalette::dark();
-        dark.apply(&fields.shared);
-        dark.apply(&fields.dark);
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let f = ThemeFields::deserialize(deserializer)?;
+        let (mut light, mut dark) = (ThemePalette::light(), ThemePalette::dark());
+        light.apply(&f.shared);
+        light.apply(&f.light);
+        dark.apply(&f.shared);
+        dark.apply(&f.dark);
         Ok(Self {
-            mode: fields.mode,
+            mode: f.mode,
             light,
             dark,
-            markers: fields.markers.unwrap_or(true),
-            turn_stats: fields.turn_stats.unwrap_or(true),
-            placeholder: fields.placeholder.unwrap_or(true),
-            traces: fields.traces.unwrap_or(true),
-            user_markdown: fields.user_markdown.unwrap_or(true),
+            markers: f.markers.unwrap_or(true),
+            turn_stats: f.turn_stats.unwrap_or(true),
+            placeholder: f.placeholder.unwrap_or(true),
+            traces: f.traces.unwrap_or(true),
+            user_markdown: f.user_markdown.unwrap_or(true),
             system_scheme: ColorScheme::Dark,
         })
     }
 }
 
 impl<'de> Deserialize<'de> for ThemeColor {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = ColorValue::deserialize(deserializer)?;
-        match value {
-            ColorValue::Name(value) => Color::from_str(&value)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match ColorValue::deserialize(deserializer)? {
+            ColorValue::Name(v) => Color::from_str(&v)
                 .map(Self)
-                .map_err(|_| de::Error::custom(format!("invalid terminal color `{value}`"))),
-            ColorValue::Index(value) => Ok(Self(Color::Indexed(value))),
+                .map_err(|_| de::Error::custom(format!("invalid terminal color `{v}`"))),
+            ColorValue::Index(v) => Ok(Self(Color::Indexed(v))),
         }
     }
 }
 
 impl Serialize for ThemeColor {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&ColorName(self.0).to_string())
-    }
-}
-
-struct ColorName(Color);
-
-impl fmt::Display for ColorName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Color::Reset => formatter.write_str("reset"),
-            Color::Black => formatter.write_str("black"),
-            Color::Red => formatter.write_str("red"),
-            Color::Green => formatter.write_str("green"),
-            Color::Yellow => formatter.write_str("yellow"),
-            Color::Blue => formatter.write_str("blue"),
-            Color::Magenta => formatter.write_str("magenta"),
-            Color::Cyan => formatter.write_str("cyan"),
-            Color::Gray => formatter.write_str("gray"),
-            Color::DarkGray => formatter.write_str("dark-gray"),
-            Color::LightRed => formatter.write_str("light-red"),
-            Color::LightGreen => formatter.write_str("light-green"),
-            Color::LightYellow => formatter.write_str("light-yellow"),
-            Color::LightBlue => formatter.write_str("light-blue"),
-            Color::LightMagenta => formatter.write_str("light-magenta"),
-            Color::LightCyan => formatter.write_str("light-cyan"),
-            Color::White => formatter.write_str("white"),
-            Color::Rgb(red, green, blue) => write!(formatter, "#{red:02X}{green:02X}{blue:02X}"),
-            Color::Indexed(index) => write!(formatter, "{index}"),
-        }
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let named = match self.0 {
+            Color::Reset => "reset",
+            Color::Black => "black",
+            Color::Red => "red",
+            Color::Green => "green",
+            Color::Yellow => "yellow",
+            Color::Blue => "blue",
+            Color::Magenta => "magenta",
+            Color::Cyan => "cyan",
+            Color::Gray => "gray",
+            Color::DarkGray => "dark-gray",
+            Color::LightRed => "light-red",
+            Color::LightGreen => "light-green",
+            Color::LightYellow => "light-yellow",
+            Color::LightBlue => "light-blue",
+            Color::LightMagenta => "light-magenta",
+            Color::LightCyan => "light-cyan",
+            Color::White => "white",
+            Color::Rgb(r, g, b) => {
+                return serializer.serialize_str(&format!("#{r:02X}{g:02X}{b:02X}"));
+            }
+            Color::Indexed(i) => return serializer.serialize_str(&i.to_string()),
+        };
+        serializer.serialize_str(named)
     }
 }

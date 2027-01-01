@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::OnceLock;
 
 mod data;
 mod gb18030;
@@ -13,14 +14,10 @@ use self::unicode::{Utf8Decoder, Utf16Decoder};
 
 pub(crate) static UTF_8: &Encoding = data::UTF_8_ENCODING;
 
-const JIS0208_POINTERS: usize = data::JIS0208_INDEX.pointer_end - data::JIS0208_INDEX.pointer_first;
-const EUC_KR_POINTERS: usize = data::EUC_KR_INDEX.pointer_end - data::EUC_KR_INDEX.pointer_first;
-const BIG5_POINTERS: usize = data::BIG5_INDEX.pointer_end - data::BIG5_INDEX.pointer_first;
-const GB18030_POINTERS: usize = data::GB18030_INDEX.pointer_end - data::GB18030_INDEX.pointer_first;
-static JIS0208: PlainIndex<JIS0208_POINTERS> = PlainIndex::expand(&data::JIS0208_INDEX);
-static EUC_KR: PlainIndex<EUC_KR_POINTERS> = PlainIndex::expand(&data::EUC_KR_INDEX);
-static BIG5: PlainIndex<BIG5_POINTERS> = PlainIndex::expand(&data::BIG5_INDEX);
-static GB18030: PlainIndex<GB18030_POINTERS> = PlainIndex::expand(&data::GB18030_INDEX);
+static JIS0208: LazyIndex = LazyIndex::new(data::jis0208_index);
+static EUC_KR: LazyIndex = LazyIndex::new(data::euc_kr_index);
+static BIG5: LazyIndex = LazyIndex::new(data::big5_index);
+static GB18030: LazyIndex = LazyIndex::new(data::gb18030_index);
 
 const LABEL_WHITESPACE: [u8; 5] = [b'\t', b'\n', 0x0C, b'\r', b' '];
 const UTF_8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
@@ -63,7 +60,7 @@ enum Endian {
 enum Variant {
     Utf8,
     Utf16(Endian),
-    SingleByte(&'static [u16; 128]),
+    SingleByte(u8),
     UserDefined,
     Gb18030,
     Big5,
@@ -104,14 +101,7 @@ impl Encoding {
             .iter()
             .rposition(|byte| !LABEL_WHITESPACE.contains(byte))?;
         let trimmed = &label[start..=end];
-        data::LABELS
-            .binary_search_by(|(known, _)| {
-                known
-                    .bytes()
-                    .cmp(trimmed.iter().map(u8::to_ascii_lowercase))
-            })
-            .ok()
-            .map(|found| data::LABELS[found].1)
+        data::encoding_for_label(trimmed)
     }
 
     pub(crate) fn for_bom(buffer: &[u8]) -> Option<&'static Encoding> {
@@ -622,10 +612,15 @@ fn ascii_prefix(bytes: &[u8]) -> usize {
 struct Index {
     pointer_first: usize,
     pointer_end: usize,
-    blocks: &'static [u16],
-    narrow_bases: &'static [u16],
+    blocks: &'static [u8],
+    narrow_bases: &'static [u8],
     narrow_offsets: &'static [u8],
-    wide: &'static [u16],
+    wide: &'static [u8],
+}
+
+fn slice_u16(bytes: &[u8], index: usize) -> u16 {
+    let at = index * 2;
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
 impl Index {
@@ -633,53 +628,40 @@ impl Index {
         if pointer < self.pointer_first || pointer >= self.pointer_end {
             return None;
         }
-        let rebased = pointer - self.pointer_first;
-        let block = self.blocks[rebased / INDEX_BLOCK_POINTERS];
-        let slot = rebased % INDEX_BLOCK_POINTERS;
-        if block & INDEX_WIDE_BLOCK == 0 {
-            let block = usize::from(block);
-            let offset = self.narrow_offsets[block * INDEX_BLOCK_POINTERS + slot];
-            if offset == INDEX_NARROW_NULL {
-                return None;
-            }
-            return Some(self.narrow_bases[block] + u16::from(offset));
-        }
-        let value = self.wide[usize::from(block & !INDEX_WIDE_BLOCK) * INDEX_BLOCK_POINTERS + slot];
+        let value = self.value(pointer - self.pointer_first);
         if value == INDEX_WIDE_NULL {
             return None;
         }
         Some(value)
     }
 
-    const fn value(&self, rebased: usize) -> u16 {
-        let block = self.blocks[rebased / INDEX_BLOCK_POINTERS];
+    fn value(&self, rebased: usize) -> u16 {
+        let block = slice_u16(self.blocks, rebased / INDEX_BLOCK_POINTERS);
         let slot = rebased % INDEX_BLOCK_POINTERS;
         if block & INDEX_WIDE_BLOCK == 0 {
-            let block = block as usize;
+            let block = usize::from(block);
             let offset = self.narrow_offsets[block * INDEX_BLOCK_POINTERS + slot];
             if offset == INDEX_NARROW_NULL {
                 return INDEX_WIDE_NULL;
             }
-            return self.narrow_bases[block] + offset as u16;
+            return slice_u16(self.narrow_bases, block) + u16::from(offset);
         }
-        self.wide[(block & !INDEX_WIDE_BLOCK) as usize * INDEX_BLOCK_POINTERS + slot]
+        slice_u16(
+            self.wide,
+            usize::from(block & !INDEX_WIDE_BLOCK) * INDEX_BLOCK_POINTERS + slot,
+        )
     }
 }
 
-struct PlainIndex<const POINTERS: usize> {
+struct PlainIndex {
     pointer_first: usize,
-    values: [u16; POINTERS],
+    values: Vec<u16>,
 }
 
-impl<const POINTERS: usize> PlainIndex<POINTERS> {
-    const fn expand(index: &Index) -> PlainIndex<POINTERS> {
-        assert!(index.pointer_end - index.pointer_first == POINTERS);
-        let mut values = [INDEX_WIDE_NULL; POINTERS];
-        let mut rebased = 0;
-        while rebased < POINTERS {
-            values[rebased] = index.value(rebased);
-            rebased += 1;
-        }
+impl PlainIndex {
+    fn expand(index: &Index) -> PlainIndex {
+        let pointers = index.pointer_end - index.pointer_first;
+        let values = (0..pointers).map(|rebased| index.value(rebased)).collect();
         PlainIndex {
             pointer_first: index.pointer_first,
             values,
@@ -692,5 +674,31 @@ impl<const POINTERS: usize> PlainIndex<POINTERS> {
             return None;
         }
         Some(value)
+    }
+}
+
+struct LazyIndex {
+    slot: OnceLock<PlainIndex>,
+    load: fn() -> Index,
+}
+
+impl LazyIndex {
+    const fn new(load: fn() -> Index) -> LazyIndex {
+        LazyIndex {
+            slot: OnceLock::new(),
+            load,
+        }
+    }
+
+    fn get(&self, pointer: usize) -> Option<u16> {
+        self.plain().get(pointer)
+    }
+
+    fn pointer_first(&self) -> usize {
+        self.plain().pointer_first
+    }
+
+    fn plain(&self) -> &PlainIndex {
+        self.slot.get_or_init(|| PlainIndex::expand(&(self.load)()))
     }
 }

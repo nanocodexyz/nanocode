@@ -26,6 +26,20 @@ pub(super) fn agent_compact_span(
     )
 }
 
+pub(super) fn record_compact_span(
+    span: &nanocode_trace::Span,
+    started: nanocode_platform::Instant,
+    status: &'static str,
+    ok: bool,
+) {
+    span.record("status", status);
+    span.record("otel.status_code", if ok { "OK" } else { "ERROR" });
+    span.record(
+        "duration_ns",
+        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+    );
+}
+
 pub(super) fn agent_turn_span(
     parent: Option<&nanocode_trace::Span>,
     session_id: &str,
@@ -72,6 +86,21 @@ pub(super) fn agent_turn_span(
     span
 }
 
+pub(super) fn record_prompt_content(span: &nanocode_trace::Span, prompt: &Prompt) {
+    if nanocode_trace::enabled!(target: "nanocode", nanocode_trace::Level::INFO)
+        && let Ok(content) = serde_json::to_string(prompt)
+    {
+        span.in_scope(|| {
+            info!(
+                target: "nanocode",
+                content_kind = "prompt",
+                content = content.as_str(),
+                "turn content"
+            );
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ReasoningSettings {
     pub(super) model: Model,
@@ -106,23 +135,7 @@ pub(super) fn emit_replayed_terminal(
             effort: thinking.as_str(),
             transport: config.responses_transport.as_str(),
             orchestration: ModelConfig::orchestration(),
-            duration_ms: 0,
-            duration_ns: 0,
-            model_calls: 0,
-            steers: 0,
-            compactions: 0,
-            tool_calls: 0,
-            connection_attempts: 0,
-            websocket_reconnects: 0,
-            response_attempts: 0,
-            response_retries: 0,
-            connection_duration_ns: 0,
-            retry_backoff_duration_ns: 0,
-            model_duration_ns: 0,
-            compaction_duration_ns: 0,
-            warmup_duration_ns: 0,
-            tool_work_duration_ns: 0,
-            tool_wall_duration_ns: 0,
+            metrics: ReplayedMetrics::default(),
             usage: ReplayedUsage::from(usage),
             warmup_usage: ReplayedUsage::default(),
             estimated_cost: usage.estimated_cost(),
@@ -144,6 +157,18 @@ struct ReplayedTerminal<'a> {
     effort: &'static str,
     transport: &'static str,
     orchestration: &'static str,
+    #[serde(flatten)]
+    metrics: ReplayedMetrics,
+    usage: ReplayedUsage,
+    warmup_usage: ReplayedUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_cost: Option<&'a crate::client::pricing::EstimatedUsdCost>,
+    cost_usd: Option<f64>,
+    cost_status: crate::client::pricing::CostStatus,
+}
+
+#[derive(Default, Serialize)]
+struct ReplayedMetrics {
     duration_ms: u64,
     duration_ns: u64,
     model_calls: u32,
@@ -161,12 +186,6 @@ struct ReplayedTerminal<'a> {
     warmup_duration_ns: u64,
     tool_work_duration_ns: u64,
     tool_wall_duration_ns: u64,
-    usage: ReplayedUsage,
-    warmup_usage: ReplayedUsage,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    estimated_cost: Option<&'a crate::client::pricing::EstimatedUsdCost>,
-    cost_usd: Option<f64>,
-    cost_status: crate::client::pricing::CostStatus,
 }
 
 #[derive(Default, Serialize)]

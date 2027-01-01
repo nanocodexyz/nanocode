@@ -15,6 +15,8 @@ use std::{collections::HashMap, sync::Arc};
 
 use nanocode_sync::Atom;
 use nanocode_tool_contracts::ToolSettings;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub use admission::{Admission, CatalogError, admit_runtime, read_catalog, read_held_catalog};
 pub use catalogs::{
@@ -47,24 +49,20 @@ pub use peer::{
     PeerStatReply, PeerTransport, base64_decode, base64_encode, constant_time_eq, copy_between,
     hex_encode, parse_copy_request, random_token,
 };
-pub use wire::{
-    WIRE_CHUNK_BYTES_MAX, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire,
-};
-
 #[cfg(not(target_family = "wasm"))]
 pub use queue::{
     Admit, CommandQueue, Polled, QueueOptions, QueuedCall, Settlement, request_id, serve_queue,
 };
-
-use crate::embedded::{CodeModeNotification, CodeModeUpdate, NestedToolCall};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+pub use wire::{
+    WIRE_CHUNK_BYTES_MAX, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire,
+};
 
 use crate::{
     Tool, ToolContext, ToolDefinition, ToolOutput,
     embedded::{
-        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, EmbeddedToolMode,
-        HandCalls, HostFuture, OwnedToolContext,
+        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeNotification, CodeModeObserver,
+        CodeModeUpdate, EmbeddedToolMode, HandCalls, HostFuture, JobNotices, NestedToolCall,
+        OwnedToolContext,
     },
 };
 
@@ -105,11 +103,9 @@ fn serialize_output_budget<S: serde::Serializer>(
 fn deserialize_output_budget<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<usize, D::Error> {
-    let value = u64::deserialize(deserializer)?;
-    if value == u64::MAX {
-        Ok(usize::MAX)
-    } else {
-        usize::try_from(value).map_err(serde::de::Error::custom)
+    match u64::deserialize(deserializer)? {
+        u64::MAX => Ok(usize::MAX),
+        value => usize::try_from(value).map_err(serde::de::Error::custom),
     }
 }
 
@@ -154,20 +150,20 @@ impl RemoteContext {
     }
 
     pub fn owned(&self) -> OwnedToolContext {
-        OwnedToolContext::new(
-            &self.model,
-            &self.session_id,
-            &self.call_id,
-            Arc::default(),
-            self.output_token_budget,
-        )
-        .with_history(Arc::clone(&self.history))
-        .with_root_session_id(self.root_session_id.clone())
-        .with_turn_id(self.turn_id.as_deref().map(Arc::from))
-        .with_instruction_revision(self.instruction_revision)
-        .with_host_context(self.host_context.as_deref().map(Arc::from))
-        .with_tool_settings(self.tool_settings)
-        .with_deferred_output(self.deferred_output)
+        OwnedToolContext {
+            instruction_revision: self.instruction_revision,
+            model: self.model.clone(),
+            session_id: self.session_id.clone(),
+            root_session_id: self.root_session_id.clone(),
+            call_id: self.call_id.clone(),
+            turn_id: self.turn_id.as_deref().map(Arc::from),
+            history: Arc::clone(&self.history),
+            output_token_budget: self.output_token_budget,
+            host_context: self.host_context.as_deref().map(Arc::from),
+            tool_settings: self.tool_settings,
+            cell_gate: None,
+            deferred_output: self.deferred_output,
+        }
     }
 }
 
@@ -185,6 +181,10 @@ pub struct HandEnvironment {
     pub git_status: Option<String>,
 }
 
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandList<T> {
     #[serde(default)]
@@ -195,10 +195,7 @@ pub struct HandList<T> {
 
 impl<T> Default for HandList<T> {
     fn default() -> Self {
-        Self {
-            items: Vec::new(),
-            omitted: 0,
-        }
+        Self::new(Vec::new())
     }
 }
 
@@ -211,16 +208,13 @@ impl<T> HandList<T> {
     #[must_use]
     pub fn limited(mut self, limit: usize) -> Self {
         if self.items.len() > limit {
-            let cut = self.items.len() - limit;
+            self.omitted = self
+                .omitted
+                .saturating_add((self.items.len() - limit) as u64);
             self.items.truncate(limit);
-            self.omitted = self.omitted.saturating_add(cut as u64);
         }
         self
     }
-}
-
-const fn is_zero(value: &u64) -> bool {
-    *value == 0
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,14 +235,11 @@ impl HandProgram {
         if let Some(line) = &mut self.command_line
             && line.len() > command_line_bytes
         {
-            let mut end = command_line_bytes;
-            while !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            let cut = line.len() - end;
+            let end = line.floor_char_boundary(command_line_bytes);
+            self.command_line_omitted_bytes = self
+                .command_line_omitted_bytes
+                .saturating_add((line.len() - end) as u64);
             line.truncate(end);
-            self.command_line_omitted_bytes =
-                self.command_line_omitted_bytes.saturating_add(cut as u64);
         }
         self
     }
@@ -336,23 +327,18 @@ impl Default for HostInfoLimits {
 impl HandHostInfo {
     #[must_use]
     pub fn limited(mut self, limits: HostInfoLimits) -> Self {
-        self.programs = self.programs.map(|programs| {
-            let mut programs = programs.limited(limits.items);
-            programs.items = programs
+        self.programs = self.programs.map(|p| {
+            let mut p = p.limited(limits.items);
+            p.items = p
                 .items
                 .into_iter()
-                .map(|program| program.limited(limits.command_line_bytes))
+                .map(|prog| prog.limited(limits.command_line_bytes))
                 .collect();
-            programs
+            p
         });
-        self.listeners = self
-            .listeners
-            .map(|listeners| listeners.limited(limits.items));
-        if let Some(tailscale) = &mut self.tailscale {
-            tailscale.peers = tailscale
-                .peers
-                .take()
-                .map(|peers| peers.limited(limits.items));
+        self.listeners = self.listeners.map(|l| l.limited(limits.items));
+        if let Some(ts) = &mut self.tailscale {
+            ts.peers = ts.peers.take().map(|p| p.limited(limits.items));
         }
         self
     }
@@ -491,6 +477,7 @@ pub trait RemoteTransport: Send + Sync + 'static {
         local_tools: Vec<Arc<dyn Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>>;
+
     fn request_after<'a>(
         &'a self,
         operation: RemoteOperation,
@@ -503,7 +490,9 @@ pub trait RemoteTransport: Send + Sync + 'static {
             self.request(operation, local_tools, observer).await
         })
     }
+
     fn call(&self, operation: RemoteOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>>;
+
     fn call_after(
         &self,
         operation: RemoteOperation,
@@ -514,6 +503,7 @@ pub trait RemoteTransport: Send + Sync + 'static {
             self.call(operation).await
         })
     }
+
     fn call_output(
         &self,
         operation: RemoteOperation,
@@ -527,12 +517,14 @@ pub trait RemoteTransport: Send + Sync + 'static {
             output_from_wire(value)
         })
     }
+
     fn recover<'a>(
         &'a self,
         _context: &'a RemoteContext,
     ) -> Option<HostFuture<'a, Result<Option<Value>, CodeModeHostError>>> {
         None
     }
+
     fn adopt(&self, _context: &RemoteContext, _tools: Vec<Arc<dyn Tool>>) {}
     fn delivered(&self, _context: &RemoteContext, _execution: &CodeModeExecution) {}
     fn route_hands(&self, hands: Arc<dyn HandCalls>);
@@ -594,12 +586,12 @@ impl RemoteCodeModeHost {
             tools: catalog
                 .definitions
                 .iter()
-                .map(|definition| definition.name().to_owned())
+                .map(|d| d.name().to_owned())
                 .collect(),
             capabilities: catalog
                 .capabilities
                 .iter()
-                .filter(|capability| capability.name != MOVE_CAPABILITY)
+                .filter(|c| c.name != MOVE_CAPABILITY)
                 .cloned()
                 .collect(),
             tools_only: catalog.tools_only,
@@ -643,7 +635,7 @@ impl RemoteCodeModeHost {
         };
         let backend = self
             .backends
-            .read(|backends| backends.get(session_id).cloned())
+            .read(|b| b.get(session_id).cloned())
             .ok_or_else(|| {
                 CodeModeHostError::unsent(
                     "the session has no registered backend; nothing was dispatched",
@@ -652,8 +644,8 @@ impl RemoteCodeModeHost {
         let selected: Vec<String> = self
             .definitions
             .iter()
-            .filter(|definition| selection.allows(session_id, &backend, definition.name()))
-            .map(|definition| definition.name().to_owned())
+            .filter(|d| selection.allows(session_id, &backend, d.name()))
+            .map(|d| d.name().to_owned())
             .collect();
         if selected.len() == self.definitions.len() {
             return Ok(None);
@@ -682,6 +674,36 @@ impl RemoteCodeModeHost {
         }
         .ok_or_else(|| CodeModeHostError::new("remote runner omitted execution result"))
     }
+
+    fn request_unit<'a>(
+        &'a self,
+        operation: RemoteOperation,
+        observer: Option<&'a mut dyn CodeModeObserver>,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        Box::pin(async move {
+            self.transport
+                .request(operation, Vec::new(), observer)
+                .await
+                .map(|_| ())
+        })
+    }
+
+    fn notify_logged(&self, operation: RemoteOperation, label: &str) {
+        if let Err(error) = self.transport.notify(operation) {
+            nanocode_trace::error!(%error, "remote {label} failed");
+        }
+    }
+
+    async fn call_field<T: serde::de::DeserializeOwned>(
+        &self,
+        op: RemoteOperation,
+        key: Option<&str>,
+        label: &str,
+    ) -> Result<T, CodeModeHostError> {
+        let reply = self.transport.call(op).await?;
+        let val = key.map_or(reply.clone(), |k| reply[k].clone());
+        serde_json::from_value(val).map_err(|e| CodeModeHostError::new(format!("{label}: {e}")))
+    }
 }
 
 impl CodeModeHost for RemoteCodeModeHost {
@@ -694,72 +716,57 @@ impl CodeModeHost for RemoteCodeModeHost {
     fn describe(&self) -> Option<HandDescription> {
         self.description.clone()
     }
-    fn working_directory(&self, _session_id: &str) -> Option<String> {
-        self.description.as_ref()?.workspace.clone()
-    }
-    fn shell(&self, _session_id: &str) -> Option<String> {
-        self.description
-            .as_ref()?
-            .environment
-            .as_ref()?
-            .shell
-            .clone()
-    }
-    fn environment(&self, _session_id: &str) -> Option<HandEnvironment> {
-        self.description.as_ref()?.environment.clone()
-    }
     fn runs_cells(&self) -> bool {
-        !self
-            .description
-            .as_ref()
-            .is_some_and(|description| description.tools_only)
+        !self.description.as_ref().is_some_and(|d| d.tools_only)
+    }
+    fn supports_cells(&self) -> bool {
+        true
     }
     fn notices<'a>(
         &'a self,
         session_id: &'a str,
         wait: std::time::Duration,
-    ) -> HostFuture<'a, Result<crate::embedded::JobNotices, CodeModeHostError>> {
+    ) -> HostFuture<'a, Result<JobNotices, CodeModeHostError>> {
         Box::pin(async move {
             if !self.job_notices {
-                return Ok(crate::embedded::JobNotices::default());
+                return Ok(JobNotices::default());
             }
-            let reply = self
-                .transport
-                .call(RemoteOperation::Notices {
+            self.call_field(
+                RemoteOperation::Notices {
                     session_id: session_id.into(),
                     yield_time_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-                })
-                .await?;
-            serde_json::from_value(reply)
-                .map_err(|issue| CodeModeHostError::new(format!("hand notices: {issue}")))
+                },
+                None,
+                "hand notices",
+            )
+            .await
         })
     }
     fn capabilities(&self) -> HostFuture<'_, Result<Vec<HandCapability>, CodeModeHostError>> {
         Box::pin(async move {
-            let Some(description) = &self.description else {
-                return Ok(Vec::new());
-            };
-            if description.capabilities.is_empty() {
+            if self
+                .description
+                .as_ref()
+                .is_none_or(|d| d.capabilities.is_empty())
+            {
                 return Ok(Vec::new());
             }
-            let reply = self.transport.call(RemoteOperation::Capabilities).await?;
-            serde_json::from_value(reply["capabilities"].clone())
-                .map_err(|issue| CodeModeHostError::new(format!("hand capabilities: {issue}")))
+            self.call_field(
+                RemoteOperation::Capabilities,
+                Some("capabilities"),
+                "hand capabilities",
+            )
+            .await
         })
     }
     fn host_info(&self) -> HostFuture<'_, Result<Option<HandHostInfo>, CodeModeHostError>> {
         Box::pin(async move {
-            if self
-                .description
-                .as_ref()
-                .is_none_or(|description| description.host.is_none())
-            {
+            if self.description.as_ref().is_none_or(|d| d.host.is_none()) {
                 return Ok(None);
             }
-            let reply = self.transport.call(RemoteOperation::HostInfo).await?;
-            serde_json::from_value(reply["host"].clone())
+            self.call_field(RemoteOperation::HostInfo, Some("host"), "hand host info")
+                .await
                 .map(Some)
-                .map_err(|issue| CodeModeHostError::new(format!("hand host info: {issue}")))
         })
     }
     fn request_capability<'a>(
@@ -768,25 +775,24 @@ impl CodeModeHost for RemoteCodeModeHost {
         reason: &'a str,
     ) -> HostFuture<'a, Result<HandPermission, CodeModeHostError>> {
         Box::pin(async move {
-            if !self.description.as_ref().is_some_and(|description| {
-                description
-                    .capabilities
-                    .iter()
-                    .any(|capability| capability.name == name)
-            }) {
+            if !self
+                .description
+                .as_ref()
+                .is_some_and(|d| d.capabilities.iter().any(|c| c.name == name))
+            {
                 return Err(CodeModeHostError::new(format!(
                     "this hand offers no capability named `{name}`; nothing was requested"
                 )));
             }
-            let reply = self
-                .transport
-                .call(RemoteOperation::RequestCapability {
+            self.call_field(
+                RemoteOperation::RequestCapability {
                     name: name.to_owned(),
                     reason: reason.to_owned(),
-                })
-                .await?;
-            serde_json::from_value(reply["permission"].clone())
-                .map_err(|issue| CodeModeHostError::new(format!("hand permission: {issue}")))
+                },
+                Some("permission"),
+                "hand permission",
+            )
+            .await
         })
     }
     fn peer(&self, operation: PeerOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
@@ -796,12 +802,9 @@ impl CodeModeHost for RemoteCodeModeHost {
                 .await
         })
     }
-    fn supports_cells(&self) -> bool {
-        true
-    }
     fn bind_session(&self, session_id: &str, backend: &str) {
-        self.backends.update(|backends| {
-            backends.insert(session_id.into(), backend.into());
+        self.backends.update(|b| {
+            b.insert(session_id.into(), backend.into());
         });
     }
     fn tool_definitions(&self, session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
@@ -809,10 +812,10 @@ impl CodeModeHost for RemoteCodeModeHost {
         Ok(self
             .definitions
             .iter()
-            .filter(|definition| {
+            .filter(|d| {
                 selected
                     .as_ref()
-                    .is_none_or(|names| names.iter().any(|name| name == definition.name()))
+                    .is_none_or(|names| names.iter().any(|n| n == d.name()))
             })
             .cloned()
             .collect())
@@ -847,7 +850,7 @@ impl CodeModeHost for RemoteCodeModeHost {
             let operation = RemoteOperation::Execute {
                 source: source.into(),
                 context: RemoteContext::from_context(context),
-                local_tools: tools.iter().map(|tool| tool.definition()).collect(),
+                local_tools: tools.iter().map(|t| t.definition()).collect(),
                 local_tools_key: None,
                 hand: Option::clone(&self.hand.get()),
                 selected_tools,
@@ -894,19 +897,13 @@ impl CodeModeHost for RemoteCodeModeHost {
                 input,
                 run_time_ms: context
                     .run_time()
-                    .map(|run_time| u64::try_from(run_time.as_millis()).unwrap_or(u64::MAX)),
+                    .map(|rt| u64::try_from(rt.as_millis()).unwrap_or(u64::MAX)),
                 context: RemoteContext::from_context(context),
                 selected_tools,
             };
-            let reply = match &self.barrier {
-                Some(barrier) => {
-                    self.transport
-                        .call_after(operation, Arc::clone(barrier))
-                        .await?
-                }
-                None => self.transport.call(operation).await?,
-            };
-            output_from_wire(reply)
+            self.transport
+                .call_output(operation, self.barrier.clone())
+                .await
         })
     }
     fn recover<'a>(
@@ -918,8 +915,8 @@ impl CodeModeHost for RemoteCodeModeHost {
                 return Ok(None);
             };
             ReceivedCalls::default().execution(&mut value)?;
-            let execution = serde_json::from_value(value)
-                .map_err(|error| CodeModeHostError::new(error.to_string()))?;
+            let execution =
+                serde_json::from_value(value).map_err(|e| CodeModeHostError::new(e.to_string()))?;
             self.transport
                 .delivered(&RemoteContext::from_context(context), &execution);
             Ok(Some(execution))
@@ -995,40 +992,38 @@ impl CodeModeHost for RemoteCodeModeHost {
                 )
             }
         }
-        let here: Arc<str> = Arc::from(name);
         self.hand.set(Some(name.into()));
-        self.transport.route_hands(Arc::new(Origin { here, hands }));
+        self.transport.route_hands(Arc::new(Origin {
+            here: Arc::from(name),
+            hands,
+        }));
     }
     fn begin_turn(&self, session_id: &str) {
-        if let Err(error) = self.transport.notify(RemoteOperation::BeginTurn {
-            session_id: session_id.into(),
-        }) {
-            nanocode_trace::error!(%error, "remote begin turn failed");
-        }
+        self.notify_logged(
+            RemoteOperation::BeginTurn {
+                session_id: session_id.into(),
+            },
+            "begin turn",
+        );
     }
     fn settle_preempt(&self, session_id: &str) {
-        if let Err(error) = self.transport.notify(RemoteOperation::SettlePreempt {
-            session_id: session_id.into(),
-        }) {
-            nanocode_trace::error!(%error, "remote settle preempt failed");
-        }
+        self.notify_logged(
+            RemoteOperation::SettlePreempt {
+                session_id: session_id.into(),
+            },
+            "settle preempt",
+        );
     }
     fn preempt_turn<'a>(
         &'a self,
         session_id: &'a str,
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
-        Box::pin(async move {
-            self.transport
-                .request(
-                    RemoteOperation::Preempt {
-                        session_id: session_id.into(),
-                    },
-                    Vec::new(),
-                    None,
-                )
-                .await
-                .map(|_| ())
-        })
+        self.request_unit(
+            RemoteOperation::Preempt {
+                session_id: session_id.into(),
+            },
+            None,
+        )
     }
     fn detach_turn(
         &self,
@@ -1043,70 +1038,46 @@ impl CodeModeHost for RemoteCodeModeHost {
         &'a self,
         session_id: &'a str,
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
-        Box::pin(async move {
-            self.transport
-                .request(
-                    RemoteOperation::CancelTurn {
-                        session_id: session_id.into(),
-                        turn_id: None,
-                    },
-                    Vec::new(),
-                    None,
-                )
-                .await
-                .map(|_| ())
-        })
+        self.request_unit(
+            RemoteOperation::CancelTurn {
+                session_id: session_id.into(),
+                turn_id: None,
+            },
+            None,
+        )
     }
     fn cancel_with_updates<'a>(
         &'a self,
         session_id: &'a str,
         observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
-        Box::pin(async move {
-            self.transport
-                .request(
-                    RemoteOperation::Cancel {
-                        session_id: session_id.into(),
-                    },
-                    Vec::new(),
-                    Some(observer),
-                )
-                .await
-                .map(|_| ())
-        })
+        self.request_unit(
+            RemoteOperation::Cancel {
+                session_id: session_id.into(),
+            },
+            Some(observer),
+        )
     }
     fn cancel_turn_with_updates<'a>(
         &'a self,
         session_id: &'a str,
         observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
-        Box::pin(async move {
-            self.transport
-                .request(
-                    RemoteOperation::CancelTurn {
-                        session_id: session_id.into(),
-                        turn_id: None,
-                    },
-                    Vec::new(),
-                    Some(observer),
-                )
-                .await
-                .map(|_| ())
-        })
+        self.request_unit(
+            RemoteOperation::CancelTurn {
+                session_id: session_id.into(),
+                turn_id: None,
+            },
+            Some(observer),
+        )
     }
     fn cancel<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
-        Box::pin(async move {
-            self.transport
-                .request(
-                    RemoteOperation::Cancel {
-                        session_id: session_id.into(),
-                    },
-                    Vec::new(),
-                    None,
-                )
-                .await
-                .map(|_| ())
-        })
+        self.request_unit(
+            RemoteOperation::Cancel {
+                session_id: session_id.into(),
+            },
+            None,
+        )
     }
 }
 
@@ -1144,10 +1115,7 @@ fn attach_output_schemas(value: &mut Value, definition: &ToolDefinition) {
                 }
             }
         }
-        ToolDefinition::Function { .. }
-        | ToolDefinition::Custom { .. }
-        | ToolDefinition::ToolSearch { .. }
-        | ToolDefinition::WebSearch { .. } => {}
+        _ => {}
     }
 }
 
@@ -1251,21 +1219,23 @@ impl RemoteFrame {
             }
         )
     }
+
     pub fn encode(&self, max_frame_bytes: usize) -> Result<String, CodeModeHostError> {
-        let text = serde_json::to_string(self)
-            .map_err(|error| CodeModeHostError::new(error.to_string()))?;
+        let text =
+            serde_json::to_string(self).map_err(|e| CodeModeHostError::new(e.to_string()))?;
         if text.len() > max_frame_bytes {
             return Err(oversized(text.len(), max_frame_bytes));
         }
         Ok(text)
     }
+
     pub fn decode(text: &str, max_frame_bytes: usize) -> Result<Self, CodeModeHostError> {
         if text.len() > max_frame_bytes {
             return Err(CodeModeHostError::new(
                 "remote frame exceeds caller max_frame_bytes policy",
             ));
         }
-        serde_json::from_str(text).map_err(|error| CodeModeHostError::new(error.to_string()))
+        serde_json::from_str(text).map_err(|e| CodeModeHostError::new(e.to_string()))
     }
 }
 
@@ -1277,16 +1247,11 @@ pub fn oversized(bytes: usize, max_frame_bytes: usize) -> CodeModeHostError {
 }
 
 pub const NO_CATALOG: &str = "runner did not publish a code mode catalog";
-
 pub const HAND_REPLACED: &str = "another hand attached under this name";
-
 pub const HAND_RESTARTED: &str = "the hand reconnected as a new runtime, so it no longer has this connection's cells; dispatched operations have unknown outcomes and were not retried";
-
 pub const NOT_RECEIVED: &str =
     "the hand never received this operation before its connection dropped; it was not dispatched";
-
 pub const REQUEST_IN_USE: &str = "the hand is already running or retaining another operation under this request id; it was not dispatched";
-
 pub const LOCAL_TOOLS_UNKNOWN: &str = "the hand holds no brain tool definitions under this key on this connection; it was not dispatched";
 
 #[must_use]
@@ -1295,22 +1260,36 @@ pub fn local_tools_key(definitions: &[ToolDefinition]) -> Option<String> {
     Some(nanocode_digest::blake3(&encoded).to_hex().to_string())
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Deserialize)]
 pub struct RemoteCatalog {
     pub definitions: Vec<ToolDefinition>,
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
     pub workspace: Option<String>,
+    #[serde(default)]
     pub runtime_id: Option<String>,
+    #[serde(default)]
     pub max_frame_bytes: Option<usize>,
+    #[serde(default)]
     pub resumable: bool,
+    #[serde(default)]
     pub tool_selection: bool,
+    #[serde(default)]
     pub cancels_calls: bool,
+    #[serde(default)]
     pub caches_local_tools: bool,
+    #[serde(default)]
     pub job_notices: bool,
+    #[serde(default)]
     pub environment: Option<HandEnvironment>,
+    #[serde(default)]
     pub capabilities: Vec<HandCapability>,
+    #[serde(default)]
     pub tools_only: bool,
+    #[serde(default)]
     pub version: Option<String>,
+    #[serde(default)]
     pub host: Option<HandHostInfo>,
 }
 
@@ -1326,14 +1305,34 @@ impl RemoteCatalog {
 
     #[must_use]
     pub fn publishes(&self, name: &str) -> bool {
-        self.definitions
-            .iter()
-            .any(|definition| definition.name() == name)
+        self.definitions.iter().any(|d| d.name() == name)
     }
 
     #[must_use]
     pub fn frame_limit(&self, limit: usize) -> usize {
-        self.max_frame_bytes.map_or(limit, |bytes| bytes.min(limit))
+        self.max_frame_bytes.map_or(limit, |b| b.min(limit))
+    }
+}
+
+impl From<RemoteCatalog> for RemoteFrame {
+    fn from(c: RemoteCatalog) -> Self {
+        Self::Catalog {
+            definitions: c.definitions,
+            name: c.name,
+            workspace: c.workspace,
+            runtime_id: c.runtime_id,
+            max_frame_bytes: c.max_frame_bytes,
+            resumable: c.resumable,
+            tool_selection: c.tool_selection,
+            cancels_calls: c.cancels_calls,
+            caches_local_tools: c.caches_local_tools,
+            job_notices: c.job_notices,
+            environment: c.environment,
+            capabilities: c.capabilities,
+            tools_only: c.tools_only,
+            version: c.version,
+            host: c.host,
+        }
     }
 }
 
@@ -1381,23 +1380,13 @@ impl TryFrom<RemoteFrame> for RemoteCatalog {
 }
 
 pub fn nested(call: &NestedToolCall) -> Value {
-    let mut object = json!({"call_id":call.call_id,"name":call.name,"input":call.input,"output":call.output,"structured_result":call.structured_result,"success":call.success,"started_after_ns":call.started_after_ns,"duration_ns":call.duration_ns,"metadata":call.metadata});
-    if call.settled_after_script
-        && let Some(map) = object.as_object_mut()
-    {
-        map.insert("settled_after_script".into(), Value::Bool(true));
-    }
-    object
+    serde_json::to_value(call).expect("NestedToolCall serializes")
 }
+
 pub fn execution_to_wire(value: CodeModeExecution) -> Value {
-    let mut object = json!({"cell":value.cell,"output":value.output,"success":value.success,"nested_calls":value.nested_calls.iter().map(nested).collect::<Vec<_>>(),"notifications":value.notifications.iter().map(|n| json!({"call_id":n.call_id,"text":n.text})).collect::<Vec<_>>()});
-    if value.truncated
-        && let Some(map) = object.as_object_mut()
-    {
-        map.insert("truncated".into(), Value::Bool(true));
-    }
-    object
+    serde_json::to_value(value).expect("CodeModeExecution serializes")
 }
+
 pub fn deliver_update(
     observer: &mut dyn CodeModeObserver,
     value: Value,
@@ -1407,12 +1396,12 @@ pub fn deliver_update(
     }
     if let Some(call) = value.get("completed") {
         let call: NestedToolCall = serde_json::from_value(call.clone())
-            .map_err(|error| CodeModeHostError::new(error.to_string()))?;
+            .map_err(|e| CodeModeHostError::new(e.to_string()))?;
         observer.update(CodeModeUpdate::NestedCallCompleted(&call));
     } else if let Some(notification) = value.get("notification") {
-        let notification: CodeModeNotification = serde_json::from_value(notification.clone())
-            .map_err(|error| CodeModeHostError::new(error.to_string()))?;
-        observer.update(CodeModeUpdate::Notification(&notification));
+        let n: CodeModeNotification = serde_json::from_value(notification.clone())
+            .map_err(|e| CodeModeHostError::new(e.to_string()))?;
+        observer.update(CodeModeUpdate::Notification(&n));
     } else {
         let call_id = value["call_id"]
             .as_str()

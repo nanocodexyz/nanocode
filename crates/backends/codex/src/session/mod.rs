@@ -1,69 +1,59 @@
-use std::fmt;
-
-use std::sync::Arc;
-
-mod contract;
-pub use contract::{
-    Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin, Persistence,
-    SessionCheckpoint, SessionInfo, TurnBoundary,
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+    sync::Arc,
 };
 
-use crate::client::Model;
-
-use crate::client::responses::MessageRole;
-use crate::client::responses::{ResponseHistory, ResponseItem, Usage};
-
 pub use crate::client::session::SessionId;
-
-use crate::model::run::ModelCheckpoint;
-
-use crate::{NanocodeError, Result};
+use crate::{
+    NanocodeError, Result,
+    client::{
+        ContentItem, FunctionOutputBody, FunctionOutputContent, Model,
+        responses::{MessageRole, ResponseHistory, ResponseItem, Usage},
+    },
+    model::run::ModelCheckpoint,
+};
+pub use nanocode_agent_core::session::{
+    Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin, Persistence,
+    SessionCheckpoint, SessionInfo, ToolOutcome, TranscriptItem, TurnBoundary,
+};
 
 const SESSION_SNAPSHOT_VERSION: u32 = 1;
 
 mod shared_history {
+    use crate::client::responses::{ResponseHistory, ResponseItem};
     use serde::{Deserialize, Deserializer, Serializer};
 
-    use crate::client::responses::{ResponseHistory, ResponseItem};
-
-    pub(super) fn serialize<S: Serializer>(
-        history: &ResponseHistory,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(history.iter())
+    pub(super) fn serialize<S: Serializer>(h: &ResponseHistory, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(h.iter())
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
+        d: D,
     ) -> Result<ResponseHistory, D::Error> {
-        Vec::<ResponseItem>::deserialize(deserializer).map(ResponseHistory::new)
+        Vec::<ResponseItem>::deserialize(d).map(ResponseHistory::new)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionStart {
     New(Origin),
-
     Resume,
-
     Restore,
 }
 
 impl SessionStart {
     pub(crate) const fn kind(self) -> &'static str {
         match self {
-            Self::New(Origin::Root) => "root",
             Self::New(Origin::Fork | Origin::Branch) => "fork",
             Self::New(Origin::SideConversation) => "side_conversation",
             Self::New(Origin::Subagent) => "spawn",
+            Self::New(_) => "root",
             Self::Resume => "resume",
             Self::Restore => "restore",
-            Self::New(_) => "root",
         }
     }
 }
-
-pub use nanocode_agent_core::session::{ToolOutcome, TranscriptItem};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ContextSnapshot {
@@ -93,14 +83,11 @@ pub(crate) struct EnvironmentSnapshot {
 }
 
 #[derive(Clone)]
-
 pub(crate) struct CommittedSession {
     lineage_id: Arc<str>,
     selected_model: Model,
     model: ModelCheckpoint,
-
     retained_snapshot: Option<SessionSnapshot>,
-
     thinking: crate::Thinking,
     service_tier: crate::ServiceTier,
     reasoning_mode: crate::ReasoningMode,
@@ -198,8 +185,8 @@ pub struct SessionSnapshot {
     canonical_context: ResponseItem,
     #[serde(with = "shared_history")]
     history: ResponseHistory,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    client_authored: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    client_authored: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context_snapshot: Option<ContextBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,19 +195,14 @@ pub struct SessionSnapshot {
     force_compaction: bool,
     #[serde(default)]
     reasoning: crate::reasoning::ReasoningState,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thinking: Option<crate::Thinking>,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     service_tier: Option<crate::ServiceTier>,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_mode: Option<crate::ReasoningMode>,
-
     #[serde(skip)]
     continuation: Option<(String, usize)>,
-
     #[serde(skip)]
     continuation_policy: Option<crate::model::run::ContinuationPolicy>,
 }
@@ -229,38 +211,33 @@ pub struct SessionSnapshot {
 #[serde(transparent)]
 pub struct SessionSnapshotHead(SessionSnapshot);
 
-fn content_text(content: &[crate::client::ContentItem]) -> String {
+fn content_text(content: &[ContentItem]) -> String {
     content
         .iter()
         .map(|item| match item {
-            crate::client::ContentItem::InputText { text }
-            | crate::client::ContentItem::OutputText { text, .. }
-            | crate::client::ContentItem::Refusal { refusal: text } => text.to_string(),
-            crate::client::ContentItem::InputImage { .. }
-            | crate::client::ContentItem::InputImageFile { .. } => "[image]".to_owned(),
-            crate::client::ContentItem::InputAudio { .. } => "[audio]".to_owned(),
-            crate::client::ContentItem::InputFile { .. } => "[document]".to_owned(),
+            ContentItem::InputText { text }
+            | ContentItem::OutputText { text, .. }
+            | ContentItem::Refusal { refusal: text } => text.as_ref(),
+            ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => "[image]",
+            ContentItem::InputAudio { .. } => "[audio]",
+            ContentItem::InputFile { .. } => "[document]",
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn output_text(output: &crate::client::FunctionOutputBody) -> String {
+fn output_text(output: &FunctionOutputBody) -> String {
     match output {
-        crate::client::FunctionOutputBody::Text(text) => text.to_string(),
-        crate::client::FunctionOutputBody::Content(items) => items
+        FunctionOutputBody::Text(text) => text.to_string(),
+        FunctionOutputBody::Content(items) => items
             .iter()
             .map(|item| match item {
-                crate::client::FunctionOutputContent::InputText { text } => text.to_string(),
-                crate::client::FunctionOutputContent::InputImage { .. }
-                | crate::client::FunctionOutputContent::InputImageFile { .. } => {
-                    "[image]".to_owned()
-                }
-                crate::client::FunctionOutputContent::InputAudio { .. } => "[audio]".to_owned(),
-                crate::client::FunctionOutputContent::InputFile { .. } => "[document]".to_owned(),
-                crate::client::FunctionOutputContent::EncryptedContent { .. } => {
-                    "[encrypted content]".to_owned()
-                }
+                FunctionOutputContent::InputText { text } => text.as_ref(),
+                FunctionOutputContent::InputImage { .. }
+                | FunctionOutputContent::InputImageFile { .. } => "[image]",
+                FunctionOutputContent::InputAudio { .. } => "[audio]",
+                FunctionOutputContent::InputFile { .. } => "[document]",
+                FunctionOutputContent::EncryptedContent { .. } => "[encrypted content]",
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -272,11 +249,33 @@ fn harness_context(text: &str) -> bool {
     text.starts_with("<environment_context>") || text.starts_with("# AGENTS.md instructions")
 }
 
+impl SessionSnapshotHead {
+    #[must_use]
+    pub fn with_context(
+        mut self,
+        history: ResponseHistory,
+        prefix: Option<Arc<[ResponseItem]>>,
+    ) -> SessionSnapshot {
+        self.0.history = history;
+        self.0.request_prefix = prefix;
+        self.0
+    }
+}
+
+impl fmt::Debug for SessionSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionSnapshot")
+            .field("version", &self.version)
+            .field("model", &self.model)
+            .field("history_items", &self.history.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl SessionSnapshot {
     pub(crate) fn transcript(&self) -> Vec<crate::input::PromptMessage> {
-        use crate::client::{MessageRole, ResponseItem};
         let mut transcript = nanocode_agent_core::backend::TranscriptBuilder::default();
-        let mut tools = std::collections::HashMap::<&str, &str>::new();
+        let mut tools = HashMap::<&str, &str>::new();
         for item in &self.history {
             match item {
                 ResponseItem::Message { role, content, .. } => {
@@ -289,14 +288,11 @@ impl SessionSnapshot {
                 }
                 ResponseItem::FunctionCall {
                     name,
-                    arguments,
+                    arguments: input,
                     call_id,
                     ..
-                } => {
-                    tools.insert(call_id, name);
-                    transcript.tool_call(name, arguments);
                 }
-                ResponseItem::CustomToolCall {
+                | ResponseItem::CustomToolCall {
                     name,
                     input,
                     call_id,
@@ -345,33 +341,7 @@ impl SessionSnapshot {
         }
         transcript.finish()
     }
-}
 
-impl SessionSnapshotHead {
-    #[must_use]
-    pub fn with_context(
-        mut self,
-        history: ResponseHistory,
-        prefix: Option<Arc<[ResponseItem]>>,
-    ) -> SessionSnapshot {
-        self.0.history = history;
-        self.0.request_prefix = prefix;
-        self.0
-    }
-}
-
-impl fmt::Debug for SessionSnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SessionSnapshot")
-            .field("version", &self.version)
-            .field("model", &self.model)
-            .field("history_items", &self.history.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl SessionSnapshot {
     #[allow(
         clippy::too_many_arguments,
         reason = "a facts-only session names each field its fold holds"
@@ -384,7 +354,7 @@ impl SessionSnapshot {
         request_prefix: Option<Arc<[ResponseItem]>>,
         canonical_context: ResponseItem,
         history: ResponseHistory,
-        client_authored: std::collections::BTreeSet<String>,
+        client_authored: BTreeSet<String>,
         settings: Option<crate::durability::Settings>,
         reasoning: crate::reasoning::ReasoningState,
         context_tokens: Option<u64>,
@@ -420,9 +390,9 @@ impl SessionSnapshot {
             }),
             reasoning,
             force_compaction: false,
-            thinking: settings.map(|settings| settings.thinking),
-            service_tier: settings.map(|settings| settings.service_tier),
-            reasoning_mode: settings.map(|settings| settings.reasoning_mode),
+            thinking: settings.map(|s| s.thinking),
+            service_tier: settings.map(|s| s.service_tier),
+            reasoning_mode: settings.map(|s| s.reasoning_mode),
             continuation: None,
             continuation_policy: None,
         }
@@ -460,7 +430,7 @@ impl SessionSnapshot {
                     "client_metadata": {"session_id": self.lineage_id},
                 }))
                 .expect("a model name and cache key encode as JSON"),
-                tool_output_tokens: self.model.parse::<crate::client::Model>().map_or(
+                tool_output_tokens: self.model.parse::<Model>().map_or(
                     crate::client::session::TOOL_OUTPUT_TOKEN_LIMIT,
                     crate::model::run::spawned_tool_output_tokens,
                 ),
@@ -470,11 +440,7 @@ impl SessionSnapshot {
                 item: self.canonical_context.clone(),
             },
         ];
-        if let Some(prefix) = self
-            .request_prefix
-            .as_ref()
-            .filter(|prefix| !prefix.is_empty())
-        {
+        if let Some(prefix) = self.request_prefix.as_ref().filter(|p| !p.is_empty()) {
             seeded.push(CodexDecision::Prefix(prefix.to_vec()));
         }
         if let Some(thinking) = self.thinking {
@@ -490,17 +456,15 @@ impl SessionSnapshot {
         if self.reasoning != crate::reasoning::ReasoningState::default() {
             seeded.push(CodexDecision::Reasoning(self.reasoning.clone()));
         }
-        let mut run: Vec<ResponseItem> = Vec::new();
-        let mut client = false;
-        let mut at: u32 = 0;
+        let (mut run, mut client, mut at) = (Vec::new(), false, 0_u32);
         let mut flush =
-            |run: &mut Vec<ResponseItem>, client: bool, seeded: &mut Vec<CodexDecision>| {
+            |run: &mut Vec<ResponseItem>, client: bool, out: &mut Vec<CodexDecision>| {
                 if run.is_empty() {
                     return;
                 }
                 let items = std::mem::take(run);
                 let width = u32::try_from(items.len()).expect("a Codex history fits u32 items");
-                seeded.push(if client {
+                out.push(if client {
                     CodexDecision::ClientItems(items)
                 } else {
                     CodexDecision::Splice {
@@ -598,27 +562,21 @@ impl SessionSnapshot {
                 self.version
             )));
         }
-        let model = self.model.parse::<Model>().map_err(|error| {
-            NanocodeError::InvalidCheckpoint(format!("snapshot model is unsupported: {error}"))
-        })?;
-        if self.lineage_id.trim().is_empty() {
-            return Err(NanocodeError::InvalidCheckpoint(
-                "cache lineage must not be empty".to_owned(),
-            ));
+        let model = self.model()?;
+        for (value, label) in [
+            (&self.lineage_id, "cache lineage"),
+            (&self.prompt_cache_key, "prompt cache key"),
+            (&self.workspace, "workspace"),
+        ] {
+            if value.trim().is_empty() {
+                return Err(NanocodeError::InvalidCheckpoint(format!(
+                    "{label} must not be empty"
+                )));
+            }
         }
-        if self.prompt_cache_key.trim().is_empty() {
-            return Err(NanocodeError::InvalidCheckpoint(
-                "prompt cache key must not be empty".to_owned(),
-            ));
-        }
-        if self.workspace.trim().is_empty() {
-            return Err(NanocodeError::InvalidCheckpoint(
-                "workspace must not be empty".to_owned(),
-            ));
-        }
-        if let Some(request_prefix) = self.request_prefix.as_ref()
+        if let Some(prefix) = self.request_prefix.as_ref()
             && !matches!(
-                &**request_prefix,
+                &**prefix,
                 [
                     ResponseItem::AdditionalTools {
                         role: MessageRole::Developer,
@@ -652,9 +610,7 @@ impl SessionSnapshot {
                     self.context_snapshot.clone(),
                     self.continuation
                         .as_ref()
-                        .map(|(previous_response_id, delta_start)| {
-                            (previous_response_id.as_str(), *delta_start)
-                        }),
+                        .map(|(id, start)| (id.as_str(), *start)),
                     self.continuation_policy,
                 )?;
                 checkpoint.restore_reasoning(self.reasoning.clone());
@@ -664,7 +620,7 @@ impl SessionSnapshot {
                 }
                 (Some(checkpoint), Vec::new())
             }
-            None => (None, self.history.iter().cloned().collect::<Vec<_>>()),
+            None => (None, self.history.iter().cloned().collect()),
         };
         Ok(SessionResume {
             model,
@@ -689,7 +645,7 @@ pub(crate) struct SessionResume {
     pub(crate) workspace: String,
     pub(crate) canonical_context: ResponseItem,
     pub(crate) history: Vec<ResponseItem>,
-    pub(crate) client_authored: std::collections::BTreeSet<String>,
+    pub(crate) client_authored: BTreeSet<String>,
     pub(crate) context_baseline: Option<ContextBaseline>,
     pub(crate) reasoning: crate::reasoning::ReasoningState,
     pub(crate) force_compaction: bool,

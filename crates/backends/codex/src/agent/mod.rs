@@ -1,50 +1,32 @@
-use std::sync::Arc;
-
-use std::{collections::VecDeque, path::PathBuf};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
 use crate::client::{
     __private::{EventSink, ModelConfig, ResponsesServiceFactory, into_openai_parts},
-    OpenAi, ReasoningMode, ResponseError,
+    Model, OpenAi, Prompt, ReasoningMode, ResponseError, Thinking,
     auth::OpenAiAuthMode,
+    events::AgentEvents,
+    pricing::ServiceTier,
     session::SessionId,
-    tower::{ResponsesAttempt, ResponsesClient, ResponsesServiceResponse, StandardServiceFactory},
+    tower::{
+        ResponsesAttempt, ResponsesClient, ResponsesServiceResponse, Service,
+        StandardServiceFactory,
+    },
     transport::{ResponsesHistory, ResponsesTransport, TransportStats},
 };
-use crate::client::{Model, Prompt, Thinking, events::AgentEvents, pricing::ServiceTier};
-
-use nanocode_tool_host::Tools;
-use nanocode_tool_host::image::ImageHistory;
-
-use nanocode_tool_host::ToolsBuildError;
-
-use nanocode_sync::oneshot;
-
-use nanocode_sync::{mpsc, watch};
-
-use crate::client::tower::Service;
-
-use nanocode_trace::{Instrument, info, info_span};
-
+use crate::model::run::{
+    CancelKind, CompletedModelTurn, HistoryCheckpoint, ModelCheckpoint, ModelCompactOutcome,
+    ModelRun, ModelTurnOutcome, PreparedCheckpoint, TurnEnding, TurnSteering, prepare_checkpoint,
+    prepare_history_checkpoint, prepare_resumed_checkpoint,
+};
 use crate::prompt_cache::{ModelPromptCache, SharedPromptCache};
-
-use crate::session::SessionSnapshot;
-use crate::{
-    NanocodeError, Result,
-    session::{
-        Capabilities, ForkRequest, Lineage, Persistence, SessionCheckpoint, SessionInfo,
-        TurnBoundary,
-    },
-    usage::TurnUsage,
+use crate::session::{
+    Capabilities, CommittedSession, ForkRequest, Lineage, Persistence, SessionCheckpoint,
+    SessionInfo, SessionResume, SessionSnapshot, TurnBoundary,
 };
-
-use crate::{
-    model::run::{
-        CancelKind, CompletedModelTurn, HistoryCheckpoint, ModelCheckpoint, ModelCompactOutcome,
-        ModelRun, ModelTurnOutcome, PreparedCheckpoint, TurnEnding, TurnSteering,
-        prepare_checkpoint, prepare_history_checkpoint, prepare_resumed_checkpoint,
-    },
-    session::{CommittedSession, SessionResume},
-};
+use crate::{NanocodeError, Result, usage::TurnUsage};
+use nanocode_sync::{mpsc, oneshot, watch};
+use nanocode_tool_host::{Tools, ToolsBuildError, image::ImageHistory};
+use nanocode_trace::{Instrument, info, info_span};
 
 const COMMAND_CAPACITY: usize = 8;
 
@@ -110,17 +92,9 @@ impl InitialResume {
             Self::History(resume) => &resume.workspace,
         }
     }
-
-    fn history_len(&self) -> usize {
-        match self {
-            Self::Exact(checkpoint) => checkpoint.history().len(),
-            Self::History(resume) => resume.history.len(),
-        }
-    }
 }
 
 #[derive(Clone)]
-
 enum ToolsConfiguration {
     Shared(Tools),
     PerAgent(ToolsFactory),
@@ -136,60 +110,46 @@ impl ToolsConfiguration {
     }
 }
 
+pub(super) const fn apply_stateless_http(config: &mut ModelConfig) {
+    config.responses_transport = ResponsesTransport::Https;
+    config.responses_history = ResponsesHistory::FullReplay;
+    config.store_responses = false;
+    config.websocket_warmup = false;
+}
+
 pub mod backend;
-
 mod builder;
-
 pub mod checkpoint;
-
 mod context_source;
-
 mod driver;
-
 pub mod execution;
-
 mod executor;
 mod handle;
-
 mod spawn;
 mod turn;
 
 pub use backend::BuilderBackend;
-
 pub use builder::CodexBuilder;
-
 pub use context_source::ExecutionEnvironment;
-pub use nanocode_agent_core::AgentHandle;
-pub use nanocode_agent_core::AgentSessionContext;
 #[doc(hidden)]
 pub use nanocode_agent_core::backend::{AgentOwner, adopt};
-pub use nanocode_agent_core::{Agent, WeakAgent};
 pub use nanocode_agent_core::{
-    PromptRequest, PromptRoute, SpawnOptions, Turn, TurnControl, TurnResult,
+    Agent, AgentHandle, AgentSessionContext, PromptRequest, PromptRoute, SpawnOptions, Turn,
+    TurnControl, TurnResult, WeakAgent,
 };
 
 use backend::{BackendRuntime, LocalLifecycle};
-
 use builder::{CodexCompatibility, PromptCacheConfig, PromptCacheKey};
-
 use checkpoint::{CheckpointSource, ChildState, is_stateless_http};
-
 pub(crate) use context_source::ContextSource;
-
 use context_source::ContextSourceConfig;
-
 use driver::{AgentDriver, AgentOrigin, BranchSpawner, DriverShutdown, PromptCacheKeyMode};
-
 use execution::{Execution, ExecutionConfig};
-
 pub(crate) use execution::{ExecutionStep, ExecutionSteps};
-
 pub(crate) use executor::{AgentFactory, AgentSend, ResponsesClientBox};
-
 use executor::{ServiceFactory, spawn_driver};
-
 use handle::request_command;
-
 use spawn::{build_agent, spawn_agent_driver, validate};
-
-use turn::{Command, ExecutionOperation, ForkFrom, PromptRouteKind, QueuedTurn, TurnKey};
+use turn::{
+    Command, ExecutionOperation, ForkFrom, PromptRouteKind, QueuedState, QueuedTurn, TurnKey,
+};

@@ -7,7 +7,7 @@ pub fn decompress_block(block: &[u8], size: usize) -> Option<Vec<u8>> {
     {
         let mut output = Vec::with_capacity(size);
         let written = kernel::decode(block, &mut output.spare_capacity_mut()[..size])?;
-        assert!(written <= size, "the LZ4 kernel writes inside its output");
+        assert!(written <= size);
         if written != size {
             return None;
         }
@@ -26,74 +26,58 @@ mod kernel {
     use core::mem::MaybeUninit;
     use core::ptr;
 
-    const MATCH_LENGTH_MIN: usize = 4;
+    const MATCH_MIN: usize = 4;
     const NIBBLE_MAX: usize = 0xF;
-    const LENGTH_BYTE_MAX: usize = 0xFF;
-    const LITERAL_NIBBLE_SHIFT: u32 = 4;
-    const OFFSET_BYTES: usize = 2;
-    const WILD_COPY_BYTES: usize = 16;
-    const OVERLAP_CHUNK_BYTES: usize = 8;
-    const SHORT_MATCH_BYTES_MAX: usize = NIBBLE_MAX - 1 + MATCH_LENGTH_MIN;
-    const SHORT_MATCH_WRITE_BYTES: usize =
-        SHORT_MATCH_BYTES_MAX.next_multiple_of(OVERLAP_CHUNK_BYTES);
-    const SHORT_SEQUENCE_INPUT_BYTES: usize = 1 + WILD_COPY_BYTES + OFFSET_BYTES;
-    const SHORT_SEQUENCE_OUTPUT_BYTES: usize = NIBBLE_MAX - 1 + SHORT_MATCH_WRITE_BYTES;
-    const OVERLAP_PATTERN_INDICES: [[usize; OVERLAP_CHUNK_BYTES]; OVERLAP_CHUNK_BYTES] =
-        overlap_pattern_indices();
-    const OVERLAP_DISTANCES: [usize; OVERLAP_CHUNK_BYTES] = overlap_distances();
+    const WILD_COPY: usize = 16;
+    const OVERLAP_CHUNK: usize = 8;
+    const SHORT_MATCH_MAX: usize = NIBBLE_MAX - 1 + MATCH_MIN;
+    const SHORT_IN: usize = 1 + WILD_COPY + 2;
+    const SHORT_OUT: usize = NIBBLE_MAX - 1 + SHORT_MATCH_MAX.next_multiple_of(OVERLAP_CHUNK);
 
     pub(super) fn decode(block: &[u8], output: &mut [MaybeUninit<u8>]) -> Option<usize> {
-        let input = block.as_ptr();
-        let base = output.as_mut_ptr().cast::<u8>();
-        let size = output.len();
-        let mut position = 0;
-        let mut written = 0;
+        let (input, base, size) = (
+            block.as_ptr(),
+            output.as_mut_ptr().cast::<u8>(),
+            output.len(),
+        );
+        let (mut pos, mut written) = (0, 0);
         loop {
-            let token = *block.get(position)?;
-            let literal_nibble = usize::from(token >> LITERAL_NIBBLE_SHIFT);
+            let token = *block.get(pos)?;
+            let lit_nibble = usize::from(token >> 4);
             let match_nibble = usize::from(token) & NIBBLE_MAX;
-            if literal_nibble != NIBBLE_MAX
-                && block.len() - position >= SHORT_SEQUENCE_INPUT_BYTES
-                && size - written >= SHORT_SEQUENCE_OUTPUT_BYTES
+            if lit_nibble != NIBBLE_MAX
+                && block.len() - pos >= SHORT_IN
+                && size - written >= SHORT_OUT
             {
                 unsafe {
-                    ptr::copy_nonoverlapping(
-                        input.add(position + 1),
-                        base.add(written),
-                        WILD_COPY_BYTES,
-                    );
-                }
-                position += 1 + literal_nibble;
-                written += literal_nibble;
-                let offset_bytes = unsafe {
-                    input
-                        .add(position)
-                        .cast::<[u8; OFFSET_BYTES]>()
-                        .read_unaligned()
+                    ptr::copy_nonoverlapping(input.add(pos + 1), base.add(written), WILD_COPY)
                 };
-                let offset = usize::from(u16::from_le_bytes(offset_bytes));
-                position += OFFSET_BYTES;
+                pos += 1 + lit_nibble;
+                written += lit_nibble;
+                let offset = usize::from(u16::from_le_bytes(unsafe {
+                    input.add(pos).cast::<[u8; 2]>().read_unaligned()
+                }));
+                pos += 2;
                 if offset == 0 || offset > written {
                     return None;
                 }
                 if match_nibble != NIBBLE_MAX {
-                    let match_bytes = match_nibble + MATCH_LENGTH_MIN;
+                    let match_bytes = match_nibble + MATCH_MIN;
                     if offset >= match_bytes {
                         unsafe {
                             ptr::copy(
                                 base.add(written - offset),
                                 base.add(written),
-                                SHORT_MATCH_BYTES_MAX,
-                            );
-                        }
+                                SHORT_MATCH_MAX,
+                            )
+                        };
                     } else {
                         unsafe { copy_overlapping(base, size, written, offset, match_bytes) };
                     }
                     written += match_bytes;
                     continue;
                 }
-                let match_bytes =
-                    read_length(block, &mut position, match_nibble)? + MATCH_LENGTH_MIN;
+                let match_bytes = read_length(block, &mut pos, match_nibble)? + MATCH_MIN;
                 if match_bytes > size - written {
                     return None;
                 }
@@ -101,43 +85,39 @@ mod kernel {
                 written += match_bytes;
                 continue;
             }
-            position += 1;
-            let literal_bytes = read_length(block, &mut position, literal_nibble)?;
-            if literal_bytes > block.len() - position || literal_bytes > size - written {
+            pos += 1;
+            let lit_bytes = read_length(block, &mut pos, lit_nibble)?;
+            if lit_bytes > block.len() - pos || lit_bytes > size - written {
                 return None;
             }
-            let wild_bytes = literal_bytes.max(1).next_multiple_of(WILD_COPY_BYTES);
-            if block.len() - position >= wild_bytes && size - written >= wild_bytes {
-                let mut copied = 0;
-                while copied < literal_bytes {
+            let wild = lit_bytes.max(1).next_multiple_of(WILD_COPY);
+            if block.len() - pos >= wild && size - written >= wild {
+                for copied in (0..lit_bytes).step_by(WILD_COPY) {
                     unsafe {
                         ptr::copy_nonoverlapping(
-                            input.add(position + copied),
+                            input.add(pos + copied),
                             base.add(written + copied),
-                            WILD_COPY_BYTES,
-                        );
-                    }
-                    copied += WILD_COPY_BYTES;
+                            WILD_COPY,
+                        )
+                    };
                 }
             } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(input.add(position), base.add(written), literal_bytes);
-                }
+                unsafe { ptr::copy_nonoverlapping(input.add(pos), base.add(written), lit_bytes) };
             }
-            written += literal_bytes;
-            position += literal_bytes;
-            if position == block.len() {
+            written += lit_bytes;
+            pos += lit_bytes;
+            if pos == block.len() {
                 return Some(written);
             }
-            if block.len() - position < OFFSET_BYTES {
+            if block.len() - pos < 2 {
                 return None;
             }
-            let offset = usize::from(u16::from_le_bytes([block[position], block[position + 1]]));
-            position += OFFSET_BYTES;
+            let offset = usize::from(u16::from_le_bytes([block[pos], block[pos + 1]]));
+            pos += 2;
             if offset == 0 || offset > written {
                 return None;
             }
-            let match_bytes = read_length(block, &mut position, match_nibble)? + MATCH_LENGTH_MIN;
+            let match_bytes = read_length(block, &mut pos, match_nibble)? + MATCH_MIN;
             if match_bytes > size - written {
                 return None;
             }
@@ -146,16 +126,16 @@ mod kernel {
         }
     }
 
-    fn read_length(block: &[u8], position: &mut usize, nibble: usize) -> Option<usize> {
+    fn read_length(block: &[u8], pos: &mut usize, nibble: usize) -> Option<usize> {
         let mut length = nibble;
         if nibble != NIBBLE_MAX {
             return Some(length);
         }
         loop {
-            let byte = usize::from(*block.get(*position)?);
-            *position += 1;
+            let byte = usize::from(*block.get(*pos)?);
+            *pos += 1;
             length = length.checked_add(byte)?;
-            if byte != LENGTH_BYTE_MAX {
+            if byte != 0xFF {
                 return Some(length);
             }
         }
@@ -169,37 +149,26 @@ mod kernel {
         offset: usize,
         match_bytes: usize,
     ) {
-        assert!(
-            offset > 0 && offset <= written && match_bytes <= size - written,
-            "the match lies inside the output"
-        );
+        assert!(offset > 0 && offset <= written && match_bytes <= size - written);
         let source = written - offset;
-        if offset >= WILD_COPY_BYTES
-            && size - written >= match_bytes.next_multiple_of(WILD_COPY_BYTES)
-        {
-            let mut copied = 0;
-            while copied < match_bytes {
+        if offset >= WILD_COPY && size - written >= match_bytes.next_multiple_of(WILD_COPY) {
+            for copied in (0..match_bytes).step_by(WILD_COPY) {
                 unsafe {
                     ptr::copy_nonoverlapping(
                         base.add(source + copied),
                         base.add(written + copied),
-                        WILD_COPY_BYTES,
-                    );
-                }
-                copied += WILD_COPY_BYTES;
+                        WILD_COPY,
+                    )
+                };
             }
-            return;
-        }
-        if offset >= match_bytes {
+        } else if offset >= match_bytes {
             unsafe { ptr::copy_nonoverlapping(base.add(source), base.add(written), match_bytes) };
-            return;
-        }
-        if size - written >= match_bytes.next_multiple_of(OVERLAP_CHUNK_BYTES) {
+        } else if size - written >= match_bytes.next_multiple_of(OVERLAP_CHUNK) {
             unsafe { copy_overlapping(base, size, written, offset, match_bytes) };
-            return;
-        }
-        for index in written..written + match_bytes {
-            unsafe { base.add(index).write(base.add(index - offset).read()) };
+        } else {
+            for index in written..written + match_bytes {
+                unsafe { base.add(index).write(base.add(index - offset).read()) };
+            }
         }
     }
 
@@ -214,54 +183,28 @@ mod kernel {
             offset > 0
                 && offset <= written
                 && offset < match_bytes
-                && match_bytes.next_multiple_of(OVERLAP_CHUNK_BYTES) <= size - written,
-            "the overlapping match and its chunks lie inside the output"
+                && match_bytes.next_multiple_of(OVERLAP_CHUNK) <= size - written
         );
-        let mut copied = 0;
-        let mut distance = offset;
-        if offset < OVERLAP_CHUNK_BYTES {
-            for (index, &pattern) in OVERLAP_PATTERN_INDICES[offset].iter().enumerate() {
+        let (mut copied, mut distance) = (0, offset);
+        if offset < OVERLAP_CHUNK {
+            for i in 0..OVERLAP_CHUNK {
                 unsafe {
-                    base.add(written + index)
-                        .write(base.add(written - offset + pattern).read())
+                    base.add(written + i)
+                        .write(base.add(written - offset + (i % offset)).read())
                 };
             }
-            copied = OVERLAP_CHUNK_BYTES;
-            distance = OVERLAP_DISTANCES[offset];
+            copied = OVERLAP_CHUNK;
+            distance = offset * OVERLAP_CHUNK.div_ceil(offset);
         }
         while copied < match_bytes {
             unsafe {
                 ptr::copy_nonoverlapping(
                     base.add(written + copied - distance),
                     base.add(written + copied),
-                    OVERLAP_CHUNK_BYTES,
+                    OVERLAP_CHUNK,
                 );
             }
-            copied += OVERLAP_CHUNK_BYTES;
+            copied += OVERLAP_CHUNK;
         }
-    }
-
-    const fn overlap_pattern_indices() -> [[usize; OVERLAP_CHUNK_BYTES]; OVERLAP_CHUNK_BYTES] {
-        let mut indices = [[0; OVERLAP_CHUNK_BYTES]; OVERLAP_CHUNK_BYTES];
-        let mut offset = 1;
-        while offset < OVERLAP_CHUNK_BYTES {
-            let mut index = 0;
-            while index < OVERLAP_CHUNK_BYTES {
-                indices[offset][index] = index % offset;
-                index += 1;
-            }
-            offset += 1;
-        }
-        indices
-    }
-
-    const fn overlap_distances() -> [usize; OVERLAP_CHUNK_BYTES] {
-        let mut distances = [0; OVERLAP_CHUNK_BYTES];
-        let mut offset = 1;
-        while offset < OVERLAP_CHUNK_BYTES {
-            distances[offset] = offset * OVERLAP_CHUNK_BYTES.div_ceil(offset);
-            offset += 1;
-        }
-        distances
     }
 }

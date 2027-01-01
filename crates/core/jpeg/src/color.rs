@@ -1,65 +1,50 @@
 use crate::error::{ColorSpace, JpegError};
 
-const Y_FACTOR: i32 = 16384;
-const CR_FACTOR: i32 = 22970;
-const CB_FACTOR: i32 = 29032;
-const GREEN_CR_FACTOR: i32 = -11700;
-const GREEN_CB_FACTOR: i32 = -5638;
-const PRECISION_BITS: u32 = 14;
-const ROUNDING: i32 = (1 << (PRECISION_BITS - 1)) - 1;
-const CHROMA_BIAS: i16 = 128;
-const CONVERSION_PIXELS: usize = 16;
+fn rgb_pixels(target: &mut [u8], width: usize) -> impl Iterator<Item = &mut [u8; 3]> {
+    target.as_chunks_mut::<3>().0.iter_mut().take(width)
+}
 
 pub(crate) fn convert_row(
-    samples: &[&[i16]; 4],
+    s: &[&[i16]; 4],
     input: ColorSpace,
     output: ColorSpace,
     target: &mut [u8],
     width: usize,
-    padded_width: usize,
+    padded: usize,
 ) -> Result<(), JpegError> {
     if input.components() == 3 && input == output {
-        copy(samples, width, target);
+        if s[..3].iter().all(|c| !c.is_empty()) {
+            for (i, px) in rgb_pixels(target, width).enumerate() {
+                *px = [s[0][i] as u8, s[1][i] as u8, s[2][i] as u8];
+            }
+        }
         return Ok(());
     }
     match (input, output) {
         (ColorSpace::YCbCr | ColorSpace::Luma, ColorSpace::Luma) => {
-            for (pixel, &sample) in target.iter_mut().take(width).zip(samples[0]) {
-                *pixel = sample as u8;
+            for (px, &v) in target.iter_mut().take(width).zip(s[0]) {
+                *px = v as u8;
             }
             Ok(())
         }
-        (ColorSpace::YCbCr, ColorSpace::Rgb) => ycbcr(samples, width, padded_width, target),
+        (ColorSpace::YCbCr, ColorSpace::Rgb) => ycbcr(s, width, padded, target),
         (ColorSpace::Ycck, ColorSpace::Rgb) => {
-            ycbcr(samples, width, padded_width, target)?;
-            if !samples[3].is_empty() {
-                for (pixel, &black) in target
-                    .as_chunks_mut::<3>()
-                    .0
-                    .iter_mut()
-                    .take(width)
-                    .zip(samples[3])
-                {
-                    let black = black as u8;
-                    for channel in pixel {
-                        *channel = blinn(255 - *channel, black);
+            ycbcr(s, width, padded, target)?;
+            if !s[3].is_empty() {
+                for (px, &k) in rgb_pixels(target, width).zip(s[3]) {
+                    for ch in px {
+                        *ch = blinn(255 - *ch, k as u8);
                     }
                 }
             }
             Ok(())
         }
         (ColorSpace::Cmyk, ColorSpace::Rgb) => {
-            if samples.iter().all(|channel| !channel.is_empty()) {
-                for (index, pixel) in target
-                    .as_chunks_mut::<3>()
-                    .0
-                    .iter_mut()
-                    .take(width)
-                    .enumerate()
-                {
-                    let black = samples[3][index] as u8;
-                    for (channel, plane) in pixel.iter_mut().zip(samples) {
-                        *channel = blinn(plane[index] as u8, black);
+            if s.iter().all(|c| !c.is_empty()) {
+                for (i, px) in rgb_pixels(target, width).enumerate() {
+                    let k = s[3][i] as u8;
+                    for (ch, plane) in px.iter_mut().zip(s) {
+                        *ch = blinn(plane[i] as u8, k);
                     }
                 }
             }
@@ -69,110 +54,33 @@ pub(crate) fn convert_row(
     }
 }
 
-fn copy(samples: &[&[i16]; 4], width: usize, target: &mut [u8]) {
-    if samples[..3].iter().any(|channel| channel.is_empty()) {
-        return;
-    }
-    for (index, pixel) in target
-        .as_chunks_mut::<3>()
-        .0
-        .iter_mut()
-        .take(width)
-        .enumerate()
-    {
-        pixel[0] = samples[0][index] as u8;
-        pixel[1] = samples[1][index] as u8;
-        pixel[2] = samples[2][index] as u8;
-    }
-}
-
-fn ycbcr(
-    samples: &[&[i16]; 4],
-    width: usize,
-    padded_width: usize,
-    target: &mut [u8],
-) -> Result<(), JpegError> {
-    if samples[..3].iter().any(|channel| channel.is_empty()) {
+fn ycbcr(s: &[&[i16]; 4], width: usize, padded: usize, target: &mut [u8]) -> Result<(), JpegError> {
+    if s[..3].iter().any(|c| c.is_empty()) {
         return Ok(());
     }
-    if width < CONVERSION_PIXELS && padded_width > CONVERSION_PIXELS {
+    if width < 16 && padded > 16 {
         return Err(JpegError::LayoutOutOfBounds);
     }
-    let converted = nanocode_sys::jpeg::ycbcr_to_rgb(
-        &samples[0][..width],
-        &samples[1][..width],
-        &samples[2][..width],
-        target,
-    );
-    let luma = &samples[0][converted..width];
-    let blue = &samples[1][converted..width];
-    let red = &samples[2][converted..width];
-    let target = &mut target[converted * 3..];
-    let width = width - converted;
-    let blocks = width / CONVERSION_PIXELS * CONVERSION_PIXELS;
-    let (target_blocks, target_rest) = target.split_at_mut(blocks * 3);
-    for (index, block) in target_blocks
-        .as_chunks_mut::<{ CONVERSION_PIXELS * 3 }>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        let range = index * CONVERSION_PIXELS..(index + 1) * CONVERSION_PIXELS;
-        let converted = convert_block(
-            luma[range.clone()]
-                .try_into()
-                .expect("a block holds 16 samples"),
-            blue[range.clone()]
-                .try_into()
-                .expect("a block holds 16 samples"),
-            red[range].try_into().expect("a block holds 16 samples"),
-        );
-        for (pixel, rgb) in block.as_chunks_mut::<3>().0.iter_mut().zip(converted) {
-            *pixel = rgb;
-        }
-    }
-    for (((pixel, &y), &cb), &cr) in target_rest
+    let done =
+        nanocode_sys::jpeg::ycbcr_to_rgb(&s[0][..width], &s[1][..width], &s[2][..width], target);
+    for (px, i) in target[done * 3..]
         .as_chunks_mut::<3>()
         .0
         .iter_mut()
-        .zip(&luma[blocks..])
-        .zip(&blue[blocks..])
-        .zip(&red[blocks..])
+        .zip(done..width)
     {
-        *pixel = convert_pixel(y, cb, cr);
+        let (cr, cb) = (i32::from(s[2][i] - 128), i32::from(s[1][i] - 128));
+        let base = i32::from(s[0][i]) * 16384 + ((1 << 13) - 1);
+        *px = [
+            ((base + cr * 22970) >> 14).clamp(0, 255) as u8,
+            ((base + cr * -11700 + cb * -5638) >> 14).clamp(0, 255) as u8,
+            ((base + cb * 29032) >> 14).clamp(0, 255) as u8,
+        ];
     }
     Ok(())
 }
 
-#[inline(always)]
-fn convert_block(
-    luma: &[i16; CONVERSION_PIXELS],
-    blue: &[i16; CONVERSION_PIXELS],
-    red: &[i16; CONVERSION_PIXELS],
-) -> [[u8; 3]; CONVERSION_PIXELS] {
-    let mut pixels = [[0_u8; 3]; CONVERSION_PIXELS];
-    for index in 0..CONVERSION_PIXELS {
-        pixels[index] = convert_pixel(luma[index], blue[index], red[index]);
-    }
-    pixels
-}
-
-#[inline(always)]
-fn convert_pixel(y: i16, cb: i16, cr: i16) -> [u8; 3] {
-    let cr = i32::from(cr - CHROMA_BIAS);
-    let cb = i32::from(cb - CHROMA_BIAS);
-    let base = i32::from(y) * Y_FACTOR + ROUNDING;
-    let r = (base + cr * CR_FACTOR) >> PRECISION_BITS;
-    let g = (base + cr * GREEN_CR_FACTOR + cb * GREEN_CB_FACTOR) >> PRECISION_BITS;
-    let b = (base + cb * CB_FACTOR) >> PRECISION_BITS;
-    [
-        r.clamp(0, 255) as u8,
-        g.clamp(0, 255) as u8,
-        b.clamp(0, 255) as u8,
-    ]
-}
-
-const fn blinn(value: u8, factor: u8) -> u8 {
-    let product = value as i32 * factor as i32 + 128;
-    ((product + (product >> 8)) >> 8) as u8
+const fn blinn(v: u8, f: u8) -> u8 {
+    let p = v as i32 * f as i32 + 128;
+    ((p + (p >> 8)) >> 8) as u8
 }

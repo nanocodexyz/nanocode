@@ -1,9 +1,30 @@
-use super::{ClaudeError, ContentBlock, Lineage, NanocodeError, Result, StopReason, TurnResult};
-use crate::{CacheTtl, MessageResponse, MessagesRequest, Speed, WireMessage};
-use nanocode_agent_core::hedge::{HedgeOutcome, HedgeWinner};
-use nanocode_trace::{Span, field::Empty, info_span};
-use serde::Serialize;
+use super::*;
+use crate::{CacheTtl, MessageResponse, Speed, WireMessage};
+use nanocode_agent_core::hedge::HedgeWinner;
+use nanocode_trace::{Span, Value as TraceValue, field::Empty, info_span};
 
+fn rec<V: TraceValue>(span: &Span, key: &str, value: Option<V>) {
+    if let Some(v) = value {
+        span.record(key, v);
+    }
+}
+fn set_status(span: &Span, status: &str, ok: bool) {
+    span.record("status", status);
+    span.record("otel.status_code", if ok { "OK" } else { "ERROR" });
+}
+fn record_usage(span: &Span, u: &Usage) {
+    let (cr, cw, out) = (
+        u.cache_read_input_tokens,
+        u.cache_creation_input_tokens,
+        u.output_tokens,
+    );
+    let input = u.input_tokens.saturating_add(cr).saturating_add(cw);
+    span.record("input_tokens", input);
+    span.record("cached_input_tokens", cr);
+    span.record("cache_write_input_tokens", cw);
+    span.record("output_tokens", out);
+    span.record("total_tokens", input.saturating_add(out));
+}
 pub(super) struct TurnLabels<'a> {
     pub(super) session_id: &'a str,
     pub(super) lineage: &'a Lineage,
@@ -13,76 +34,50 @@ pub(super) struct TurnLabels<'a> {
     pub(super) turn_index: u64,
     pub(super) prompt_bytes: usize,
 }
-
 pub(super) fn turn_span(parent: &Span, labels: &TurnLabels<'_>) -> Span {
-    let parent_id = parent.id();
+    let pid = parent.id();
     let span = info_span!(
-        target: "nanocode",
-        parent: parent_id.clone(),
-        "agent.turn",
-        otel.kind = "internal",
-        otel.status_code = Empty,
-        session.id = labels.session_id,
-        session.root_id = labels.lineage.root_session_id.as_str(),
-        parent.session.id = Empty,
-        agent.origin = Empty,
-        agent.depth = labels.lineage.depth,
-        trace.parented = parent_id.is_some(),
-        model = labels.model,
-        reasoning.mode = labels.reasoning_mode,
-        reasoning.effort = labels.effort,
-        thinking = labels.effort,
-        turn.index = labels.turn_index,
-        prompt.bytes = labels.prompt_bytes,
-        usage.input_tokens = Empty,
-        usage.cached_input_tokens = Empty,
-        usage.cache_write_input_tokens = Empty,
-        usage.output_tokens = Empty,
-        usage.reasoning_output_tokens = Empty,
-        usage.total_tokens = Empty,
-        cost.usd = Empty,
-        cost.status = Empty,
-        cost.service_tier = Empty,
-        status = Empty,
+        target: "nanocode", parent: pid.clone(), "agent.turn",
+        otel.kind = "internal", otel.status_code = Empty, status = Empty,
+        session.id = labels.session_id, session.root_id = labels.lineage.root_session_id.as_str(),
+        parent.session.id = Empty, agent.origin = Empty, agent.depth = labels.lineage.depth,
+        trace.parented = pid.is_some(), model = labels.model,
+        reasoning.mode = labels.reasoning_mode, reasoning.effort = labels.effort,
+        thinking = labels.effort, turn.index = labels.turn_index, prompt.bytes = labels.prompt_bytes,
+        usage.input_tokens = Empty, usage.cached_input_tokens = Empty,
+        usage.cache_write_input_tokens = Empty, usage.output_tokens = Empty,
+        usage.reasoning_output_tokens = Empty, usage.total_tokens = Empty,
+        cost.usd = Empty, cost.status = Empty, cost.service_tier = Empty,
     );
-    if let Some(parent_session_id) = &labels.lineage.parent_session_id {
-        span.record("parent.session.id", parent_session_id.as_str());
-    }
-    if let Ok(serde_json::Value::String(origin)) = serde_json::to_value(labels.lineage.origin) {
+    let ps = labels.lineage.parent_session_id.as_deref();
+    rec(&span, "parent.session.id", ps);
+    if let Ok(Value::String(origin)) = serde_json::to_value(labels.lineage.origin) {
         span.record("agent.origin", origin.as_str());
     }
     span
 }
-
 pub(super) fn finish_turn(span: &Span, result: &Result<TurnResult>, panicked: bool) {
-    if let Some(usage) = result.as_ref().ok().and_then(TurnResult::usage) {
-        span.record("usage.input_tokens", usage.input_tokens());
-        span.record("usage.cached_input_tokens", usage.cached_input_tokens());
-        span.record(
-            "usage.cache_write_input_tokens",
-            usage.cache_write_input_tokens(),
-        );
-        span.record("usage.output_tokens", usage.output_tokens());
-        span.record(
-            "usage.reasoning_output_tokens",
-            usage.reasoning_output_tokens(),
-        );
-        span.record("usage.total_tokens", usage.total_tokens());
-        span.record("cost.status", usage.cost_status().as_str());
-        if let Some(cost) = usage.estimated_cost() {
+    if let Some(u) = result.as_ref().ok().and_then(TurnResult::usage) {
+        let cw = u.cache_write_input_tokens();
+        span.record("usage.input_tokens", u.input_tokens());
+        span.record("usage.cached_input_tokens", u.cached_input_tokens());
+        span.record("usage.cache_write_input_tokens", cw);
+        span.record("usage.output_tokens", u.output_tokens());
+        span.record("usage.reasoning_output_tokens", u.reasoning_output_tokens());
+        span.record("usage.total_tokens", u.total_tokens());
+        span.record("cost.status", u.cost_status().as_str());
+        if let Some(cost) = u.estimated_cost() {
             span.record("cost.usd", cost.amount().decimal().as_str());
             span.record("cost.service_tier", cost.service_tier().as_str());
         }
     }
     if panicked {
-        span.record("status", "failed");
-        span.record("otel.status_code", "ERROR");
+        set_status(span, "failed", false);
         nanocode_trace::error!(target: "nanocode", parent: span, "agent turn panicked");
         return;
     }
     finish(span, result.as_ref().err(), "agent turn failed");
 }
-
 pub(super) fn model_call_span(
     session_id: &str,
     call_index: u32,
@@ -92,45 +87,22 @@ pub(super) fn model_call_span(
     message_count: usize,
 ) -> Span {
     info_span!(
-        target: "nanocode",
-        "model.call",
-        otel.kind = "internal",
-        otel.status_code = Empty,
-        session.id = session_id,
-        model,
-        reasoning.mode = reasoning_mode,
-        reasoning.effort = effort,
-        model.call_index = call_index,
-        model.input.item_count = message_count,
-        model.replayed = Empty,
-        model.attempts = Empty,
-        model.response.id = Empty,
-        model.response.status = Empty,
-        model.output.item_count = Empty,
-        model.tool_call_count = Empty,
-        status = Empty,
-        duration_ns = Empty,
-        input_tokens = Empty,
-        cached_input_tokens = Empty,
-        cache_write_input_tokens = Empty,
-        output_tokens = Empty,
-        reasoning_output_tokens = Empty,
-        total_tokens = Empty,
-        time_to_first_event_ns = Empty,
-        time_to_first_output_ns = Empty,
-        time_to_dispatch_ns = Empty,
-        prompt.tools = Empty,
-        prompt.system = Empty,
-        prompt.first_message = Empty,
-        request.speed = Empty,
-        request.cache_ttl = Empty,
-        request.wire = Empty,
+        target: "nanocode", "model.call",
+        otel.kind = "internal", otel.status_code = Empty, status = Empty, duration_ns = Empty,
+        session.id = session_id, model, reasoning.mode = reasoning_mode, reasoning.effort = effort,
+        model.call_index = call_index, model.input.item_count = message_count,
+        model.replayed = Empty, model.attempts = Empty, model.response.id = Empty,
+        model.response.status = Empty, model.output.item_count = Empty, model.tool_call_count = Empty,
+        input_tokens = Empty, cached_input_tokens = Empty, cache_write_input_tokens = Empty,
+        output_tokens = Empty, reasoning_output_tokens = Empty, total_tokens = Empty,
+        time_to_first_event_ns = Empty, time_to_first_output_ns = Empty, time_to_dispatch_ns = Empty,
+        prompt.tools = Empty, prompt.system = Empty, prompt.first_message = Empty,
+        request.speed = Empty, request.cache_ttl = Empty, request.wire = Empty,
     )
 }
-
 pub(super) fn record_prompt<M: WireMessage>(
     span: &Span,
-    request: &MessagesRequest,
+    req: &MessagesRequest,
     messages: &[M],
     subscription: bool,
     cache: &crate::WireCache,
@@ -138,54 +110,35 @@ pub(super) fn record_prompt<M: WireMessage>(
     if span.is_disabled() {
         return;
     }
-    span.record(
-        "request.wire",
-        if subscription { "subscription" } else { "api" },
-    );
-    if let Ok(tools) = cache.tools_fingerprint(&request.tools) {
-        span.record("prompt.tools", tools.as_str());
-    }
-    if let Ok(system) = cache.system_fingerprint(request.system.as_ref()) {
-        span.record("prompt.system", system.as_str());
-    }
-    if let Some(first) = messages.first() {
-        let encode = |message: &crate::Message| {
-            serde_json::to_string(message).map_err(crate::ClaudeError::from)
-        };
-        if let Ok(encoded) = first.encoded(false, &encode) {
-            span.record(
-                "prompt.first_message",
-                crate::fingerprint_bytes(encoded.as_bytes()).as_str(),
-            );
-        }
-    }
-    if let Some(speed) = request.speed {
-        span.record(
-            "request.speed",
-            match speed {
-                Speed::Standard => "standard",
-                Speed::Fast => "fast",
-            },
-        );
-    }
-    if let Some(control) = &request.cache_control {
-        span.record(
-            "request.cache_ttl",
-            match control.ttl {
-                Some(CacheTtl::OneHour) => "1h",
-                Some(CacheTtl::FiveMinutes) | None => "5m",
-            },
-        );
-    }
+    let wire = if subscription { "subscription" } else { "api" };
+    span.record("request.wire", wire);
+    let tools = cache.tools_fingerprint(&req.tools).ok();
+    let sys = cache.system_fingerprint(req.system.as_ref()).ok();
+    let enc = |m: &Message| serde_json::to_string(m).map_err(ClaudeError::from);
+    let first = messages
+        .first()
+        .and_then(|m| m.encoded(false, &enc).ok())
+        .map(|e| crate::fingerprint_bytes(e.as_bytes()));
+    rec(span, "prompt.tools", tools);
+    rec(span, "prompt.system", sys);
+    rec(span, "prompt.first_message", first);
+    let speed = req
+        .speed
+        .map(|s| if s == Speed::Fast { "fast" } else { "standard" });
+    let is_1h = |c: &crate::CacheControl| c.ttl == Some(CacheTtl::OneHour);
+    let ttl = req
+        .cache_control
+        .as_ref()
+        .map(|c| if is_1h(c) { "1h" } else { "5m" });
+    rec(span, "request.speed", speed);
+    rec(span, "request.cache_ttl", ttl);
 }
-
 pub(super) struct ModelCallTiming {
     pub(super) attempt: u32,
     pub(super) first_event_ns: u64,
     pub(super) first_output_ns: Option<u64>,
     pub(super) dispatch_ns: Option<u64>,
 }
-
 #[derive(Default, Serialize)]
 pub(super) struct CallTiming {
     pub(super) replayed: bool,
@@ -199,7 +152,6 @@ pub(super) struct CallTiming {
     pub(super) total_ns: u64,
     pub(super) pipeline: Option<CallPipeline>,
 }
-
 #[derive(Default, Serialize)]
 pub(super) struct CallPipeline {
     pub(super) event_count: u64,
@@ -209,71 +161,35 @@ pub(super) struct CallPipeline {
     pub(super) display_delta_count: u64,
     pub(super) display_delta_bytes: u64,
 }
-
-pub(super) fn elapsed_ns(started: nanocode_platform::Instant) -> u64 {
+pub(super) fn elapsed_ns(started: Instant) -> u64 {
     u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX)
 }
-
-pub(super) fn record_model_response(
-    span: &Span,
-    response: &MessageResponse,
-    timing: &ModelCallTiming,
-) {
-    let input_tokens = response
-        .usage
-        .input_tokens
-        .saturating_add(response.usage.cache_read_input_tokens)
-        .saturating_add(response.usage.cache_creation_input_tokens);
-    span.record("model.replayed", timing.attempt == 0);
-    if timing.attempt != 0 {
-        span.record("model.attempts", timing.attempt);
-        span.record("time_to_first_event_ns", timing.first_event_ns);
+pub(super) fn record_model_response(span: &Span, res: &MessageResponse, t: &ModelCallTiming) {
+    span.record("model.replayed", t.attempt == 0);
+    if t.attempt != 0 {
+        span.record("model.attempts", t.attempt);
+        span.record("time_to_first_event_ns", t.first_event_ns);
     }
-    span.record("model.response.id", response.id.as_str());
-    span.record(
-        "model.response.status",
-        stop_reason(response.stop_reason.unwrap_or(StopReason::Unknown)),
-    );
-    span.record("model.output.item_count", response.content.len());
-    span.record(
-        "model.tool_call_count",
-        response
-            .content
-            .iter()
-            .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
-            .count(),
-    );
-    span.record("input_tokens", input_tokens);
-    span.record(
-        "cached_input_tokens",
-        response.usage.cache_read_input_tokens,
-    );
-    span.record(
-        "cache_write_input_tokens",
-        response.usage.cache_creation_input_tokens,
-    );
-    span.record("output_tokens", response.usage.output_tokens);
-    span.record(
-        "reasoning_output_tokens",
-        response.usage.reasoning_output_tokens,
-    );
-    span.record(
-        "total_tokens",
-        input_tokens.saturating_add(response.usage.output_tokens),
-    );
-    if let Some(first_output_ns) = timing.first_output_ns {
-        span.record("time_to_first_output_ns", first_output_ns);
-    }
-    if let Some(dispatch_ns) = timing.dispatch_ns {
-        span.record("time_to_dispatch_ns", dispatch_ns);
-    }
+    let status = stop_reason(res.stop_reason.unwrap_or(StopReason::Unknown));
+    let tools = res
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        .count();
+    span.record("model.response.id", res.id.as_str());
+    span.record("model.response.status", status);
+    span.record("model.output.item_count", res.content.len());
+    span.record("model.tool_call_count", tools);
+    record_usage(span, &res.usage);
+    let rtok = res.usage.reasoning_output_tokens;
+    span.record("reasoning_output_tokens", rtok);
+    rec(span, "time_to_first_output_ns", t.first_output_ns);
+    rec(span, "time_to_dispatch_ns", t.dispatch_ns);
 }
-
 pub(super) fn finish_model_call(span: &Span, duration_ns: u64, error: Option<&NanocodeError>) {
     span.record("duration_ns", duration_ns);
     finish(span, error, "model call failed");
 }
-
 pub(super) struct CompactionLabels<'a> {
     pub(super) session_id: &'a str,
     pub(super) model: &'a str,
@@ -282,144 +198,79 @@ pub(super) struct CompactionLabels<'a> {
     pub(super) active_context_tokens: u64,
     pub(super) threshold: u64,
 }
-
 pub(super) fn compaction_span(labels: &CompactionLabels<'_>) -> Span {
     info_span!(
-        target: "nanocode",
-        "model.compaction",
-        otel.kind = "internal",
-        otel.status_code = Empty,
-        session.id = labels.session_id,
-        model = labels.model,
-        compaction.trigger = labels.trigger,
-        compaction.step = labels.step,
+        target: "nanocode", "model.compaction",
+        otel.kind = "internal", otel.status_code = Empty, status = Empty, duration_ns = Empty,
+        session.id = labels.session_id, model = labels.model,
+        compaction.trigger = labels.trigger, compaction.step = labels.step,
         active_context_tokens = labels.active_context_tokens,
         auto_compact_token_limit = labels.threshold,
-        compacted_context_tokens = Empty,
-        model.response.id = Empty,
-        status = Empty,
-        duration_ns = Empty,
-        input_tokens = Empty,
-        cached_input_tokens = Empty,
-        cache_write_input_tokens = Empty,
-        output_tokens = Empty,
-        total_tokens = Empty,
+        compacted_context_tokens = Empty, model.response.id = Empty,
+        input_tokens = Empty, cached_input_tokens = Empty, cache_write_input_tokens = Empty,
+        output_tokens = Empty, total_tokens = Empty,
     )
 }
-
-pub(super) fn record_compaction(span: &Span, usage: &crate::Usage, compacted_context_tokens: u64) {
-    let input_tokens = usage
-        .input_tokens
-        .saturating_add(usage.cache_read_input_tokens)
-        .saturating_add(usage.cache_creation_input_tokens);
+pub(super) fn record_compaction(span: &Span, usage: &Usage, compacted_context_tokens: u64) {
     span.record("compacted_context_tokens", compacted_context_tokens);
-    span.record("input_tokens", input_tokens);
-    span.record("cached_input_tokens", usage.cache_read_input_tokens);
-    span.record(
-        "cache_write_input_tokens",
-        usage.cache_creation_input_tokens,
-    );
-    span.record("output_tokens", usage.output_tokens);
-    span.record(
-        "total_tokens",
-        input_tokens.saturating_add(usage.output_tokens),
-    );
+    record_usage(span, usage);
 }
-
 pub(super) fn finish_compaction(span: &Span, duration_ns: u64, error: Option<&NanocodeError>) {
     span.record("duration_ns", duration_ns);
     finish(span, error, "compaction failed");
 }
-
 pub(super) fn attempt_span(call_index: u32, attempt: u32, max_attempts: u32) -> Span {
     info_span!(
-        target: "nanocode_claude",
-        "messages.attempt",
-        otel.kind = "client",
-        otel.status_code = Empty,
-        model.call_index = call_index,
-        attempt,
-        max_attempts,
-        request.bytes = Empty,
-        request.gzip_bytes = Empty,
-        request.resent = Empty,
-        http.status_code = Empty,
-        error.class = Empty,
-        error.kind = Empty,
-        error.transient = Empty,
-        hedge.deadline_ns = Empty,
-        hedge.status = Empty,
-        hedge.winner = Empty,
-        retry.delay_ns = Empty,
-        retry.server_requested = Empty,
-        stream.accepted = Empty,
-        time_to_first_event_ns = Empty,
-        time_to_first_output_ns = Empty,
-        status = Empty,
-        duration_ns = Empty,
+        target: "nanocode_claude", "messages.attempt",
+        otel.kind = "client", otel.status_code = Empty, status = Empty, duration_ns = Empty,
+        model.call_index = call_index, attempt, max_attempts,
+        request.bytes = Empty, request.gzip_bytes = Empty, request.resent = Empty,
+        http.status_code = Empty, error.class = Empty, error.kind = Empty, error.transient = Empty,
+        hedge.deadline_ns = Empty, hedge.status = Empty, hedge.winner = Empty,
+        retry.delay_ns = Empty, retry.server_requested = Empty, stream.accepted = Empty,
+        time_to_first_event_ns = Empty, time_to_first_output_ns = Empty,
     )
 }
-
 pub(super) struct AttemptTiming {
     pub(super) accepted: bool,
     pub(super) first_event_ns: Option<u64>,
     pub(super) first_output_ns: Option<u64>,
     pub(super) duration_ns: u64,
 }
-
-pub(super) fn record_attempt(span: &Span, timing: &AttemptTiming) {
-    span.record("stream.accepted", timing.accepted);
-    if let Some(first_event_ns) = timing.first_event_ns {
-        span.record("time_to_first_event_ns", first_event_ns);
-    }
-    if let Some(first_output_ns) = timing.first_output_ns {
-        span.record("time_to_first_output_ns", first_output_ns);
-    }
-    span.record("duration_ns", timing.duration_ns);
+pub(super) fn record_attempt(span: &Span, t: &AttemptTiming) {
+    span.record("stream.accepted", t.accepted);
+    rec(span, "time_to_first_event_ns", t.first_event_ns);
+    rec(span, "time_to_first_output_ns", t.first_output_ns);
+    span.record("duration_ns", t.duration_ns);
 }
-
 pub(super) fn complete_attempt(span: &Span) {
-    span.record("status", "completed");
-    span.record("otel.status_code", "OK");
+    set_status(span, "completed", true);
 }
-
-pub(super) fn record_hedge(span: &Span, hedge: HedgeOutcome) {
-    match hedge {
-        HedgeOutcome::Capped { deadline_ns } => {
-            span.record("hedge.status", "capped");
-            span.record("hedge.deadline_ns", deadline_ns);
-        }
-        HedgeOutcome::Dispatched {
-            deadline_ns,
-            winner,
-            ..
-        } => {
-            span.record("hedge.status", "dispatched");
-            span.record("hedge.deadline_ns", deadline_ns);
-            span.record(
-                "hedge.winner",
-                match winner {
-                    HedgeWinner::Hedge => "hedge",
-                    HedgeWinner::Primary => "primary",
-                },
-            );
-        }
-        HedgeOutcome::Throttled { deadline_ns } => {
-            span.record("hedge.status", "throttled");
-            span.record("hedge.deadline_ns", deadline_ns);
-        }
-        HedgeOutcome::Unestimated => {
-            span.record("hedge.status", "unestimated");
-        }
-        HedgeOutcome::Unneeded => {}
-    }
-}
-
 pub(super) fn cancel_attempt(span: &Span) {
-    span.record("status", "cancelled");
-    span.record("otel.status_code", "ERROR");
+    set_status(span, "cancelled", false);
 }
-
+pub(super) fn record_hedge(span: &Span, hedge: HedgeOutcome) {
+    use HedgeOutcome::*;
+    let (status, dl, w) = match hedge {
+        Capped { deadline_ns: d } => ("capped", Some(d), None),
+        Throttled { deadline_ns: d } => ("throttled", Some(d), None),
+        Unestimated => ("unestimated", None, None),
+        Unneeded => return,
+        Dispatched {
+            deadline_ns: d,
+            winner: HedgeWinner::Hedge,
+            ..
+        } => ("dispatched", Some(d), Some("hedge")),
+        Dispatched {
+            deadline_ns: d,
+            winner: HedgeWinner::Primary,
+            ..
+        } => ("dispatched", Some(d), Some("primary")),
+    };
+    span.record("hedge.status", status);
+    rec(span, "hedge.deadline_ns", dl);
+    rec(span, "hedge.winner", w);
+}
 pub(super) fn fail_attempt(
     span: &Span,
     error: &ClaudeError,
@@ -431,108 +282,85 @@ pub(super) fn fail_attempt(
     }
     let (class, kind) = error_class(error);
     span.record("error.class", class);
-    if let Some(kind) = kind {
-        span.record("error.kind", kind);
-    }
+    rec(span, "error.kind", kind);
     span.record("error.transient", error.is_transient());
-    span.record(
-        "status",
-        if retry_delay_ns.is_some() {
-            "retrying"
-        } else {
-            "failed"
-        },
-    );
-    span.record("otel.status_code", "ERROR");
+    let retrying = retry_delay_ns.is_some();
+    set_status(span, if retrying { "retrying" } else { "failed" }, false);
     if let Some(delay_ns) = retry_delay_ns {
         span.record("retry.delay_ns", delay_ns);
         span.record("retry.server_requested", retry_after);
     }
-    let mut message = error.to_string();
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        let cause_text = cause.to_string();
-        if !message.contains(&cause_text) {
-            message.push_str(": ");
-            message.push_str(&cause_text);
+    let mut msg = error.to_string();
+    let mut src = std::error::Error::source(error);
+    while let Some(c) = src {
+        let s = c.to_string();
+        if !msg.contains(&s) {
+            msg.push_str(": ");
+            msg.push_str(&s);
         }
-        source = cause.source();
+        src = c.source();
     }
-    nanocode_trace::warn!(target: "nanocode_claude", parent: span, error = %message, "Claude Messages attempt failed");
+    nanocode_trace::warn!(target: "nanocode_claude", parent: span, error = %msg, "Claude Messages attempt failed");
 }
-
 fn finish(span: &Span, error: Option<&NanocodeError>, message: &'static str) {
-    let ended_as_asked = |error: &NanocodeError| {
-        matches!(
-            error,
-            NanocodeError::TurnCancelled | NanocodeError::TurnStopped
-        )
-    };
+    let stopped = matches!(
+        error,
+        Some(NanocodeError::TurnCancelled | NanocodeError::TurnStopped)
+    );
     let status = match error {
         None => "completed",
-        Some(error) if ended_as_asked(error) => "cancelled",
+        Some(_) if stopped => "cancelled",
         Some(_) => "failed",
     };
-    span.record("status", status);
-    span.record(
-        "otel.status_code",
-        if error.is_none() { "OK" } else { "ERROR" },
-    );
-    if let Some(error) = error
-        && !ended_as_asked(error)
-    {
-        nanocode_trace::error!(target: "nanocode", parent: span, error = %error, "{message}");
+    set_status(span, status, error.is_none());
+    if let Some(e) = error.filter(|_| !stopped) {
+        nanocode_trace::error!(target: "nanocode", parent: span, error = %e, "{message}");
     }
 }
-
 const fn error_class(error: &ClaudeError) -> (&'static str, Option<&str>) {
+    use ClaudeError::*;
     match error {
-        ClaudeError::Http { .. } => ("http", None),
-        ClaudeError::Transport(_) => ("transport", None),
-        ClaudeError::Json(_) => ("json", None),
-        ClaudeError::StreamError { kind, .. } => ("stream", Some(kind.as_str())),
-        ClaudeError::Protocol(_) => ("protocol", None),
-        ClaudeError::IncompleteStream => ("incomplete_stream", None),
-        ClaudeError::AuthUnavailable(_) => ("auth_unavailable", None),
+        Http { .. } => ("http", None),
+        Transport(_) => ("transport", None),
+        Json(_) => ("json", None),
+        StreamError { kind, .. } => ("stream", Some(kind.as_str())),
+        Protocol(_) => ("protocol", None),
+        IncompleteStream => ("incomplete_stream", None),
+        AuthUnavailable(_) => ("auth_unavailable", None),
     }
 }
-
 pub(super) fn retry_class(error: &ClaudeError) -> &'static str {
+    use ClaudeError::*;
     match error {
-        ClaudeError::Http { status: 429, .. } => "http_rate_limit",
-        ClaudeError::Http { status: 529, .. } => "http_overloaded",
-        ClaudeError::Http {
+        Http { status: 429, .. } => "http_rate_limit",
+        Http { status: 529, .. } => "http_overloaded",
+        Http {
             status: 500..=599, ..
         } => "http_server",
-        ClaudeError::Http { .. } => "http",
-        ClaudeError::Transport(crate::transport::HttpError::Transport {
-            timeout: true, ..
-        }) => "transport_timeout",
-        ClaudeError::Transport(_) => "transport",
-        ClaudeError::StreamError { kind, .. } => match kind.as_str() {
+        Transport(crate::transport::HttpError::Transport { timeout: true, .. }) => {
+            "transport_timeout"
+        }
+        StreamError { kind, .. } => match kind.as_str() {
             "overloaded_error" => "stream_overloaded",
             "rate_limit_error" => "stream_rate_limit",
             "timeout_error" => "stream_timeout",
             "api_error" => "stream_api_error",
             _ => "stream",
         },
-        ClaudeError::IncompleteStream => "incomplete_stream",
-        ClaudeError::Json(_) => "json",
-        ClaudeError::Protocol(_) => "protocol",
-        ClaudeError::AuthUnavailable(_) => "auth_unavailable",
+        other => error_class(other).0,
     }
 }
-
 const fn stop_reason(reason: StopReason) -> &'static str {
+    use StopReason::*;
     match reason {
-        StopReason::EndTurn => "end_turn",
-        StopReason::MaxTokens => "max_tokens",
-        StopReason::StopSequence => "stop_sequence",
-        StopReason::ToolUse => "tool_use",
-        StopReason::PauseTurn => "pause_turn",
-        StopReason::Refusal => "refusal",
-        StopReason::ModelContextWindowExceeded => "model_context_window_exceeded",
-        StopReason::Compaction => "compaction",
-        StopReason::Unknown => "unknown",
+        EndTurn => "end_turn",
+        MaxTokens => "max_tokens",
+        StopSequence => "stop_sequence",
+        ToolUse => "tool_use",
+        PauseTurn => "pause_turn",
+        Refusal => "refusal",
+        ModelContextWindowExceeded => "model_context_window_exceeded",
+        Compaction => "compaction",
+        Unknown => "unknown",
     }
 }

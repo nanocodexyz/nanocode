@@ -1,5 +1,3 @@
-use std::{path::PathBuf, sync::Arc};
-
 use crate::{
     ClaudeNestedToolUpdate, ClaudeToolInvocation, ClaudeToolProgress, ClaudeToolReply, ClaudeTools,
     ToolDefinition, ToolResultContent,
@@ -17,19 +15,19 @@ use nanocode_tool_host::{
     runtime::ToolRuntime,
 };
 use serde_json::{Value, json};
-
+use std::{path::PathBuf, sync::Arc};
 const SURFACED_DOCUMENTS: usize = 4;
 const SURFACED_IMAGES: usize = 20;
 const HELD_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_HELD_ERRORS: u32 = 15;
-
+const MONITOR_MAX_TIMEOUT_MS: u64 = 600_000;
+const WAKEUP_DELAY_SECONDS: std::ops::RangeInclusive<f64> = 60.0..=3600.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolSurface {
     CodeMode,
     Direct,
     DirectWithCodeFallback,
 }
-
 impl ToolSurface {
     pub(crate) fn configure_tools(self, tools: Tools) -> nanocode_tool_host::ToolsBuilder {
         match self {
@@ -43,13 +41,11 @@ impl ToolSurface {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct InstallMode {
     pub(crate) headless: bool,
     pub(crate) host_reinvokes_root: bool,
 }
-
 pub(crate) fn calling_session(
     fixed: Option<&SessionEnvironment>,
     context: ToolContext<'_>,
@@ -59,7 +55,6 @@ pub(crate) fn calling_session(
             .then(|| SessionEnvironment::new(context.session_id(), context.root_session_id()))
     })
 }
-
 fn exec_schema(cell_yield: Option<std::time::Duration>) -> Arc<Value> {
     type Schema = (std::time::Duration, Arc<Value>);
     static DEFAULT: std::sync::LazyLock<Arc<Value>> = std::sync::LazyLock::new(|| {
@@ -70,11 +65,10 @@ fn exec_schema(cell_yield: Option<std::time::Duration>) -> Arc<Value> {
     let Some(after) = cell_yield else {
         return Arc::clone(&DEFAULT);
     };
-    if let Some(schema) = LATEST.read(|latest| {
-        latest
-            .as_ref()
-            .filter(|(known, _)| *known == after)
-            .map(|(_, schema)| Arc::clone(schema))
+    if let Some(schema) = LATEST.read(|l| {
+        l.as_ref()
+            .filter(|(k, _)| *k == after)
+            .map(|(_, s)| Arc::clone(s))
     }) {
         return schema;
     }
@@ -82,7 +76,6 @@ fn exec_schema(cell_yield: Option<std::time::Duration>) -> Arc<Value> {
     LATEST.set(Some((after, Arc::clone(&schema))));
     schema
 }
-
 fn build_exec_schema(after: std::time::Duration) -> Arc<Value> {
     Arc::new(json!({
         "type": "object",
@@ -95,46 +88,39 @@ fn build_exec_schema(after: std::time::Duration) -> Arc<Value> {
         "additionalProperties": false,
     }))
 }
-
 fn shared_description(name: &str, description: String) -> Arc<str> {
     static DESCRIPTIONS: std::sync::LazyLock<
         nanocode_sync::Atom<std::collections::HashMap<String, Arc<str>>>,
     > = std::sync::LazyLock::new(nanocode_sync::Atom::default);
-    if let Some(shared) = DESCRIPTIONS.read(|known| {
-        known
-            .get(name)
-            .filter(|known| ***known == *description)
-            .cloned()
-    }) {
+    if let Some(shared) =
+        DESCRIPTIONS.read(|k| k.get(name).filter(|s| ***s == *description).cloned())
+    {
         return shared;
     }
     let shared: Arc<str> = Arc::from(description);
-    DESCRIPTIONS.update(|known| {
-        known.insert(name.to_owned(), Arc::clone(&shared));
+    DESCRIPTIONS.update(|k| {
+        k.insert(name.to_owned(), Arc::clone(&shared));
     });
     shared
 }
-
 struct ExecDescription {
     source: Arc<str>,
     shared: Arc<str>,
 }
-
 fn exec_description(description: &Arc<str>) -> Arc<str> {
     static LATEST: std::sync::LazyLock<nanocode_sync::Atom<Option<ExecDescription>>> =
         std::sync::LazyLock::new(nanocode_sync::Atom::default);
-    if let Some(shared) = LATEST.read(|latest| {
-        latest
-            .as_ref()
-            .filter(|latest| Arc::ptr_eq(&latest.source, description))
-            .map(|latest| Arc::clone(&latest.shared))
+    if let Some(shared) = LATEST.read(|l| {
+        l.as_ref()
+            .filter(|e| Arc::ptr_eq(&e.source, description))
+            .map(|e| Arc::clone(&e.shared))
     }) {
         return shared;
     }
     let shared = shared_description(
         "exec",
         format!(
-            "{description}\n\nPass the complete JavaScript source as the `code` string. `yield_time_ms` and `max_output_tokens` may be given as arguments beside `code` instead of in the pragma.\n\nImages reach you at the size the model accepts, whatever their `detail`; an image `file_id` arrives as a note that it was omitted. A result keeps at most {TOOL_RESULT_TOKEN_LIMIT} tokens of text (about 4 characters each), cut in the middle at `…N tokens truncated…`."
+            "{description}\n\nPass the complete JavaScript source as the `code` string. `yield_time_ms` and `max_output_tokens` may be given as arguments beside `code` instead of in the pragma.\n\nImages reach you at the size the model accepts, whatever their `detail`; an image `file_id` arrives as a note that it was omitted. A result keeps at most {TOOL_RESULT_TOKEN_LIMIT} tokens of text (about 4 characters each), cut in the middle at `\u{2026}N tokens truncated\u{2026}`."
         ),
     );
     LATEST.set(Some(ExecDescription {
@@ -143,7 +129,6 @@ fn exec_description(description: &Arc<str>) -> Arc<str> {
     }));
     shared
 }
-
 pub fn install_shared_tools(
     workspace: PathBuf,
     handle: &AgentHandle,
@@ -151,7 +136,6 @@ pub fn install_shared_tools(
 ) -> Result<ClaudeTools> {
     install(&selected, workspace, handle, InstallMode::default())
 }
-
 pub(super) fn install(
     tools: &Tools,
     workspace: PathBuf,
@@ -169,7 +153,6 @@ pub(super) fn install(
         Vec::new(),
         &tools,
     ));
-
     let guard = Arc::new(RuntimeGuard {
         control: runtime.control(),
         #[cfg(not(target_family = "wasm"))]
@@ -177,48 +160,44 @@ pub(super) fn install(
     });
     let mut native = ClaudeTools::new();
     if cfg!(target_family = "wasm") || tools.has_code_mode_host() {
-        let shutdown = Arc::clone(&guard);
+        let g = Arc::clone(&guard);
         native = native.adapter_shutdown(move || {
-            let shutdown = Arc::clone(&shutdown);
-            async move { shutdown.control.cancel().await }
+            let g = Arc::clone(&g);
+            async move { g.control.cancel().await }
         });
         native.shared_shutdown = native.adapter_shutdown.last().cloned();
     }
-    let nested = Arc::clone(&runtime);
-    native.nested_tools = Some(Arc::new(move |name| nested.contains(name)));
-    let recovery = Arc::clone(&runtime);
-    native.recovery = Some(Arc::new(move |name, invocation| {
-        let runtime = Arc::clone(&recovery);
-        let name = name.to_owned();
-        Box::pin(async move { Call::recover(&runtime, &name, &invocation).await })
+    let (r1, r2, r3) = (
+        Arc::clone(&runtime),
+        Arc::clone(&runtime),
+        Arc::clone(&runtime),
+    );
+    native.nested_tools = Some(Arc::new(move |name| r1.contains(name)));
+    native.recovery = Some(Arc::new(move |name, inv| {
+        let (r, name) = (Arc::clone(&r2), name.to_owned());
+        Box::pin(async move { Call::recover(&r, &name, &inv).await })
     }));
-    let abandon = Arc::clone(&runtime);
     native.abandon = Some(Arc::new(move |call_id| {
-        let runtime = Arc::clone(&abandon);
-        Box::pin(async move { runtime.abandon(&call_id).await })
+        let r = Arc::clone(&r3);
+        Box::pin(async move { r.abandon(&call_id).await })
     }));
-    let preempt = Arc::clone(&guard);
+    let (g1, g2, g3) = (Arc::clone(&guard), Arc::clone(&guard), Arc::clone(&guard));
     native.code_turn_preempt.push(Arc::new(move || {
-        let guard = Arc::clone(&preempt);
-        Box::pin(async move { guard.control.preempt_turn().await })
+        let g = Arc::clone(&g1);
+        Box::pin(async move { g.control.preempt_turn().await })
     }));
-    let quiet = Arc::clone(&guard);
-    native
-        .code_quiet
-        .push(Arc::new(move || quiet.control.quiet()));
-    let settle = Arc::clone(&guard);
+    native.code_quiet.push(Arc::new(move || g2.control.quiet()));
     native.code_turn_settle.push(Arc::new(move || {
-        let guard = Arc::clone(&settle);
-        Box::pin(async move { guard.control.settle_preempt() })
+        let g = Arc::clone(&g3);
+        Box::pin(async move { g.control.settle_preempt() })
     }));
     native.code_turn_cleanup.push(Arc::new(move |progress| {
-        let guard = Arc::clone(&guard);
+        let g = Arc::clone(&guard);
         Box::pin(async move {
-            guard
-                .control
+            g.control
                 .cancel_turn_with_updates(&mut Progress(Some(&progress)))
                 .await;
-            guard.control.begin_turn();
+            g.control.begin_turn();
         })
     }));
     let cell_yield = tools.cell_yield();
@@ -229,21 +208,22 @@ pub(super) fn install(
     if !tools.has_code_mode_host() {
         native = catalog(native, &runtime, handle.session_id(), cell_yield, None)?;
     } else {
-        let dynamic = Arc::clone(&runtime);
-        let session_id = handle.session_id().to_owned();
-        let watches = held.clone();
+        let (dyn_rt, sid, watches) = (
+            Arc::clone(&runtime),
+            handle.session_id().to_owned(),
+            held.clone(),
+        );
         let direct = tools.exposure() == nanocode_tool_host::ToolExposure::DirectOnly;
         native = native.dynamic_tools(move || {
-            catalog(ClaudeTools::new(), &dynamic, &session_id, cell_yield, direct.then_some(watches.as_ref())).unwrap_or_else(|error| {
+            catalog(ClaudeTools::new(), &dyn_rt, &sid, cell_yield, direct.then_some(watches.as_ref())).unwrap_or_else(|error| {
                 nanocode_trace::warn!(target: "nanocode_claude", %error, "direct hand tools are unavailable");
                 ClaudeTools::new()
             })
         });
-        let ready_runtime = Arc::clone(&runtime);
-        let ready_session_id = handle.session_id().to_owned();
+        let (ready_rt, ready_sid) = (Arc::clone(&runtime), handle.session_id().to_owned());
         native = native.tools_ready(move || {
-            ready_runtime
-                .try_model_specs(&ready_session_id)
+            ready_rt
+                .try_model_specs(&ready_sid)
                 .map(|_| ())
                 .map_err(NanocodeError::InvalidRequest)
         });
@@ -261,7 +241,6 @@ pub(super) fn install(
     native.shared_catalog = Some((tools, workspace, handle.clone(), mode));
     Ok(native)
 }
-
 fn hold_hand_jobs(
     native: ClaudeTools,
     runtime: &Arc<ToolRuntime>,
@@ -271,63 +250,43 @@ fn hold_hand_jobs(
     subagent_hold: bool,
 ) -> ClaudeTools {
     let steer: Arc<nanocode_sync::Atom<Option<crate::agent::Steer>>> = Arc::default();
-    let bound = Arc::clone(&steer);
-    let runtime = Arc::clone(runtime);
-    let session_id: Arc<str> = Arc::from(session_id);
+    let (bound, runtime, session_id) = (
+        Arc::clone(&steer),
+        Arc::clone(runtime),
+        Arc::<str>::from(session_id),
+    );
     native
-        .agent_bound(move |_, steer| {
-            bound.set(Some(Arc::clone(steer)));
-        })
+        .agent_bound(move |_, steer| { bound.set(Some(Arc::clone(steer))); })
         .turn_hold(move |mut steered| {
-            let runtime = Arc::clone(&runtime);
-            let session_id = Arc::clone(&session_id);
-            let steer = Option::clone(&steer.get());
-            let watches = Arc::clone(&watches);
+            let (runtime, session_id, steer, watches) = (Arc::clone(&runtime), Arc::clone(&session_id), Option::clone(&steer.get()), Arc::clone(&watches));
             async move {
-                let steerable = subagent_hold
-                    || !crate::sim::mutated(crate::sim::Mutation::HeadlessHandHoldIgnoresSteer);
+                let steerable = subagent_hold || !crate::sim::mutated(crate::sim::Mutation::HeadlessHandHoldIgnoresSteer);
                 let mut errors = 0_u32;
                 loop {
                     let mut wait = watches.left().map_or(wait, |left| left.min(wait));
-                    if steerable {
-                        wait = wait.min(HELD_POLL);
-                    }
+                    if steerable { wait = wait.min(HELD_POLL); }
                     let jobs = match runtime.hand_notices(&session_id, wait).await {
-                        Ok(jobs) => {
-                            errors = 0;
-                            jobs
-                        }
+                        Ok(jobs) => { errors = 0; jobs }
                         Err(error) => {
                             nanocode_trace::warn!(target: "nanocode_claude", %error, "background job notices from the hand are unavailable");
                             if !subagent_hold {
                                 errors += 1;
-                                if errors >= MAX_HELD_ERRORS {
-                                    return;
-                                }
+                                if errors >= MAX_HELD_ERRORS { return; }
                             }
                             nanocode_platform::sleep(HELD_POLL).await;
-                            if steered.has_changed().unwrap_or(true) {
-                                return;
-                            }
+                            if steered.has_changed().unwrap_or(true) { return; }
                             continue;
                         }
                     };
                     let notices = watches.notices(&runtime, &session_id, jobs.notices).await;
-                    let prompt = match notices.is_empty() {
-                        true => watches.due(),
-                        false => None,
-                    };
+                    let prompt = notices.is_empty().then(|| watches.due()).flatten();
                     if notices.is_empty() && prompt.is_none() {
-                        if steerable && steered.has_changed().unwrap_or(true) {
-                            return;
-                        }
-                        if jobs.busy {
-                            continue;
-                        }
+                        if steerable && steered.has_changed().unwrap_or(true) { return; }
+                        if jobs.busy { continue; }
                         match watches.left() {
                             Some(left) => nanocode_sync::select! {
-                                _ = steered.changed(), if steerable => { return; },
-                                () = nanocode_platform::sleep(left) => { continue; },
+                                _ = steered.changed(), if steerable => return,
+                                () = nanocode_platform::sleep(left) => continue,
                             },
                             None => return,
                         }
@@ -341,9 +300,7 @@ fn hold_hand_jobs(
                             nanocode_trace::debug!("background job notice found no running turn");
                         }
                     }
-                    if let Some(prompt) = prompt
-                        && !steer(prompt).await
-                    {
+                    if let Some(prompt) = prompt && !steer(prompt).await {
                         nanocode_trace::debug!("scheduled wakeup found no running turn");
                     }
                     return;
@@ -351,14 +308,12 @@ fn hold_hand_jobs(
             }
         })
 }
-
 #[derive(Default)]
 struct Watches {
     monitors: nanocode_sync::Atom<Vec<Monitor>>,
     polls: std::sync::atomic::AtomicU64,
     wakeup: nanocode_sync::Atom<Option<Wakeup>>,
 }
-
 #[derive(Clone)]
 struct Monitor {
     call_id: String,
@@ -371,35 +326,29 @@ struct Monitor {
     started: std::time::SystemTime,
     timeout_ms: u64,
 }
-
 #[derive(Clone)]
 struct Wakeup {
     at: std::time::SystemTime,
     prompt: String,
 }
-
 impl Watches {
     fn left(&self) -> Option<std::time::Duration> {
-        self.wakeup.read(|wakeup| {
-            wakeup.as_ref().map(|wakeup| {
-                wakeup
-                    .at
-                    .duration_since(nanocode_platform::system_time())
+        self.wakeup.read(|w| {
+            w.as_ref().map(|w| {
+                w.at.duration_since(nanocode_platform::system_time())
                     .unwrap_or_default()
             })
         })
     }
-
     fn due(&self) -> Option<String> {
         let now = nanocode_platform::system_time();
-        self.wakeup.update(
-            |wakeup| match wakeup.as_ref().is_some_and(|wakeup| wakeup.at <= now) {
-                true => wakeup.take().map(|wakeup| wakeup.prompt),
-                false => None,
-            },
-        )
+        self.wakeup.update(|w| {
+            w.as_ref()
+                .is_some_and(|w| w.at <= now)
+                .then(|| w.take().map(|w| w.prompt))
+                .flatten()
+        })
     }
-
     async fn notices(
         &self,
         runtime: &ToolRuntime,
@@ -414,10 +363,10 @@ impl Watches {
                 continue;
             };
             let delivered = u64::from(!events.is_empty());
-            self.monitors.update(|monitors| {
-                if let Some(known) = monitors.iter_mut().find(|known| known.id == monitor.id) {
-                    known.read += read;
-                    known.events += delivered;
+            self.monitors.update(|ms| {
+                if let Some(k) = ms.iter_mut().find(|k| k.id == monitor.id) {
+                    k.read += read;
+                    k.events += delivered;
                 }
             });
             if !events.is_empty() {
@@ -425,26 +374,20 @@ impl Watches {
             }
         }
         for notice in notices {
-            let ended = self.monitors.update(|monitors| {
-                let at = monitors.iter().position(|monitor| {
-                    notice.contains(&format!("<task-id>{}</task-id>", monitor.id))
-                })?;
-                Some(monitors.remove(at))
+            let ended = self.monitors.update(|ms| {
+                let at = ms
+                    .iter()
+                    .position(|m| notice.contains(&format!("<task-id>{}</task-id>", m.id)))?;
+                Some(ms.remove(at))
             });
             texts.push(match ended {
-                Some(monitor) if monitor_expired(&monitor) => {
-                    monitor_notification(&monitor, &monitor_expiry(&monitor))
-                }
+                Some(m) if monitor_expired(&m) => monitor_notification(&m, &monitor_expiry(&m)),
                 _ => notice,
             });
         }
         texts
     }
 }
-
-const MONITOR_MAX_TIMEOUT_MS: u64 = 600_000;
-const WAKEUP_DELAY_SECONDS: std::ops::RangeInclusive<f64> = 60.0..=3600.0;
-
 fn watch_tools(
     native: ClaudeTools,
     runtime: &Arc<ToolRuntime>,
@@ -456,21 +399,21 @@ fn watch_tools(
     let wakeup = crate::upstream::tool_definition("ScheduleWakeup")
         .expect("upstream ScheduleWakeup definition")
         .clone();
-    let runtime = Arc::clone(runtime);
-    let started = Arc::clone(watches);
-    let scheduled = Arc::clone(watches);
+    let (runtime, started, scheduled) = (
+        Arc::clone(runtime),
+        Arc::clone(watches),
+        Arc::clone(watches),
+    );
     native
-        .tool_with_context(monitor, move |input, invocation| {
-            let runtime = Arc::clone(&runtime);
-            let watches = Arc::clone(&started);
-            async move { start_monitor(&runtime, &watches, &input, &invocation).await }
+        .tool_with_context(monitor, move |input, inv| {
+            let (r, w) = (Arc::clone(&runtime), Arc::clone(&started));
+            async move { start_monitor(&r, &w, &input, &inv).await }
         })
         .tool_with_context(wakeup, move |input, _| {
-            let watches = Arc::clone(&scheduled);
-            async move { schedule_wakeup(&watches, &input) }
+            let w = Arc::clone(&scheduled);
+            async move { schedule_wakeup(&w, &input) }
         })
 }
-
 async fn start_monitor(
     runtime: &ToolRuntime,
     watches: &Watches,
@@ -489,40 +432,32 @@ async fn start_monitor(
         .and_then(Value::as_str)
         .ok_or("Monitor needs a `description`.")?;
     let timeout_ms = match input.get("timeout_ms") {
-        Some(timeout) => timeout
+        Some(t) => t
             .as_u64()
             .or_else(|| {
-                timeout
-                    .as_f64()
-                    .filter(|number| number.is_finite() && *number >= 1.0)
-                    .map(|number| number.round().min(u64::MAX as f64) as u64)
+                t.as_f64()
+                    .filter(|n| n.is_finite() && *n >= 1.0)
+                    .map(|n| n.round().min(u64::MAX as f64) as u64)
             })
             .ok_or("`timeout_ms` must be a positive number of milliseconds.")?,
-        None => {
-            let schema = nanocode_backend_claude_tools::upstream::tool("Monitor").input_schema();
-            schema
-                .as_value()
-                .pointer("/properties/timeout_ms/default")
-                .and_then(Value::as_u64)
-                .expect("upstream Monitor default timeout")
-        }
+        None => nanocode_backend_claude_tools::upstream::tool("Monitor")
+            .input_schema()
+            .as_value()
+            .pointer("/properties/timeout_ms/default")
+            .and_then(Value::as_u64)
+            .expect("upstream Monitor default timeout"),
     }
     .min(MONITOR_MAX_TIMEOUT_MS);
-    let bash = json!({
-        "command": command,
-        "description": description,
-        "run_in_background": true,
-        "timeout": timeout_ms,
-    });
+    let bash = json!({"command": command, "description": description, "run_in_background": true, "timeout": timeout_ms});
     let call_id = format!("{}/start", invocation.call_id);
     let context = tool_context_as(invocation, &call_id).with_run_time(Some(
         nanocode_backend_claude_tools::tools::bash::direct_run_time(&bash),
     ));
-    let raw = serde_json::value::to_raw_value(&bash).map_err(|error| error.to_string())?;
+    let raw = serde_json::value::to_raw_value(&bash).map_err(|e| e.to_string())?;
     let mut output = runtime
         .execute_tool("Bash", ToolInput::Function(raw), context)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     if !output.success {
         return tool_reply(output);
     }
@@ -546,9 +481,7 @@ async fn start_monitor(
         started: nanocode_platform::system_time(),
         timeout_ms,
     };
-    watches
-        .monitors
-        .update(|monitors| monitors.push(monitor.clone()));
+    watches.monitors.update(|ms| ms.push(monitor.clone()));
     Ok(ClaudeToolReply {
         content: ToolResultContent::Text(format!(
             "Monitor started (task {id}, expires in {} unless the source ends first; you get one notice at expiry \u{2014} re-arm if you still need the watch). You will be notified on each event. Keep working \u{2014} do not poll or sleep. An event that arrives after your reply is not the user's reply.",
@@ -559,7 +492,6 @@ async fn start_monitor(
         structured_result: Some(json!({"taskId": id, "timeoutMs": timeout_ms})),
     })
 }
-
 async fn monitor_events(
     runtime: &ToolRuntime,
     session_id: &str,
@@ -585,7 +517,7 @@ async fn monitor_events(
         .execute_tool("Bash", ToolInput::Function(raw), context)
         .await
     {
-        Ok(output) => output,
+        Ok(o) => o,
         Err(error) => {
             nanocode_trace::warn!(target: "nanocode_claude", %error, task_id = %monitor.id, "monitor output could not be read from the hand");
             return None;
@@ -596,18 +528,16 @@ async fn monitor_events(
     let end = stdout.rfind('\n').map_or(0, |at| at + 1);
     let events = stdout[..end]
         .lines()
-        .filter(|line| {
-            !line.trim().is_empty()
-                && !nanocode_backend_claude_tools::tools::bash::closes_output(line)
+        .filter(|l| {
+            !l.trim().is_empty() && !nanocode_backend_claude_tools::tools::bash::closes_output(l)
         })
         .collect::<Vec<_>>()
         .join("\n");
     Some((events, end as u64))
 }
-
 fn monitor_notification(monitor: &Monitor, event: &str) -> String {
-    let escape = |text: &str| {
-        text.replace('&', "&amp;")
+    let escape = |t: &str| {
+        t.replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
     };
@@ -618,13 +548,11 @@ fn monitor_notification(monitor: &Monitor, event: &str) -> String {
         escape(event)
     )
 }
-
 fn monitor_expired(monitor: &Monitor) -> bool {
     nanocode_platform::system_time()
         .duration_since(monitor.started)
-        .is_ok_and(|elapsed| elapsed.as_millis() >= u128::from(monitor.timeout_ms))
+        .is_ok_and(|e| e.as_millis() >= u128::from(monitor.timeout_ms))
 }
-
 fn monitor_expiry(monitor: &Monitor) -> String {
     let after = whole_time(monitor.timeout_ms);
     match monitor.events {
@@ -634,26 +562,20 @@ fn monitor_expiry(monitor: &Monitor) -> String {
         1 => format!(
             "[Monitor expired after {after} with 1 event delivered. Re-arm it if you still need the watch.]"
         ),
-        events => format!(
-            "[Monitor expired after {after} with {events} events delivered. Re-arm it if you still need the watch.]"
+        n => format!(
+            "[Monitor expired after {after} with {n} events delivered. Re-arm it if you still need the watch.]"
         ),
     }
 }
-
-fn whole_time(milliseconds: u64) -> String {
-    let seconds = milliseconds / 1000;
-    [
-        (seconds / 3600, "h"),
-        (seconds / 60 % 60, "m"),
-        (seconds % 60, "s"),
-    ]
-    .into_iter()
-    .filter(|(count, _)| *count > 0)
-    .map(|(count, unit)| format!("{count}{unit}"))
-    .collect::<Vec<_>>()
-    .join(" ")
+fn whole_time(ms: u64) -> String {
+    let s = ms / 1000;
+    [(s / 3600, "h"), (s / 60 % 60, "m"), (s % 60, "s")]
+        .into_iter()
+        .filter(|(c, _)| *c > 0)
+        .map(|(c, u)| format!("{c}{u}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
-
 fn schedule_wakeup(
     watches: &Watches,
     input: &Value,
@@ -661,13 +583,14 @@ fn schedule_wakeup(
     let outcome = "Then write the loop's outcome for the user as ordinary visible response text \u{2014} and end the turn.";
     if input.get("stop").and_then(Value::as_bool) == Some(true) {
         let cancelled = watches.wakeup.update(Option::take).is_some();
-        let text = match cancelled {
-            true => format!(
+        let text = if cancelled {
+            format!(
                 "Loop stopped \u{2014} cancelled 1 pending wakeup(s); no further dynamic-loop wakeups scheduled. If you armed a Monitor for this loop, TaskStop it now. {outcome}"
-            ),
-            false => format!(
+            )
+        } else {
+            format!(
                 "Loop stopped \u{2014} any dynamic loop in this session is ended; there was no pending wakeup to cancel. If you armed a Monitor for this loop, TaskStop it now. {outcome}"
-            ),
+            )
         };
         return Ok(ClaudeToolReply {
             content: ToolResultContent::Text(text),
@@ -698,15 +621,16 @@ fn schedule_wakeup(
         at,
         prompt: prompt.to_owned(),
     }));
-    let note = match clamped == delay {
-        true => String::new(),
-        false => format!(" (clamped to {clamped}s from your requested value)"),
+    let note = if clamped == delay {
+        String::new()
+    } else {
+        format!(" (clamped to {clamped}s from your requested value)")
     };
     let unix = at
         .duration_since(nanocode_platform::UNIX_EPOCH)
         .unwrap_or_default();
-    let local = unix.as_secs() as i64 + i64::from(nanocode_platform::utc_offset_seconds(at));
-    let day = local.rem_euclid(86_400);
+    let day = (unix.as_secs() as i64 + i64::from(nanocode_platform::utc_offset_seconds(at)))
+        .rem_euclid(86_400);
     Ok(ClaudeToolReply {
         content: ToolResultContent::Text(format!(
             "Next wakeup scheduled for {:02}:{:02}:{:02} (in {}s){note}. If you owe the user a status update this tick, write it now as ordinary response text; then end the turn \u{2014} the harness re-invokes you when the wakeup fires or a task-notification arrives.",
@@ -717,14 +641,11 @@ fn schedule_wakeup(
         )),
         is_error: false,
         metadata: None,
-        structured_result: Some(json!({
-            "clampedDelaySeconds": clamped,
-            "scheduledFor": unix.as_millis() as u64,
-            "wasClamped": clamped != delay,
-        })),
+        structured_result: Some(
+            json!({"clampedDelaySeconds": clamped, "scheduledFor": unix.as_millis() as u64, "wasClamped": clamped != delay}),
+        ),
     })
 }
-
 fn catalog(
     mut native: ClaudeTools,
     runtime: &Arc<ToolRuntime>,
@@ -733,14 +654,7 @@ fn catalog(
     watches: Option<Option<&Arc<Watches>>>,
 ) -> Result<ClaudeTools> {
     for definition in flatten(runtime.model_specs(session_id)) {
-        let strict = match &definition {
-            RuntimeDefinition::Function {
-                strict: true,
-                parameters,
-                ..
-            } if !recursive_schema(parameters.as_value()) => Some(true),
-            _ => None,
-        };
+        let strict = matches!(&definition, RuntimeDefinition::Function { strict: true, parameters, .. } if !recursive_schema(parameters.as_value())).then_some(true);
         let (name, description, input_schema, call) = match definition {
             RuntimeDefinition::Custom {
                 name, description, ..
@@ -796,10 +710,9 @@ fn catalog(
             cache_control: None,
         };
         let runtime = Arc::clone(runtime);
-        native = native.tool_with_context(definition, move |input, invocation| {
-            let runtime = Arc::clone(&runtime);
-            let call = call.clone();
-            async move { call.run(&runtime, input, &invocation).await }
+        native = native.tool_with_context(definition, move |input, inv| {
+            let (r, call) = (Arc::clone(&runtime), call.clone());
+            async move { call.run(&r, input, &inv).await }
         });
     }
     if let Some(Some(watches)) = watches
@@ -809,20 +722,17 @@ fn catalog(
     }
     Ok(native)
 }
-
 #[derive(Clone)]
 enum Call {
     Exec,
     Wait,
     Function(Arc<str>),
 }
-
 struct RuntimeGuard {
     control: nanocode_tool_host::runtime::ToolRuntimeControl,
     #[cfg(not(target_family = "wasm"))]
     cancel_on_drop: bool,
 }
-
 #[cfg(not(target_family = "wasm"))]
 impl Drop for RuntimeGuard {
     fn drop(&mut self) {
@@ -835,7 +745,6 @@ impl Drop for RuntimeGuard {
         }
     }
 }
-
 impl Call {
     async fn run(
         self,
@@ -843,7 +752,7 @@ impl Call {
         input: Value,
         invocation: &ClaudeToolInvocation,
     ) -> std::result::Result<ClaudeToolReply, String> {
-        let context = tool_context(invocation);
+        let context = tool_context_as(invocation, &invocation.call_id);
         let mut progress = Progress(invocation.progress.as_ref());
         let execution = match self {
             Self::Exec => {
@@ -870,17 +779,15 @@ impl Call {
                     .await
             }
             Self::Function(name) => {
-                let context = match &*name {
-                    "Bash" => context.with_run_time(Some(
+                let context = if &*name == "Bash" {
+                    context.with_run_time(Some(
                         nanocode_backend_claude_tools::tools::bash::direct_run_time(&input),
-                    )),
-                    _ => context,
+                    ))
+                } else {
+                    context
                 };
-                // The tool decodes its input from the response record's own bytes when they are
-                // the input, and else from one copy: either way the value goes first, so a large
-                // input is held at most once beside its record while the tool decodes and runs.
-                let recorded = invocation.recorded_input.as_ref().and_then(|recorded| {
-                    nanocode_tools::SharedJson::new(recorded.owner().clone(), recorded.range()).ok()
+                let recorded = invocation.recorded_input.as_ref().and_then(|r| {
+                    nanocode_tools::SharedJson::new(r.owner().clone(), r.range()).ok()
                 });
                 let input = match recorded {
                     Some(recorded) => {
@@ -889,34 +796,34 @@ impl Call {
                     }
                     None => {
                         let raw = nanocode_agent_core::events::exact_raw_value(&input)
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|e| e.to_string())?;
                         drop(input);
                         ToolInput::Function(raw)
                     }
                 };
-                let output = runtime
-                    .execute_tool(&name, input, context)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                return tool_reply(output);
+                return tool_reply(
+                    runtime
+                        .execute_tool(&name, input, context)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                );
             }
         }
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
         Ok(code_reply(execution, &invocation.call_id))
     }
-
     async fn recover(
         runtime: &ToolRuntime,
         name: &str,
         invocation: &ClaudeToolInvocation,
     ) -> std::result::Result<ClaudeToolReply, String> {
-        let context = tool_context(invocation);
+        let context = tool_context_as(invocation, &invocation.call_id);
         if matches!(name, "exec" | "wait") {
             return match runtime.recover_code(context).await {
-                Ok(Some(execution)) => Ok(code_reply(execution, &invocation.call_id)),
+                Ok(Some(exec)) => Ok(code_reply(exec, &invocation.call_id)),
                 Ok(None) => Err("not recovered".into()),
-                Err(error) if error.is_unsent() => Err(crate::agent::NOT_DISPATCHED.into()),
-                Err(error) => Err(error.to_string()),
+                Err(e) if e.is_unsent() => Err(crate::agent::NOT_DISPATCHED.into()),
+                Err(e) => Err(e.to_string()),
             };
         }
         match runtime.recover_tool(name, context).await {
@@ -925,11 +832,6 @@ impl Call {
         }
     }
 }
-
-fn tool_context(invocation: &ClaudeToolInvocation) -> ToolContext<'_> {
-    tool_context_as(invocation, &invocation.call_id)
-}
-
 fn tool_context_as<'a>(invocation: &'a ClaudeToolInvocation, call_id: &'a str) -> ToolContext<'a> {
     ToolContext::new(
         &invocation.model,
@@ -943,15 +845,14 @@ fn tool_context_as<'a>(invocation: &'a ClaudeToolInvocation, call_id: &'a str) -
     .with_host_context(invocation.host_context.as_deref())
     .with_instruction_revision(invocation.instruction_revision)
 }
-
 pub(crate) fn tool_reply(mut output: ToolOutput) -> std::result::Result<ClaudeToolReply, String> {
     let structured_result = Some(output.take_structured_result());
     let metadata = output
         .metadata
         .take()
-        .map(|value| serde_json::from_str(value.get()))
+        .map(|v| serde_json::from_str(v.get()))
         .transpose()
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     Ok(reply(
         output.output,
         output.success,
@@ -959,19 +860,16 @@ pub(crate) fn tool_reply(mut output: ToolOutput) -> std::result::Result<ClaudeTo
         structured_result,
     ))
 }
-
 struct Progress<'a>(Option<&'a ClaudeToolProgress>);
-
 impl CodeModeObserver for Progress<'_> {
     fn cell_terminated(&mut self, origin_call_id: &str, output: &str) {
-        if let Some(progress) = self.0 {
-            progress.update(ClaudeNestedToolUpdate::Terminated {
+        if let Some(p) = self.0 {
+            p.update(ClaudeNestedToolUpdate::Terminated {
                 call_id: origin_call_id.to_owned(),
                 output: output.to_owned(),
             });
         }
     }
-
     fn update(&mut self, update: CodeModeUpdate<'_>) {
         let Some(progress) = self.0 else {
             return;
@@ -989,187 +887,160 @@ impl CodeModeObserver for Progress<'_> {
             CodeModeUpdate::NestedCallCompleted(call) => ClaudeNestedToolUpdate::Completed(
                 nested_call(call, call.input.clone(), call.structured_result.clone()),
             ),
-            CodeModeUpdate::Notification(notification) => ClaudeNestedToolUpdate::Notification {
-                call_id: notification.call_id.clone(),
-                text: notification.text.clone(),
+            CodeModeUpdate::Notification(n) => ClaudeNestedToolUpdate::Notification {
+                call_id: n.call_id.clone(),
+                text: n.text.clone(),
             },
         });
     }
 }
-
 fn nested_call(call: &NestedToolCall, input: Value, structured_result: Value) -> Value {
-    let mut fields = serde_json::Map::new();
-    fields.insert("call_id".into(), call.call_id.as_str().into());
-    fields.insert("name".into(), call.name.as_str().into());
-    fields.insert("input".into(), input);
-    fields.insert("output".into(), json!(call.output));
-    fields.insert("structured_result".into(), structured_result);
-    fields.insert("metadata".into(), json!(call.metadata));
-    fields.insert("success".into(), call.success.into());
-    fields.insert("started_after_ns".into(), call.started_after_ns.into());
-    fields.insert("duration_ns".into(), call.duration_ns.into());
-    Value::Object(fields)
+    json!({
+        "call_id": call.call_id,
+        "name": call.name,
+        "input": input,
+        "output": call.output,
+        "structured_result": structured_result,
+        "metadata": call.metadata,
+        "success": call.success,
+        "started_after_ns": call.started_after_ns,
+        "duration_ns": call.duration_ns,
+    })
 }
-
+fn surface_read_items(
+    content: &mut ToolResultContent,
+    items: Vec<ToolOutputContent>,
+    limit: usize,
+    notice: impl FnOnce(usize) -> String,
+) {
+    if items.is_empty() {
+        return;
+    }
+    if let ToolResultContent::Text(text) = content {
+        let text = match std::mem::take(text) {
+            t if t.is_empty() => "(no text output)".to_owned(),
+            t => t,
+        };
+        *content = ToolResultContent::Blocks(vec![json!({"type": "text", "text": text})]);
+    }
+    if let ToolResultContent::Blocks(blocks) = content {
+        let omitted = items.len().saturating_sub(limit);
+        blocks.extend(items.into_iter().take(limit).map(block));
+        if omitted > 0 {
+            blocks.push(json!({"type": "text", "text": notice(omitted)}));
+        }
+    }
+}
 fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolReply {
-    let emitted_images = match &execution.output {
+    let mut seen_images: std::collections::HashSet<String> = match &execution.output {
         ToolOutputBody::Content(items) => items
             .iter()
-            .filter_map(|item| match item {
+            .filter_map(|i| match i {
                 ToolOutputContent::InputImage { image_url, .. } => Some(image_url.clone()),
                 _ => None,
             })
-            .collect::<std::collections::HashSet<_>>(),
-        ToolOutputBody::Text(_) => std::collections::HashSet::new(),
+            .collect(),
+        ToolOutputBody::Text(_) => Default::default(),
     };
-    let mut seen_images = emitted_images;
-    let images = execution
+    let (mut images, mut documents) = (Vec::new(), Vec::new());
+    for item in execution
         .nested_calls
         .iter()
-        .filter(|call| call.name == "Read")
-        .filter_map(|call| match &call.output {
+        .filter(|c| c.name == "Read")
+        .filter_map(|c| match &c.output {
             ToolOutputBody::Content(items) => Some(items),
             ToolOutputBody::Text(_) => None,
         })
         .flatten()
-        .filter(|item| match item {
-            ToolOutputContent::InputImage { image_url, .. } => {
-                seen_images.insert(image_url.clone())
+    {
+        match item {
+            ToolOutputContent::InputImage { image_url, .. }
+                if seen_images.insert(image_url.clone()) =>
+            {
+                images.push(item.clone())
             }
-            _ => false,
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let documents = execution
-        .nested_calls
-        .iter()
-        .filter(|call| call.name == "Read")
-        .filter_map(|call| match &call.output {
-            ToolOutputBody::Content(items) => Some(items),
-            ToolOutputBody::Text(_) => None,
-        })
-        .flatten()
-        .filter(|item| matches!(item, ToolOutputContent::InputFile { .. }))
-        .cloned()
-        .collect::<Vec<_>>();
-    let calls = execution
+            ToolOutputContent::InputFile { .. } => documents.push(item.clone()),
+            _ => {}
+        }
+    }
+    let calls: Vec<Value> = execution
         .nested_calls
         .iter_mut()
         .map(|call| {
-            let input = std::mem::take(&mut call.input);
-            let structured_result = std::mem::take(&mut call.structured_result);
-            nested_call(call, input, structured_result)
+            let (input, sr) = (
+                std::mem::take(&mut call.input),
+                std::mem::take(&mut call.structured_result),
+            );
+            nested_call(call, input, sr)
         })
         .collect();
-    let mut code = serde_json::Map::new();
-    code.insert("calls".into(), Value::Array(calls));
-    code.insert(
-        "origin_call_id".into(),
-        execution
-            .cell
-            .as_ref()
-            .map_or(call_id, |cell| cell.origin_call_id.as_str())
-            .into(),
-    );
-    code.insert(
-        "running".into(),
-        execution
-            .cell
-            .as_ref()
-            .is_some_and(|cell| cell.running)
-            .into(),
-    );
+    let mut code = json!({
+        "calls": calls,
+        "origin_call_id": execution.cell.as_ref().map_or(call_id, |c| c.origin_call_id.as_str()),
+        "running": execution.cell.as_ref().is_some_and(|c| c.running),
+    });
     if execution.truncated {
-        code.insert("truncated".into(), Value::Bool(true));
+        code["truncated"] = Value::Bool(true);
     }
-    let mut metadata = serde_json::Map::new();
-    metadata.insert("_nanocode_code".into(), Value::Object(code));
     let mut reply = reply(
         execution.output,
         execution.success,
-        Some(Value::Object(metadata)),
+        Some(json!({"_nanocode_code": code})),
         None,
     );
     if !execution.notifications.is_empty()
         && let ToolResultContent::Text(text) = &mut reply.content
     {
         let body = std::mem::take(text);
-        let initial = if body.is_empty() {
+        reply.content = ToolResultContent::Blocks(if body.is_empty() {
             Vec::new()
         } else {
             vec![json!({"type": "text", "text": body})]
-        };
-        reply.content = ToolResultContent::Blocks(initial);
+        });
     }
     if let ToolResultContent::Blocks(blocks) = &mut reply.content {
         blocks.extend(
             execution
                 .notifications
                 .into_iter()
-                .map(|notification| json!({"type": "text", "text": notification.text})),
+                .map(|n| json!({"type": "text", "text": n.text})),
         );
     }
-    if !images.is_empty() {
-        if let ToolResultContent::Text(text) = &mut reply.content {
-            let text = match std::mem::take(text) {
-                text if text.is_empty() => "(no text output)".to_owned(),
-                text => text,
-            };
-            reply.content = ToolResultContent::Blocks(vec![json!({"type": "text", "text": text})]);
-        }
-        if let ToolResultContent::Blocks(blocks) = &mut reply.content {
-            let omitted = images.len().saturating_sub(SURFACED_IMAGES);
-            blocks.extend(images.into_iter().take(SURFACED_IMAGES).map(block));
-            if omitted > 0 {
-                blocks.push(json!({"type": "text", "text": format!("[{omitted} more image(s) from inner Read calls not shown — an exec result surfaces at most {SURFACED_IMAGES} images; read fewer images per call]")}));
-            }
-        }
-    }
-    if !documents.is_empty() {
-        if let ToolResultContent::Text(text) = &mut reply.content {
-            let text = match std::mem::take(text) {
-                text if text.is_empty() => "(no text output)".to_owned(),
-                text => text,
-            };
-            reply.content = ToolResultContent::Blocks(vec![json!({"type": "text", "text": text})]);
-        }
-        if let ToolResultContent::Blocks(blocks) = &mut reply.content {
-            let omitted = documents.len().saturating_sub(SURFACED_DOCUMENTS);
-            blocks.extend(documents.into_iter().take(SURFACED_DOCUMENTS).map(block));
-            if omitted > 0 {
-                blocks.push(json!({"type": "text", "text": format!("[{omitted} more PDF document(s) from inner Read calls not shown \u{2014} an exec result surfaces at most {SURFACED_DOCUMENTS} documents; read fewer PDFs per call]")}));
-            }
-        }
-    }
+    surface_read_items(&mut reply.content, images, SURFACED_IMAGES, |n| {
+        format!(
+            "[{n} more image(s) from inner Read calls not shown — an exec result surfaces at most {SURFACED_IMAGES} images; read fewer images per call]"
+        )
+    });
+    surface_read_items(&mut reply.content, documents, SURFACED_DOCUMENTS, |n| {
+        format!(
+            "[{n} more PDF document(s) from inner Read calls not shown \u{2014} an exec result surfaces at most {SURFACED_DOCUMENTS} documents; read fewer PDFs per call]"
+        )
+    });
     reply
 }
-
 fn flatten(definitions: Vec<RuntimeDefinition>) -> Vec<RuntimeDefinition> {
     let mut flat = Vec::new();
-    for definition in definitions {
-        match definition {
+    for def in definitions {
+        match def {
             RuntimeDefinition::Namespace {
-                name: namespace,
-                tools,
-                ..
+                name: ns, tools, ..
             } => {
                 for mut tool in tools {
                     match &mut tool {
                         RuntimeDefinition::Function { name, .. }
                         | RuntimeDefinition::Custom { name, .. } => {
-                            *name = format!("{namespace}__{name}").into();
+                            *name = format!("{ns}__{name}").into()
                         }
                         _ => continue,
                     }
                     flat.push(tool);
                 }
             }
-            definition => flat.push(definition),
+            def => flat.push(def),
         }
     }
     flat
 }
-
 pub(crate) fn reply(
     output: ToolOutputBody,
     success: bool,
@@ -1189,20 +1060,18 @@ pub(crate) fn reply(
         structured_result,
     }
 }
-
 fn block(item: ToolOutputContent) -> Value {
     match item {
         ToolOutputContent::InputText { text } => json!({"type": "text", "text": text}),
         ToolOutputContent::InputImage { image_url, .. } => {
             match image_url
                 .get(..5)
-                .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
+                .filter(|s| s.eq_ignore_ascii_case("data:"))
                 .map(|_| image_url[5..].split_once(";base64,"))
             {
-                Some(Some((media_type, data))) => json!({
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": media_type, "data": data},
-                }),
+                Some(Some((media_type, data))) => {
+                    json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+                }
                 Some(None) => json!({"type": "text", "text": IMAGE_UNPROCESSABLE}),
                 None => json!({"type": "image", "source": {"type": "url", "url": image_url}}),
             }
@@ -1214,61 +1083,49 @@ fn block(item: ToolOutputContent) -> Value {
         ToolOutputContent::InputFile { file_data, .. } => {
             match file_data
                 .strip_prefix("data:")
-                .and_then(|rest| rest.split_once(";base64,"))
+                .and_then(|r| r.split_once(";base64,"))
             {
-                Some((media_type, data)) if media_type == "text/plain" => {
-                    match nanocode_sys::base64::STANDARD.decode(data) {
-                        Ok(bytes) => json!({
-                            "type": "document",
-                            "source": {
-                                "type": "text",
-                                "media_type": "text/plain",
-                                "data": String::from_utf8_lossy(&bytes),
-                            },
-                        }),
-                        Err(_) => json!({"type": "text", "text": file_data}),
+                Some(("text/plain", data)) => match nanocode_sys::base64::STANDARD.decode(data) {
+                    Ok(bytes) => {
+                        json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": String::from_utf8_lossy(&bytes)}})
                     }
+                    Err(_) => json!({"type": "text", "text": file_data}),
+                },
+                Some((media_type, data)) => {
+                    json!({"type": "document", "source": {"type": "base64", "media_type": media_type, "data": data}})
                 }
-                Some((media_type, data)) => json!({
-                    "type": "document",
-                    "source": {"type": "base64", "media_type": media_type, "data": data},
-                }),
                 None => json!({"type": "document", "source": {"type": "url", "url": file_data}}),
             }
         }
-        other => json!({
-            "type": "text",
-            "text": serde_json::to_string(&other).unwrap_or_default(),
-        }),
+        other => json!({"type": "text", "text": serde_json::to_string(&other).unwrap_or_default()}),
     }
 }
-
 fn recursive_schema(schema: &Value) -> bool {
-    fn visit(value: &Value, root: &Value, references: &mut Vec<String>) -> bool {
+    fn visit(value: &Value, root: &Value, refs: &mut Vec<String>) -> bool {
         match value {
-            Value::Object(object) => {
-                if let Some(reference) = object.get("$ref").and_then(Value::as_str)
-                    && let Some(pointer) = reference.strip_prefix('#')
-                    && let Some(target) = root.pointer(pointer)
+            Value::Object(obj) => {
+                if let Some(r) = obj.get("$ref").and_then(Value::as_str)
+                    && let Some(ptr) = r.strip_prefix('#')
+                    && let Some(target) = root.pointer(ptr)
                 {
-                    if references.iter().any(|active| active == reference) {
+                    if refs.iter().any(|a| a == r) {
                         return true;
                     }
-                    references.push(reference.to_owned());
-                    let recursive = visit(target, root, references);
-                    references.pop();
-                    if recursive {
+                    refs.push(r.to_owned());
+                    let rec = visit(target, root, refs);
+                    refs.pop();
+                    if rec {
                         return true;
                     }
                 }
-                object.iter().any(|(key, value)| {
+                obj.iter().any(|(k, v)| {
                     !matches!(
-                        key.as_str(),
+                        k.as_str(),
                         "$defs" | "definitions" | "const" | "enum" | "default" | "examples"
-                    ) && visit(value, root, references)
+                    ) && visit(v, root, refs)
                 })
             }
-            Value::Array(values) => values.iter().any(|value| visit(value, root, references)),
+            Value::Array(vals) => vals.iter().any(|v| visit(v, root, refs)),
             _ => false,
         }
     }

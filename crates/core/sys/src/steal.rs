@@ -49,11 +49,9 @@ impl<T> Ring<T> {
     fn address(&self) -> usize {
         ptr::from_ref(self).addr()
     }
-
     const fn capacity(&self) -> u32 {
         self.mask + 1
     }
-
     fn check(&self, owner: &Owner) {
         assert_eq!(
             owner.ring,
@@ -61,28 +59,24 @@ impl<T> Ring<T> {
             "an owner pushes and pops only its own ring"
         );
     }
-
     pub fn owner(&self) -> Option<Owner> {
         (!self.owned.swap(true, Ordering::AcqRel)).then(|| Owner {
             ring: self.address(),
         })
     }
-
     pub fn len(&self) -> usize {
-        let (_, real) = unpack(self.head.load(Ordering::Acquire));
-        self.tail.load(Ordering::Acquire).wrapping_sub(real) as usize
+        self.tail
+            .load(Ordering::Acquire)
+            .wrapping_sub(unpack(self.head.load(Ordering::Acquire)).1) as usize
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
-    fn write(&self, position: u32, value: T) {
-        unsafe { (*self.buffer[(position & self.mask) as usize].get()).write(value) };
+    fn write(&self, pos: u32, value: T) {
+        unsafe { (*self.buffer[(pos & self.mask) as usize].get()).write(value) };
     }
-
-    fn read(&self, position: u32) -> T {
-        unsafe { (*self.buffer[(position & self.mask) as usize].get()).assume_init_read() }
+    fn read(&self, pos: u32) -> T {
+        unsafe { (*self.buffer[(pos & self.mask) as usize].get()).assume_init_read() }
     }
 
     pub fn push(&self, owner: &mut Owner, value: T) -> Result<(), T> {
@@ -100,7 +94,7 @@ impl<T> Ring<T> {
     pub fn pop(&self, owner: &mut Owner) -> Option<T> {
         self.check(owner);
         let mut head = self.head.load(Ordering::Acquire);
-        let position = loop {
+        loop {
             let (steal, real) = unpack(head);
             if real == self.tail.load(Ordering::Relaxed) {
                 return None;
@@ -116,11 +110,10 @@ impl<T> Ring<T> {
                 .head
                 .compare_exchange(head, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => break real,
+                Ok(_) => return Some(self.read(real)),
                 Err(actual) => head = actual,
             }
-        };
-        Some(self.read(position))
+        }
     }
 
     fn claim(&self, half: bool) -> Option<(u32, u32)> {
@@ -139,11 +132,12 @@ impl<T> Ring<T> {
             if count == 0 {
                 return None;
             }
-            let next = pack(steal, real.wrapping_add(count));
-            match self
-                .head
-                .compare_exchange(head, next, Ordering::AcqRel, Ordering::Acquire)
-            {
+            match self.head.compare_exchange(
+                head,
+                pack(steal, real.wrapping_add(count)),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => return Some((real, count)),
                 Err(actual) => head = actual,
             }
@@ -207,12 +201,10 @@ impl<T> Ring<T> {
 
 impl<T> Drop for Ring<T> {
     fn drop(&mut self) {
-        let (_, real) = unpack(*self.head.get_mut());
-        let tail = *self.tail.get_mut();
-        let mut position = real;
-        while position != tail {
-            drop(self.read(position));
-            position = position.wrapping_add(1);
+        let (mut pos, tail) = (unpack(*self.head.get_mut()).1, *self.tail.get_mut());
+        while pos != tail {
+            drop(self.read(pos));
+            pos = pos.wrapping_add(1);
         }
     }
 }

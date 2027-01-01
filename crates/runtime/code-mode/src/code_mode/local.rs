@@ -4,15 +4,13 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
-use nanocode_sync::Atom;
-use nanocode_sync::FutureExt;
+use nanocode_sync::{Atom, FutureExt};
 use serde_json::{Value, json, value::RawValue};
 
-use super::{
-    CellJournals, CodeModeExecution, CodeModeObserver, CodeModeRuntime, IgnoreCodeModeUpdates,
-};
+use super::{CellJournals, CodeModeExecution, CodeModeObserver, CodeModeRuntime, NoopObserver};
 use crate::{
     CodeModeToolset, Tool, ToolContext, ToolDefinition, ToolOutput,
     code_mode_description::normalize_identifier,
@@ -22,6 +20,9 @@ use crate::{
     },
 };
 
+type Hands = (Arc<str>, Arc<dyn HandCalls>);
+type Stored = Arc<Atom<HashMap<String, Arc<RawValue>>>>;
+
 #[derive(Default)]
 pub struct LocalCells {
     sessions: Atom<HashMap<Arc<str>, Arc<LocalSession>>>,
@@ -29,13 +30,9 @@ pub struct LocalCells {
     host_tools: Vec<Arc<dyn Tool>>,
     hands: Atom<Option<Hands>>,
     journals: Option<CellJournals>,
-    default_yield: Option<std::time::Duration>,
+    default_yield: Option<Duration>,
     stored: Atom<HashMap<Arc<str>, Stored>>,
 }
-
-type Hands = (Arc<str>, Arc<dyn HandCalls>);
-
-type Stored = Arc<Atom<HashMap<String, Arc<RawValue>>>>;
 
 struct LocalSession {
     runtime: CodeModeRuntime,
@@ -67,7 +64,7 @@ impl LocalCells {
     }
 
     #[must_use]
-    pub const fn default_yield(mut self, after: std::time::Duration) -> Self {
+    pub const fn default_yield(mut self, after: Duration) -> Self {
         self.default_yield = Some(after);
         self
     }
@@ -80,26 +77,28 @@ impl LocalCells {
         ))
     }
 
+    fn existing(&self, session_id: &str) -> Option<Arc<LocalSession>> {
+        self.sessions.read(|s| s.get(session_id).cloned())
+    }
+
     fn session(&self, session_id: &str) -> Arc<LocalSession> {
         if let Some(session) = self.existing(session_id) {
             return session;
         }
         let stored = self
             .stored
-            .update(|stored| Arc::clone(stored.entry(Arc::from(session_id)).or_default()));
+            .update(|s| Arc::clone(s.entry(Arc::from(session_id)).or_default()));
         self.sessions.update(|sessions| {
             Arc::clone(sessions.entry(Arc::from(session_id)).or_insert_with(|| {
                 let turn = Arc::new(AtomicU64::new(0));
-                let runtime = CodeModeRuntime::new_with_turn(Arc::clone(&turn))
+                let mut runtime = CodeModeRuntime::new_with_turn(Arc::clone(&turn))
                     .with_stored(Arc::clone(&stored));
-                let runtime = match &self.prelude {
-                    Some(prelude) => runtime.with_prelude(Arc::clone(prelude)),
-                    None => runtime,
-                };
-                let mut runtime = match &self.journals {
-                    Some(journals) => runtime.with_journals(journals.clone()),
-                    None => runtime,
-                };
+                if let Some(prelude) = &self.prelude {
+                    runtime = runtime.with_prelude(Arc::clone(prelude));
+                }
+                if let Some(journals) = &self.journals {
+                    runtime = runtime.with_journals(journals.clone());
+                }
                 if let Some(after) = self.default_yield {
                     runtime.set_default_yield(after);
                 }
@@ -110,17 +109,70 @@ impl LocalCells {
 
     fn release_stored(&self, session_id: &str) {
         self.stored.update(|stored| {
-            if stored.get(session_id).is_some_and(|values| {
-                Arc::strong_count(values) == 1 && values.read(HashMap::is_empty)
-            }) {
+            if stored
+                .get(session_id)
+                .is_some_and(|v| Arc::strong_count(v) == 1 && v.read(HashMap::is_empty))
+            {
                 stored.remove(session_id);
             }
         });
     }
 
-    fn existing(&self, session_id: &str) -> Option<Arc<LocalSession>> {
-        self.sessions
-            .read(|sessions| sessions.get(session_id).cloned())
+    fn cancel_session<'a>(
+        &'a self,
+        session_id: &'a str,
+        turn_only: bool,
+        observer: Option<&'a mut dyn CodeModeObserver>,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        let session = if turn_only {
+            self.existing(session_id)
+        } else {
+            self.sessions.update(|s| s.remove(session_id))
+        };
+        Box::pin(async move {
+            if let Some(s) = session {
+                if turn_only {
+                    s.runtime
+                        .control()
+                        .terminate_turn(s.turn.load(Ordering::Acquire), observer)
+                        .await;
+                } else {
+                    s.runtime.control().terminate_all(observer).await;
+                }
+            }
+            if !turn_only {
+                self.release_stored(session_id);
+            }
+            Ok(())
+        })
+    }
+
+    fn recover_inner<'a>(
+        &'a self,
+        context: ToolContext<'a>,
+        tools: Option<Vec<Arc<dyn Tool>>>,
+    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+        let session = self.session(context.session_id());
+        let toolset = self.toolset(tools.clone().unwrap_or_default());
+        let owned = OwnedToolContext::from_context(context);
+        Box::pin(async move {
+            if let Some(tools) = tools {
+                self.adopt(context, tools).await;
+            }
+            let (session_id, call_id) = (owned.session_id.clone(), owned.call_id.clone());
+            let recovered = session
+                .runtime
+                .recover_with_updates(toolset, owned, &mut NoopObserver)
+                .await;
+            match recovered {
+                None if session.runtime.never_recorded(&session_id, &call_id) => {
+                    Err(CodeModeHostError::unrecorded(
+                        "the cell recorded no call before its host stopped, so none of its calls ran",
+                    ))
+                }
+                recovered => Ok(recovered),
+            }
+        })
     }
 }
 
@@ -133,18 +185,33 @@ struct LocalTools {
 impl LocalTools {
     fn new(tools: Vec<Arc<dyn Tool>>, host_tools: &[Arc<dyn Tool>], hands: Option<Hands>) -> Self {
         let defined = |tool: Arc<dyn Tool>| {
-            let definition = tool.definition();
-            (tool, definition)
+            let def = tool.definition();
+            (tool, def)
         };
         Self {
             tools: tools
                 .into_iter()
                 .map(defined)
-                .filter(|(_, definition)| !host_owned_name(definition.name()))
+                .filter(|(_, d)| !host_owned_name(d.name()))
                 .collect(),
             host: host_tools.iter().cloned().map(defined).collect(),
             hands,
         }
+    }
+
+    fn route_hand(
+        &self,
+        found: Option<&(Arc<dyn Tool>, ToolDefinition)>,
+        name: &str,
+        input: Value,
+    ) -> Result<(Value, Option<(&Arc<dyn HandCalls>, String)>), ToolOutput> {
+        let Some((here, hands)) = &self.hands else {
+            return Ok((input, None));
+        };
+        let declared = found.is_some_and(|(_, def)| declares_hand(def));
+        let (input, hand) = take_hand(declared, hands.auto(name), input)?;
+        let remote = hand.filter(|h| h != here.as_ref() && !hands.here(h));
+        Ok((input, remote.map(|h| (hands, h))))
     }
 }
 
@@ -153,9 +220,9 @@ impl CodeModeToolset for LocalTools {
         let mut seen = HashSet::new();
         self.tools
             .iter()
-            .filter(|(_, definition)| seen.insert(normalize_identifier(definition.name())))
-            .filter_map(|(_, definition)| {
-                let kind = match definition {
+            .filter(|(_, d)| seen.insert(normalize_identifier(d.name())))
+            .filter_map(|(_, d)| {
+                let kind = match d {
                     ToolDefinition::Function { .. } | ToolDefinition::ToolSearch { .. } => {
                         "function"
                     }
@@ -164,14 +231,14 @@ impl CodeModeToolset for LocalTools {
                         return None;
                     }
                 };
-                let name = definition.name();
+                let name = d.name();
                 Some(json!({
                     "name": normalize_identifier(name),
                     "tool_name": name,
-                    "description": definition.description(),
+                    "description": d.description(),
                     "kind": kind,
-                    "input_schema": definition.parameters().map(|schema| schema.as_value()),
-                    "output_schema": definition.output_schema().map(|schema| schema.as_value()),
+                    "input_schema": d.parameters().map(|s| s.as_value()),
+                    "output_schema": d.output_schema().map(|s| s.as_value()),
                 }))
             })
             .collect()
@@ -184,17 +251,13 @@ impl CodeModeToolset for LocalTools {
         context: ToolContext<'a>,
     ) -> HostFuture<'a, ToolOutput> {
         let found = find(&self.tools, name);
-        let Some((here, hands)) = &self.hands else {
-            return execute(found, name, input, context);
-        };
-        let declared = found.is_some_and(|(_, definition)| declares_hand(definition));
-        match take_hand(declared, hands.auto(name), input) {
+        match self.route_hand(found, name, input) {
             Err(_) if found.is_none() => Box::pin(async move { tool_not_available(name) }),
             Err(output) => Box::pin(async move { output }),
-            Ok((input, Some(hand))) if hand != here.as_ref() && !hands.here(&hand) => {
+            Ok((input, Some((hands, hand)))) => {
                 Box::pin(async move { hands.call(&hand, name, input, context).await })
             }
-            Ok((input, _)) => execute(found, name, input, context),
+            Ok((input, None)) => execute(found, name, input, context),
         }
     }
 
@@ -210,8 +273,7 @@ impl CodeModeToolset for LocalTools {
                     ToolOutput::error("cross-hand copy is not available in this host")
                 });
             };
-            let here = Arc::clone(here);
-            let hands = Arc::clone(hands);
+            let (here, hands) = (Arc::clone(here), Arc::clone(hands));
             return Box::pin(async move {
                 let req = match crate::remote::parse_copy_request(input) {
                     Ok(req) => req,
@@ -228,8 +290,12 @@ impl CodeModeToolset for LocalTools {
                     .await
             });
         }
-        let found = find(&self.host, name).or_else(|| find(&self.tools, name));
-        execute(found, name, input, context)
+        execute(
+            find(&self.host, name).or_else(|| find(&self.tools, name)),
+            name,
+            input,
+            context,
+        )
     }
 
     fn recover_nested<'a>(
@@ -239,15 +305,14 @@ impl CodeModeToolset for LocalTools {
         context: ToolContext<'a>,
     ) -> Option<HostFuture<'a, Option<ToolOutput>>> {
         let found = find(&self.tools, name);
-        let Some((here, hands)) = &self.hands else {
-            return recover(found, name, input, context);
-        };
-        let declared = found.is_some_and(|(_, definition)| declares_hand(definition));
-        match take_hand(declared, hands.auto(name), input) {
-            Ok((_, Some(hand))) if hand != here.as_ref() && !hands.here(&hand) => {
+        match self.route_hand(found, name, input) {
+            Ok((_, Some((hands, hand)))) => {
                 Some(Box::pin(async move { hands.recover(&hand, context).await }))
             }
-            Ok((input, _)) => recover(found, name, input, context),
+            Ok((input, None)) => {
+                let (tool, def) = found?;
+                tool.recover(nested_tool_input(def, name, input).ok()?, context)
+            }
             Err(_) => None,
         }
     }
@@ -257,19 +322,7 @@ fn find<'a>(
     tools: &'a [(Arc<dyn Tool>, ToolDefinition)],
     name: &str,
 ) -> Option<&'a (Arc<dyn Tool>, ToolDefinition)> {
-    tools
-        .iter()
-        .find(|(_, definition)| definition.name() == name)
-}
-
-fn recover<'a>(
-    found: Option<&'a (Arc<dyn Tool>, ToolDefinition)>,
-    name: &'a str,
-    input: Value,
-    context: ToolContext<'a>,
-) -> Option<HostFuture<'a, Option<ToolOutput>>> {
-    let (tool, definition) = found?;
-    tool.recover(nested_tool_input(definition, name, input).ok()?, context)
+    tools.iter().find(|(_, def)| def.name() == name)
 }
 
 fn execute<'a>(
@@ -279,17 +332,16 @@ fn execute<'a>(
     context: ToolContext<'a>,
 ) -> HostFuture<'a, ToolOutput> {
     Box::pin(async move {
-        let Some((tool, definition)) = found else {
+        let Some((tool, def)) = found else {
             return tool_not_available(name);
         };
-        let input = match nested_tool_input(definition, name, input) {
+        let input = match nested_tool_input(def, name, input) {
             Ok(input) => input,
             Err(output) => return output,
         };
-        match tool.execute(input, context).await {
-            Ok(output) => output,
-            Err(error) => ToolOutput::error(error.to_string()),
-        }
+        tool.execute(input, context)
+            .await
+            .unwrap_or_else(|e| ToolOutput::error(e.to_string()))
     })
 }
 
@@ -297,24 +349,18 @@ impl CodeModeHost for LocalCells {
     fn tool_mode(&self) -> EmbeddedToolMode {
         EmbeddedToolMode::CodeOnly
     }
-
     fn supports_cells(&self) -> bool {
         true
     }
-
     fn quiet(&self, session_id: &str) -> bool {
-        self.existing(session_id)
-            .is_none_or(|session| session.runtime.quiet())
+        self.existing(session_id).is_none_or(|s| s.runtime.quiet())
     }
-
     fn tool_definitions(&self, _: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
         Ok(Vec::new())
     }
-
     fn describe(&self) -> Option<crate::remote::HandDescription> {
         Some(crate::remote::HandDescription::default())
     }
-
     fn execute<'a>(
         &'a self,
         source: &'a str,
@@ -322,7 +368,6 @@ impl CodeModeHost for LocalCells {
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         self.execute_with_local_tools(source, context, Vec::new(), None)
     }
-
     fn execute_with_updates<'a>(
         &'a self,
         source: &'a str,
@@ -331,7 +376,6 @@ impl CodeModeHost for LocalCells {
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         self.execute_with_local_tools(source, context, Vec::new(), Some(observer))
     }
-
     fn execute_with_local_tools<'a>(
         &'a self,
         source: &'a str,
@@ -343,18 +387,14 @@ impl CodeModeHost for LocalCells {
         let tools = self.toolset(tools);
         let context = OwnedToolContext::from_context(context);
         Box::pin(async move {
-            let mut ignore = IgnoreCodeModeUpdates;
-            let observer = match observer {
-                Some(observer) => observer,
-                None => &mut ignore,
-            };
+            let mut ignore = NoopObserver;
+            let observer = observer.unwrap_or(&mut ignore);
             Ok(session
                 .runtime
                 .execute_with_updates(source, tools, context, observer)
                 .await)
         })
     }
-
     fn wait_with_updates<'a>(
         &'a self,
         input: &'a str,
@@ -369,43 +409,19 @@ impl CodeModeHost for LocalCells {
                 .await)
         })
     }
-
     fn recover<'a>(
         &'a self,
         context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
-        let session = self.session(context.session_id());
-        let tools = self.toolset(Vec::new());
-        let context = OwnedToolContext::from_context(context);
-        Box::pin(async move {
-            let (session_id, call_id) = (context.session_id.clone(), context.call_id.clone());
-            let recovered = session
-                .runtime
-                .recover_with_updates(tools, context, &mut IgnoreCodeModeUpdates)
-                .await;
-            unrecorded(&session.runtime, recovered, &session_id, &call_id)
-        })
+        self.recover_inner(context, None)
     }
-
     fn recover_with_local_tools<'a>(
         &'a self,
         context: ToolContext<'a>,
         tools: Vec<Arc<dyn Tool>>,
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
-        let session = self.session(context.session_id());
-        let toolset = self.toolset(tools.clone());
-        let owned = OwnedToolContext::from_context(context);
-        Box::pin(async move {
-            self.adopt(context, tools).await;
-            let (session_id, call_id) = (owned.session_id.clone(), owned.call_id.clone());
-            let recovered = session
-                .runtime
-                .recover_with_updates(toolset, owned, &mut IgnoreCodeModeUpdates)
-                .await;
-            unrecorded(&session.runtime, recovered, &session_id, &call_id)
-        })
+        self.recover_inner(context, Some(tools))
     }
-
     fn adopt<'a>(
         &'a self,
         context: ToolContext<'a>,
@@ -416,11 +432,9 @@ impl CodeModeHost for LocalCells {
         let context = OwnedToolContext::from_context(context);
         Box::pin(async move { session.runtime.adopt(tools, &context).await })
     }
-
     fn route_hands(&self, name: &str, hands: Arc<dyn HandCalls>) {
         self.hands.set(Some((Arc::from(name), hands)));
     }
-
     fn begin_turn(&self, session_id: &str) {
         if let Some(session) = self.existing(session_id) {
             session.turn.fetch_add(1, Ordering::AcqRel);
@@ -429,7 +443,6 @@ impl CodeModeHost for LocalCells {
             super::spawn(journals.forget_finished(session_id));
         }
     }
-
     fn preempt_turn<'a>(
         &'a self,
         session_id: &'a str,
@@ -439,13 +452,11 @@ impl CodeModeHost for LocalCells {
         }
         Box::pin(async { Ok(()) })
     }
-
     fn settle_preempt(&self, session_id: &str) {
         if let Some(session) = self.existing(session_id) {
             session.runtime.control().settle_preempt();
         }
     }
-
     fn detach_turn(
         &self,
         session_id: &str,
@@ -460,81 +471,24 @@ impl CodeModeHost for LocalCells {
                 .now_or_never();
         }
     }
-
-    fn cancel_turn<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
-        let session = self.existing(session_id);
-        Box::pin(async move {
-            if let Some(session) = session {
-                let turn = session.turn.load(Ordering::Acquire);
-                session.runtime.control().terminate_turn(turn, None).await;
-            }
-            Ok(())
-        })
+    fn cancel_turn<'a>(&'a self, sid: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        self.cancel_session(sid, true, None)
     }
-
     fn cancel_turn_with_updates<'a>(
         &'a self,
-        session_id: &'a str,
+        sid: &'a str,
         observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
-        let session = self.existing(session_id);
-        Box::pin(async move {
-            if let Some(session) = session {
-                let turn = session.turn.load(Ordering::Acquire);
-                session
-                    .runtime
-                    .control()
-                    .terminate_turn(turn, Some(observer))
-                    .await;
-            }
-            Ok(())
-        })
+        self.cancel_session(sid, true, Some(observer))
     }
-
-    fn cancel<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
-        let session = self.sessions.update(|sessions| sessions.remove(session_id));
-        Box::pin(async move {
-            if let Some(session) = session {
-                session.runtime.control().terminate_all(None).await;
-            }
-            self.release_stored(session_id);
-            Ok(())
-        })
+    fn cancel<'a>(&'a self, sid: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        self.cancel_session(sid, false, None)
     }
-
     fn cancel_with_updates<'a>(
         &'a self,
-        session_id: &'a str,
+        sid: &'a str,
         observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
-        let session = self.sessions.update(|sessions| sessions.remove(session_id));
-        Box::pin(async move {
-            if let Some(session) = session {
-                session
-                    .runtime
-                    .control()
-                    .terminate_all(Some(observer))
-                    .await;
-            }
-            self.release_stored(session_id);
-            Ok(())
-        })
-    }
-}
-
-fn unrecorded(
-    runtime: &CodeModeRuntime,
-    recovered: Option<CodeModeExecution>,
-    session_id: &str,
-    call_id: &str,
-) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
-    match recovered {
-        None if runtime.never_recorded(session_id, call_id) => Err(CodeModeHostError::unrecorded(
-            "the cell recorded no call before its host stopped, so none of its calls ran",
-        )),
-        recovered => Ok(recovered),
+        self.cancel_session(sid, false, Some(observer))
     }
 }

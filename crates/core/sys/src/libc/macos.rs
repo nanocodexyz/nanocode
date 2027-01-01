@@ -1,19 +1,9 @@
-#[allow(unused_imports)]
 use super::*;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct proc_fdinfo {
     pub proc_fd: i32,
     pub proc_fdtype: u32,
-}
-impl ::core::default::Default for proc_fdinfo {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            proc_fd: ::core::default::Default::default(),
-            proc_fdtype: ::core::default::Default::default(),
-        }
-    }
 }
 pub const CTL_KERN: c_int = 1;
 pub const KERN_ARGMAX: c_int = 8;

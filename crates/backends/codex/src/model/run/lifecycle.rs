@@ -1,48 +1,6 @@
 use super::*;
-use crate::execution::{AfterCompaction, AfterCompactionRequest};
-
-struct PostCompaction<'a> {
-    hook: &'a dyn AfterCompaction,
-    steps: Option<&'a ExecutionSteps>,
-    step_id: String,
-    request: AfterCompactionRequest,
-}
-
-impl PostCompaction<'_> {
-    async fn context(self) -> Result<Option<ResponseItem>> {
-        if let Some(steps) = self.steps {
-            match steps
-                .begin::<_, Option<String>>(&self.step_id, "after_compaction", &self.request)
-                .await?
-            {
-                crate::agent::ExecutionStep::Replay(context) => {
-                    return Ok(post_compaction_item(context));
-                }
-                crate::agent::ExecutionStep::Interrupted => {
-                    return Err(NanocodeError::InvalidExecutionPolicy(
-                        "non-tool step was admitted with an interrupted tool outcome".into(),
-                    ));
-                }
-                crate::agent::ExecutionStep::Execute => {}
-            }
-        }
-        let context = self.hook.additional_context(self.request).await?;
-        if let Some(steps) = self.steps {
-            steps.complete(&self.step_id, &context).await?;
-        }
-        Ok(post_compaction_item(context))
-    }
-}
-
-fn post_compaction_item(context: Option<String>) -> Option<ResponseItem> {
-    if crate::sim::mutated(crate::sim::Mutation::PostCompactionContextDropped) {
-        return None;
-    }
-    context
-        .as_deref()
-        .filter(|text| !text.is_empty())
-        .map(context_notice)
-}
+use crate::ErrorExt as _;
+use crate::execution::{AfterCompactionRequest, BeforeCompactionRequest, CompactionReceipt};
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct WarmupExecution {
@@ -51,7 +9,6 @@ pub(super) struct WarmupExecution {
     pub(super) connection_generation: u32,
     pub(super) usage: Option<Usage>,
     pub(super) server_reasoning_included: bool,
-
     #[serde(skip)]
     transport_continuation_valid: bool,
 }
@@ -75,18 +32,16 @@ impl CompactionLifecycle<'_> {
     fn fail(&mut self, error: &str) -> Result<()> {
         self.finished = true;
         let duration_ns = elapsed_ns(self.started_at);
-        self.span.record("status", "failed");
-        self.span.record("otel.status_code", "ERROR");
-        self.span.record("duration_ns", duration_ns);
+        record_span_status(&self.span, false, duration_ns);
         self.stats.model_duration_ns += duration_ns;
         self.stats.compaction_duration_ns += duration_ns;
         self.events.emit(
             AgentEventKind::ModelCompactionFailed,
-            CompactionFailed {
-                after_model_call_index: self.after_model_call_index,
-                duration_ns,
-                error,
-            },
+            json!({
+                "after_model_call_index": self.after_model_call_index,
+                "duration_ns": duration_ns,
+                "error": error,
+            }),
         )?;
         Ok(())
     }
@@ -153,54 +108,41 @@ pub(super) struct CompactionOutcome {
     pub(super) status: String,
     pub(super) usage: Option<Usage>,
     pub(super) server_reasoning_included: bool,
-    pub(super) announced: AnnouncedCompaction,
+    pub(super) after_model_call_index: u32,
+    pub(super) response_id: String,
+    pub(super) attempt: u32,
+    pub(super) connection_generation: u32,
+    pub(super) duration_ns: u64,
+    pub(super) time_to_first_event_ns: u64,
+    pub(super) time_to_first_output_ns: Option<u64>,
 }
 
-pub(super) struct AnnouncedCompaction {
-    after_model_call_index: u32,
-    response_id: String,
-    attempt: u32,
-    connection_generation: u32,
-    duration_ns: u64,
-    time_to_first_event_ns: u64,
-    time_to_first_output_ns: Option<u64>,
+fn post_compaction_item(context: Option<String>) -> Option<ResponseItem> {
+    (!crate::sim::mutated(crate::sim::Mutation::PostCompactionContextDropped))
+        .then(|| {
+            context
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(context_notice)
+        })
+        .flatten()
 }
 
 impl ModelRun {
-    pub(super) fn announce_compaction(
-        &self,
-        announced: &AnnouncedCompaction,
-        status: &str,
-        usage: Option<&Usage>,
-    ) -> Result<()> {
-        self.events.emit(
-            AgentEventKind::ModelCompactionCompleted,
-            CompactionCompleted {
-                after_model_call_index: announced.after_model_call_index,
-                response_id: &announced.response_id,
-                attempt: announced.attempt,
-                connection_generation: announced.connection_generation,
-                status,
-                duration_ns: announced.duration_ns,
-                time_to_first_event_ns: announced.time_to_first_event_ns,
-                time_to_first_output_ns: announced.time_to_first_output_ns,
-                usage,
-            },
-        )?;
-        Ok(())
+    fn compaction_boundary(&self, factory: &ResponsesAttemptFactory, step_id: &str) -> String {
+        let op = self.execution_steps.as_ref().map_or_else(
+            || factory.profile().turn_id(),
+            |s| s.operation_id().to_owned(),
+        );
+        format!("{}:{op}:{step_id}", self.events.request_id())
     }
 
     pub(super) fn auto_compact_token_limit(&self) -> Option<u64> {
         let window = self.config.context_window_tokens;
-        self.config
-            .auto_compact_token_limit
-            .map(|limit| limit.min(window))
-            .or_else(|| {
-                Some(compaction::default_auto_compact_token_limit(
-                    self.model.as_str(),
-                    window,
-                ))
-            })
+        Some(self.config.auto_compact_token_limit.map_or_else(
+            || compaction::default_auto_compact_token_limit(self.model.as_str(), window),
+            |limit| limit.min(window),
+        ))
     }
 
     pub(super) fn compaction_effort(
@@ -211,8 +153,9 @@ impl ModelRun {
         let request = reasoning.request_effort(self.model, self.thinking, supported);
         let current = reasoning.effective_effort(self.model, self.thinking, supported);
         let effort = self
+            .x
             .compaction_thinking
-            .filter(|effort| supported && self.model.supports_thinking(*effort))
+            .filter(|e| supported && self.model.supports_thinking(*e))
             .unwrap_or(current);
         CompactionEffort {
             request,
@@ -231,90 +174,64 @@ impl ModelRun {
         if let Some(policy) = self.config.working_state {
             session.conversation.managed.apply_working_state(policy);
         }
-        let Some(auto_compact_token_limit) = self.auto_compact_token_limit() else {
+        let Some(limit) = self.auto_compact_token_limit() else {
             return Ok(false);
         };
-        let active_context_tokens = session.conversation.active_context_tokens();
+        let active_tokens = session.conversation.managed.active_context_tokens();
         if !session.conversation.force_compaction {
-            if active_context_tokens < auto_compact_token_limit {
+            if active_tokens < limit {
                 return Ok(false);
             }
-            if self.turn_compaction == TurnCompaction::AwaitingRelief
+            if self.x.turn_compaction == TurnCompaction::AwaitingRelief
                 && !crate::sim::mutated(crate::sim::Mutation::CompactionUnbounded)
             {
                 return Err(crate::error::CompactionStalled.into_error());
             }
         }
-        if self.before_compaction.is_some()
+        if self.x.before_compaction.is_some()
             && !crate::sim::mutated(crate::sim::Mutation::PreCompactionSnapshotStale)
         {
             Self::publish_fork_snapshot(session, fork_snapshots, self.global_instructions.as_ref());
         }
-        let factory = &session.factory;
-        let conversation = &mut session.conversation;
-        let CompactionOutcome {
-            item,
-            context,
-            status,
-            usage,
-            server_reasoning_included,
-            announced,
-        } = self
+        let outcome = self
             .perform_compaction(
                 after_model_call_index,
-                conversation.managed.compaction_request(),
-                active_context_tokens,
-                auto_compact_token_limit,
-                factory,
-                self.compaction_effort(&conversation.reasoning),
+                session.conversation.managed.compaction_request(),
+                active_tokens,
+                limit,
+                &session.factory,
+                self.compaction_effort(&session.conversation.reasoning),
                 None,
             )
             .await?;
-        self.install_automatic_compaction(
+        self.apply_compaction(
             session,
             phase,
-            item,
-            context,
-            server_reasoning_included,
-        )?;
-        let factory = &session.factory;
-        super::facts::fact_compaction(
-            self.execution_steps.as_ref(),
-            factory.profile().logical_turn(),
-            self.defaults,
-            &sent_history(
-                &session.conversation.managed.generation_request(),
-                self.model,
-                &self.config,
-            ),
             matches!(phase, CompactionPhase::PreTurn),
-            super::facts::CompactionFact {
-                model: self.model.as_str(),
-                status: &status,
-                usage: usage.as_ref(),
-            },
+            outcome,
         )
         .await?;
-        self.announce_compaction(&announced, &status, usage.as_ref())?;
-        session.conversation.force_compaction = false;
-        self.turn_compaction = TurnCompaction::AwaitingRelief;
+        self.x.turn_compaction = TurnCompaction::AwaitingRelief;
         Ok(true)
     }
 
-    fn install_automatic_compaction(
-        &self,
+    pub(super) async fn apply_compaction(
+        &mut self,
         session: &mut ModelSessionState,
         phase: CompactionPhase,
-        item: ResponseItem,
-        context: Option<ResponseItem>,
-        server_reasoning_included: bool,
+        pre_turn_fact: bool,
+        outcome: CompactionOutcome,
     ) -> Result<()> {
-        let conversation = &mut session.conversation;
         let prefix = session.factory.profile().prefix();
-        conversation.observe_server_reasoning(server_reasoning_included);
+        session
+            .conversation
+            .managed
+            .observe_server_reasoning(outcome.server_reasoning_included);
         match phase {
             CompactionPhase::PreTurn => {
-                conversation.install_pre_turn_compaction(item, prefix);
+                session
+                    .conversation
+                    .install_pre_turn_compaction(outcome.item, prefix);
             }
             CompactionPhase::MidTurn => {
                 let snapshot =
@@ -324,24 +241,53 @@ impl ModelRun {
                         .ok_or(NanocodeError::InvalidAttemptState {
                             detail: "mid-turn compaction is missing its context snapshot",
                         })?;
-                let canonical_context = snapshot.full_item();
-                let budget = self.turn_budget(conversation, BudgetPhase::Compact)?;
-                conversation.install_mid_turn_compaction(
-                    item,
+                let budget = self.turn_budget(&session.conversation, BudgetPhase::Compact)?;
+                session.conversation.install_mid_turn_compaction(
+                    outcome.item,
                     developer_context(
                         &self.config,
                         self.thinking,
                         session.tools.contains("spawn_agent"),
                     ),
-                    canonical_context,
+                    snapshot.full_item(),
                     prefix,
                 );
                 if let Some(item) = budget {
-                    conversation.append([item]);
+                    session.conversation.managed.append([item]);
                 }
             }
         }
-        conversation.append(context);
+        session.conversation.managed.append(outcome.context);
+        super::facts::fact_compaction(
+            self.execution_steps.as_ref(),
+            session.factory.profile().logical_turn(),
+            self.x.defaults,
+            &sent_history(
+                &session.conversation.managed.generation_request(),
+                self.model,
+                &self.config,
+            ),
+            pre_turn_fact,
+            self.model.as_str(),
+            &outcome.status,
+            outcome.usage.as_ref(),
+        )
+        .await?;
+        self.events.emit(
+            AgentEventKind::ModelCompactionCompleted,
+            json!({
+                "after_model_call_index": outcome.after_model_call_index,
+                "response_id": outcome.response_id,
+                "attempt": outcome.attempt,
+                "connection_generation": outcome.connection_generation,
+                "status": outcome.status,
+                "duration_ns": outcome.duration_ns,
+                "time_to_first_event_ns": outcome.time_to_first_event_ns,
+                "time_to_first_output_ns": outcome.time_to_first_output_ns,
+                "usage": outcome.usage,
+            }),
+        )?;
+        session.conversation.force_compaction = false;
         Ok(())
     }
 
@@ -365,38 +311,36 @@ impl ModelRun {
         let started_at = Instant::now();
         self.events.emit(
             AgentEventKind::ModelWarmupStarted,
-            WarmupStarted {
-                model: self.model.as_str(),
-                prompt_cache_key: factory.profile().prompt_cache_key(),
-            },
+            json!({
+                "model": self.model.as_str(),
+                "prompt_cache_key": factory.profile().prompt_cache_key(),
+            }),
         )?;
         let span = warmup_span(&self.config, self.model);
         if let Some(content) = serialize_trace_content(factory.profile().prefix()) {
             record_span_content(&span, "model.input", &content);
         }
-
-        let shared_prompt_cache = self
+        let shared = self
             .execution_steps
             .is_none()
             .then(|| self.prompt_cache.shared().cloned())
             .flatten();
         let mut shared_prefix_warmed = false;
-        let outcome = if let Some(cache) = shared_prompt_cache {
+        let outcome = if let Some(cache) = shared {
             match cache.entry(self.model, factory.profile()).await {
                 Ok(entry) => {
                     let mut execution = None;
-                    let initialized = entry
+                    entry
                         .get_or_try_init(|| async {
-                            let completed =
-                                self.execute_warmup(factory, &span, request_effort).await?;
-                            execution = Some(completed);
+                            execution =
+                                Some(self.execute_warmup(factory, &span, request_effort).await?);
                             Ok(())
                         })
-                        .await;
-                    initialized.map(|()| {
-                        shared_prefix_warmed = execution.is_none();
-                        execution.flatten()
-                    })
+                        .await
+                        .map(|()| {
+                            shared_prefix_warmed = execution.is_none();
+                            execution.flatten()
+                        })
                 }
                 Err(error) => Err(error),
             }
@@ -406,24 +350,23 @@ impl ModelRun {
         let execution = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                span.record("status", "failed");
-                span.record("otel.status_code", "ERROR");
-                span.record("duration_ns", elapsed_ns(started_at));
-                return self.warmup_failed(started_at, error);
+                let duration_ns = elapsed_ns(started_at);
+                record_span_status(&span, false, duration_ns);
+                self.stats.warmup_duration_ns += duration_ns;
+                self.events.emit(
+                    AgentEventKind::ModelWarmupFailed,
+                    json!({ "duration_ns": duration_ns, "error": error.to_string() }),
+                )?;
+                return Err(error);
             }
         };
         let duration_ns = elapsed_ns(started_at);
         if execution.is_none() && !shared_prefix_warmed {
-            span.record("status", "failed");
-            span.record("otel.status_code", "ERROR");
-            span.record("duration_ns", duration_ns);
+            record_span_status(&span, false, duration_ns);
             self.stats.warmup_duration_ns += duration_ns;
             self.events.emit(
                 AgentEventKind::ModelWarmupFailed,
-                WarmupFailed {
-                    duration_ns,
-                    error: "replayed a failed warmup",
-                },
+                json!({ "duration_ns": duration_ns, "error": "replayed a failed warmup" }),
             )?;
             return Ok(WarmupOutcome {
                 baseline_established: false,
@@ -432,21 +375,20 @@ impl ModelRun {
             });
         }
         let (response_id, source, attempt, connection_generation, usage, server_reasoning_included) =
-            if let Some(execution) = execution {
-                if let Some(usage) = &execution.usage {
+            if let Some(exec) = execution {
+                if let Some(usage) = &exec.usage {
                     self.stats
                         .warmup_usage
                         .add(usage, self.model, self.service_tier);
                 }
                 (
-                    execution
-                        .transport_continuation_valid
-                        .then_some(execution.response_id),
+                    exec.transport_continuation_valid
+                        .then_some(exec.response_id),
                     "response",
-                    Some(execution.attempt),
-                    Some(execution.connection_generation),
-                    execution.usage,
-                    execution.server_reasoning_included,
+                    Some(exec.attempt),
+                    Some(exec.connection_generation),
+                    exec.usage,
+                    exec.server_reasoning_included,
                 )
             } else {
                 (None, "shared_prefix", None, None, None, false)
@@ -455,22 +397,19 @@ impl ModelRun {
         if let Some(usage) = &usage {
             record_usage(&span, usage, self.model, self.service_tier);
         }
-        span.record("status", "completed");
-        span.record("otel.status_code", "OK");
-        span.record("duration_ns", duration_ns);
+        record_span_status(&span, true, duration_ns);
         self.stats.warmup_duration_ns += duration_ns;
         self.stats.last_response_id.clone_from(&response_id);
-        self.events.emit(
-            AgentEventKind::ModelWarmupCompleted,
-            WarmupCompleted {
-                response_id: response_id.as_deref(),
-                source,
-                attempt,
-                connection_generation,
-                duration_ns,
-                usage: usage.as_ref(),
-            },
-        )?;
+        let mut payload = json!({
+            "source": source,
+            "duration_ns": duration_ns,
+            "usage": usage.as_ref(),
+        });
+        set_opt(&mut payload, "response_id", response_id.as_deref());
+        set_opt(&mut payload, "attempt", attempt);
+        set_opt(&mut payload, "connection_generation", connection_generation);
+        self.events
+            .emit(AgentEventKind::ModelWarmupCompleted, payload)?;
         Ok(WarmupOutcome {
             baseline_established: true,
             response_id,
@@ -478,14 +417,14 @@ impl ModelRun {
         })
     }
 
-    pub(super) async fn execute_warmup(
+    async fn execute_warmup(
         &mut self,
         factory: &ResponsesAttemptFactory,
         span: &nanocode_trace::Span,
         request_effort: Thinking,
     ) -> Result<Option<WarmupExecution>> {
         if let Some(steps) = &self.execution_steps
-            && let crate::agent::ExecutionStep::Replay(output) = steps
+            && let ExecutionStep::Replay(output) = steps
                 .begin::<_, Option<WarmupExecution>>("warmup", "warmup", &())
                 .await?
         {
@@ -502,7 +441,7 @@ impl ModelRun {
                 let error = NanocodeError::from(error);
                 if !error
                     .responses_error()
-                    .is_some_and(|source| source.is_misalignment_policy_violation())
+                    .is_some_and(ResponsesError::is_misalignment_policy_violation)
                     && let Some(steps) = &self.execution_steps
                 {
                     steps.complete("warmup", &None::<WarmupExecution>).await?;
@@ -510,9 +449,11 @@ impl ModelRun {
                 return Err(error);
             }
         };
-        let attempt = success.attempt();
-        let connection_generation = success.connection_generation();
-        let server_reasoning_included = success.server_reasoning_included();
+        let (attempt, connection_generation, server_reasoning_included) = (
+            success.attempt(),
+            success.connection_generation(),
+            success.server_reasoning_included(),
+        );
         let ResponsesOutput::Warmup(response) = success.into_output() else {
             span.record("status", "failed");
             span.record("otel.status_code", "ERROR");
@@ -534,28 +475,7 @@ impl ModelRun {
         Ok(Some(output))
     }
 
-    pub(super) fn warmup_failed<T>(
-        &mut self,
-        started_at: Instant,
-        error: NanocodeError,
-    ) -> Result<T> {
-        let duration_ns = elapsed_ns(started_at);
-        self.stats.warmup_duration_ns += duration_ns;
-        let message = error.to_string();
-        self.events.emit(
-            AgentEventKind::ModelWarmupFailed,
-            WarmupFailed {
-                duration_ns,
-                error: &message,
-            },
-        )?;
-        Err(error)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Compaction carries history, limits, effort and instructions"
-    )]
+    #[expect(clippy::too_many_arguments)]
     pub(super) async fn perform_compaction(
         &mut self,
         after_model_call_index: u32,
@@ -567,54 +487,30 @@ impl ModelRun {
         instructions: Option<&str>,
     ) -> Result<CompactionOutcome> {
         let step_id = format!("compaction-{after_model_call_index}");
-        let model = self.model;
-        let service_tier = self.service_tier;
+        let (model, service_tier) = (self.model, self.service_tier);
 
-        if let Some(hook) = &self.before_compaction {
-            use crate::execution::{BeforeCompactionRequest, CompactionReceipt};
-            let preservation_step = format!("before-{step_id}");
-            let operation = self.execution_steps.as_ref().map_or_else(
-                || factory.profile().turn_id(),
-                |steps| steps.operation_id().to_owned(),
-            );
-            let boundary_id = format!(
-                "{}:{operation}:{preservation_step}",
-                self.events.request_id()
-            );
+        if let Some(hook) = &self.x.before_compaction {
+            let pre_step = format!("before-{step_id}");
             let request = BeforeCompactionRequest::from_history(
-                boundary_id,
+                self.compaction_boundary(factory, &pre_step),
                 self.events.request_id().to_owned(),
                 self.provider_session_id.to_string(),
                 history.full(),
             );
-            let recovered = if let Some(steps) = &self.execution_steps {
-                match steps
-                    .begin::<_, CompactionReceipt>(
-                        &preservation_step,
-                        "before_compaction",
-                        &request,
-                    )
-                    .await?
-                {
-                    crate::agent::ExecutionStep::Replay(receipt) => {
-                        receipt.validate()?;
-                        true
-                    }
-                    crate::agent::ExecutionStep::Interrupted => {
-                        return Err(NanocodeError::InvalidExecutionPolicy(
-                            "non-tool step was admitted with an interrupted tool outcome".into(),
-                        ));
-                    }
-                    crate::agent::ExecutionStep::Execute => false,
-                }
+            if let Some(receipt) = begin_non_tool_step::<_, CompactionReceipt>(
+                self.execution_steps.as_ref(),
+                &pre_step,
+                "before_compaction",
+                &request,
+            )
+            .await?
+            {
+                receipt.validate()?;
             } else {
-                false
-            };
-            if !recovered {
                 let receipt = hook.preserve(request).await?;
                 receipt.validate()?;
                 if let Some(steps) = &self.execution_steps {
-                    steps.complete(&preservation_step, &receipt).await?;
+                    steps.complete(&pre_step, &receipt).await?;
                 }
             }
         }
@@ -632,51 +528,42 @@ impl ModelRun {
         self.stats.compactions += 1;
         self.events.emit(
             AgentEventKind::ModelCompactionStarted,
-            CompactionStarted {
-                after_model_call_index,
-                active_context_tokens,
-                auto_compact_token_limit,
-                previous_response_id: history.previous_response_id(),
-            },
+            json!({
+                "after_model_call_index": after_model_call_index,
+                "active_context_tokens": active_context_tokens,
+                "auto_compact_token_limit": auto_compact_token_limit,
+                "previous_response_id": history.previous_response_id(),
+            }),
         )?;
-        let post = self.after_compaction.as_deref().map(|hook| {
-            let steps = self.execution_steps.as_ref();
-            let step_id = format!("after-{step_id}");
-            let operation = steps.map_or_else(
-                || factory.profile().turn_id(),
-                |steps| steps.operation_id().to_owned(),
-            );
-            let session_id = self.events.request_id().to_owned();
-            let request = AfterCompactionRequest {
-                boundary_id: format!("{session_id}:{operation}:{step_id}"),
-                session_id,
+        let after_step = format!("after-{step_id}");
+        let after_req = self
+            .x
+            .after_compaction
+            .as_ref()
+            .map(|_| AfterCompactionRequest {
+                boundary_id: self.compaction_boundary(factory, &after_step),
+                session_id: self.events.request_id().to_owned(),
                 root_session_id: self.provider_session_id.to_string(),
-            };
-            PostCompaction {
-                hook,
-                steps,
-                step_id,
-                request,
-            }
-        });
+            });
         let mut local = instructions.is_some() || !compaction::remote_compaction(model.as_str());
-        let build = |history: &RequestHistory, use_local: bool| {
+        let build = |h: &RequestHistory, use_local: bool| {
+            let trigger = if use_local {
+                instructions.map_or_else(compaction::local_trigger, |text| {
+                    ResponseItem::message(
+                        MessageRole::User,
+                        [
+                            ContentItem::input_text(compaction::SUMMARIZATION_PROMPT),
+                            ContentItem::input_text(format!("## Compact Instructions\n{text}")),
+                        ],
+                    )
+                })
+            } else {
+                compaction::trigger()
+            };
             factory.compaction(
                 after_model_call_index,
-                history,
-                if use_local {
-                    instructions.map_or_else(compaction::local_trigger, |text| {
-                        ResponseItem::message(
-                            MessageRole::User,
-                            [
-                                ContentItem::input_text(compaction::SUMMARIZATION_PROMPT),
-                                ContentItem::input_text(format!("## Compact Instructions\n{text}")),
-                            ],
-                        )
-                    })
-                } else {
-                    compaction::trigger()
-                },
+                h,
+                trigger,
                 model,
                 effort.request,
                 service_tier,
@@ -688,7 +575,9 @@ impl ModelRun {
             effort.effort,
         );
         let trace = trace_content_enabled().then(|| span.clone());
-        let images = self.images.clone();
+        let images = self.x.images.clone();
+        let execution_steps = self.execution_steps.clone();
+        let after_hook = self.x.after_compaction.clone();
         let mut lifecycle = CompactionLifecycle {
             events: &self.events,
             stats: &mut self.stats,
@@ -698,131 +587,108 @@ impl ModelRun {
             finished: false,
         };
         let result = async {
-            let execution_steps = self.execution_steps.clone();
-            let recovered = if let Some(steps) = &execution_steps {
-                match steps
-                    .begin::<_, RecordedCompactionOutcome>(&step_id, "compaction", &())
-                    .await?
-                {
-                    crate::agent::ExecutionStep::Interrupted => {
-                        return Err(NanocodeError::InvalidExecutionPolicy(
-                            "non-tool step was admitted with an interrupted tool outcome".into(),
-                        ));
-                    }
-                    crate::agent::ExecutionStep::Execute => None,
-                    crate::agent::ExecutionStep::Replay(output) => Some(output),
-                }
-            } else {
-                None
-            };
-            let recorded_result = if let Some(output) = recovered {
-                output
-            } else {
-                let mut history = history;
-                let success = loop {
-                    let request = build(&inline_images(&images, history.clone()).await?, local)
-                        .with_input_trace(trace.clone());
-                    match self.client.execute(request).instrument(span.clone()).await {
-                        Ok(success) => break success,
-                        Err(error) => {
-                            let error = NanocodeError::from(error);
-                            let Some(source) = error.responses_error() else {
-                                return Err(error);
-                            };
-                            if source.is_context_window_exceeded() && history.remove_first_item() {
-                                continue;
-                            }
-                            if source.retry_advice().is_some() {
-                                return Err(error);
-                            }
-                            if !local
-                                && !source.is_misalignment_policy_violation()
-                                && !error.requires_image_repair()
-                                && matches!(
-                                    source,
-                                    ResponsesError::HttpRejected {
-                                        status: 400 | 404 | 405 | 422 | 501,
-                                        ..
-                                    } | ResponsesError::GatewayUnsupported { .. }
-                                )
-                            {
-                                nanocode_trace::warn!(
-                                    target: "nanocode",
-                                    after_model_call_index,
-                                    error = %source,
-                                    "remote compaction endpoint rejected request; falling back to local compaction"
-                                );
-                                local = true;
-                                continue;
-                            }
-                            let requires_session_stop = source.is_misalignment_policy_violation();
-                            let recovery = if error.requires_image_repair() {
-                                crate::error::CompactionRecovery::ReplaceRejectedImages
-                            } else {
-                                crate::error::CompactionRecovery::None
-                            };
-                            let compaction_error = error.to_string();
-                            if let Some(steps) = &execution_steps {
-                                steps
-                                    .complete(
-                                        &step_id,
-                                        &RecordedCompactionOutcome::Failure {
-                                            compaction_error: compaction_error.clone(),
-                                            requires_session_stop,
-                                            recovery,
-                                        },
+            let recorded = match begin_non_tool_step::<_, RecordedCompactionOutcome>(
+                execution_steps.as_ref(),
+                &step_id,
+                "compaction",
+                &(),
+            )
+            .await?
+            {
+                Some(output) => output,
+                None => {
+                    let mut history = history;
+                    let success = loop {
+                        let request = build(&inline_images(&images, history.clone()).await?, local)
+                            .with_input_trace(trace.clone());
+                        match self.client.execute(request).instrument(span.clone()).await {
+                            Ok(success) => break success,
+                            Err(error) => {
+                                let error = NanocodeError::from(error);
+                                let Some(source) = error.responses_error() else {
+                                    return Err(error);
+                                };
+                                if source.is_context_window_exceeded() && history.remove_first_item() {
+                                    continue;
+                                }
+                                if source.retry_advice().is_some() {
+                                    return Err(error);
+                                }
+                                if !local
+                                    && !source.is_misalignment_policy_violation()
+                                    && !error.requires_image_repair()
+                                    && matches!(
+                                        source,
+                                        ResponsesError::HttpRejected {
+                                            status: 400 | 404 | 405 | 422 | 501,
+                                            ..
+                                        } | ResponsesError::GatewayUnsupported { .. }
                                     )
-                                    .await?;
+                                {
+                                    nanocode_trace::warn!(
+                                        target: "nanocode",
+                                        after_model_call_index,
+                                        error = %source,
+                                        "remote compaction endpoint rejected request; falling back to local compaction"
+                                    );
+                                    local = true;
+                                    continue;
+                                }
+                                let requires_session_stop = source.is_misalignment_policy_violation();
+                                let recovery = if error.requires_image_repair() {
+                                    crate::error::CompactionRecovery::ReplaceRejectedImages
+                                } else {
+                                    crate::error::CompactionRecovery::None
+                                };
+                                let detail = error.to_string();
+                                if let Some(steps) = &execution_steps {
+                                    steps
+                                        .complete(
+                                            &step_id,
+                                            &RecordedCompactionOutcome::Failure {
+                                                compaction_error: detail.clone(),
+                                                requires_session_stop,
+                                                recovery,
+                                            },
+                                        )
+                                        .await?;
+                                }
+                                return Err(NanocodeError::CompactionFailed {
+                                    detail,
+                                    requires_session_stop,
+                                    recovery,
+                                });
                             }
-                            return Err(NanocodeError::CompactionFailed {
-                                detail: compaction_error,
-                                requires_session_stop,
-                                recovery,
-                            });
                         }
-                    }
-                };
-                let attempt = success.attempt();
-                let connection_generation = success.connection_generation();
-                let server_reasoning_included = success.server_reasoning_included();
-                let ResponsesOutput::Compaction(response) = success.into_output() else {
-                    let error = NanocodeError::InvalidAttemptState {
-                        detail: "compaction returned a non-compaction response",
                     };
-                    return Err(error);
-                };
-                let output = RecordedCompactionResult {
-                    response_id: response.id,
-                    status: response.status,
-                    item: response.item,
-                    usage: response.usage,
-                    attempt,
-                    connection_generation,
-                    server_reasoning_included,
-                    duration_ns: elapsed_ns(started_at),
-                    time_to_first_event_ns: response.time_to_first_event_ns,
-                    time_to_first_output_ns: response.time_to_first_output_ns,
-                    service_tier: response.service_tier,
-                };
-                validate_provider_response_id(&output.response_id)?;
-                let output = RecordedCompactionOutcome::Success(output);
-                if let Some(steps) = &execution_steps {
-                    steps.complete(&step_id, &output).await?;
-                }
-                output
-            };
-            let recorded_result = match recorded_result {
-                RecordedCompactionOutcome::Success(output) => output,
-                RecordedCompactionOutcome::Failure {
-                    compaction_error,
-                    requires_session_stop,
-                    recovery,
-                } => {
-                    return Err(NanocodeError::CompactionFailed {
-                        detail: compaction_error,
-                        requires_session_stop,
-                        recovery,
+                    let (attempt, connection_generation, server_reasoning_included) = (
+                        success.attempt(),
+                        success.connection_generation(),
+                        success.server_reasoning_included(),
+                    );
+                    let ResponsesOutput::Compaction(response) = success.into_output() else {
+                        return Err(NanocodeError::InvalidAttemptState {
+                            detail: "compaction returned a non-compaction response",
+                        });
+                    };
+                    validate_provider_response_id(&response.id)?;
+                    let output = RecordedCompactionOutcome::Success(RecordedCompactionResult {
+                        response_id: response.id,
+                        status: response.status,
+                        item: response.item,
+                        usage: response.usage,
+                        attempt,
+                        connection_generation,
+                        server_reasoning_included,
+                        duration_ns: elapsed_ns(started_at),
+                        time_to_first_event_ns: response.time_to_first_event_ns,
+                        time_to_first_output_ns: response.time_to_first_output_ns,
+                        service_tier: response.service_tier,
                     });
+                    if let Some(steps) = &execution_steps {
+                        steps.complete(&step_id, &output).await?;
+                    }
+                    output
                 }
             };
             let RecordedCompactionResult {
@@ -836,26 +702,54 @@ impl ModelRun {
                 duration_ns,
                 time_to_first_event_ns,
                 time_to_first_output_ns,
-                service_tier,
-            } = recorded_result;
-            let service_tier = self.service_tier.served(service_tier);
+                service_tier: served_tier,
+            } = match recorded {
+                RecordedCompactionOutcome::Success(output) => output,
+                RecordedCompactionOutcome::Failure {
+                    compaction_error,
+                    requires_session_stop,
+                    recovery,
+                } => {
+                    return Err(NanocodeError::CompactionFailed {
+                        detail: compaction_error,
+                        requires_session_stop,
+                        recovery,
+                    });
+                }
+            };
+            let service_tier = service_tier.served(served_tier);
             validate_provider_response_id(&response_id)?;
             if let Some(usage) = &usage {
                 record_usage(&span, usage, model, service_tier);
                 lifecycle.stats.usage.add(usage, model, service_tier);
             }
             lifecycle.stats.last_response_id = Some(response_id.clone());
-            let context = match post {
-                Some(post) => post.context().await?,
-                None => None,
+            let context = match (after_hook, after_req) {
+                (Some(hook), Some(req)) => {
+                    if let Some(replayed) = begin_non_tool_step::<_, Option<String>>(
+                        execution_steps.as_ref(),
+                        &after_step,
+                        "after_compaction",
+                        &req,
+                    )
+                    .await?
+                    {
+                        post_compaction_item(replayed)
+                    } else {
+                        let ctx = hook.additional_context(req).await?;
+                        if let Some(steps) = &execution_steps {
+                            steps.complete(&after_step, &ctx).await?;
+                        }
+                        post_compaction_item(ctx)
+                    }
+                }
+                _ => None,
             };
             span.record("model.response.id", response_id.as_str());
             if let Some(content) = serialize_trace_content(&item) {
                 record_span_content(&span, "model.output_item", &content);
             }
-            span.record("status", "completed");
-            span.record("otel.status_code", "OK");
-            span.record("duration_ns", duration_ns);
+            record_span_status(&span, true, duration_ns);
             lifecycle.finished = true;
             lifecycle.stats.model_duration_ns += duration_ns;
             lifecycle.stats.compaction_duration_ns += duration_ns;
@@ -865,15 +759,13 @@ impl ModelRun {
                 status,
                 usage,
                 server_reasoning_included,
-                announced: AnnouncedCompaction {
-                    after_model_call_index,
-                    response_id,
-                    attempt,
-                    connection_generation,
-                    duration_ns,
-                    time_to_first_event_ns,
-                    time_to_first_output_ns,
-                },
+                after_model_call_index,
+                response_id,
+                attempt,
+                connection_generation,
+                duration_ns,
+                time_to_first_event_ns,
+                time_to_first_output_ns,
             })
         }
         .await;
@@ -883,5 +775,3 @@ impl ModelRun {
         result
     }
 }
-
-use crate::ErrorExt as _;

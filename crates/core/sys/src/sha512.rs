@@ -118,101 +118,63 @@ mod arm {
 
     use super::{BLOCK_BYTES, ROUND_CONSTANTS, STATE_WORDS};
 
-    const MESSAGE_PAIRS: usize = 8;
-
-    #[target_feature(enable = "neon")]
-    fn load_bytes(bytes: &[u8; 16]) -> uint64x2_t {
-        vreinterpretq_u64_u8(vrev64q_u8(unsafe { vld1q_u8(bytes.as_ptr()) }))
-    }
-
-    #[target_feature(enable = "neon")]
-    fn load_words(words: &[u64; 2]) -> uint64x2_t {
-        unsafe { vld1q_u64(words.as_ptr()) }
-    }
-
-    #[target_feature(enable = "sha3")]
-    fn message(words: &mut [uint64x2_t; MESSAGE_PAIRS], pair: usize) -> uint64x2_t {
-        if pair < MESSAGE_PAIRS {
-            return words[pair];
-        }
-        let next = vsha512su1q_u64(
-            vsha512su0q_u64(
-                words[pair % MESSAGE_PAIRS],
-                words[(pair + 1) % MESSAGE_PAIRS],
-            ),
-            words[(pair + 7) % MESSAGE_PAIRS],
-            vextq_u64(
-                words[(pair + 4) % MESSAGE_PAIRS],
-                words[(pair + 5) % MESSAGE_PAIRS],
-                1,
-            ),
-        );
-        words[pair % MESSAGE_PAIRS] = next;
-        next
-    }
+    const PAIRS: usize = 8;
 
     #[target_feature(enable = "sha3")]
     fn rounds(
-        words: &mut [uint64x2_t; MESSAGE_PAIRS],
+        words: &mut [uint64x2_t; PAIRS],
         pair: usize,
         gh: &mut uint64x2_t,
         ef: uint64x2_t,
         cd: &mut uint64x2_t,
         ab: uint64x2_t,
     ) {
-        let input = vaddq_u64(
-            message(words, pair),
-            load_words(&ROUND_CONSTANTS.as_chunks::<2>().0[pair]),
-        );
+        let msg = if pair < PAIRS {
+            words[pair]
+        } else {
+            let next = vsha512su1q_u64(
+                vsha512su0q_u64(words[pair % PAIRS], words[(pair + 1) % PAIRS]),
+                words[(pair + 7) % PAIRS],
+                vextq_u64(words[(pair + 4) % PAIRS], words[(pair + 5) % PAIRS], 1),
+            );
+            words[pair % PAIRS] = next;
+            next
+        };
+        let input = vaddq_u64(msg, unsafe {
+            vld1q_u64(ROUND_CONSTANTS[pair * 2..].as_ptr())
+        });
         let sum = vaddq_u64(vextq_u64(input, input, 1), *gh);
-        let intermediate = vsha512hq_u64(sum, vextq_u64(ef, *gh, 1), vextq_u64(*cd, ef, 1));
-        *gh = vsha512h2q_u64(intermediate, *cd, ab);
-        *cd = vaddq_u64(*cd, intermediate);
+        let mid = vsha512hq_u64(sum, vextq_u64(ef, *gh, 1), vextq_u64(*cd, ef, 1));
+        *gh = vsha512h2q_u64(mid, *cd, ab);
+        *cd = vaddq_u64(*cd, mid);
     }
 
     #[target_feature(enable = "sha3")]
     pub(super) fn compress(state: &mut [u64; STATE_WORDS], blocks: &[[u8; BLOCK_BYTES]]) {
-        let pairs = state.as_chunks::<2>().0;
-        let mut ab = load_words(&pairs[0]);
-        let mut cd = load_words(&pairs[1]);
-        let mut ef = load_words(&pairs[2]);
-        let mut gh = load_words(&pairs[3]);
+        let mut s: [uint64x2_t; 4] =
+            core::array::from_fn(|i| unsafe { vld1q_u64(state[i * 2..].as_ptr()) });
         for block in blocks {
-            let saved = [ab, cd, ef, gh];
-            let sixteenths = block.as_chunks::<16>().0;
-            let mut words = [
-                load_bytes(&sixteenths[0]),
-                load_bytes(&sixteenths[1]),
-                load_bytes(&sixteenths[2]),
-                load_bytes(&sixteenths[3]),
-                load_bytes(&sixteenths[4]),
-                load_bytes(&sixteenths[5]),
-                load_bytes(&sixteenths[6]),
-                load_bytes(&sixteenths[7]),
-            ];
-            macro_rules! unrolled {
-                ($($pair:literal)*) => {$(
-                    rounds(&mut words, $pair, &mut gh, ef, &mut cd, ab);
-                    rounds(&mut words, $pair + 1, &mut ef, cd, &mut ab, gh);
-                    rounds(&mut words, $pair + 2, &mut cd, ab, &mut gh, ef);
-                    rounds(&mut words, $pair + 3, &mut ab, gh, &mut ef, cd);
-                )*};
+            let saved = s;
+            let chunks = block.as_chunks::<16>().0;
+            let mut words: [_; PAIRS] = core::array::from_fn(|i| {
+                vreinterpretq_u64_u8(vrev64q_u8(unsafe { vld1q_u8(chunks[i].as_ptr()) }))
+            });
+            let [mut ab, mut cd, mut ef, mut gh] = s;
+            for pair in (0..40).step_by(4) {
+                rounds(&mut words, pair, &mut gh, ef, &mut cd, ab);
+                rounds(&mut words, pair + 1, &mut ef, cd, &mut ab, gh);
+                rounds(&mut words, pair + 2, &mut cd, ab, &mut gh, ef);
+                rounds(&mut words, pair + 3, &mut ab, gh, &mut ef, cd);
             }
-            unrolled!(0 4 8 12 16 20 24 28 32 36);
-            ab = vaddq_u64(ab, saved[0]);
-            cd = vaddq_u64(cd, saved[1]);
-            ef = vaddq_u64(ef, saved[2]);
-            gh = vaddq_u64(gh, saved[3]);
+            s = [
+                vaddq_u64(ab, saved[0]),
+                vaddq_u64(cd, saved[1]),
+                vaddq_u64(ef, saved[2]),
+                vaddq_u64(gh, saved[3]),
+            ];
         }
-        *state = [
-            vgetq_lane_u64(ab, 0),
-            vgetq_lane_u64(ab, 1),
-            vgetq_lane_u64(cd, 0),
-            vgetq_lane_u64(cd, 1),
-            vgetq_lane_u64(ef, 0),
-            vgetq_lane_u64(ef, 1),
-            vgetq_lane_u64(gh, 0),
-            vgetq_lane_u64(gh, 1),
-        ];
+        for i in 0..4 {
+            unsafe { vst1q_u64(state[i * 2..].as_mut_ptr(), s[i]) };
+        }
     }
 }

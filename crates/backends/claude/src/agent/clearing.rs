@@ -1,35 +1,27 @@
-use crate::{ContentBlock, ToolResultContent};
+use crate::{ContentBlock, ContentBlock::ToolResult, ToolResultContent};
 
 pub(crate) const CLEARED: &str = "[Old tool result content cleared]";
-const MIN_CLEARABLE_CHARS: usize = 64;
+const MIN: usize = 64;
 
 pub(super) fn result_tokens(block: &ContentBlock) -> Option<u64> {
-    let ContentBlock::ToolResult { content, .. } = block else {
+    let ToolResult { content, .. } = block else {
         return None;
     };
-    let (chars, tokens) = match content {
-        ToolResultContent::Text(text) => return text_result_tokens(text),
-        ToolResultContent::Blocks(blocks) => {
-            if blocks.iter().any(|block| block["type"] != "text") {
-                return None;
+    match content {
+        ToolResultContent::Text(t) => text_result_tokens(t),
+        ToolResultContent::Blocks(bs) => {
+            let (mut c, mut tok) = (0, 0);
+            for b in bs {
+                let t = (b["type"] == "text").then(|| b["text"].as_str().unwrap_or(""))?;
+                let r = (MIN - c) * 4;
+                c = MIN.min(c + if t.len() < r { t.chars().count() } else { MIN });
+                tok += super::estimate_text_tokens(t);
             }
-            blocks.iter().fold((0, 0), |(chars, tokens), block| {
-                let text = block["text"].as_str().unwrap_or_default();
-                let next_chars = if chars >= MIN_CLEARABLE_CHARS {
-                    chars
-                } else if text.len() >= (MIN_CLEARABLE_CHARS - chars) * 4 {
-                    MIN_CLEARABLE_CHARS
-                } else {
-                    chars + text.chars().count()
-                };
-                (next_chars, tokens + super::estimate_text_tokens(text))
-            })
+            (c >= MIN).then_some(tok)
         }
-    };
-    (chars >= MIN_CLEARABLE_CHARS).then_some(tokens)
+    }
 }
-
 pub(crate) fn text_result_tokens(text: &str) -> Option<u64> {
-    (text.len() >= MIN_CLEARABLE_CHARS * 4 || text.chars().nth(MIN_CLEARABLE_CHARS - 1).is_some())
+    (text.len() >= MIN * 4 || text.chars().nth(MIN - 1).is_some())
         .then(|| super::estimate_text_tokens(text))
 }

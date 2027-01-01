@@ -1,106 +1,77 @@
-use super::{
-    model::{AgentDescriptor, AgentId, AgentStatus, MessageDisposition, MessageId},
-    runtime::{ChildSession, Completion, ListedAgent, OutputContract, StoredRuntime},
-};
-use nanocode_agent_core::{AgentUsage, Lineage, ModelSelection, SessionCheckpoint, Thinking};
-use nanocode_durability_core::EncodedPayload;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Value, value::RawValue};
 use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::{self, Write as _},
     future::Future,
-    ops::Range,
+    io::{Error, ErrorKind, Result as IoResult},
+    ops::Not,
     pin::Pin,
     sync::Arc,
 };
 
-use nanocode_sync::Atom;
+use nanocode_agent_core::{
+    AgentUsage, HarnessFamily, Lineage, Model, ModelSelection, Origin, ReasoningMode,
+    SessionCheckpoint, SpawnOptions, Thinking,
+    backend::{ChildJournalStore, DeferredJournal},
+};
+use nanocode_durability_core::EncodedPayload;
+use nanocode_sync::{Atom, Map, OrdMap, OrdSet, Vector};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
+use serde_json::{Value, value::RawValue};
+
+use super::{
+    message::{MessageLog, MessageThreads},
+    model::{AgentDescriptor, AgentId, AgentMessage, AgentStatus, MessageDisposition, MessageId},
+    platform::spread,
+    runtime::{
+        ChildSession, Completion, ListedAgent, OutputContract, StoredRuntime, bounded_summary,
+    },
+};
+
+type StoreFut<'a, T> = SubagentStoreFuture<'a, IoResult<T>>;
+type Record = (Arc<str>, Arc<str>);
+type LeafKey = (u64, Arc<str>);
+type AgentRec = (AgentId, Arc<str>, AgentRecord);
+type LeafRecords = (u64, usize, Vec<(AgentId, AgentRecord, Arc<str>, Arc<str>)>);
+type MemoryRecords = HashMap<(String, String), Arc<str>>;
 
 #[cfg(not(target_family = "wasm"))]
 pub type SubagentStoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
 #[cfg(target_family = "wasm")]
 pub type SubagentStoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 pub trait SubagentStore: Send + Sync {
-    fn pending_turn<'a>(
-        &'a self,
-        _session_id: &'a str,
-    ) -> SubagentStoreFuture<'a, std::io::Result<Option<(String, Value)>>> {
+    fn pending_turn<'a>(&'a self, _id: &'a str) -> StoreFut<'a, Option<(String, Value)>> {
         Box::pin(async { Ok(None) })
     }
-
-    fn cancelled_turns<'a>(
-        &'a self,
-        _session_id: &'a str,
-        _operation_ids: Vec<String>,
-    ) -> SubagentStoreFuture<'a, std::io::Result<Vec<String>>> {
+    fn cancelled_turns<'a>(&'a self, _id: &'a str, _ops: Vec<String>) -> StoreFut<'a, Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-
-    fn load<'a>(
-        &'a self,
-        root_session_id: &'a str,
-    ) -> SubagentStoreFuture<'a, std::io::Result<Option<String>>>;
-
-    fn save<'a>(
-        &'a self,
-        root_session_id: &'a str,
-        payload: String,
-        records: Vec<(Arc<str>, Arc<str>)>,
-    ) -> SubagentStoreFuture<'a, std::io::Result<()>>;
-
-    fn save_deferred<'a>(
-        &'a self,
-        _root_session_id: &'a str,
-    ) -> SubagentStoreFuture<
-        'a,
-        std::io::Result<Option<nanocode_agent_core::backend::DeferredJournal>>,
-    > {
+    fn load<'a>(&'a self, root: &'a str) -> StoreFut<'a, Option<String>>;
+    fn save<'a>(&'a self, root: &'a str, payload: String, records: Vec<Record>)
+    -> StoreFut<'a, ()>;
+    fn save_deferred<'a>(&'a self, _root: &'a str) -> StoreFut<'a, Option<DeferredJournal>> {
         Box::pin(async { Ok(None) })
     }
-
-    fn record_session<'a>(
-        &'a self,
-        _root_session_id: &'a str,
-        _checkpoint: SessionCheckpoint,
-    ) -> SubagentStoreFuture<'a, std::io::Result<()>> {
+    fn record_session<'a>(&'a self, _root: &'a str, _cp: SessionCheckpoint) -> StoreFut<'a, ()> {
         Box::pin(async { Ok(()) })
     }
-
-    fn flush<'a>(
-        &'a self,
-        _root_session_id: &'a str,
-    ) -> SubagentStoreFuture<'a, std::io::Result<()>> {
+    fn flush<'a>(&'a self, _root: &'a str) -> StoreFut<'a, ()> {
         Box::pin(async { Ok(()) })
     }
-
     fn records_sessions(&self) -> bool {
         true
     }
-
     fn verifies_records(&self) -> bool {
         false
     }
-
-    fn load_record<'a>(
-        &'a self,
-        root_session_id: &'a str,
-        key: &'a str,
-    ) -> SubagentStoreFuture<'a, std::io::Result<String>>;
-
-    fn load_records<'a>(
-        &'a self,
-        root_session_id: &'a str,
-        keys: Vec<String>,
-    ) -> SubagentStoreFuture<'a, std::io::Result<Vec<String>>> {
+    fn load_record<'a>(&'a self, root: &'a str, key: &'a str) -> StoreFut<'a, String>;
+    fn load_records<'a>(&'a self, root: &'a str, keys: Vec<String>) -> StoreFut<'a, Vec<String>> {
         Box::pin(async move {
-            let mut records = Vec::with_capacity(keys.len());
+            let mut out = Vec::with_capacity(keys.len());
             for key in &keys {
-                records.push(self.load_record(root_session_id, key).await?);
+                out.push(self.load_record(root, key).await?);
             }
-            Ok(records)
+            Ok(out)
         })
     }
 }
@@ -112,142 +83,130 @@ pub struct MemorySubagentStore {
     records: Arc<Atom<MemoryRecords>>,
 }
 
-type MemoryRecords = HashMap<(String, String), Arc<str>>;
-
 impl MemorySubagentStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
-
     #[must_use]
-    pub fn session(&self, session_id: &str) -> Option<SessionCheckpoint> {
-        self.sessions.read(|sessions| {
-            sessions
-                .get(session_id)
-                .map(|session| SessionCheckpoint::clone(session))
-        })
+    pub fn session(&self, id: &str) -> Option<SessionCheckpoint> {
+        self.sessions
+            .read(|m| m.get(id).map(|s| SessionCheckpoint::clone(s)))
     }
-
     #[must_use]
     pub fn sessions(&self) -> Vec<String> {
-        let mut ids = self
-            .sessions
-            .read(|sessions| sessions.keys().cloned().collect::<Vec<_>>());
+        let mut ids: Vec<_> = self.sessions.read(|m| m.keys().cloned().collect());
         ids.sort();
         ids
     }
 }
 
 impl SubagentStore for MemorySubagentStore {
-    fn load<'a>(
-        &'a self,
-        root_session_id: &'a str,
-    ) -> SubagentStoreFuture<'a, std::io::Result<Option<String>>> {
-        Box::pin(async move {
-            Ok(self
-                .values
-                .read(|values| values.get(root_session_id).map(|value| value.to_string())))
-        })
+    fn load<'a>(&'a self, root: &'a str) -> StoreFut<'a, Option<String>> {
+        Box::pin(async move { Ok(self.values.read(|m| m.get(root).map(|v| v.to_string()))) })
     }
-
     fn save<'a>(
         &'a self,
-        root_session_id: &'a str,
+        root: &'a str,
         payload: String,
-        records: Vec<(Arc<str>, Arc<str>)>,
-    ) -> SubagentStoreFuture<'a, std::io::Result<()>> {
+        records: Vec<Record>,
+    ) -> StoreFut<'a, ()> {
         Box::pin(async move {
-            let keyed = records
+            let keyed: Vec<_> = records
                 .into_iter()
-                .map(|(key, record)| ((root_session_id.to_owned(), key.to_string()), record))
-                .collect::<Vec<_>>();
-            self.records.update(|stored| {
-                stored.extend(keyed.iter().cloned());
-            });
+                .map(|(k, v)| ((root.to_owned(), k.to_string()), v))
+                .collect();
+            self.records.update(|m| m.extend(keyed.iter().cloned()));
             let payload: Arc<str> = payload.into();
-            self.values.update(|values| {
-                values.insert(root_session_id.to_owned(), Arc::clone(&payload));
+            self.values.update(|m| {
+                m.insert(root.to_owned(), Arc::clone(&payload));
             });
             Ok(())
         })
     }
-
-    fn record_session<'a>(
-        &'a self,
-        _root_session_id: &'a str,
-        checkpoint: SessionCheckpoint,
-    ) -> SubagentStoreFuture<'a, std::io::Result<()>> {
+    fn record_session<'a>(&'a self, _root: &'a str, cp: SessionCheckpoint) -> StoreFut<'a, ()> {
         Box::pin(async move {
-            let checkpoint = Arc::new(checkpoint);
-            self.sessions.update(|sessions| {
-                sessions.insert(checkpoint.session_id().to_owned(), Arc::clone(&checkpoint));
+            let cp = Arc::new(cp);
+            self.sessions.update(|m| {
+                m.insert(cp.session_id().to_owned(), Arc::clone(&cp));
             });
             Ok(())
         })
     }
-
-    fn load_record<'a>(
-        &'a self,
-        root_session_id: &'a str,
-        key: &'a str,
-    ) -> SubagentStoreFuture<'a, std::io::Result<String>> {
+    fn load_record<'a>(&'a self, root: &'a str, key: &'a str) -> StoreFut<'a, String> {
         Box::pin(async move {
             self.records
-                .read(|records| {
-                    records
-                        .get(&(root_session_id.to_owned(), key.to_owned()))
-                        .map(|record| record.to_string())
+                .read(|m| {
+                    m.get(&(root.to_owned(), key.to_owned()))
+                        .map(|v| v.to_string())
                 })
-                .ok_or_else(|| std::io::Error::other(format!("missing subagent checkpoint {key}")))
+                .ok_or_else(|| Error::other(format!("missing subagent checkpoint {key}")))
         })
     }
 }
 
 pub(super) const JOURNAL_VERSION: u32 = 10;
-
 const STUB_JOURNAL_VERSION: u32 = 9;
-
 pub(super) const FIELDS_JOURNAL_VERSION: u32 = 8;
-
 const DELTA_JOURNAL_VERSION: u32 = 7;
-
 pub(super) const TREE_JOURNAL_VERSION: u32 = 6;
-
 pub(super) const LAZY_CHECKPOINT_VERSION: u32 = 3;
-
+pub(super) const MIN_JOURNAL_VERSION: u32 = 1;
 pub(super) const PAGE_MESSAGES: usize = 64;
-
 const PAGE_AGENT_BITS: u32 = PAGE_MESSAGES.trailing_zeros();
-
 const LEAF_AGENT_BITS: u32 = 4;
+const DELTA_PAGE: usize = 16;
+const RESUME_ARGUMENT_BYTES: usize = 512;
+const RESUME_MESSAGE_BYTES: usize = 8 * 1024;
+
+pub(super) const RESUME_MESSAGE: &str = "The sub-agent runtime restarted while your previous \
+turn was running. Your conversation was restored from its latest committed checkpoint, and \
+every step in your history completed. A tool call that was still running at the restart \
+continues where it can: a result your history shows for it is its real result, and an exec \
+cell that is still running says so with its cell ID, so wait on that cell rather than starting \
+its work again. A call whose result your history doesn't show may or may not have taken \
+effect: inspect the current workspace state where that matters, do not repeat side effects \
+that already happened, and continue your delegated task from where your history ends. Submit \
+a result only once the whole delegated task is complete.";
 
 pub(super) fn leaf_agents(leaf: u64) -> impl Iterator<Item = AgentId> {
     let first = leaf << LEAF_AGENT_BITS;
     (first..=first | ((1 << LEAF_AGENT_BITS) - 1)).map(AgentId::new)
 }
-
 pub(super) const fn leaf_of(id: AgentId) -> u64 {
     id.get() >> LEAF_AGENT_BITS
 }
-
 pub(super) fn leaf_ids(leaf: u64) -> impl Iterator<Item = AgentId> {
     leaf_agents(leaf).filter(|id| id.get() != 0)
 }
-
-pub(super) const MIN_JOURNAL_VERSION: u32 = 1;
-
 #[must_use]
 pub fn checkpoint_key(json: &str) -> String {
     record_key(json.into()).to_string()
 }
-
 fn record_key(json: Arc<str>) -> Arc<str> {
     EncodedPayload::from_json(json).key().into()
 }
-
 fn key_matches(json: &str, key: &str) -> bool {
     EncodedPayload::from_json(json.into()).matches_key(key)
+}
+fn keyed(json: String) -> Record {
+    let json: Arc<str> = json.into();
+    (record_key(Arc::clone(&json)), json)
+}
+fn to_json<T: Serialize>(v: &T) -> IoResult<Arc<str>> {
+    Ok(serde_json::to_string(v).map_err(Error::other)?.into())
+}
+fn from_json<T: DeserializeOwned>(s: &str, ctx: &str) -> IoResult<T> {
+    serde_json::from_str(s).map_err(|e| Error::other(format!("{ctx}: {e}")))
+}
+fn str_keys<'a>(keys: impl IntoIterator<Item = &'a Arc<str>>) -> Vec<String> {
+    keys.into_iter().map(|k| k.to_string()).collect()
+}
+fn opt_set<V: Clone>(m: &mut OrdMap<u64, V>, k: u64, v: Option<V>) {
+    match v {
+        Some(v) => m.insert(k, v),
+        None => m.remove(&k),
+    };
 }
 
 #[derive(Clone)]
@@ -260,89 +219,78 @@ pub(super) enum Payload {
 #[derive(Clone)]
 pub(super) struct JournalCheckpoint {
     pub(super) key: Arc<str>,
-
     pub(super) payload: Payload,
-
     pub(super) checkpoint: Option<Arc<SessionCheckpoint>>,
 }
 
 impl JournalCheckpoint {
-    pub(super) fn encode(checkpoint: SessionCheckpoint, retain: bool) -> std::io::Result<Self> {
-        let (key, json) = encoded(&checkpoint)?;
+    pub(super) fn encode(cp: SessionCheckpoint, retain: bool) -> IoResult<Self> {
+        let (key, json) = encoded(&cp)?;
         Ok(Self {
             key,
             payload: Payload::Unsaved(json),
-            checkpoint: retain.then(|| Arc::new(checkpoint)),
+            checkpoint: retain.then(|| Arc::new(cp)),
         })
     }
-
-    pub(super) fn stored(key: Arc<str>, checkpoint: Option<SessionCheckpoint>) -> Self {
+    pub(super) fn stored(key: Arc<str>, cp: Option<SessionCheckpoint>) -> Self {
         Self {
             key,
             payload: Payload::Stored,
-            checkpoint: checkpoint.map(Arc::new),
+            checkpoint: cp.map(Arc::new),
         }
     }
-
     pub(super) const fn unsaved(&self) -> Option<&Arc<str>> {
         match &self.payload {
-            Payload::Unsaved(json) => Some(json),
-            Payload::Saving(_) | Payload::Stored => None,
+            Payload::Unsaved(j) => Some(j),
+            _ => None,
         }
     }
-
     pub(super) const fn held(&self) -> Option<&Arc<str>> {
         match &self.payload {
-            Payload::Unsaved(json) | Payload::Saving(json) => Some(json),
+            Payload::Unsaved(j) | Payload::Saving(j) => Some(j),
             Payload::Stored => None,
         }
     }
 }
 
-pub(super) fn encoded<T: Serialize>(value: &T) -> std::io::Result<(Arc<str>, Arc<str>)> {
-    let json: Arc<str> = serde_json::to_string(value)
-        .map_err(std::io::Error::other)?
-        .into();
+pub(super) fn encoded<T: Serialize>(v: &T) -> IoResult<Record> {
+    let json = to_json(v)?;
     Ok((record_key(Arc::clone(&json)), json))
 }
 
 pub(super) async fn load_verified(
     store: &dyn SubagentStore,
-    root_session_id: &str,
+    root: &str,
     key: &str,
-) -> std::io::Result<String> {
-    let json = store.load_record(root_session_id, key).await?;
+) -> IoResult<String> {
+    let json = store.load_record(root, key).await?;
     if !key_matches(&json, key) {
-        return Err(std::io::Error::other(format!(
+        return Err(Error::other(format!(
             "subagent journal record {key} does not match its content"
         )));
     }
     Ok(json)
 }
 
-pub(super) fn decode_checkpoint(json: &str, key: &str) -> std::io::Result<SessionCheckpoint> {
+pub(super) fn decode_checkpoint(json: &str, key: &str) -> IoResult<SessionCheckpoint> {
     if !key_matches(json, key) {
-        return Err(std::io::Error::other(format!(
+        return Err(Error::other(format!(
             "subagent checkpoint {key} does not match its record"
         )));
     }
-    let checkpoint: SessionCheckpoint = serde_json::from_str(json).map_err(|error| {
-        std::io::Error::other(format!("invalid subagent checkpoint {key}: {error}"))
-    })?;
-    checkpoint.validate().map_err(std::io::Error::other)?;
-    Ok(checkpoint)
+    let cp: SessionCheckpoint = from_json(json, &format!("invalid subagent checkpoint {key}"))?;
+    cp.validate().map_err(Error::other)?;
+    Ok(cp)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct LegacyCheckpointRecord {
-    #[serde(default)]
     checkpoint: Option<Value>,
-    #[serde(default)]
     native_checkpoint: Option<PersistedNative>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct PersistedScope {
     pub(super) version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -359,84 +307,71 @@ pub(super) struct PersistedScope {
     pub(super) deltas: Vec<Vec<Arc<str>>>,
 }
 
-const DELTA_PAGE: usize = 16;
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeltaPage {
     deltas: Vec<Arc<str>>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct JournalDelta {
-    #[serde(default)]
     agents: Vec<(u64, AgentRecord)>,
-    #[serde(default)]
     patches: Vec<(u64, serde_json::Map<String, Value>)>,
-    #[serde(default)]
     messages: Vec<Box<RawValue>>,
 }
 
-fn agents_json(agents: &[(u64, Arc<str>)]) -> String {
-    let mut json = String::with_capacity(
-        16 + agents
-            .iter()
-            .map(|(_, record)| record.len() + 24)
-            .sum::<usize>(),
-    );
-    json.push_str("{\"agents\":[");
-    for (index, (id, record)) in agents.iter().enumerate() {
-        if index > 0 {
-            json.push(',');
+fn push_pairs(out: &mut String, items: &[(u64, Arc<str>)]) {
+    for (i, (id, v)) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
         }
-        json.push('[');
-        json.push_str(&id.to_string());
-        json.push(',');
-        json.push_str(record);
-        json.push(']');
+        let _ = write!(out, "[{id},{v}]");
     }
+}
+fn push_raw<'a>(out: &mut String, items: impl IntoIterator<Item = &'a Arc<str>>) {
+    for (i, s) in items.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(s);
+    }
+}
+fn agents_json(agents: &[(u64, Arc<str>)]) -> String {
+    let mut json =
+        String::with_capacity(16 + agents.iter().map(|(_, r)| r.len() + 24).sum::<usize>());
+    json.push_str("{\"agents\":[");
+    push_pairs(&mut json, agents);
     json.push(']');
     json
 }
-
-fn agent_leaf(agents: &[(u64, Arc<str>)]) -> (Arc<str>, Arc<str>) {
+fn agent_leaf(agents: &[(u64, Arc<str>)]) -> Record {
     let mut json = agents_json(agents);
     json.push('}');
-    let json: Arc<str> = json.into();
-    (record_key(Arc::clone(&json)), json)
+    keyed(json)
 }
-
 fn journal_delta(
     agents: &[(u64, Arc<str>)],
     patches: &[(u64, Arc<str>)],
-    messages: &[Arc<str>],
-) -> (Arc<str>, Arc<str>) {
+    msgs: &[Arc<str>],
+) -> Record {
     let mut json = agents_json(agents);
     if !patches.is_empty() {
         json.push_str(",\"patches\":[");
-        for (index, (id, patch)) in patches.iter().enumerate() {
-            if index > 0 {
-                json.push(',');
-            }
-            json.push('[');
-            json.push_str(&id.to_string());
-            json.push(',');
-            json.push_str(patch);
-            json.push(']');
-        }
+        push_pairs(&mut json, patches);
         json.push(']');
     }
     json.push_str(",\"messages\":[");
-    for (index, message) in messages.iter().enumerate() {
-        if index > 0 {
-            json.push(',');
-        }
-        json.push_str(message);
-    }
+    push_raw(&mut json, msgs);
     json.push_str("]}");
-    let json: Arc<str> = json.into();
-    (record_key(Arc::clone(&json)), json)
+    keyed(json)
+}
+fn message_leaf(msgs: &Vector<Arc<str>>) -> Record {
+    let mut json = String::with_capacity(16 + msgs.iter().map(|m| m.len() + 1).sum::<usize>());
+    json.push_str("{\"messages\":[");
+    push_raw(&mut json, msgs);
+    json.push_str("]}");
+    keyed(json)
 }
 
 pub(super) enum Changed {
@@ -445,228 +380,152 @@ pub(super) enum Changed {
 }
 
 impl Changed {
-    fn onto(self, stored: Option<&AgentRecord>) -> std::io::Result<AgentRecord> {
+    fn onto(self, stored: Option<&AgentRecord>) -> IoResult<AgentRecord> {
         let fields = match self {
-            Self::Record(record) => return Ok(record),
-            Self::Fields(fields) => fields,
+            Self::Record(r) => return Ok(r),
+            Self::Fields(f) => f,
         };
         let stored = stored.ok_or_else(|| {
-            std::io::Error::other("a subagent journal delta changes fields of an unknown agent")
+            Error::other("a subagent journal delta changes fields of an unknown agent")
         })?;
-        let Value::Object(mut record) =
-            serde_json::to_value(stored).map_err(std::io::Error::other)?
-        else {
-            return Err(std::io::Error::other(
-                "a subagent journal record is not an object",
-            ));
+        let Value::Object(mut obj) = serde_json::to_value(stored).map_err(Error::other)? else {
+            return Err(Error::other("a subagent journal record is not an object"));
         };
-        for (field, value) in fields {
-            if value.is_null() {
-                record.remove(&field);
+        for (k, v) in fields {
+            if v.is_null() {
+                obj.remove(&k);
             } else {
-                record.insert(field, value);
+                obj.insert(k, v);
             }
         }
-        serde_json::from_value(Value::Object(record)).map_err(std::io::Error::other)
+        serde_json::from_value(Value::Object(obj)).map_err(Error::other)
     }
 }
 
-type Field = (Range<usize>, Range<usize>);
-
-struct Counted<'a> {
-    bytes: &'a mut Vec<u8>,
-    written: &'a Cell<usize>,
-}
-
-impl std::io::Write for Counted<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.bytes.extend_from_slice(bytes);
-        self.written.set(self.bytes.len());
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-struct Fields<'a> {
-    depth: usize,
-    key: usize,
-    value: usize,
-    written: &'a Cell<usize>,
-    fields: &'a RefCell<Vec<Field>>,
-}
-
-impl serde_json::ser::Formatter for Fields<'_> {
-    fn begin_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        self.depth += 1;
-        writer.write_all(b"{")
-    }
-
-    fn end_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        self.depth -= 1;
-        writer.write_all(b"}")
-    }
-
-    fn begin_object_key<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if !first {
-            writer.write_all(b",")?;
+fn scan_str(b: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
         }
-        if self.depth == 1 {
-            self.key = self.written.get();
+        i += 1;
+        if b[i - 1] == b'"' {
+            break;
         }
-        Ok(())
     }
-
-    fn begin_object_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        writer.write_all(b":")?;
-        if self.depth == 1 {
-            self.value = self.written.get();
-        }
-        Ok(())
-    }
-
-    fn end_object_value<W: ?Sized + std::io::Write>(&mut self, _: &mut W) -> std::io::Result<()> {
-        if self.depth == 1 {
-            self.fields
-                .borrow_mut()
-                .push((self.key + 1..self.value - 2, self.value..self.written.get()));
-        }
-        Ok(())
-    }
+    i
 }
 
-fn fielded<T: Serialize>(record: &T) -> std::io::Result<(Arc<str>, Arc<[Field]>)> {
-    let (written, fields) = (Cell::new(0), RefCell::new(Vec::new()));
-    let mut bytes = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(
-        Counted {
-            bytes: &mut bytes,
-            written: &written,
-        },
-        Fields {
-            depth: 0,
-            key: 0,
-            value: 0,
-            written: &written,
-            fields: &fields,
-        },
-    );
-    record
-        .serialize(&mut serializer)
-        .map_err(std::io::Error::other)?;
-    let json = String::from_utf8(bytes).map_err(std::io::Error::other)?;
-    Ok((json.into(), fields.into_inner().into()))
-}
-
-fn named<'a>(json: &'a str, fields: &[Field]) -> Option<Vec<(&'a str, &'a str)>> {
-    fields
-        .iter()
-        .map(|(name, value)| Some((json.get(name.clone())?, json.get(value.clone())?)))
-        .collect()
-}
-
-fn changed_fields(stored: &str, kept: &[Field], json: &str, fields: &[Field]) -> Option<Arc<str>> {
-    let stored = named(stored, kept)?;
-    let fields = named(json, fields)?;
-    let mut changed = String::from("{");
-    let mut add = |field: &str, value: &str| {
-        if changed.len() > 1 {
-            changed.push(',');
+fn json_fields(s: &str) -> Option<Vec<(&str, &str)>> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'{') || b.last() != Some(&b'}') {
+        return None;
+    }
+    let (mut out, mut i, n) = (Vec::new(), 1, b.len() - 1);
+    while i < n {
+        if b[i] == b',' {
+            i += 1;
         }
-        changed.push('"');
-        changed.push_str(field);
-        changed.push_str("\":");
-        changed.push_str(value);
+        if b.get(i) != Some(&b'"') {
+            return None;
+        }
+        let ks = i + 1;
+        i = scan_str(b, i);
+        let ke = i - 1;
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        let vs = i;
+        let mut d = 0usize;
+        while i < n && (d > 0 || b[i] != b',') {
+            match b[i] {
+                b'"' => i = scan_str(b, i),
+                b'{' | b'[' => {
+                    d += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    d = d.checked_sub(1)?;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        out.push((s.get(ks..ke)?, s.get(vs..i)?));
+    }
+    Some(out)
+}
+
+fn changed_fields(stored: &str, json: &str) -> Option<Arc<str>> {
+    let (stored, fields) = (json_fields(stored)?, json_fields(json)?);
+    let mut out = String::from("{");
+    let mut add = |k: &str, v: &str| {
+        if out.len() > 1 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{k}\":{v}");
     };
-    for (field, value) in &fields {
-        if !stored.contains(&(*field, *value)) {
-            add(field, value);
+    for &(k, v) in &fields {
+        if !stored.contains(&(k, v)) {
+            add(k, v);
         }
     }
-    for (field, _) in &stored {
-        if !fields.iter().any(|(kept, _)| kept == field) {
-            add(field, "null");
+    for &(k, _) in &stored {
+        if !fields.iter().any(|(f, _)| *f == k) {
+            add(k, "null");
         }
     }
-    changed.push('}');
-    (changed.len() < json.len()).then(|| changed.into())
+    out.push('}');
+    (out.len() < json.len()).then(|| out.into())
 }
 
 pub(super) struct Deltas {
     pub(super) agents: Vec<(AgentId, Arc<str>, Changed)>,
-    pub(super) messages: Vec<super::model::AgentMessage>,
+    pub(super) messages: Vec<AgentMessage>,
 }
 
 pub(super) async fn load_deltas(
     store: &dyn SubagentStore,
-    root_session_id: &str,
+    root: &str,
     mut levels: Vec<Vec<Arc<str>>>,
     stored: &mut JournalCache,
-) -> std::io::Result<Deltas> {
-    stored.deltas = levels
-        .iter()
-        .map(|level| level.iter().cloned().collect())
-        .collect();
+) -> IoResult<Deltas> {
+    stored.deltas = levels.iter().map(|l| l.iter().cloned().collect()).collect();
     let mut keys = Vec::<Arc<str>>::new();
     while let Some(level) = levels.pop() {
-        let pages = verified(
-            store,
-            root_session_id,
-            keys.iter().map(|key| key.to_string()).collect(),
-        )
-        .await?;
+        let pages = verified(store, root, str_keys(&keys)).await?;
         keys = Vec::with_capacity(pages.len() * DELTA_PAGE + level.len());
         for json in pages {
-            let page: DeltaPage = serde_json::from_str(&json).map_err(|error| {
-                std::io::Error::other(format!("invalid subagent journal delta page: {error}"))
-            })?;
+            let page: DeltaPage = from_json(&json, "invalid subagent journal delta page")?;
             keys.extend(page.deltas);
         }
         keys.extend(level);
     }
-    let records = verified(
-        store,
-        root_session_id,
-        keys.iter().map(|key| key.to_string()).collect(),
-    )
-    .await?;
+    let records = verified(store, root, str_keys(&keys)).await?;
     let mut deltas = Deltas {
         agents: Vec::new(),
         messages: Vec::new(),
     };
     for (key, json) in keys.into_iter().zip(records) {
-        let invalid =
-            |error| std::io::Error::other(format!("invalid subagent journal delta {key}: {error}"));
-        let delta: JournalDelta = serde_json::from_str(&json).map_err(invalid)?;
+        let ctx = format!("invalid subagent journal delta {key}");
+        let delta: JournalDelta = from_json(&json, &ctx)?;
         stored.delta_bytes += json.len();
-        for (id, record) in delta.agents {
+        let mut push = |id: u64, ch: Changed| {
             let id = AgentId::new(id);
             stored.unfolded.insert(id);
-            deltas
-                .agents
-                .push((id, Arc::clone(&key), Changed::Record(record)));
+            deltas.agents.push((id, Arc::clone(&key), ch));
+        };
+        for (id, r) in delta.agents {
+            push(id, Changed::Record(r));
         }
-        for (id, fields) in delta.patches {
-            let id = AgentId::new(id);
-            stored.unfolded.insert(id);
-            deltas
-                .agents
-                .push((id, Arc::clone(&key), Changed::Fields(fields)));
+        for (id, f) in delta.patches {
+            push(id, Changed::Fields(f));
         }
-        for message in delta.messages {
-            deltas
-                .messages
-                .push(serde_json::from_str(message.get()).map_err(invalid)?);
-            stored.unfolded_messages.push_back(message.get().into());
+        for m in delta.messages {
+            deltas.messages.push(from_json(m.get(), &ctx)?);
+            stored.unfolded_messages.push_back(m.get().into());
         }
     }
     Ok(deltas)
@@ -676,17 +535,17 @@ pub(super) async fn load_deltas(
 #[serde(deny_unknown_fields)]
 pub(super) struct AgentPages {
     height: u32,
-    pages: Vec<(u64, Arc<str>)>,
+    pages: Vec<LeafKey>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentPage {
-    entries: Vec<(u64, Arc<str>)>,
+    entries: Vec<LeafKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<(u64, LeafPending)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    stubs: Vec<(u64, Arc<str>)>,
+    stubs: Vec<LeafKey>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -698,85 +557,87 @@ pub(super) struct LeafPending {
     pub(super) unstarted: Vec<AgentId>,
 }
 
+impl LeafPending {
+    fn is_empty(&self) -> bool {
+        self.completions.is_empty() && self.unstarted.is_empty()
+    }
+    fn of(&self, leaf: u64) -> bool {
+        !self.is_empty() && self.ids().all(|id| leaf_of(id) == leaf)
+    }
+    pub(super) fn ids(&self) -> impl Iterator<Item = AgentId> {
+        self.completions
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(self.unstarted.iter().copied())
+    }
+}
+
 impl AgentPages {
     pub(super) async fn agent_records(
         self,
         store: &dyn SubagentStore,
-        root_session_id: &str,
-    ) -> std::io::Result<Vec<(AgentId, Arc<str>)>> {
-        Ok(self
-            .entries(store, root_session_id)
-            .await?
+        root: &str,
+    ) -> IoResult<Vec<(AgentId, Arc<str>)>> {
+        let (entries, _) = self.tree(store, root).await?;
+        Ok(entries
             .into_iter()
-            .map(|(id, key)| (AgentId::new(id), key))
+            .map(|(id, k)| (AgentId::new(id), k))
             .collect())
-    }
-
-    async fn entries(
-        self,
-        store: &dyn SubagentStore,
-        root_session_id: &str,
-    ) -> std::io::Result<Vec<(u64, Arc<str>)>> {
-        Ok(self.tree(store, root_session_id).await?.0)
     }
 
     async fn tree(
         self,
         store: &dyn SubagentStore,
-        root_session_id: &str,
-    ) -> std::io::Result<(Vec<(u64, Arc<str>)>, AgentTree)> {
-        let height = usize::try_from(self.height).map_err(std::io::Error::other)?;
+        root: &str,
+    ) -> IoResult<(Vec<LeafKey>, AgentTree)> {
+        let height = usize::try_from(self.height).map_err(Error::other)?;
         let mut tree = AgentTree {
-            levels: vec![nanocode_sync::OrdMap::new(); height],
+            levels: vec![OrdMap::new(); height],
         };
         let mut entries = self.pages;
         for level in (0..height).rev() {
-            let keys = entries.iter().map(|(_, key)| key.to_string()).collect();
-            let pages = verified(store, root_session_id, keys).await?;
+            let pages = verified(store, root, str_keys(entries.iter().map(|(_, k)| k))).await?;
             let mut below = Vec::with_capacity(pages.len() * PAGE_MESSAGES);
-            for ((index, key), json) in entries.into_iter().zip(pages) {
-                let page: AgentPage = serde_json::from_str(&json).map_err(|error| {
-                    std::io::Error::other(format!("invalid subagent journal page: {error}"))
-                })?;
-                if page
+            for ((idx, key), json) in entries.into_iter().zip(pages) {
+                let p: AgentPage = from_json(&json, "invalid subagent journal page")?;
+                let bad = p
                     .entries
                     .iter()
-                    .chain(&page.stubs)
-                    .map(|(entry, _)| entry)
-                    .chain(page.pending.iter().map(|(leaf, _)| leaf))
-                    .any(|entry| entry >> PAGE_AGENT_BITS != index)
-                {
-                    return Err(std::io::Error::other(format!(
+                    .chain(&p.stubs)
+                    .map(|(e, _)| e)
+                    .chain(p.pending.iter().map(|(l, _)| l))
+                    .any(|e| e >> PAGE_AGENT_BITS != idx);
+                if bad {
+                    return Err(Error::other(format!(
                         "subagent journal page {key} holds an entry of another page"
                     )));
                 }
-                let stubs = page
-                    .stubs
-                    .into_iter()
-                    .collect::<nanocode_sync::OrdMap<_, _>>();
-                if let Some((leaf, _)) = page
+                let stubs: OrdMap<_, _> = p.stubs.into_iter().collect();
+                if let Some((leaf, _)) = p
                     .pending
                     .iter()
-                    .find(|(leaf, pending)| !stubs.contains_key(leaf) || !pending.of(*leaf))
+                    .find(|(l, p)| !stubs.contains_key(l) || !p.of(*l))
                 {
-                    return Err(std::io::Error::other(format!(
+                    return Err(Error::other(format!(
                         "subagent journal page {key} holds pending agents of leaf {leaf} without its stub"
                     )));
                 }
+                let pending = p
+                    .pending
+                    .into_iter()
+                    .map(|(l, v)| (l, Arc::new(v)))
+                    .collect();
+                let map = p.entries.iter().cloned().collect();
                 tree.levels[level].insert(
-                    index,
+                    idx,
                     TreePage {
-                        entries: page.entries.iter().cloned().collect(),
-                        pending: page
-                            .pending
-                            .into_iter()
-                            .map(|(leaf, pending)| (leaf, Arc::new(pending)))
-                            .collect(),
+                        entries: map,
+                        pending,
                         stubs,
                         key: Some(key),
                     },
                 );
-                below.extend(page.entries);
+                below.extend(p.entries);
             }
             entries = below;
         }
@@ -786,59 +647,33 @@ impl AgentPages {
 
 #[derive(Clone, Default)]
 struct TreePage {
-    entries: nanocode_sync::OrdMap<u64, Arc<str>>,
-    pending: nanocode_sync::OrdMap<u64, Arc<LeafPending>>,
-    stubs: nanocode_sync::OrdMap<u64, Arc<str>>,
+    entries: OrdMap<u64, Arc<str>>,
+    pending: OrdMap<u64, Arc<LeafPending>>,
+    stubs: OrdMap<u64, Arc<str>>,
     key: Option<Arc<str>>,
-}
-
-impl LeafPending {
-    fn of(&self, leaf: u64) -> bool {
-        (!self.completions.is_empty() || !self.unstarted.is_empty())
-            && self
-                .completions
-                .iter()
-                .map(|(id, _)| id)
-                .chain(&self.unstarted)
-                .all(|id| leaf_of(*id) == leaf)
-    }
-
-    pub(super) fn ids(&self) -> impl Iterator<Item = AgentId> {
-        self.completions
-            .iter()
-            .map(|(id, _)| *id)
-            .chain(self.unstarted.iter().copied())
-    }
 }
 
 #[derive(Clone, Default)]
 struct AgentTree {
-    levels: Vec<nanocode_sync::OrdMap<u64, TreePage>>,
+    levels: Vec<OrdMap<u64, TreePage>>,
 }
 
 impl AgentTree {
-    fn get(&self, level: usize, index: u64) -> Option<&Arc<str>> {
+    fn get(&self, level: usize, idx: u64) -> Option<&Arc<str>> {
         self.levels
             .get(level)?
-            .get(&(index >> PAGE_AGENT_BITS))?
+            .get(&(idx >> PAGE_AGENT_BITS))?
             .entries
-            .get(&index)
+            .get(&idx)
     }
-
+    fn leaf_page(&self, leaf: u64) -> Option<&TreePage> {
+        self.levels.first()?.get(&(leaf >> PAGE_AGENT_BITS))
+    }
     fn stub(&self, leaf: u64) -> Option<&Arc<str>> {
-        self.levels
-            .first()?
-            .get(&(leaf >> PAGE_AGENT_BITS))?
-            .stubs
-            .get(&leaf)
+        self.leaf_page(leaf)?.stubs.get(&leaf)
     }
-
     fn pending(&self, leaf: u64) -> Option<&Arc<LeafPending>> {
-        self.levels
-            .first()?
-            .get(&(leaf >> PAGE_AGENT_BITS))?
-            .pending
-            .get(&leaf)
+        self.leaf_page(leaf)?.pending.get(&leaf)
     }
 
     fn set_stub(&mut self, leaf: u64, stub: Option<Arc<str>>, pending: Option<Arc<LeafPending>>) {
@@ -846,18 +681,12 @@ impl AgentTree {
             return;
         }
         if self.levels.is_empty() {
-            self.levels.push(nanocode_sync::OrdMap::new());
+            self.levels.push(OrdMap::new());
         }
-        let page = self.levels[0].entry(leaf >> PAGE_AGENT_BITS).or_default();
-        match stub {
-            Some(stub) => page.stubs.insert(leaf, stub),
-            None => page.stubs.remove(&leaf),
-        };
-        match pending {
-            Some(pending) => page.pending.insert(leaf, pending),
-            None => page.pending.remove(&leaf),
-        };
-        page.key = None;
+        let p = self.levels[0].entry(leaf >> PAGE_AGENT_BITS).or_default();
+        opt_set(&mut p.stubs, leaf, stub);
+        opt_set(&mut p.pending, leaf, pending);
+        p.key = None;
     }
 
     fn truncate(&mut self, mut keep: u64) {
@@ -865,107 +694,80 @@ impl AgentTree {
             let kept = keep.div_ceil(1 << PAGE_AGENT_BITS);
             *pages = std::mem::take(pages).split(&kept).0;
             if let Some(last) = kept.checked_sub(1)
-                && let Some(page) = pages.get_mut(&last)
+                && let Some(p) = pages.get_mut(&last)
             {
-                let before = page.entries.len();
-                page.entries = std::mem::take(&mut page.entries).split(&keep).0;
-                if page.entries.len() != before {
-                    page.key = None;
+                let before = p.entries.len();
+                p.entries = std::mem::take(&mut p.entries).split(&keep).0;
+                if p.entries.len() != before {
+                    p.key = None;
                 }
             }
             keep = kept;
         }
-        while self
-            .levels
-            .last()
-            .is_some_and(nanocode_sync::OrdMap::is_empty)
-        {
+        while self.levels.last().is_some_and(OrdMap::is_empty) {
             self.levels.pop();
         }
     }
 
-    fn set(&mut self, level: usize, index: u64, key: Arc<str>) {
+    fn set(&mut self, level: usize, idx: u64, key: Arc<str>) {
         if self.levels.len() <= level {
-            self.levels
-                .resize_with(level + 1, nanocode_sync::OrdMap::new);
+            self.levels.resize_with(level + 1, OrdMap::new);
         }
-        let page = self.levels[level]
-            .entry(index >> PAGE_AGENT_BITS)
+        let p = self.levels[level]
+            .entry(idx >> PAGE_AGENT_BITS)
             .or_default();
-        if page.entries.get(&index) != Some(&key) {
-            page.entries.insert(index, key);
-            page.key = None;
+        if p.entries.get(&idx) != Some(&key) {
+            p.entries.insert(idx, key);
+            p.key = None;
         }
     }
 
-    fn encode(
-        &mut self,
-        records: &mut Vec<(Arc<str>, Arc<str>)>,
-    ) -> std::io::Result<Option<AgentPages>> {
+    fn encode(&mut self, records: &mut Vec<Record>) -> IoResult<Option<AgentPages>> {
+        let missing = || Error::other("subagent journal page was not encoded");
         let mut level = 0;
         while let Some(pages) = self.levels.get(level) {
             let top = self.levels.len() == level + 1;
-            let dirty = pages
+            let dirty: Vec<u64> = pages
                 .iter()
-                .filter(|(_, page)| page.key.is_none())
-                .map(|(index, page)| {
-                    (
-                        *index,
-                        page.entries.clone(),
-                        page.pending.clone(),
-                        page.stubs.clone(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            for (index, entries, pending, stubs) in dirty {
-                let (key, json) = encoded(&AgentPage {
-                    entries: entries
+                .filter(|(_, p)| p.key.is_none())
+                .map(|(&i, _)| i)
+                .collect();
+            for idx in dirty {
+                let p = &self.levels[level][&idx];
+                let page = AgentPage {
+                    entries: p.entries.iter().map(|(&i, k)| (i, Arc::clone(k))).collect(),
+                    pending: p
+                        .pending
                         .iter()
-                        .map(|(id, key)| (*id, Arc::clone(key)))
+                        .map(|(&l, v)| (l, LeafPending::clone(v)))
                         .collect(),
-                    pending: pending
-                        .iter()
-                        .map(|(leaf, pending)| (*leaf, LeafPending::clone(pending)))
-                        .collect(),
-                    stubs: stubs
-                        .iter()
-                        .map(|(leaf, key)| (*leaf, Arc::clone(key)))
-                        .collect(),
-                })?;
+                    stubs: p.stubs.iter().map(|(&l, k)| (l, Arc::clone(k))).collect(),
+                };
+                let (key, json) = encoded(&page)?;
                 records.push((Arc::clone(&key), json));
-                if let Some(page) = self.levels[level].get_mut(&index) {
-                    page.key = Some(Arc::clone(&key));
+                if let Some(p) = self.levels[level].get_mut(&idx) {
+                    p.key = Some(Arc::clone(&key));
                 }
                 if !top {
-                    self.set(level + 1, index, key);
+                    self.set(level + 1, idx, key);
                 }
             }
             if top {
-                let pages = self.levels[level]
+                let pages: Vec<_> = self.levels[level]
                     .iter()
-                    .map(|(index, page)| (*index, page.key.clone()))
-                    .collect::<Vec<_>>();
+                    .map(|(&i, p)| p.key.clone().map(|k| (i, k)).ok_or_else(missing))
+                    .collect::<IoResult<_>>()?;
                 if pages
                     .last()
-                    .is_some_and(|(index, _)| *index >> PAGE_AGENT_BITS == 0)
+                    .is_some_and(|(i, _)| *i >> PAGE_AGENT_BITS == 0)
                 {
                     return Ok(Some(AgentPages {
-                        height: u32::try_from(level + 1).map_err(std::io::Error::other)?,
-                        pages: pages
-                            .into_iter()
-                            .map(|(index, key)| {
-                                key.map(|key| (index, key)).ok_or_else(|| {
-                                    std::io::Error::other("subagent journal page was not encoded")
-                                })
-                            })
-                            .collect::<std::io::Result<_>>()?,
+                        height: u32::try_from(level + 1).map_err(Error::other)?,
+                        pages,
                     }));
                 }
-                for (index, key) in pages {
-                    let key = key.ok_or_else(|| {
-                        std::io::Error::other("subagent journal page was not encoded")
-                    })?;
-                    self.set(level + 1, index, key);
+                for (i, key) in pages {
+                    self.set(level + 1, i, key);
                 }
             }
             level += 1;
@@ -983,7 +785,7 @@ pub(super) struct PersistedMessages {
     pub(super) tail: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) leaves: Option<AgentPages>,
-    pub(super) pending: Vec<super::model::MessageId>,
+    pub(super) pending: Vec<MessageId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -999,73 +801,45 @@ struct MessageLeaf {
     messages: Vec<Box<RawValue>>,
 }
 
-fn message_leaf(messages: &nanocode_sync::Vector<Arc<str>>) -> (Arc<str>, Arc<str>) {
-    let mut json = String::with_capacity(
-        16 + messages
-            .iter()
-            .map(|message| message.len() + 1)
-            .sum::<usize>(),
-    );
-    json.push_str("{\"messages\":[");
-    for (index, message) in messages.iter().enumerate() {
-        if index > 0 {
-            json.push(',');
-        }
-        json.push_str(message);
-    }
-    json.push_str("]}");
-    let json: Arc<str> = json.into();
-    (record_key(Arc::clone(&json)), json)
-}
-
 impl PersistedMessages {
     pub(super) async fn hydrate(
         self,
         store: &dyn SubagentStore,
-        root_session_id: &str,
-        appended: Vec<super::model::AgentMessage>,
+        root: &str,
+        appended: Vec<AgentMessage>,
         stored: &mut JournalCache,
-    ) -> std::io::Result<super::message::MessageThreads> {
+    ) -> IoResult<MessageThreads> {
         let mut restored = Vec::new();
         if let Some(leaves) = self.leaves {
-            let (leaves, tree) = leaves.tree(store, root_session_id).await?;
+            let (leaves, tree) = leaves.tree(store, root).await?;
             stored.messages = tree;
-            let keys = leaves.iter().map(|(_, key)| key.to_string()).collect();
-            let invalid =
-                |error| std::io::Error::other(format!("invalid subagent message leaf: {error}"));
-            for json in verified(store, root_session_id, keys).await? {
-                let leaf: MessageLeaf = serde_json::from_str(&json).map_err(invalid)?;
+            for json in verified(store, root, str_keys(leaves.iter().map(|(_, k)| k))).await? {
+                let leaf: MessageLeaf = from_json(&json, "invalid subagent message leaf")?;
                 stored.folds_all |= !stored.message_tail.is_empty();
                 if leaf.messages.len() < PAGE_MESSAGES {
-                    stored.message_tail = leaf
-                        .messages
-                        .iter()
-                        .map(|message| Arc::from(message.get()))
-                        .collect();
+                    stored.message_tail =
+                        leaf.messages.iter().map(|m| Arc::from(m.get())).collect();
                 }
-                for message in leaf.messages {
-                    restored.push(serde_json::from_str(message.get()).map_err(invalid)?);
+                for m in leaf.messages {
+                    restored.push(from_json(m.get(), "invalid subagent message leaf")?);
                 }
             }
         }
         stored.folds_all |= !self.records.is_empty() || self.tail.is_some();
-        let mut keys = self.records;
-        let mut pages = Vec::new();
-        let mut next = self.tail;
+        let (mut keys, mut pages, mut next) = (self.records, Vec::new(), self.tail);
         while let Some(key) = next {
-            let json = load_verified(store, root_session_id, &key).await?;
-            let page: MessagePage = serde_json::from_str(&json).map_err(std::io::Error::other)?;
+            let page: MessagePage = serde_json::from_str(&load_verified(store, root, &key).await?)
+                .map_err(Error::other)?;
             next = page.previous;
             pages.push(page.messages);
         }
-        keys.extend(pages.into_iter().rev().flatten().map(|key| key.to_string()));
-        for json in verified(store, root_session_id, keys).await? {
-            restored.push(serde_json::from_str(&json).map_err(std::io::Error::other)?);
+        keys.extend(pages.into_iter().rev().flatten().map(|k| k.to_string()));
+        for json in verified(store, root, keys).await? {
+            restored.push(serde_json::from_str(&json).map_err(Error::other)?);
         }
         restored.extend(appended);
-        stored.logged_ids = restored.iter().map(|message| message.id).collect();
-        let threads =
-            super::message::MessageThreads::restore(self.next_message_id, restored, self.pending)?;
+        stored.logged_ids = restored.iter().map(|m| m.id).collect();
+        let threads = MessageThreads::restore(self.next_message_id, restored, self.pending)?;
         stored.logged = threads.logged(&stored.logged_ids);
         Ok(threads)
     }
@@ -1075,20 +849,20 @@ impl PersistedMessages {
 pub(super) struct JournalCache {
     full: bool,
     folds_all: bool,
-    dirty: std::collections::BTreeSet<AgentId>,
-    agents: nanocode_sync::Map<AgentId, CachedAgent>,
+    dirty: BTreeSet<AgentId>,
+    agents: Map<AgentId, CachedAgent>,
     tree: AgentTree,
     messages: AgentTree,
-    logged_ids: nanocode_sync::Vector<super::model::MessageId>,
-    message_tail: nanocode_sync::Vector<Arc<str>>,
-    logged: Option<super::message::MessageLog>,
-    unfolded: nanocode_sync::OrdSet<AgentId>,
-    unfolded_messages: nanocode_sync::Vector<Arc<str>>,
-    deltas: Vec<nanocode_sync::Vector<Arc<str>>>,
+    logged_ids: Vector<MessageId>,
+    message_tail: Vector<Arc<str>>,
+    logged: Option<MessageLog>,
+    unfolded: OrdSet<AgentId>,
+    unfolded_messages: Vector<Arc<str>>,
+    deltas: Vec<Vector<Arc<str>>>,
     delta_bytes: usize,
-    leaf_bytes: nanocode_sync::OrdMap<u64, usize>,
+    leaf_bytes: OrdMap<u64, usize>,
     folded_bytes: usize,
-    settled: std::collections::BTreeSet<u64>,
+    settled: BTreeSet<u64>,
     version: u32,
 }
 
@@ -1097,20 +871,20 @@ impl Default for JournalCache {
         Self {
             full: true,
             folds_all: false,
-            dirty: std::collections::BTreeSet::new(),
-            agents: nanocode_sync::Map::new(),
+            dirty: BTreeSet::new(),
+            agents: Map::new(),
             tree: AgentTree::default(),
             messages: AgentTree::default(),
-            logged_ids: nanocode_sync::Vector::new(),
-            message_tail: nanocode_sync::Vector::new(),
+            logged_ids: Vector::new(),
+            message_tail: Vector::new(),
             logged: None,
-            unfolded: nanocode_sync::OrdSet::new(),
-            unfolded_messages: nanocode_sync::Vector::new(),
+            unfolded: OrdSet::new(),
+            unfolded_messages: Vector::new(),
             deltas: Vec::new(),
             delta_bytes: 0,
-            leaf_bytes: nanocode_sync::OrdMap::new(),
+            leaf_bytes: OrdMap::new(),
             folded_bytes: 0,
-            settled: std::collections::BTreeSet::new(),
+            settled: BTreeSet::new(),
             version: JOURNAL_VERSION,
         }
     }
@@ -1132,37 +906,31 @@ pub(super) struct CachedAgent {
 
 #[derive(Clone)]
 enum Written {
-    Changing(Arc<str>, Option<Arc<[Field]>>),
+    Changing(Arc<str>, bool),
     Settled(Arc<str>),
 }
 
 impl PartialEq for Written {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Changing(json, _), Self::Changing(other, _))
-            | (Self::Settled(json), Self::Settled(other)) => json == other,
-            (Self::Changing(..), Self::Settled(_)) | (Self::Settled(_), Self::Changing(..)) => {
-                false
-            }
-        }
+    fn eq(&self, o: &Self) -> bool {
+        matches!((self, o), (Self::Changing(a, _), Self::Changing(b, _)) | (Self::Settled(a), Self::Settled(b)) if a == b)
     }
 }
 
 impl CachedAgent {
-    fn stored(record: &AgentRecord, key: Arc<str>, json: Arc<str>) -> Self {
+    fn stored(r: &AgentRecord, key: Arc<str>, json: Arc<str>) -> Self {
+        let written = if r.changing() {
+            Written::Changing(json, false)
+        } else {
+            Written::Settled(key)
+        };
         Self {
             generation: 0,
-            checkpoint: record.checkpoint_ref.clone(),
-            checkpoint_ref: record.checkpoint_ref.clone(),
-            profile: Arc::clone(&record.profile),
-            written: if record.changing() {
-                Written::Changing(json, None)
-            } else {
-                Written::Settled(key)
-            },
+            checkpoint: r.checkpoint_ref.clone(),
+            checkpoint_ref: r.checkpoint_ref.clone(),
+            profile: Arc::clone(&r.profile),
+            written,
         }
     }
-
     pub(super) const fn at(mut self, generation: u64) -> Self {
         self.generation = generation;
         self
@@ -1178,7 +946,7 @@ pub(super) struct AgentEntry {
 
 pub(super) struct MessagesSnapshot {
     pub(super) kept: Option<usize>,
-    pub(super) messages: Vec<super::model::AgentMessage>,
+    pub(super) messages: Vec<AgentMessage>,
 }
 
 #[derive(Clone)]
@@ -1192,13 +960,13 @@ pub(super) struct ColdLeaf {
 
 pub(super) struct JournalSnapshot {
     pub(super) fold: bool,
-    pub(super) cold: nanocode_sync::OrdMap<u64, ColdLeaf>,
+    pub(super) cold: OrdMap<u64, ColdLeaf>,
     pub(super) agents: Vec<(u64, Vec<(AgentId, AgentEntry)>)>,
     pub(super) messages: MessagesSnapshot,
-    pub(super) logged: super::message::MessageLog,
+    pub(super) logged: MessageLog,
     pub(super) next_message_id: u64,
-    pub(super) pending: Vec<super::model::MessageId>,
-    pub(super) records: Vec<(Arc<str>, Arc<str>)>,
+    pub(super) pending: Vec<MessageId>,
+    pub(super) records: Vec<Record>,
     pub(super) acknowledged: Vec<(AgentId, Arc<str>)>,
 }
 
@@ -1246,7 +1014,7 @@ pub(super) struct AgentRecord {
     status: AgentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_output: Option<Value>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     output_in_status: bool,
     #[serde(default)]
     next_instruction_revision: u64,
@@ -1272,13 +1040,13 @@ pub(super) struct AgentRecord {
     usage: AgentUsage,
     #[serde(default, skip_serializing_if = "is_zero")]
     completion_attempt: u32,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     completion_parked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cancelled_revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     conversation: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     keeps_result: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     waited: Vec<Waited>,
@@ -1291,153 +1059,136 @@ pub(super) struct AgentRecord {
 }
 
 fn agent_record(
-    agent: PersistedAgent,
+    a: PersistedAgent,
     stored: Option<Arc<str>>,
     unchanged: bool,
-    records: &mut Vec<(Arc<str>, Arc<str>)>,
-) -> std::io::Result<AgentRecord> {
+    recs: &mut Vec<Record>,
+) -> IoResult<AgentRecord> {
     let profile = match stored {
-        Some(profile) if unchanged => profile,
+        Some(p) if unchanged => p,
         stored => {
-            let (profile, json) = encoded(&AgentProfile {
-                descriptor: agent.descriptor,
-                binding_task: agent.binding_task,
-                output_schema: agent.output_schema,
-                host_context: agent.host_context,
-            })?;
-            if stored.as_ref() != Some(&profile) {
-                records.push((Arc::clone(&profile), json));
+            let prof = AgentProfile {
+                descriptor: a.descriptor,
+                binding_task: a.binding_task,
+                output_schema: a.output_schema,
+                host_context: a.host_context,
+            };
+            let (p, json) = encoded(&prof)?;
+            if stored.as_ref() != Some(&p) {
+                recs.push((Arc::clone(&p), json));
             }
-            profile
+            p
         }
     };
     Ok(AgentRecord {
         profile,
-        status: agent.status,
-        last_output: agent.last_output,
-        output_in_status: agent.output_in_status,
-        next_instruction_revision: agent.next_instruction_revision,
-        turn_in_flight: agent.turn_in_flight,
-        resume_attempts: agent.resume_attempts,
-        checkpoint_ref: agent.checkpoint_ref,
-        in_flight_calls: agent.in_flight_calls,
-        in_flight_omitted: agent.in_flight_omitted,
-        accepted_output: agent.accepted_output,
-        accepted_revision: agent.accepted_revision,
-        pending_completion: agent.pending_completion,
-        settled_revision: agent.settled_revision,
-        usage: agent.usage,
-        completion_attempt: agent.completion_attempt,
-        completion_parked: agent.completion_parked,
-        cancelled_revision: agent.cancelled_revision,
-        conversation: agent.conversation,
-        keeps_result: agent.keeps_result,
-        waited: agent.waited,
-        sent: agent.sent,
-        spawned: agent.spawned,
-        unstarted: agent.unstarted,
+        status: a.status,
+        last_output: a.last_output,
+        output_in_status: a.output_in_status,
+        next_instruction_revision: a.next_instruction_revision,
+        turn_in_flight: a.turn_in_flight,
+        resume_attempts: a.resume_attempts,
+        checkpoint_ref: a.checkpoint_ref,
+        in_flight_calls: a.in_flight_calls,
+        in_flight_omitted: a.in_flight_omitted,
+        accepted_output: a.accepted_output,
+        accepted_revision: a.accepted_revision,
+        pending_completion: a.pending_completion,
+        settled_revision: a.settled_revision,
+        usage: a.usage,
+        completion_attempt: a.completion_attempt,
+        completion_parked: a.completion_parked,
+        cancelled_revision: a.cancelled_revision,
+        conversation: a.conversation,
+        keeps_result: a.keeps_result,
+        waited: a.waited,
+        sent: a.sent,
+        spawned: a.spawned,
+        unstarted: a.unstarted,
     })
+}
+
+async fn load_spread<T: Send + 'static, O: Send + 'static>(
+    store: &dyn SubagentStore,
+    root: &str,
+    items: Vec<(Arc<str>, T)>,
+    parse: impl Fn(Arc<str>, T, String) -> IoResult<O> + Clone + Send + Sync + 'static,
+) -> IoResult<Vec<O>> {
+    let raw = verified(
+        store,
+        root,
+        items.iter().map(|(k, _)| k.to_string()).collect(),
+    )
+    .await?;
+    spread(items.into_iter().zip(raw).collect(), move |((k, t), j)| {
+        parse(k, t, j)
+    })
+    .await
 }
 
 pub(super) async fn load_agents(
     store: &dyn SubagentStore,
-    root_session_id: &str,
+    root: &str,
     agents: Vec<(AgentId, Arc<str>)>,
-) -> std::io::Result<Vec<PersistedAgent>> {
-    let keys = agents
-        .iter()
-        .map(|(_, key)| key.to_string())
-        .collect::<Vec<_>>();
-    let records = verified(store, root_session_id, keys).await?;
+) -> IoResult<Vec<PersistedAgent>> {
+    let raw = verified(store, root, str_keys(agents.iter().map(|(_, k)| k))).await?;
     let records = agents
         .into_iter()
-        .zip(&records)
-        .map(
-            |((id, key), json)| match serde_json::from_str::<AgentRecord>(json) {
-                Ok(record) => Ok((id, key, record)),
-                Err(error) => Err(std::io::Error::other(format!(
-                    "invalid subagent journal record {key}: {error}"
-                ))),
-            },
-        )
-        .collect::<std::io::Result<Vec<_>>>()?;
-    with_profiles(store, root_session_id, records).await
+        .zip(&raw)
+        .map(|((id, k), j)| {
+            Ok((
+                id,
+                Arc::clone(&k),
+                from_json(j, &format!("invalid subagent journal record {k}"))?,
+            ))
+        })
+        .collect::<IoResult<Vec<_>>>()?;
+    load_with_profiles(store, root, records, agent_from).await
 }
-
-type LeafRecords = (u64, usize, Vec<(AgentId, AgentRecord, Arc<str>, Arc<str>)>);
 
 #[inline(never)]
 fn read_leaves<'a>(
     store: &'a dyn SubagentStore,
-    root_session_id: &'a str,
-    leaves: Vec<(u64, Arc<str>)>,
-) -> SubagentStoreFuture<'a, std::io::Result<Vec<LeafRecords>>> {
-    Box::pin(async move {
-        let keys = leaves
-            .iter()
-            .map(|(_, key)| key.to_string())
-            .collect::<Vec<_>>();
-        let stored = verified(store, root_session_id, keys).await?;
-        super::platform::spread(
-            leaves.into_iter().zip(stored).collect(),
-            |((index, key), json): ((u64, Arc<str>), String)| {
-                let invalid = |error| {
-                    std::io::Error::other(format!("invalid subagent journal leaf {key}: {error}"))
-                };
-                let leaf: AgentLeaf = serde_json::from_str(&json).map_err(invalid)?;
-                let mut agents = Vec::with_capacity(leaf.agents.len());
-                for (id, json) in leaf.agents {
-                    if id >> LEAF_AGENT_BITS != index {
-                        return Err(std::io::Error::other(format!(
-                            "subagent journal leaf {key} holds agent {id} of another leaf"
-                        )));
-                    }
-                    let record: AgentRecord = serde_json::from_str(json.get()).map_err(invalid)?;
-                    let json: Arc<str> = json.get().into();
-                    let key = record_key(Arc::clone(&json));
-                    agents.push((AgentId::new(id), record, key, json));
-                }
-                Ok((index, json.len(), agents))
-            },
-        )
-        .await
-    })
-}
-
-type StubbedLeaf = (u64, Arc<str>, Arc<str>, Option<Arc<LeafPending>>);
-
-async fn read_stubs(
-    store: &dyn SubagentStore,
-    root_session_id: &str,
-    leaves: Vec<StubbedLeaf>,
-) -> std::io::Result<Vec<(u64, ColdLeaf, Vec<AgentStub>)>> {
-    let keys = leaves
-        .iter()
-        .map(|(_, _, stub, _)| stub.to_string())
-        .collect::<Vec<_>>();
-    let stored = verified(store, root_session_id, keys).await?;
-    super::platform::spread(
-        leaves.into_iter().zip(stored).collect(),
-        |((leaf, key, stub, pending), json): (StubbedLeaf, String)| {
-            let read: LeafStub = serde_json::from_str(&json).map_err(|error| {
-                std::io::Error::other(format!("invalid subagent journal stub {stub}: {error}"))
-            })?;
-            if !read.agents.iter().map(|agent| agent.id).eq(leaf_ids(leaf)) {
-                return Err(std::io::Error::other(format!(
-                    "subagent journal stub {stub} does not list the agents of its leaf"
+    root: &'a str,
+    leaves: Vec<LeafKey>,
+) -> StoreFut<'a, Vec<LeafRecords>> {
+    let items = leaves.into_iter().map(|(i, k)| (k, i)).collect();
+    Box::pin(load_spread(store, root, items, |key, idx, json| {
+        let ctx = format!("invalid subagent journal leaf {key}");
+        let leaf: AgentLeaf = from_json(&json, &ctx)?;
+        let mut agents = Vec::with_capacity(leaf.agents.len());
+        for (id, raw) in leaf.agents {
+            if id >> LEAF_AGENT_BITS != idx {
+                return Err(Error::other(format!(
+                    "subagent journal leaf {key} holds agent {id} of another leaf"
                 )));
             }
-            let cold = ColdLeaf {
-                key,
-                listing: None,
-                pending,
-                stub,
-                bytes: read.bytes,
-            };
-            Ok((leaf, cold, read.agents))
-        },
-    )
-    .await
+            let rec: AgentRecord = from_json(raw.get(), &ctx)?;
+            let j: Arc<str> = raw.get().into();
+            agents.push((AgentId::new(id), rec, record_key(Arc::clone(&j)), j));
+        }
+        Ok((idx, json.len(), agents))
+    }))
+}
+
+async fn ingest_leaves(
+    store: &dyn SubagentStore,
+    root: &str,
+    leaves: Vec<LeafKey>,
+    stored: &mut JournalCache,
+) -> IoResult<Vec<AgentRec>> {
+    let mut records = Vec::new();
+    for (idx, bytes, agents) in read_leaves(store, root, leaves).await? {
+        stored.leaf_bytes.insert(idx, bytes);
+        stored.folded_bytes += bytes;
+        for (id, rec, key, json) in agents {
+            stored
+                .agents
+                .insert(id, CachedAgent::stored(&rec, Arc::clone(&key), json));
+            records.push((id, key, rec));
+        }
+    }
+    Ok(records)
 }
 
 pub(super) struct Leaves {
@@ -1448,141 +1199,116 @@ pub(super) struct Leaves {
 #[inline(never)]
 pub(super) fn load_leaves<'a>(
     store: &'a dyn SubagentStore,
-    root_session_id: &'a str,
+    root: &'a str,
     leaves: Option<AgentPages>,
     changed: Vec<(AgentId, Arc<str>, Changed)>,
     stored: &'a mut JournalCache,
-) -> SubagentStoreFuture<'a, std::io::Result<Leaves>> {
+) -> StoreFut<'a, Leaves> {
     Box::pin(async move {
         let leaves = match leaves {
-            Some(leaves) => {
-                let (leaves, tree) = leaves.tree(store, root_session_id).await?;
+            Some(l) => {
+                let (l, tree) = l.tree(store, root).await?;
                 stored.tree = tree;
-                leaves
+                l
             }
             None => Vec::new(),
         };
-        let touched = changed
-            .iter()
-            .map(|(id, _, _)| leaf_of(*id))
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut settled = Vec::new();
-        let mut live = Vec::new();
+        let touched: BTreeSet<_> = changed.iter().map(|(id, _, _)| leaf_of(*id)).collect();
+        let (mut settled, mut live) = (Vec::new(), Vec::new());
         for (leaf, key) in leaves {
             match stored.tree.stub(leaf) {
                 Some(stub) if !touched.contains(&leaf) => {
                     settled.push((
-                        leaf,
-                        key,
                         Arc::clone(stub),
-                        stored.tree.pending(leaf).cloned(),
+                        (leaf, key, stored.tree.pending(leaf).cloned()),
                     ));
                 }
                 _ => live.push((leaf, key)),
             }
         }
-        let mut cold = read_stubs(store, root_session_id, settled)
-            .await?
-            .into_iter()
-            .map(|(leaf, stored, agents)| (leaf, (stored, agents)))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let contexts = cold
+        let stubs = load_spread(store, root, settled, |stub, (leaf, key, pending), json| {
+            let read: LeafStub =
+                from_json(&json, &format!("invalid subagent journal stub {stub}"))?;
+            if !read.agents.iter().map(|a| a.id).eq(leaf_ids(leaf)) {
+                return Err(Error::other(format!(
+                    "subagent journal stub {stub} does not list the agents of its leaf"
+                )));
+            }
+            let c = ColdLeaf {
+                key,
+                listing: None,
+                pending,
+                stub,
+                bytes: read.bytes,
+            };
+            Ok((leaf, (c, read.agents)))
+        })
+        .await?;
+        let mut cold: BTreeMap<_, _> = stubs.into_iter().collect();
+        let ctxs: BTreeSet<_> = cold
             .values()
-            .flat_map(|(_, agents)| agents)
-            .filter_map(|agent| agent.context.clone())
-            .collect::<std::collections::BTreeSet<_>>();
-        if !contexts.is_empty() {
+            .flat_map(|(_, a)| a)
+            .filter_map(|a| a.context.clone())
+            .collect();
+        if !ctxs.is_empty() {
             let cancelled = store
-                .cancelled_turns(root_session_id, contexts.into_iter().collect())
+                .cancelled_turns(root, ctxs.into_iter().collect())
                 .await?;
-            let spawned = cold
+            let wake: Vec<_> = cold
                 .iter()
-                .filter(|(_, (_, agents))| {
-                    agents.iter().any(|agent| {
-                        agent
-                            .context
-                            .as_ref()
-                            .is_some_and(|context| cancelled.contains(context))
-                    })
+                .filter(|(_, (_, a))| {
+                    a.iter()
+                        .any(|x| x.context.as_ref().is_some_and(|c| cancelled.contains(c)))
                 })
-                .map(|(leaf, _)| *leaf)
-                .collect::<Vec<_>>();
-            for leaf in spawned {
-                if let Some((stored, _)) = cold.remove(&leaf) {
-                    live.push((leaf, stored.key));
-                }
-            }
+                .map(|(&l, _)| l)
+                .collect();
+            live.extend(
+                wake.into_iter()
+                    .filter_map(|l| cold.remove(&l).map(|(c, _)| (l, c.key))),
+            );
         }
-        let mut records = Vec::new();
-        for (index, bytes, agents) in read_leaves(store, root_session_id, live).await? {
-            stored.leaf_bytes.insert(index, bytes);
-            stored.folded_bytes += bytes;
-            for (id, record, key, json) in agents {
-                stored.stores(id, &record, Arc::clone(&key), json);
-                records.push((id, key, record));
-            }
-        }
+        let mut records = ingest_leaves(store, root, live, stored).await?;
         if !changed.is_empty() {
-            let mut latest = records
-                .into_iter()
-                .map(|(id, key, record)| (id, (key, record)))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let mut unfolded = std::collections::BTreeSet::new();
-            for (id, key, changed) in changed {
-                let record = changed.onto(latest.get(&id).map(|(_, record)| record))?;
-                latest.insert(id, (key, record));
+            let mut latest: BTreeMap<_, _> =
+                records.into_iter().map(|(id, k, r)| (id, (k, r))).collect();
+            let mut unfolded = BTreeSet::new();
+            for (id, key, ch) in changed {
+                let rec = ch.onto(latest.get(&id).map(|(_, r)| r))?;
+                latest.insert(id, (key, rec));
                 unfolded.insert(id);
             }
             for id in unfolded {
-                if let Some((_, record)) = latest.get(&id) {
-                    let (key, json) = encoded(record)?;
-                    stored.stores(id, record, key, json);
-                }
+                let (_, rec) = &latest[&id];
+                let (k, j) = encoded(rec)?;
+                stored.agents.insert(id, CachedAgent::stored(rec, k, j));
             }
-            records = latest
-                .into_iter()
-                .map(|(id, (key, record))| (id, key, record))
-                .collect();
+            records = latest.into_iter().map(|(id, (k, r))| (id, k, r)).collect();
         }
-        let mut agents = with_profiles(store, root_session_id, records).await?;
-        let mut parents = agents
-            .iter()
-            .filter_map(|agent| agent.descriptor.parent)
-            .collect::<Vec<_>>();
+        let mut agents = load_with_profiles(store, root, records, agent_from).await?;
+        let mut parents: Vec<_> = agents.iter().filter_map(|a| a.descriptor.parent).collect();
         loop {
-            let above = parents
+            let above: Vec<_> = parents
                 .drain(..)
                 .map(leaf_of)
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<BTreeSet<_>>()
                 .into_iter()
-                .filter_map(|leaf| cold.remove(&leaf).map(|(stored, _)| (leaf, stored.key)))
-                .collect::<Vec<_>>();
+                .filter_map(|l| cold.remove(&l).map(|(c, _)| (l, c.key)))
+                .collect();
             if above.is_empty() {
                 break;
             }
-            let mut records = Vec::new();
-            for (index, bytes, loaded) in read_leaves(store, root_session_id, above).await? {
-                stored.leaf_bytes.insert(index, bytes);
-                stored.folded_bytes += bytes;
-                for (id, record, key, json) in loaded {
-                    stored.stores(id, &record, Arc::clone(&key), json);
-                    records.push((id, key, record));
-                }
-            }
-            let loaded = with_profiles(store, root_session_id, records).await?;
-            parents.extend(loaded.iter().filter_map(|agent| agent.descriptor.parent));
+            let recs = ingest_leaves(store, root, above, stored).await?;
+            let loaded = load_with_profiles(store, root, recs, agent_from).await?;
+            parents.extend(loaded.iter().filter_map(|a| a.descriptor.parent));
             agents.extend(loaded);
         }
-        for (leaf, (stored_leaf, _)) in &cold {
-            stored.leaf_bytes.insert(*leaf, stored_leaf.bytes);
-            stored.folded_bytes += stored_leaf.bytes;
+        for (&leaf, (c, _)) in &cold {
+            stored.leaf_bytes.insert(leaf, c.bytes);
+            stored.folded_bytes += c.bytes;
         }
         Ok(Leaves {
             agents,
-            cold: cold
-                .into_iter()
-                .map(|(leaf, (stored, agents))| (leaf, stored, agents))
-                .collect(),
+            cold: cold.into_iter().map(|(l, (c, a))| (l, c, a)).collect(),
         })
     })
 }
@@ -1590,230 +1316,183 @@ pub(super) fn load_leaves<'a>(
 #[inline(never)]
 pub(super) fn load_cold<'a>(
     store: &'a dyn SubagentStore,
-    root_session_id: &'a str,
-    leaves: Vec<(u64, Arc<str>)>,
-) -> SubagentStoreFuture<'a, std::io::Result<Vec<(PersistedAgent, CachedAgent)>>> {
+    root: &'a str,
+    leaves: Vec<LeafKey>,
+) -> StoreFut<'a, Vec<(PersistedAgent, CachedAgent)>> {
     Box::pin(async move {
-        let mut records = Vec::new();
-        let mut cached = Vec::new();
-        for (_, _, agents) in read_leaves(store, root_session_id, leaves).await? {
-            for (id, record, key, json) in agents {
-                cached.push(CachedAgent::stored(&record, Arc::clone(&key), json));
-                records.push((id, key, record));
+        let (mut records, mut cached) = (Vec::new(), Vec::new());
+        for (_, _, agents) in read_leaves(store, root, leaves).await? {
+            for (id, rec, key, json) in agents {
+                cached.push(CachedAgent::stored(&rec, Arc::clone(&key), json));
+                records.push((id, key, rec));
             }
         }
-        let agents = with_profiles(store, root_session_id, records).await?;
-        Ok(agents.into_iter().zip(cached).collect())
+        Ok(load_with_profiles(store, root, records, agent_from)
+            .await?
+            .into_iter()
+            .zip(cached)
+            .collect())
     })
 }
 
 pub(super) async fn list_cold(
     store: &dyn SubagentStore,
-    root_session_id: &str,
-    leaves: Vec<(u64, Arc<str>)>,
-) -> std::io::Result<Vec<(u64, Arc<str>, Arc<[ListedAgent]>)>> {
-    let keys = leaves.iter().cloned().collect::<HashMap<_, _>>();
+    root: &str,
+    leaves: Vec<LeafKey>,
+) -> IoResult<Vec<(u64, Arc<str>, Arc<[ListedAgent]>)>> {
+    let keys: HashMap<_, _> = leaves.iter().cloned().collect();
     let mut records = Vec::new();
-    for (_, _, agents) in read_leaves(store, root_session_id, leaves).await? {
-        for (id, record, key, _) in agents {
-            if !record.settled() && !record.queued() && !record.announcing() {
-                return Err(std::io::Error::other(format!(
+    for (_, _, agents) in read_leaves(store, root, leaves).await? {
+        for (id, rec, key, _) in agents {
+            if !rec.settled() && !rec.queued() && !rec.announcing() {
+                return Err(Error::other(format!(
                     "cold subagent journal record {key} of agent {id} is not settled"
                 )));
             }
-            records.push((id, key, record));
+            records.push((id, key, rec));
         }
     }
-    let profiles = verified(
-        store,
-        root_session_id,
-        records
-            .iter()
-            .map(|(_, _, record)| record.profile.to_string())
-            .collect(),
-    )
-    .await?;
-    let listed = super::platform::spread(
-        records.into_iter().zip(profiles).collect(),
-        |((id, key, record), profile): ((AgentId, Arc<str>, AgentRecord), String)| {
-            let profile: AgentProfile = serde_json::from_str(&profile).map_err(|error| {
-                std::io::Error::other(format!("invalid subagent journal record {key}: {error}"))
-            })?;
-            if profile.descriptor.id != id {
-                return Err(std::io::Error::other(format!(
-                    "subagent journal record {key} does not describe agent {id}"
-                )));
-            }
-            let completed = matches!(record.status, AgentStatus::Completed { .. });
-            Ok(ListedAgent {
-                budget_usd: profile.descriptor.budget_usd,
-                completion_revision: completed.then_some(record.settled_revision).flatten(),
-                id,
-                last_output: if completed { None } else { record.last_output },
-                model: profile.descriptor.model,
-                parent: profile.descriptor.parent,
-                reasoning_mode: profile.descriptor.reasoning_mode,
-                recoverable: record.checkpoint_ref.is_some(),
-                role: super::runtime::bounded_summary(&profile.descriptor.role),
-                status: record.status,
-                task: super::runtime::bounded_summary(&profile.descriptor.task),
-                thinking: profile.descriptor.thinking,
-                usage: record.usage,
-            })
-        },
-    )
-    .await?;
-    let mut leaves = std::collections::BTreeMap::<u64, Vec<ListedAgent>>::new();
-    for agent in listed {
-        leaves.entry(leaf_of(agent.id)).or_default().push(agent);
+    let mut by_leaf = BTreeMap::<u64, Vec<ListedAgent>>::new();
+    for a in load_with_profiles(store, root, records, listed_from).await? {
+        by_leaf.entry(leaf_of(a.id)).or_default().push(a);
     }
-    leaves
+    by_leaf
         .into_iter()
         .map(|(leaf, agents)| {
             let key = keys.get(&leaf).cloned().ok_or_else(|| {
-                std::io::Error::other(format!("subagent journal leaf {leaf} was not requested"))
+                Error::other(format!("subagent journal leaf {leaf} was not requested"))
             })?;
             Ok((leaf, key, agents.into()))
         })
         .collect()
 }
 
-async fn with_profiles(
+async fn load_with_profiles<T: Send + 'static>(
     store: &dyn SubagentStore,
-    root_session_id: &str,
-    records: Vec<(AgentId, Arc<str>, AgentRecord)>,
-) -> std::io::Result<Vec<PersistedAgent>> {
-    let profiles = verified(
-        store,
-        root_session_id,
-        records
-            .iter()
-            .map(|(_, _, record)| record.profile.to_string())
-            .collect(),
-    )
-    .await?;
-    super::platform::spread(
-        records.into_iter().zip(profiles).collect(),
-        |((id, key, record), profile): ((AgentId, Arc<str>, AgentRecord), String)| {
-            let profile = serde_json::from_str(&profile).map_err(|error| {
-                std::io::Error::other(format!("invalid subagent journal record {key}: {error}"))
-            })?;
-            agent_from(id, &key, record, profile)
-        },
-    )
+    root: &str,
+    records: Vec<AgentRec>,
+    build: fn(AgentId, AgentRecord, AgentProfile) -> T,
+) -> IoResult<Vec<T>> {
+    let items = records
+        .into_iter()
+        .map(|(id, k, r)| (Arc::clone(&r.profile), (id, k, r)))
+        .collect();
+    load_spread(store, root, items, move |_, (id, key, rec), prof| {
+        let profile: AgentProfile =
+            from_json(&prof, &format!("invalid subagent journal record {key}"))?;
+        if profile.descriptor.id != id {
+            return Err(Error::other(format!(
+                "subagent journal record {key} does not describe agent {id}"
+            )));
+        }
+        Ok(build(id, rec, profile))
+    })
     .await
 }
 
 #[inline(never)]
 fn verified<'a>(
     store: &'a dyn SubagentStore,
-    root_session_id: &'a str,
+    root: &'a str,
     keys: Vec<String>,
-) -> SubagentStoreFuture<'a, std::io::Result<Vec<String>>> {
+) -> StoreFut<'a, Vec<String>> {
     Box::pin(async move {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let records = store.load_records(root_session_id, keys.clone()).await?;
+        let records = store.load_records(root, keys.clone()).await?;
         if records.len() != keys.len() {
-            return Err(std::io::Error::other(format!(
+            return Err(Error::other(format!(
                 "subagent journal store answered {} of {} records",
                 records.len(),
                 keys.len()
             )));
         }
-        if store.verifies_records() {
-            return Ok(records);
-        }
-        for (key, json) in keys.iter().zip(&records) {
-            if !key_matches(json, key) {
-                return Err(std::io::Error::other(format!(
-                    "subagent journal record {key} does not match its content"
-                )));
+        if !store.verifies_records() {
+            for (k, j) in keys.iter().zip(&records) {
+                if !key_matches(j, k) {
+                    return Err(Error::other(format!(
+                        "subagent journal record {k} does not match its content"
+                    )));
+                }
             }
         }
         Ok(records)
     })
 }
 
-fn agent_from(
-    id: AgentId,
-    key: &str,
-    record: AgentRecord,
-    profile: AgentProfile,
-) -> std::io::Result<PersistedAgent> {
-    if profile.descriptor.id != id {
-        return Err(std::io::Error::other(format!(
-            "subagent journal record {key} does not describe agent {id}"
-        )));
+fn listed_from(id: AgentId, r: AgentRecord, p: AgentProfile) -> ListedAgent {
+    let completed = matches!(r.status, AgentStatus::Completed { .. });
+    ListedAgent {
+        budget_usd: p.descriptor.budget_usd,
+        completion_revision: completed.then_some(r.settled_revision).flatten(),
+        id,
+        last_output: if completed { None } else { r.last_output },
+        model: p.descriptor.model,
+        parent: p.descriptor.parent,
+        reasoning_mode: p.descriptor.reasoning_mode,
+        recoverable: r.checkpoint_ref.is_some(),
+        role: bounded_summary(&p.descriptor.role),
+        status: r.status,
+        task: bounded_summary(&p.descriptor.task),
+        thinking: p.descriptor.thinking,
+        usage: r.usage,
     }
+}
+
+fn agent_from(_id: AgentId, r: AgentRecord, p: AgentProfile) -> PersistedAgent {
     let mut agent = PersistedAgent {
-        descriptor: profile.descriptor,
-        binding_task: profile.binding_task,
-        status: record.status,
-        output_schema: profile.output_schema,
-        host_context: profile.host_context,
-        last_output: record.last_output,
-        output_in_status: record.output_in_status,
-        next_instruction_revision: record.next_instruction_revision,
-        turn_in_flight: record.turn_in_flight,
-        resume_attempts: record.resume_attempts,
+        descriptor: p.descriptor,
+        binding_task: p.binding_task,
+        status: r.status,
+        output_schema: p.output_schema,
+        host_context: p.host_context,
+        last_output: r.last_output,
+        output_in_status: r.output_in_status,
+        next_instruction_revision: r.next_instruction_revision,
+        turn_in_flight: r.turn_in_flight,
+        resume_attempts: r.resume_attempts,
         checkpoint: None,
         native_checkpoint: None,
-        checkpoint_ref: record.checkpoint_ref,
-        in_flight_calls: record.in_flight_calls,
-        in_flight_omitted: record.in_flight_omitted,
-        accepted_output: record.accepted_output,
-        accepted_revision: record.accepted_revision,
-        pending_completion: record.pending_completion,
-        settled_revision: record.settled_revision,
-        usage: record.usage,
-        completion_attempt: record.completion_attempt,
-        completion_parked: record.completion_parked,
-        cancelled_revision: record.cancelled_revision,
-        conversation: record.conversation,
-        keeps_result: record.keeps_result,
-        waited: record.waited,
-        sent: record.sent,
-        spawned: record.spawned,
-        unstarted: record.unstarted,
+        checkpoint_ref: r.checkpoint_ref,
+        in_flight_calls: r.in_flight_calls,
+        in_flight_omitted: r.in_flight_omitted,
+        accepted_output: r.accepted_output,
+        accepted_revision: r.accepted_revision,
+        pending_completion: r.pending_completion,
+        settled_revision: r.settled_revision,
+        usage: r.usage,
+        completion_attempt: r.completion_attempt,
+        completion_parked: r.completion_parked,
+        cancelled_revision: r.cancelled_revision,
+        conversation: r.conversation,
+        keeps_result: r.keeps_result,
+        waited: r.waited,
+        sent: r.sent,
+        spawned: r.spawned,
+        unstarted: r.unstarted,
     };
     agent.expand();
-    Ok(agent)
+    agent
 }
 
 pub(super) struct EncodedJournal {
     pub(super) payload: String,
-    pub(super) records: Vec<(Arc<str>, Arc<str>)>,
+    pub(super) records: Vec<Record>,
     pub(super) acknowledged: Vec<(AgentId, Arc<str>)>,
     update: JournalCache,
 }
 
 impl JournalCache {
-    fn stores(&mut self, id: AgentId, record: &AgentRecord, key: Arc<str>, json: Arc<str>) {
-        self.agents
-            .insert(id, CachedAgent::stored(record, key, json));
-    }
-
-    pub(super) fn take_settled(&mut self) -> std::collections::BTreeSet<u64> {
+    pub(super) fn take_settled(&mut self) -> BTreeSet<u64> {
         std::mem::take(&mut self.settled)
     }
-
     pub(super) fn settles(&self) -> bool {
         !self.settled.is_empty()
     }
-
-    pub(super) fn written(
-        &self,
-        id: AgentId,
-        generation: u64,
-        checkpoint: Option<&Arc<str>>,
-    ) -> bool {
-        self.agent(id, generation, checkpoint).is_some()
-            && !self.unfolded.contains(&id)
-            && !self.dirty.contains(&id)
+    pub(super) fn written(&self, id: AgentId, g: u64, cp: Option<&Arc<str>>) -> bool {
+        self.agent(id, g, cp).is_some() && !self.unfolded.contains(&id) && !self.dirty.contains(&id)
     }
-
     pub(super) fn cold(&self, leaf: u64) -> Option<ColdLeaf> {
         Some(ColdLeaf {
             key: Arc::clone(self.tree.get(0, leaf)?),
@@ -1823,83 +1502,63 @@ impl JournalCache {
             bytes: *self.leaf_bytes.get(&leaf)?,
         })
     }
-
     pub(super) fn cool(&mut self, leaf: u64) {
         for id in leaf_ids(leaf) {
             self.agents.remove(&id);
         }
     }
-
     pub(super) fn warm(&mut self, agents: Vec<(AgentId, CachedAgent)>) {
-        for (id, cached) in agents {
+        for (id, c) in agents {
             if !self.agents.contains_key(&id) {
-                self.agents.insert(id, cached);
+                self.agents.insert(id, c);
             }
         }
     }
-
     pub(super) fn stored(mut self, folds_all: bool) -> Option<Self> {
-        if folds_all || self.folds_all {
-            return None;
-        }
-        self.full = false;
-        Some(self)
-    }
-
-    pub(super) fn restored(&mut self, id: AgentId, generation: u64) {
-        if let Some(agent) = self.agents.get_mut(&id) {
-            agent.generation = generation;
-        }
-    }
-
-    pub(super) fn adopt(&mut self, stored: Self) {
-        if self.full && stored.deltas() && self.version >= stored.version {
-            let version = self.version;
-            *self = stored;
-            self.version = version;
-        }
-    }
-
-    pub(super) fn agent(
-        &self,
-        id: AgentId,
-        generation: u64,
-        checkpoint: Option<&Arc<str>>,
-    ) -> Option<&CachedAgent> {
-        self.agents.get(&id).filter(|cached| {
-            cached.generation == generation && cached.checkpoint.as_ref() == checkpoint
+        (!folds_all && !self.folds_all).then(|| {
+            self.full = false;
+            self
         })
     }
-
-    pub(super) const fn logged_ids(&self) -> &nanocode_sync::Vector<super::model::MessageId> {
+    pub(super) fn restored(&mut self, id: AgentId, g: u64) {
+        if let Some(a) = self.agents.get_mut(&id) {
+            a.generation = g;
+        }
+    }
+    pub(super) fn adopt(&mut self, stored: Self) {
+        if self.full && stored.deltas() && self.version >= stored.version {
+            let v = self.version;
+            *self = stored;
+            self.version = v;
+        }
+    }
+    pub(super) fn agent(&self, id: AgentId, g: u64, cp: Option<&Arc<str>>) -> Option<&CachedAgent> {
+        self.agents
+            .get(&id)
+            .filter(|c| c.generation == g && c.checkpoint.as_ref() == cp)
+    }
+    pub(super) const fn logged_ids(&self) -> &Vector<MessageId> {
         &self.logged_ids
     }
-
     pub(super) const fn sealed_messages(&self) -> usize {
         self.logged_ids.len() - self.message_tail.len() - self.unfolded_messages.len()
     }
-
     pub(super) const fn written_as(mut self, version: u32) -> Self {
         self.version = version;
         self
     }
-
     pub(super) const fn deltas(&self) -> bool {
         self.version > TREE_JOURNAL_VERSION
     }
-
     const fn changes_fields(&self) -> bool {
         self.version > DELTA_JOURNAL_VERSION
     }
-
     pub(super) const fn stubs(&self) -> bool {
         self.version > FIELDS_JOURNAL_VERSION
     }
-
     const fn stubs_pending(&self) -> bool {
         self.version > STUB_JOURNAL_VERSION
     }
-
     pub(super) const fn folds(&self, rewritten: bool, quiescent: bool) -> bool {
         self.full
             || rewritten
@@ -1907,50 +1566,36 @@ impl JournalCache {
             || self.delta_bytes >= self.folded_bytes
             || (quiescent && self.stubs() && !self.deltas.is_empty())
     }
-
-    pub(super) const fn logged(&self) -> Option<super::message::MessageLog> {
+    pub(super) const fn logged(&self) -> Option<MessageLog> {
         self.logged
     }
-
     pub(super) fn track(&mut self, ids: impl IntoIterator<Item = AgentId>) {
         if !self.full {
             self.dirty.extend(ids);
         }
     }
-
     pub(super) fn tracked(&self, fold: bool, all: impl FnOnce() -> Vec<AgentId>) -> Tracked {
         if !fold {
             return Tracked::Agents(self.dirty.iter().copied().collect());
         }
-        let ids = if self.full {
-            all()
+        let mut leaves: Vec<_> = if self.full {
+            all().into_iter().map(leaf_of).collect()
         } else {
             self.dirty
                 .iter()
                 .chain(&self.unfolded)
-                .copied()
-                .collect::<std::collections::BTreeSet<_>>()
+                .map(|&id| leaf_of(id))
+                .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect()
         };
-        let mut leaves = ids
-            .into_iter()
-            .map(|id| id.get() >> LEAF_AGENT_BITS)
-            .collect::<Vec<_>>();
         leaves.dedup();
         Tracked::Leaves(leaves)
     }
-
-    fn push_delta(
-        &mut self,
-        key: Arc<str>,
-        records: &mut Vec<(Arc<str>, Arc<str>)>,
-    ) -> std::io::Result<()> {
-        let mut entry = key;
-        let mut level = 0;
-        loop {
+    fn push_delta(&mut self, mut entry: Arc<str>, records: &mut Vec<Record>) -> IoResult<()> {
+        for level in 0.. {
             if self.deltas.len() == level {
-                self.deltas.push(nanocode_sync::Vector::new());
+                self.deltas.push(Vector::new());
             }
             self.deltas[level].push_back(entry);
             if self.deltas[level].len() < DELTA_PAGE {
@@ -1962,55 +1607,51 @@ impl JournalCache {
             let (key, json) = encoded(&DeltaPage { deltas })?;
             records.push((Arc::clone(&key), json));
             entry = key;
-            level += 1;
         }
+        unreachable!()
     }
-
+    fn write_message_leaf(&mut self, sealed: usize, records: &mut Vec<Record>) -> IoResult<()> {
+        let leaf = u64::try_from(sealed / PAGE_MESSAGES).map_err(Error::other)?;
+        let (key, json) = message_leaf(&self.message_tail);
+        if self.messages.get(0, leaf) != Some(&key) {
+            records.push((Arc::clone(&key), json));
+            self.messages.set(0, leaf, key);
+        }
+        Ok(())
+    }
     pub(super) fn committed(&mut self, encoded: EncodedJournal) {
         *self = encoded.update;
     }
 }
 
 impl JournalSnapshot {
-    pub(super) fn encode(self, cache: &JournalCache) -> std::io::Result<EncodedJournal> {
-        let mut records = self.records;
-        let mut update = cache.clone();
-        if update.full {
-            update.agents = nanocode_sync::Map::new();
-            update.tree = AgentTree::default();
-            update.leaf_bytes = nanocode_sync::OrdMap::new();
-            update.folded_bytes = 0;
-            for (leaf, cold) in &self.cold {
-                update.tree.set(0, *leaf, Arc::clone(&cold.key));
-                if update.stubs() {
-                    update.tree.set_stub(
-                        *leaf,
-                        Some(Arc::clone(&cold.stub)),
-                        cold.pending.clone().filter(|_| update.stubs_pending()),
-                    );
+    pub(super) fn encode(self, cache: &JournalCache) -> IoResult<EncodedJournal> {
+        let (mut records, mut u) = (self.records, cache.clone());
+        if u.full {
+            (u.agents, u.tree, u.leaf_bytes, u.folded_bytes) = Default::default();
+            for (&leaf, cold) in &self.cold {
+                u.tree.set(0, leaf, Arc::clone(&cold.key));
+                if u.stubs() {
+                    let pend = cold.pending.clone().filter(|_| u.stubs_pending());
+                    u.tree.set_stub(leaf, Some(Arc::clone(&cold.stub)), pend);
                 }
-                update.leaf_bytes.insert(*leaf, cold.bytes);
-                update.folded_bytes += cold.bytes;
+                u.leaf_bytes.insert(leaf, cold.bytes);
+                u.folded_bytes += cold.bytes;
             }
         }
-        update.full = false;
-        update.dirty.clear();
-        let mut changed = Vec::new();
-        let mut fields = Vec::new();
-        let stubbed = self.fold && update.stubs();
-        let stubs_pending = update.stubs_pending();
+        u.full = false;
+        u.dirty.clear();
+        let (mut changed, mut fields) = (Vec::new(), Vec::new());
+        let (stubbed, stubs_pending) = (self.fold && u.stubs(), u.stubs_pending());
         for (leaf, agents) in self.agents {
             let mut entries = Vec::with_capacity(agents.len());
             let mut stubs = Vec::with_capacity(if stubbed { agents.len() } else { 0 });
             let mut settled = stubbed && agents.len() == leaf_ids(leaf).count();
             let mut pending = LeafPending::default();
             for (id, entry) in agents {
-                let stored = update
-                    .agents
-                    .get(&id)
-                    .map(|cached| Arc::clone(&cached.profile));
+                let stored = u.agents.get(&id).map(|c| Arc::clone(&c.profile));
                 let root_child = entry.agent.descriptor.parent.is_none();
-                let context = entry
+                let ctx = entry
                     .agent
                     .host_context
                     .clone()
@@ -2024,209 +1665,166 @@ impl JournalSnapshot {
                         spawned: entry.agent.spawned.clone(),
                     });
                 }
-                let record = agent_record(entry.agent, stored, entry.unchanged, &mut records)?;
-                settled = settled
-                    && if record.settled() {
-                        true
-                    } else if stubs_pending && record.queued() {
+                let rec = agent_record(entry.agent, stored, entry.unchanged, &mut records)?;
+                if settled && !rec.settled() {
+                    if stubs_pending && rec.queued() {
                         pending.unstarted.push(id);
-                        if let Some(stub) = stubs.last_mut() {
-                            stub.context = context;
+                        if let Some(st) = stubs.last_mut() {
+                            st.context = ctx;
                         }
-                        true
-                    } else if let Some(revision) = record.pending_completion
+                    } else if let Some(rev) = rec.pending_completion
                         && stubs_pending
                         && root_child
-                        && record.announcing()
+                        && rec.announcing()
                     {
-                        pending.completions.push((id, revision));
-                        true
+                        pending.completions.push((id, rev));
                     } else {
-                        false
-                    };
-                let (json, named) = fielded(&record)?;
-                let written = if record.changing() {
-                    Written::Changing(Arc::clone(&json), Some(Arc::clone(&named)))
+                        settled = false;
+                    }
+                }
+                let json = to_json(&rec)?;
+                let written = if rec.changing() {
+                    Written::Changing(Arc::clone(&json), true)
                 } else {
                     Written::Settled(record_key(Arc::clone(&json)))
                 };
-                let unchanged = update
-                    .agents
-                    .get(&id)
-                    .map(|stored| stored.written == written);
-                let stored = update.agents.insert(
-                    id,
-                    CachedAgent {
-                        generation: entry.generation,
-                        checkpoint: entry.checkpoint,
-                        checkpoint_ref: record.checkpoint_ref,
-                        profile: record.profile,
-                        written,
-                    },
-                );
+                let same = u.agents.get(&id).is_some_and(|s| s.written == written);
+                let cached = CachedAgent {
+                    generation: entry.generation,
+                    checkpoint: entry.checkpoint,
+                    checkpoint_ref: rec.checkpoint_ref,
+                    profile: rec.profile,
+                    written,
+                };
+                let prev = u.agents.insert(id, cached);
                 if self.fold {
                     entries.push((id.get(), json));
                     continue;
                 }
-                if unchanged == Some(true) {
-                    if update.tree.stub(leaf_of(id)).is_some()
-                        && update.tree.pending(leaf_of(id)).is_none()
-                    {
-                        update.settled.insert(leaf_of(id));
+                if same {
+                    let l = leaf_of(id);
+                    if u.tree.stub(l).is_some() && u.tree.pending(l).is_none() {
+                        u.settled.insert(l);
                     }
                     continue;
                 }
-                update.unfolded.insert(id);
-                let stored = stored
-                    .and_then(|stored| match stored.written {
-                        Written::Changing(json, Some(kept)) => Some((json, kept)),
-                        Written::Changing(_, None) | Written::Settled(_) => None,
-                    })
-                    .filter(|_| update.changes_fields());
-                match stored
-                    .and_then(|(stored, kept)| changed_fields(&stored, &kept, &json, &named))
-                {
-                    Some(changed) => fields.push((id.get(), changed)),
+                u.unfolded.insert(id);
+                let patch = match prev {
+                    Some(CachedAgent {
+                        written: Written::Changing(j, true),
+                        ..
+                    }) if u.changes_fields() => changed_fields(&j, &json),
+                    _ => None,
+                };
+                match patch {
+                    Some(p) => fields.push((id.get(), p)),
                     None => changed.push((id.get(), json)),
                 }
             }
-            if !self.fold {
-                continue;
-            }
-            if entries.is_empty() {
+            if !self.fold || entries.is_empty() {
                 continue;
             }
             let (key, json) = agent_leaf(&entries);
             let stub = if settled {
-                let (stub, record) = encoded(&LeafStub {
+                let (stub, rec) = encoded(&LeafStub {
                     bytes: json.len(),
                     agents: stubs,
                 })?;
-                if update.tree.stub(leaf) != Some(&stub) {
-                    records.push((Arc::clone(&stub), record));
+                if u.tree.stub(leaf) != Some(&stub) {
+                    records.push((Arc::clone(&stub), rec));
                 }
-                if pending == LeafPending::default() {
-                    update.settled.insert(leaf);
+                if pending.is_empty() {
+                    u.settled.insert(leaf);
                 }
                 Some(stub)
             } else {
                 None
             };
-            let pending =
-                (stub.is_some() && pending != LeafPending::default()).then(|| Arc::new(pending));
-            update.tree.set_stub(leaf, stub, pending);
-            if update.tree.get(0, leaf) != Some(&key) {
-                let replaced = update.leaf_bytes.insert(leaf, json.len()).unwrap_or(0);
-                update.folded_bytes = update.folded_bytes + json.len() - replaced;
+            let pend = (stub.is_some() && !pending.is_empty()).then(|| Arc::new(pending));
+            u.tree.set_stub(leaf, stub, pend);
+            if u.tree.get(0, leaf) != Some(&key) {
+                let old = u.leaf_bytes.insert(leaf, json.len()).unwrap_or(0);
+                u.folded_bytes = u.folded_bytes + json.len() - old;
                 records.push((Arc::clone(&key), json));
-                update.tree.set(0, leaf, key);
+                u.tree.set(0, leaf, key);
             }
         }
-        let agent_leaves = update.tree.encode(&mut records)?;
+        let agent_leaves = u.tree.encode(&mut records)?;
         let MessagesSnapshot { kept, messages } = self.messages;
         let mut appended = Vec::new();
         if self.fold {
-            let mut sealed = update.sealed_messages();
-            let mut unfolded = std::mem::take(&mut update.unfolded_messages);
+            let mut sealed = u.sealed_messages();
+            let mut unfolded = std::mem::take(&mut u.unfolded_messages);
             if let Some(kept) = kept {
-                sealed = kept * PAGE_MESSAGES;
-                unfolded = nanocode_sync::Vector::new();
-                update.logged_ids = update.logged_ids.take(sealed);
-                update.message_tail = nanocode_sync::Vector::new();
-                update
-                    .messages
-                    .truncate(u64::try_from(kept).map_err(std::io::Error::other)?);
+                (sealed, unfolded, u.message_tail) =
+                    (kept * PAGE_MESSAGES, Vector::new(), Vector::new());
+                u.logged_ids = u.logged_ids.take(sealed);
+                u.messages
+                    .truncate(u64::try_from(kept).map_err(Error::other)?);
             }
             let written = !unfolded.is_empty() || !messages.is_empty();
-            let mut logged = Vec::with_capacity(messages.len());
-            for message in messages {
-                logged.push(message.id);
-                unfolded.push_back(
-                    serde_json::to_string(&message)
-                        .map_err(std::io::Error::other)?
-                        .into(),
-                );
+            for m in messages {
+                u.logged_ids.push_back(m.id);
+                unfolded.push_back(to_json(&m)?);
             }
-            update.logged_ids.extend(logged);
             for json in unfolded {
-                update.message_tail.push_back(json);
-                if update.message_tail.len() == PAGE_MESSAGES {
-                    update.write_message_leaf(sealed, &mut records)?;
-                    update.message_tail = nanocode_sync::Vector::new();
+                u.message_tail.push_back(json);
+                if u.message_tail.len() == PAGE_MESSAGES {
+                    u.write_message_leaf(sealed, &mut records)?;
+                    u.message_tail = Vector::new();
                     sealed += PAGE_MESSAGES;
                 }
             }
-            if written && !update.message_tail.is_empty() {
-                update.write_message_leaf(sealed, &mut records)?;
+            if written && !u.message_tail.is_empty() {
+                u.write_message_leaf(sealed, &mut records)?;
             }
-            update.unfolded = nanocode_sync::OrdSet::new();
-            update.deltas.clear();
-            update.delta_bytes = 0;
+            (u.unfolded, u.deltas, u.delta_bytes) = Default::default();
         } else {
             if kept.is_some() {
-                return Err(std::io::Error::other(
+                return Err(Error::other(
                     "a subagent journal delta cannot rewrite the message log",
                 ));
             }
-            for message in messages {
-                let json: Arc<str> = serde_json::to_string(&message)
-                    .map_err(std::io::Error::other)?
-                    .into();
-                update.logged_ids.push_back(message.id);
-                update.unfolded_messages.push_back(Arc::clone(&json));
+            for m in messages {
+                let json = to_json(&m)?;
+                u.logged_ids.push_back(m.id);
+                u.unfolded_messages.push_back(Arc::clone(&json));
                 appended.push(json);
             }
         }
-        let message_leaves = update.messages.encode(&mut records)?;
+        let message_leaves = u.messages.encode(&mut records)?;
         if !changed.is_empty() || !fields.is_empty() || !appended.is_empty() {
             let (key, json) = journal_delta(&changed, &fields, &appended);
-            update.delta_bytes += json.len();
+            u.delta_bytes += json.len();
             records.push((Arc::clone(&key), json));
-            update.push_delta(key, &mut records)?;
+            u.push_delta(key, &mut records)?;
         }
-        update.logged = Some(self.logged);
-        let payload = serde_json::to_string(&PersistedScope {
-            version: update.version,
-            agents: Vec::new(),
-            agent_records: Vec::new(),
-            agent_pages: None,
+        u.logged = Some(self.logged);
+        let deltas = u
+            .deltas
+            .iter()
+            .map(|l| l.iter().cloned().collect())
+            .collect();
+        let messages = PersistedMessages {
+            next_message_id: self.next_message_id,
+            leaves: message_leaves,
+            pending: self.pending,
+            ..Default::default()
+        };
+        let scope = PersistedScope {
+            version: u.version,
             agent_leaves,
-            messages: PersistedMessages {
-                next_message_id: self.next_message_id,
-                records: Vec::new(),
-                tail: None,
-                leaves: message_leaves,
-                pending: self.pending,
-            },
-            deltas: update
-                .deltas
-                .iter()
-                .map(|level| level.iter().cloned().collect())
-                .collect(),
-        })
-        .map_err(std::io::Error::other)?;
+            messages,
+            deltas,
+            ..Default::default()
+        };
+        let payload = serde_json::to_string(&scope).map_err(Error::other)?;
         Ok(EncodedJournal {
             payload,
             records,
             acknowledged: self.acknowledged,
-            update,
+            update: u,
         })
-    }
-}
-
-impl JournalCache {
-    fn write_message_leaf(
-        &mut self,
-        sealed: usize,
-        records: &mut Vec<(Arc<str>, Arc<str>)>,
-    ) -> std::io::Result<()> {
-        let leaf = u64::try_from(sealed / PAGE_MESSAGES).map_err(std::io::Error::other)?;
-        let (key, json) = message_leaf(&self.message_tail);
-        if self.messages.get(0, leaf) != Some(&key) {
-            records.push((Arc::clone(&key), json));
-            self.messages.set(0, leaf, key);
-        }
-        Ok(())
     }
 }
 
@@ -2241,71 +1839,50 @@ pub(super) struct PersistedAgent {
     pub(super) host_context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_output: Option<Value>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub(super) output_in_status: bool,
     #[serde(default)]
     pub(super) next_instruction_revision: u64,
-
     #[serde(default)]
     pub(super) turn_in_flight: bool,
-
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) resume_attempts: u32,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) checkpoint: Option<JournaledCheckpoint>,
-
     #[serde(default, skip_serializing)]
     pub(super) native_checkpoint: Option<PersistedNative>,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) checkpoint_ref: Option<Arc<str>>,
-
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) in_flight_calls: Vec<InFlightCall>,
-
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) in_flight_omitted: u32,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) accepted_output: Option<Value>,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) accepted_revision: Option<u64>,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pending_completion: Option<u64>,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) settled_revision: Option<u64>,
-
     #[serde(default, skip_serializing_if = "AgentUsage::is_empty")]
     pub(super) usage: AgentUsage,
-
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) completion_attempt: u32,
-
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub(super) completion_parked: bool,
-
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub(super) conversation: bool,
-
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub(super) keeps_result: bool,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cancelled_revision: Option<u64>,
-
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) waited: Vec<Waited>,
-
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) sent: Vec<Sent>,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) spawned: Option<Spawned>,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) unstarted: Option<Unstarted>,
 }
@@ -2332,16 +1909,16 @@ pub(super) struct Sent {
 #[serde(deny_unknown_fields)]
 pub(super) struct Unstarted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    harness: Option<nanocode_agent_core::HarnessFamily>,
+    harness: Option<HarnessFamily>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thinking: Option<Thinking>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    reasoning_mode: Option<nanocode_agent_core::ReasoningMode>,
+    reasoning_mode: Option<ReasoningMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     stateless_http: bool,
     #[serde(skip)]
     pub(super) restored: bool,
@@ -2352,46 +1929,44 @@ pub(super) struct Unstarted {
 }
 
 impl Unstarted {
-    pub(super) fn of(options: &nanocode_agent_core::SpawnOptions) -> Self {
+    pub(super) fn of(o: &SpawnOptions) -> Self {
         Self {
-            harness: options.selected_harness(),
-            model: options.selected_harness_model(),
-            thinking: options.selected_thinking(),
-            reasoning_mode: options.selected_reasoning_mode(),
-            provider: options.selected_provider().map(str::to_owned),
-            stateless_http: options.stateless_http,
+            harness: o.selected_harness(),
+            model: o.selected_harness_model(),
+            thinking: o.selected_thinking(),
+            reasoning_mode: o.selected_reasoning_mode(),
+            provider: o.selected_provider().map(str::to_owned),
+            stateless_http: o.stateless_http,
             restored: false,
             reopened: false,
             assign: false,
         }
     }
-
     pub(super) fn reissued(&self) -> Self {
         Self {
             restored: false,
             ..self.clone()
         }
     }
-
-    pub(super) fn options(&self, session_id: &str) -> nanocode_agent_core::SpawnOptions {
-        let mut options = nanocode_agent_core::SpawnOptions::new().session_id(session_id);
-        if let Some(harness) = self.harness.clone() {
-            options = options.harness(harness);
+    pub(super) fn options(&self, id: &str) -> SpawnOptions {
+        let mut o = SpawnOptions::new().session_id(id);
+        if let Some(h) = self.harness.clone() {
+            o = o.harness(h);
         }
-        if let Some(model) = self.model.clone() {
-            options = options.harness_model(model);
+        if let Some(m) = self.model.clone() {
+            o = o.harness_model(m);
         }
-        if let Some(thinking) = self.thinking {
-            options = options.thinking(thinking);
+        if let Some(t) = self.thinking {
+            o = o.thinking(t);
         }
-        if let Some(reasoning_mode) = self.reasoning_mode {
-            options = options.reasoning_mode(reasoning_mode);
+        if let Some(r) = self.reasoning_mode {
+            o = o.reasoning_mode(r);
         }
-        if let Some(provider) = &self.provider {
-            options = options.provider(provider);
+        if let Some(p) = &self.provider {
+            o = o.provider(p);
         }
-        options.stateless_http = self.stateless_http;
-        options
+        o.stateless_http = self.stateless_http;
+        o
     }
 }
 
@@ -2441,34 +2016,36 @@ struct JournaledCall {
     call_id: String,
     tool: String,
     arguments: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     result_recorded: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     yielded: bool,
 }
 
 impl From<JournaledCall> for InFlightCall {
-    fn from(call: JournaledCall) -> Self {
+    fn from(c: JournaledCall) -> Self {
+        let state = CallState::Restored {
+            result_recorded: c.result_recorded,
+            yielded: c.yielded,
+        };
         Self {
-            call_id: call.call_id,
-            tool: call.tool,
-            arguments: call.arguments,
-            state: CallState::Restored {
-                result_recorded: call.result_recorded,
-                yielded: call.yielded,
-            },
+            call_id: c.call_id,
+            tool: c.tool,
+            arguments: c.arguments,
+            state,
         }
     }
 }
 
 impl From<InFlightCall> for JournaledCall {
-    fn from(call: InFlightCall) -> Self {
+    fn from(c: InFlightCall) -> Self {
+        let (result_recorded, yielded) = (c.result_recorded(), c.yielded());
         Self {
-            result_recorded: call.result_recorded(),
-            yielded: call.yielded(),
-            call_id: call.call_id,
-            tool: call.tool,
-            arguments: call.arguments,
+            call_id: c.call_id,
+            tool: c.tool,
+            arguments: c.arguments,
+            result_recorded,
+            yielded,
         }
     }
 }
@@ -2476,9 +2053,7 @@ impl From<InFlightCall> for JournaledCall {
 #[derive(Clone, Debug, Default)]
 pub(super) struct OmittedProgress {
     pub(super) settled: u32,
-
     pub(super) committable: u32,
-
     pub(super) nested: HashMap<String, u32>,
 }
 
@@ -2486,25 +2061,25 @@ impl InFlightCall {
     pub(super) fn new(
         call_id: &str,
         tool: &str,
-        arguments: Option<&Value>,
-        parent_call_id: Option<&str>,
+        args: Option<&Value>,
+        parent: Option<&str>,
     ) -> Self {
-        let arguments = match arguments {
-            Some(Value::String(text)) => text.clone(),
-            Some(value) => value.to_string(),
+        let arguments = match args {
+            Some(Value::String(t)) => t.clone(),
+            Some(v) => v.to_string(),
             None => String::new(),
+        };
+        let state = CallState::Live {
+            parent_call_id: parent.map(str::to_owned),
+            progress: CallProgress::Started,
         };
         Self {
             call_id: call_id.to_owned(),
             tool: tool.to_owned(),
             arguments,
-            state: CallState::Live {
-                parent_call_id: parent_call_id.map(str::to_owned),
-                progress: CallProgress::Started,
-            },
+            state,
         }
     }
-
     pub(super) const fn result_recorded(&self) -> bool {
         match &self.state {
             CallState::Restored {
@@ -2513,21 +2088,19 @@ impl InFlightCall {
             CallState::Live { progress, .. } => !matches!(progress, CallProgress::Started),
         }
     }
-
     pub(super) const fn yielded(&self) -> bool {
         match &self.state {
             CallState::Restored { yielded, .. } => *yielded,
             CallState::Live { progress, .. } => matches!(progress, CallProgress::Yielded),
         }
     }
-
     pub(super) fn live(&self, progress: CallProgress) -> bool {
-        matches!(&self.state, CallState::Live { progress: current, .. } if *current == progress)
+        matches!(&self.state, CallState::Live { progress: p, .. } if *p == progress)
     }
 }
 
 pub(super) fn retain_call(calls: &mut Vec<InFlightCall>, call: InFlightCall) {
-    calls.retain(|existing| existing.call_id != call.call_id);
+    calls.retain(|c| c.call_id != call.call_id);
     calls.push(call);
 }
 
@@ -2535,22 +2108,22 @@ pub(super) fn in_flight_evidence(calls: &[InFlightCall], omitted: u32) -> Option
     if calls.is_empty() && omitted == 0 {
         return None;
     }
-    let mut lines = calls
+    let mut lines: Vec<_> = calls
         .iter()
-        .map(|call| {
-            let state = if call.yielded() {
+        .map(|c| {
+            let st = if c.yielded() {
                 "yielded; still running at the restart"
-            } else if call.result_recorded() {
+            } else if c.result_recorded() {
                 "a result was observed before the restart"
             } else {
                 "started; no result was observed before the restart"
             };
             format!(
-                "- {} (call_id {}; {state}): {}",
-                call.tool, call.call_id, call.arguments
+                "- {} (call_id {}; {st}): {}",
+                c.tool, c.call_id, c.arguments
             )
         })
-        .collect::<Vec<_>>();
+        .collect();
     if omitted > 0 {
         lines.push(format!(
             "- {omitted} additional observed call(s) omitted; this is not a complete history."
@@ -2568,34 +2141,25 @@ pub(super) fn in_flight_evidence(calls: &[InFlightCall], omitted: u32) -> Option
     ))
 }
 
-const RESUME_ARGUMENT_BYTES: usize = 512;
-const RESUME_MESSAGE_BYTES: usize = 8 * 1024;
-
 pub(super) fn resume_message(calls: &[InFlightCall], omitted: u32) -> String {
-    let compose = |calls: &[InFlightCall], omitted: u32| {
-        let mut message = RESUME_MESSAGE.to_owned();
-        if let Some(evidence) = in_flight_evidence(calls, omitted) {
-            message.push_str("\n\n");
-            message.push_str(&evidence);
-        }
-        message
-    };
-    let quoted = calls
+    let quoted: Vec<_> = calls
         .iter()
-        .map(|call| InFlightCall {
-            arguments: clip(&call.arguments, RESUME_ARGUMENT_BYTES),
-            ..call.clone()
+        .map(|c| InFlightCall {
+            arguments: clip(&c.arguments, RESUME_ARGUMENT_BYTES),
+            ..c.clone()
         })
-        .collect::<Vec<_>>();
-    for dropped in 0..quoted.len() {
-        let more = u32::try_from(dropped).unwrap_or(u32::MAX);
-        let message = compose(&quoted[dropped..], omitted.saturating_add(more));
-        if message.len() <= RESUME_MESSAGE_BYTES {
-            return message;
+        .collect();
+    for dropped in 0..=quoted.len() {
+        let om = omitted.saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
+        let msg = match in_flight_evidence(&quoted[dropped..], om) {
+            Some(ev) => format!("{RESUME_MESSAGE}\n\n{ev}"),
+            None => RESUME_MESSAGE.to_owned(),
+        };
+        if dropped == quoted.len() || msg.len() <= RESUME_MESSAGE_BYTES {
+            return msg;
         }
     }
-    let more = u32::try_from(quoted.len()).unwrap_or(u32::MAX);
-    compose(&[], omitted.saturating_add(more))
+    unreachable!()
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -2615,40 +2179,39 @@ fn clip(text: &str, max: usize) -> String {
 
 pub(super) enum JournaledCheckpoint {
     Current(SessionCheckpoint),
-
     LegacyCodex(Value),
 }
 
 impl Serialize for JournaledCheckpoint {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Current(checkpoint) => checkpoint.serialize(serializer),
-            Self::LegacyCodex(value) => value.serialize(serializer),
+            Self::Current(cp) => cp.serialize(s),
+            Self::LegacyCodex(v) => v.serialize(s),
         }
     }
 }
 
 impl<'de> Deserialize<'de> for JournaledCheckpoint {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        if value.get("format").is_some() {
-            serde_json::from_value(value)
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if v.get("format").is_some() {
+            serde_json::from_value(v)
                 .map(Self::Current)
                 .map_err(serde::de::Error::custom)
         } else {
-            Ok(Self::LegacyCodex(value))
+            Ok(Self::LegacyCodex(v))
         }
     }
 }
 
 impl JournaledCheckpoint {
-    fn checkpoint(&self, lineage: &Lineage) -> std::io::Result<SessionCheckpoint> {
+    fn checkpoint(&self, lineage: &Lineage) -> IoResult<SessionCheckpoint> {
         match self {
-            Self::Current(checkpoint) => {
-                checkpoint.validate().map_err(std::io::Error::other)?;
-                Ok(checkpoint.clone())
+            Self::Current(cp) => {
+                cp.validate().map_err(Error::other)?;
+                Ok(cp.clone())
             }
-            Self::LegacyCodex(value) => Ok(legacy_codex_checkpoint(value, lineage)?),
+            Self::LegacyCodex(v) => Ok(legacy_codex_checkpoint(v, lineage)?),
         }
     }
 }
@@ -2656,73 +2219,65 @@ impl JournaledCheckpoint {
 #[derive(Debug)]
 pub(super) enum LegacyCheckpointError {
     Codex(String),
-
     Native(String),
 }
 
-impl std::fmt::Display for LegacyCheckpointError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Codex(detail) => {
-                write!(formatter, "invalid journaled Codex checkpoint: {detail}")
-            }
-            Self::Native(detail) => {
-                write!(formatter, "invalid journaled native checkpoint: {detail}")
-            }
-        }
+impl fmt::Display for LegacyCheckpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (kind, d) = match self {
+            Self::Codex(d) => ("Codex", d),
+            Self::Native(d) => ("native", d),
+        };
+        write!(f, "invalid journaled {kind} checkpoint: {d}")
     }
 }
-
 impl std::error::Error for LegacyCheckpointError {}
-
-impl From<LegacyCheckpointError> for std::io::Error {
-    fn from(error: LegacyCheckpointError) -> Self {
-        Self::new(std::io::ErrorKind::InvalidData, error)
+impl From<LegacyCheckpointError> for Error {
+    fn from(e: LegacyCheckpointError) -> Self {
+        Self::new(ErrorKind::InvalidData, e)
     }
 }
 
-fn legacy_field<T: serde::de::DeserializeOwned>(
-    fields: &mut serde_json::Map<String, Value>,
+fn legacy_field<T: DeserializeOwned>(
+    m: &mut serde_json::Map<String, Value>,
     name: &str,
 ) -> Result<T, LegacyCheckpointError> {
-    let value = fields
+    let v = m
         .remove(name)
         .ok_or_else(|| LegacyCheckpointError::Codex(format!("missing {name}")))?;
-    serde_json::from_value(value)
-        .map_err(|error| LegacyCheckpointError::Codex(format!("invalid {name}: {error}")))
+    serde_json::from_value(v)
+        .map_err(|e| LegacyCheckpointError::Codex(format!("invalid {name}: {e}")))
 }
 
 fn legacy_codex_checkpoint(
-    value: &Value,
+    v: &Value,
     lineage: &Lineage,
 ) -> Result<SessionCheckpoint, LegacyCheckpointError> {
-    let Value::Object(fields) = value else {
+    let Value::Object(fields) = v else {
         return Err(LegacyCheckpointError::Codex("expected an object".into()));
     };
     let mut payload = fields.clone();
-    let session_id: String = legacy_field(&mut payload, "session_id")?;
-    let model: nanocode_agent_core::Model = legacy_field(&mut payload, "model")?;
+    let id: String = legacy_field(&mut payload, "session_id")?;
+    let model: Model = legacy_field(&mut payload, "model")?;
     let thinking: Thinking = legacy_field(&mut payload, "thinking")?;
-    let conversation = payload
-        .get("conversation")
-        .filter(|conversation| !conversation.is_null());
-    let has_conversation = conversation.is_some();
-    let conversation_id = match conversation {
-        Some(conversation) => conversation
+    let conv = payload.get("conversation").filter(|c| !c.is_null());
+    let has_conv = conv.is_some();
+    let conv_id = match conv {
+        Some(c) => c
             .get("lineage_id")
             .and_then(Value::as_str)
             .ok_or_else(|| LegacyCheckpointError::Codex("conversation has no lineage".into()))?
             .to_owned(),
-        None => session_id.clone(),
+        None => id.clone(),
     };
     Ok(SessionCheckpoint::native(
-        session_id,
+        id,
         ModelSelection::Codex(model),
         thinking,
         lineage.clone(),
-        conversation_id,
+        conv_id,
         None,
-        has_conversation,
+        has_conv,
         Value::Object(payload),
     ))
 }
@@ -2741,15 +2296,15 @@ impl PersistedNative {
         self,
         lineage: &Lineage,
     ) -> Result<SessionCheckpoint, LegacyCheckpointError> {
-        let model = self.model.parse::<ModelSelection>().map_err(|error| {
-            LegacyCheckpointError::Native(format!("invalid journaled model: {error}"))
-        })?;
+        let model = self
+            .model
+            .parse()
+            .map_err(|e| LegacyCheckpointError::Native(format!("invalid journaled model: {e}")))?;
         if self.session_id.trim().is_empty() {
             return Err(LegacyCheckpointError::Native("empty session ID".into()));
         }
-        let payload: Value = serde_json::from_str(&self.payload).map_err(|error| {
-            LegacyCheckpointError::Native(format!("payload is not JSON: {error}"))
-        })?;
+        let payload: Value = serde_json::from_str(&self.payload)
+            .map_err(|e| LegacyCheckpointError::Native(format!("payload is not JSON: {e}")))?;
         Ok(SessionCheckpoint::native(
             self.session_id.clone(),
             model,
@@ -2763,85 +2318,44 @@ impl PersistedNative {
     }
 }
 
-pub(super) struct JournalStore(pub(super) Arc<dyn nanocode_agent_core::backend::ChildJournalStore>);
+pub(super) struct JournalStore(pub(super) Arc<dyn ChildJournalStore>);
 
 impl SubagentStore for JournalStore {
-    fn flush<'a>(
-        &'a self,
-        _root_session_id: &'a str,
-    ) -> SubagentStoreFuture<'a, std::io::Result<()>> {
+    fn flush<'a>(&'a self, _root: &'a str) -> StoreFut<'a, ()> {
         self.0.flush()
     }
-
-    fn pending_turn<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> SubagentStoreFuture<'a, std::io::Result<Option<(String, Value)>>> {
-        self.0.pending_turn(session_id.to_owned())
+    fn pending_turn<'a>(&'a self, id: &'a str) -> StoreFut<'a, Option<(String, Value)>> {
+        self.0.pending_turn(id.to_owned())
     }
-
-    fn cancelled_turns<'a>(
-        &'a self,
-        session_id: &'a str,
-        operation_ids: Vec<String>,
-    ) -> SubagentStoreFuture<'a, std::io::Result<Vec<String>>> {
-        self.0.cancelled_turns(session_id.to_owned(), operation_ids)
+    fn cancelled_turns<'a>(&'a self, id: &'a str, ops: Vec<String>) -> StoreFut<'a, Vec<String>> {
+        self.0.cancelled_turns(id.to_owned(), ops)
     }
-
-    fn load<'a>(
-        &'a self,
-        _root_session_id: &'a str,
-    ) -> SubagentStoreFuture<'a, std::io::Result<Option<String>>> {
+    fn load<'a>(&'a self, _root: &'a str) -> StoreFut<'a, Option<String>> {
         self.0.load()
     }
-
     fn save<'a>(
         &'a self,
-        _root_session_id: &'a str,
+        _root: &'a str,
         payload: String,
-        records: Vec<(Arc<str>, Arc<str>)>,
-    ) -> SubagentStoreFuture<'a, std::io::Result<()>> {
+        records: Vec<Record>,
+    ) -> StoreFut<'a, ()> {
         self.0.save(payload, records)
     }
-
-    fn save_deferred<'a>(
-        &'a self,
-        _root_session_id: &'a str,
-    ) -> SubagentStoreFuture<
-        'a,
-        std::io::Result<Option<nanocode_agent_core::backend::DeferredJournal>>,
-    > {
+    fn save_deferred<'a>(&'a self, _root: &'a str) -> StoreFut<'a, Option<DeferredJournal>> {
         self.0.save_deferred()
     }
-
-    fn load_record<'a>(
-        &'a self,
-        _root_session_id: &'a str,
-        key: &'a str,
-    ) -> SubagentStoreFuture<'a, std::io::Result<String>> {
+    fn load_record<'a>(&'a self, _root: &'a str, key: &'a str) -> StoreFut<'a, String> {
         self.0.load_record(key.to_owned())
     }
-
-    fn load_records<'a>(
-        &'a self,
-        _root_session_id: &'a str,
-        keys: Vec<String>,
-    ) -> SubagentStoreFuture<'a, std::io::Result<Vec<String>>> {
+    fn load_records<'a>(&'a self, _root: &'a str, keys: Vec<String>) -> StoreFut<'a, Vec<String>> {
         self.0.load_records(keys)
     }
-
-    fn record_session<'a>(
-        &'a self,
-        _root_session_id: &'a str,
-        checkpoint: SessionCheckpoint,
-    ) -> SubagentStoreFuture<'a, std::io::Result<()>> {
-        self.0.record_child(checkpoint)
+    fn record_session<'a>(&'a self, _root: &'a str, cp: SessionCheckpoint) -> StoreFut<'a, ()> {
+        self.0.record_child(cp)
     }
-
     fn records_sessions(&self) -> bool {
         self.0.records_children()
     }
-
     fn verifies_records(&self) -> bool {
         self.0.verifies_records()
     }
@@ -2850,92 +2364,70 @@ impl SubagentStore for JournalStore {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RestoreReport {
     pub restored: usize,
-
     pub interrupted: Vec<AgentId>,
-
     pub unrecoverable: Vec<AgentId>,
-
     pub completed: Vec<AgentId>,
-
     pub unstarted: Vec<AgentId>,
 }
 
-pub(super) const RESUME_MESSAGE: &str = "The sub-agent runtime restarted while your previous \
-turn was running. Your conversation was restored from its latest committed checkpoint, and \
-every step in your history completed. A tool call that was still running at the restart \
-continues where it can: a result your history shows for it is its real result, and an exec \
-cell that is still running says so with its cell ID, so wait on that cell rather than starting \
-its work again. A call whose result your history doesn't show may or may not have taken \
-effect: inspect the current workspace state where that matters, do not repeat side effects \
-that already happened, and continue your delegated task from where your history ends. Submit \
-a result only once the whole delegated task is complete.";
-
 pub(super) fn checkpoint_ref(
-    session: &ChildSession,
-    checkpoint: Option<&JournalCheckpoint>,
-    records: &mut Vec<(Arc<str>, Arc<str>)>,
-) -> std::io::Result<Option<Arc<str>>> {
-    Ok(match (checkpoint, session.stored_runtime.checkpoint()) {
-        (Some(checkpoint), _) => {
-            if let Some(json) = checkpoint.unsaved() {
-                records.push((Arc::clone(&checkpoint.key), Arc::clone(json)));
+    s: &ChildSession,
+    cp: Option<&JournalCheckpoint>,
+    recs: &mut Vec<Record>,
+) -> IoResult<Option<Arc<str>>> {
+    Ok(match (cp, s.stored_runtime.checkpoint()) {
+        (Some(cp), _) => {
+            if let Some(j) = cp.unsaved() {
+                recs.push((Arc::clone(&cp.key), Arc::clone(j)));
             }
-            Some(Arc::clone(&checkpoint.key))
+            Some(Arc::clone(&cp.key))
         }
-        (None, Some(snapshot)) => {
-            let (key, json) = encoded(snapshot)?;
-            records.push((Arc::clone(&key), json));
-            Some(key)
+        (None, Some(snap)) => {
+            let (k, j) = encoded(snap)?;
+            recs.push((Arc::clone(&k), j));
+            Some(k)
         }
         (None, None) => None,
     })
 }
 
 pub(super) fn persist_agent(
-    session: &ChildSession,
+    s: &ChildSession,
     checkpoint_ref: Option<Arc<str>>,
     keeps_result: bool,
 ) -> PersistedAgent {
-    let output_in_status = matches!(
-        &session.status,
-        AgentStatus::Completed { output } if session.last_output.as_ref() == Some(output)
-    );
+    let output_in_status = matches!(&s.status, AgentStatus::Completed { output } if s.last_output.as_ref() == Some(output));
     PersistedAgent {
-        descriptor: session.descriptor.clone(),
-        binding_task: (session.binding_task != session.descriptor.task)
-            .then(|| session.binding_task.clone()),
-        status: session.status.clone(),
-        output_schema: session.output_schema.clone(),
-        host_context: session.host_context.as_deref().map(str::to_owned),
-        last_output: (!output_in_status)
-            .then(|| session.last_output.clone())
-            .flatten(),
+        descriptor: s.descriptor.clone(),
+        binding_task: (s.binding_task != s.descriptor.task).then(|| s.binding_task.clone()),
+        status: s.status.clone(),
+        output_schema: s.output_schema.clone(),
+        host_context: s.host_context.as_deref().map(str::to_owned),
+        last_output: (!output_in_status).then(|| s.last_output.clone()).flatten(),
         output_in_status,
-        next_instruction_revision: session.next_instruction_revision,
-        turn_in_flight: session.active() || matches!(session.status, AgentStatus::Running),
-        resume_attempts: session.resume_attempts,
+        next_instruction_revision: s.next_instruction_revision,
+        turn_in_flight: s.active() || matches!(s.status, AgentStatus::Running),
+        resume_attempts: s.resume_attempts,
         checkpoint: None,
         native_checkpoint: None,
         checkpoint_ref,
-        in_flight_calls: session.in_flight_calls.clone(),
-        in_flight_omitted: session.in_flight_omitted,
-        accepted_output: session.submitted_output().cloned(),
-        accepted_revision: session
-            .submitted_output()
-            .and_then(|_| session.turn_revision()),
-        pending_completion: session.completion.revision(),
-        settled_revision: session.settled_revision,
-        usage: session.usage.clone(),
-        completion_attempt: session.completion.attempt(),
-        completion_parked: session.completion.parked(),
-        cancelled_revision: session.cancelled_revision,
-        conversation: session.conversation,
-        keeps_result: keeps_result && session.follow_up_output.is_some(),
-        waited: session.waited.clone(),
-        sent: session.sent.clone(),
-        spawned: session.spawned.clone(),
-        unstarted: match &session.stored_runtime {
-            StoredRuntime::Unstarted(unstarted) => Some(Unstarted::clone(unstarted)),
+        in_flight_calls: s.in_flight_calls.clone(),
+        in_flight_omitted: s.in_flight_omitted,
+        accepted_output: s.submitted_output().cloned(),
+        accepted_revision: s.submitted_output().and_then(|_| s.turn_revision()),
+        pending_completion: s.completion.revision(),
+        settled_revision: s.settled_revision,
+        usage: s.usage.clone(),
+        completion_attempt: s.completion.attempt(),
+        completion_parked: s.completion.parked(),
+        cancelled_revision: s.cancelled_revision,
+        conversation: s.conversation,
+        keeps_result: keeps_result && s.follow_up_output.is_some(),
+        waited: s.waited.clone(),
+        sent: s.sent.clone(),
+        spawned: s.spawned.clone(),
+        unstarted: match &s.stored_runtime {
+            StoredRuntime::Unstarted(u) => Some(Unstarted::clone(u)),
             _ => None,
         },
     }
@@ -2945,7 +2437,6 @@ impl AgentRecord {
     const fn changing(&self) -> bool {
         self.turn_in_flight || self.pending_completion.is_some()
     }
-
     const fn quiet(&self) -> bool {
         !self.turn_in_flight
             && self.accepted_output.is_none()
@@ -2954,27 +2445,24 @@ impl AgentRecord {
             && self.cancelled_revision.is_none()
             && !self.completion_parked
     }
-
     const fn queued(&self) -> bool {
         matches!(self.status, AgentStatus::Pending)
             && self.unstarted.is_some()
             && self.pending_completion.is_none()
             && self.quiet()
     }
-
     const fn announcing(&self) -> bool {
-        matches!(
-            self.status,
-            AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
-        ) && self.pending_completion.is_some()
+        use AgentStatus as S;
+        matches!(self.status, S::Completed { .. } | S::Failed { .. })
+            && self.pending_completion.is_some()
             && self.unstarted.is_none()
             && self.quiet()
     }
-
     const fn settled(&self) -> bool {
+        use AgentStatus as S;
         matches!(
             self.status,
-            AgentStatus::Completed { .. } | AgentStatus::Failed { .. } | AgentStatus::Closed
+            S::Completed { .. } | S::Failed { .. } | S::Closed
         ) && !self.changing()
             && self.accepted_output.is_none()
             && self.unstarted.is_none()
@@ -2991,153 +2479,129 @@ impl PersistedAgent {
             self.last_output = Some(output.clone());
         }
     }
-
     const fn running(&self) -> bool {
-        !matches!(self.status, AgentStatus::Closing | AgentStatus::Closed)
+        use AgentStatus as S;
+        !matches!(self.status, S::Closing | S::Closed)
             && (self.turn_in_flight
-                || matches!(self.status, AgentStatus::Running | AgentStatus::Pending)
-                || (matches!(self.status, AgentStatus::Interrupted) && self.resume_attempts > 0))
+                || matches!(self.status, S::Running | S::Pending)
+                || (matches!(self.status, S::Interrupted) && self.resume_attempts > 0))
     }
-
     pub(super) fn unmarked_spawning_turn(&self) -> Option<&str> {
         (self.descriptor.parent.is_none() && self.cancelled_revision.is_none() && self.running())
             .then_some(self.host_context.as_deref())
             .flatten()
     }
-
     pub(super) async fn hydrate(
         &mut self,
         store: &dyn SubagentStore,
-        root_session_id: &str,
-    ) -> std::io::Result<Option<JournalCheckpoint>> {
+        root: &str,
+    ) -> IoResult<Option<JournalCheckpoint>> {
         let Some(key) = self.checkpoint_ref.take() else {
             return Ok(None);
         };
-        let json = store.load_record(root_session_id, &key).await?;
+        let json = store.load_record(root, &key).await?;
         if !key_matches(&json, &key) {
-            return Err(std::io::Error::other(format!(
+            return Err(Error::other(format!(
                 "subagent checkpoint {key} does not match its record"
             )));
         }
-        let invalid = |error: serde_json::Error| {
-            std::io::Error::other(format!("invalid subagent checkpoint {key}: {error}"))
-        };
-        let record: Value = serde_json::from_str(&json).map_err(invalid)?;
-        if record.get("format").is_some() {
-            let checkpoint: SessionCheckpoint = serde_json::from_value(record).map_err(invalid)?;
-            checkpoint.validate().map_err(std::io::Error::other)?;
-            self.checkpoint = Some(JournaledCheckpoint::Current(checkpoint.clone()));
-            return Ok(Some(JournalCheckpoint::stored(key, Some(checkpoint))));
+        let invalid =
+            |e: serde_json::Error| Error::other(format!("invalid subagent checkpoint {key}: {e}"));
+        let val: Value = serde_json::from_str(&json).map_err(invalid)?;
+        if val.get("format").is_some() {
+            let cp: SessionCheckpoint = serde_json::from_value(val).map_err(invalid)?;
+            cp.validate().map_err(Error::other)?;
+            self.checkpoint = Some(JournaledCheckpoint::Current(cp.clone()));
+            return Ok(Some(JournalCheckpoint::stored(key, Some(cp))));
         }
-        let record: LegacyCheckpointRecord = serde_json::from_value(record).map_err(invalid)?;
-        self.checkpoint = record.checkpoint.map(JournaledCheckpoint::LegacyCodex);
-        self.native_checkpoint = record.native_checkpoint;
+        let rec: LegacyCheckpointRecord = serde_json::from_value(val).map_err(invalid)?;
+        self.checkpoint = rec.checkpoint.map(JournaledCheckpoint::LegacyCodex);
+        self.native_checkpoint = rec.native_checkpoint;
         Ok(None)
     }
-
-    pub(super) fn snapshot(&self, lineage: &Lineage) -> std::io::Result<Option<SessionCheckpoint>> {
-        if let Some(checkpoint) = &self.checkpoint {
-            return checkpoint.checkpoint(lineage).map(Some);
+    pub(super) fn snapshot(&self, lineage: &Lineage) -> IoResult<Option<SessionCheckpoint>> {
+        if let Some(cp) = &self.checkpoint {
+            return cp.checkpoint(lineage).map(Some);
         }
         Ok(self
             .native_checkpoint
             .clone()
-            .map(|native| native.into_checkpoint(lineage))
+            .map(|n| n.into_checkpoint(lineage))
             .transpose()?)
     }
 }
 
-pub(super) fn journaled_lineages(root_session_id: &str, agents: &[PersistedAgent]) -> Vec<Lineage> {
-    let by_id = agents
-        .iter()
-        .map(|agent| (agent.descriptor.id, agent))
-        .collect::<HashMap<_, _>>();
-    let parent_of = |id: AgentId| by_id.get(&id).and_then(|agent| agent.descriptor.parent);
+pub(super) fn journaled_lineages(root: &str, agents: &[PersistedAgent]) -> Vec<Lineage> {
+    let by_id: HashMap<_, _> = agents.iter().map(|a| (a.descriptor.id, a)).collect();
+    let parent_of = |id| by_id.get(&id).and_then(|a| a.descriptor.parent);
     agents
         .iter()
-        .map(|agent| {
-            let id = agent.descriptor.id;
-            let parent_session_id = parent_of(id)
-                .and_then(|parent| by_id.get(&parent))
-                .map_or_else(
-                    || root_session_id.to_owned(),
-                    |parent| parent.descriptor.session_id.clone(),
-                );
-            let mut depth = 1;
-            let mut current = parent_of(id);
-            while let Some(parent) = current
+        .map(|a| {
+            let id = a.descriptor.id;
+            let parent_sid = parent_of(id)
+                .and_then(|p| by_id.get(&p))
+                .map_or_else(|| root.to_owned(), |p| p.descriptor.session_id.clone());
+            let (mut depth, mut cur) = (1, parent_of(id));
+            while let Some(p) = cur
                 && depth <= agents.len()
             {
                 depth += 1;
-                current = parent_of(parent);
+                cur = parent_of(p);
             }
-            Lineage::new(
-                root_session_id,
-                Some(parent_session_id),
-                nanocode_agent_core::Origin::Subagent,
-                u32::try_from(depth).unwrap_or(u32::MAX),
-            )
+            let d = u32::try_from(depth).unwrap_or(u32::MAX);
+            Lineage::new(root, Some(parent_sid), Origin::Subagent, d)
         })
         .collect()
 }
 
-const fn is_zero(value: &u32) -> bool {
-    *value == 0
+const fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 pub(super) fn restored_session(
-    agent: PersistedAgent,
-    snapshot: Option<SessionCheckpoint>,
-) -> std::io::Result<(ChildSession, bool, bool)> {
-    let contract = OutputContract::compile(&agent.output_schema)?;
-    if let (Some(mut unstarted), AgentStatus::Pending | AgentStatus::Interrupted) =
-        (agent.unstarted.clone(), &agent.status)
+    a: PersistedAgent,
+    snap: Option<SessionCheckpoint>,
+) -> IoResult<(ChildSession, bool, bool)> {
+    let contract = OutputContract::compile(&a.output_schema)?;
+    let bump = |n: u32| {
+        n.checked_add(1)
+            .ok_or_else(|| Error::other("subagent recovery attempt counter overflow"))
+    };
+    if let (Some(mut u), AgentStatus::Pending | AgentStatus::Interrupted) =
+        (a.unstarted.clone(), &a.status)
     {
-        unstarted.restored = true;
-        let resume_attempts = agent
-            .resume_attempts
-            .checked_add(1)
-            .ok_or_else(|| std::io::Error::other("subagent recovery attempt counter overflow"))?;
-        let mut session = ChildSession::restored(
-            agent.descriptor,
-            agent.host_context.map(Arc::from),
-            agent.status,
+        u.restored = true;
+        let rt = StoredRuntime::Unstarted(Arc::new(u));
+        let mut s = ChildSession::restored(
+            a.descriptor,
+            a.host_context.map(Arc::from),
+            a.status,
             contract,
-            StoredRuntime::Unstarted(Arc::new(unstarted)),
-            agent.next_instruction_revision,
+            rt,
+            a.next_instruction_revision,
             None,
         );
-        session.spawned = agent.spawned;
-        session.resume_attempts = resume_attempts;
-        return Ok((session, false, false));
+        (s.spawned, s.resume_attempts) = (a.spawned, bump(a.resume_attempts)?);
+        return Ok((s, false, false));
     }
-    let accepted_revision = agent.accepted_revision;
-    let pending_completion = agent.pending_completion;
-    let settled_revision = agent.settled_revision;
-    let root_child = agent.descriptor.parent.is_none();
-
-    let journaled = snapshot.is_none() && agent.checkpoint_ref.is_some();
-    let recoverable = snapshot.is_some() || journaled;
-    let terminal = matches!(agent.status, AgentStatus::Closing | AgentStatus::Closed);
-    let running = agent.running();
-
-    let accepted = running.then_some(agent.accepted_output).flatten();
+    let root_child = a.descriptor.parent.is_none();
+    let journaled = snap.is_none() && a.checkpoint_ref.is_some();
+    let recoverable = snap.is_some() || journaled;
+    let terminal = matches!(a.status, AgentStatus::Closing | AgentStatus::Closed);
+    let running = a.running();
+    let accepted = running.then_some(a.accepted_output).flatten();
     let in_flight = running && accepted.is_none();
-    let kept = (in_flight && agent.keeps_result)
-        .then(|| agent.last_output.clone())
+    let kept = (in_flight && a.keeps_result)
+        .then(|| a.last_output.clone())
         .flatten();
-    let completed_by_acceptance = accepted.is_some();
-    let evidence = in_flight_evidence(&agent.in_flight_calls, agent.in_flight_omitted);
     let status = if terminal {
         AgentStatus::Closed
     } else if in_flight && !recoverable {
-        let mut error = "subagent could not be restored after a runtime restart: no portable \
-                         checkpoint was available"
-            .to_owned();
-        if let Some(evidence) = &evidence {
-            error.push_str("\n\n");
-            error.push_str(evidence);
-        }
+        let base = "subagent could not be restored after a runtime restart: no portable checkpoint was available";
+        let error = match in_flight_evidence(&a.in_flight_calls, a.in_flight_omitted) {
+            Some(ev) => format!("{base}\n\n{ev}"),
+            None => base.to_owned(),
+        };
         AgentStatus::Failed { error }
     } else if in_flight {
         AgentStatus::Interrupted
@@ -3146,65 +2610,54 @@ pub(super) fn restored_session(
             output: output.clone(),
         }
     } else {
-        agent.status
+        a.status
     };
     let resume = in_flight && recoverable;
-    let resume_attempts = if resume {
-        agent
-            .resume_attempts
-            .checked_add(1)
-            .ok_or_else(|| std::io::Error::other("subagent recovery attempt counter overflow"))?
-    } else {
-        0
+    let rt = match snap {
+        Some(s) => StoredRuntime::Checkpoint(Box::new(s)),
+        None if journaled => StoredRuntime::Journaled,
+        None => StoredRuntime::None,
     };
-    let binding_task = agent.binding_task;
-    let usage = agent.usage;
-    let mut session = ChildSession::restored(
-        agent.descriptor,
-        agent.host_context.map(Arc::from),
+    let accepted_some = accepted.is_some();
+    let last_out = accepted.or(a.last_output);
+    let mut s = ChildSession::restored(
+        a.descriptor,
+        a.host_context.map(Arc::from),
         status,
         contract,
-        match snapshot {
-            Some(snapshot) => StoredRuntime::Checkpoint(Box::new(snapshot)),
-            None if journaled => StoredRuntime::Journaled,
-            None => StoredRuntime::None,
-        },
-        agent.next_instruction_revision,
-        accepted.or(agent.last_output),
+        rt,
+        a.next_instruction_revision,
+        last_out,
     );
-    if let Some(task) = binding_task {
-        session.binding_task = task;
+    if let Some(task) = a.binding_task {
+        s.binding_task = task;
     }
-    session.resume_attempts = resume_attempts;
-    session.usage = usage;
-    session.conversation = agent.conversation;
-    session.follow_up_output = kept;
-    session.waited = agent.waited;
-    session.sent = agent.sent;
-    session.spawned = agent.spawned;
-
-    let accepted_revision = accepted_revision.unwrap_or(agent.next_instruction_revision);
-    session.settled_revision = if completed_by_acceptance {
-        Some(accepted_revision)
-    } else {
-        settled_revision
-    };
+    s.resume_attempts = if resume { bump(a.resume_attempts)? } else { 0 };
+    (
+        s.usage,
+        s.conversation,
+        s.follow_up_output,
+        s.waited,
+        s.sent,
+        s.spawned,
+    ) = (a.usage, a.conversation, kept, a.waited, a.sent, a.spawned);
+    let rev = a.accepted_revision.unwrap_or(a.next_instruction_revision);
+    s.settled_revision = accepted_some.then_some(rev).or(a.settled_revision);
     if root_child {
-        session.cancelled_revision = agent.cancelled_revision;
-        if completed_by_acceptance {
-            session.settle_completion(accepted_revision);
-        } else if pending_completion.is_some() {
-            session.completion = Completion::journaled(
-                pending_completion,
-                agent.completion_attempt,
-                agent.completion_parked,
+        s.cancelled_revision = a.cancelled_revision;
+        if accepted_some {
+            s.settle_completion(rev);
+        } else if a.pending_completion.is_some() {
+            let (p, att, park) = (
+                a.pending_completion,
+                a.completion_attempt,
+                a.completion_parked,
             );
+            s.completion = Completion::journaled(p, att, park);
         }
     }
-
     if in_flight {
-        session.in_flight_calls = agent.in_flight_calls;
-        session.in_flight_omitted = agent.in_flight_omitted;
+        (s.in_flight_calls, s.in_flight_omitted) = (a.in_flight_calls, a.in_flight_omitted);
     }
-    Ok((session, resume, !recoverable && !terminal))
+    Ok((s, resume, !recoverable && !terminal))
 }

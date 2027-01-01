@@ -1,57 +1,59 @@
 use super::*;
-#[derive(Clone, Copy, Eq, PartialEq)]
 
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct TurnKey(pub(super) u64);
+
+pub(super) struct PromptCommand {
+    pub(super) key: TurnKey,
+    pub(super) prompt: Prompt,
+    pub(super) carried_steers: Vec<(String, Prompt)>,
+    pub(super) execution_operation: Option<ExecutionOperation>,
+    pub(super) cancel_on_admission: bool,
+    pub(super) thinking: Option<Thinking>,
+    pub(super) service_tier: Option<ServiceTier>,
+    pub(super) parent: Option<nanocode_trace::Span>,
+    pub(super) events: EventSink,
+    pub(super) result: oneshot::Sender<Result<TurnResult>>,
+}
+
+pub(super) enum ControlAction {
+    Steer {
+        key: TurnKey,
+        id: Option<String>,
+        prompt: Prompt,
+    },
+    Cancel(TurnKey),
+    CancelActive,
+    Preconnect,
+    SetModel(Model),
+    SetThinking(Thinking),
+    SetAutoCompactTokenLimit(Option<u64>),
+    SetCompactionThinking(Option<Thinking>),
+    SetServiceTier(ServiceTier),
+    Compact {
+        parent: Option<nanocode_trace::Span>,
+        instructions: Option<String>,
+    },
+}
 
 pub(super) enum Command {
     Prompt {
-        key: TurnKey,
-        prompt: Prompt,
-        carried_steers: Vec<(String, Prompt)>,
-        execution_operation: Option<ExecutionOperation>,
+        turn: Box<PromptCommand>,
         accepted: Option<oneshot::Sender<Result<String>>>,
-        cancel_on_admission: bool,
-        thinking: Option<Thinking>,
-        service_tier: Option<ServiceTier>,
-        parent: Option<nanocode_trace::Span>,
-        events: EventSink,
-        result: oneshot::Sender<Result<TurnResult>>,
     },
-    Steer {
-        key: TurnKey,
-        prompt: Prompt,
-        result: oneshot::Sender<Result<()>>,
+    RoutePrompt {
+        turn: Box<PromptCommand>,
+        request_id: Option<String>,
+        route_result: oneshot::Sender<Result<PromptRouteKind>>,
     },
-    SteerWithId {
-        key: TurnKey,
-        id: String,
-        prompt: Prompt,
+    Control {
+        action: ControlAction,
         result: oneshot::Sender<Result<()>>,
     },
     WithdrawSteer {
         key: TurnKey,
         id: String,
         result: oneshot::Sender<Result<bool>>,
-    },
-    RoutePrompt {
-        key: TurnKey,
-        prompt: Prompt,
-        request_id: Option<String>,
-        cancel_on_admission: bool,
-        parent: Option<nanocode_trace::Span>,
-        events: EventSink,
-        turn_result: oneshot::Sender<Result<TurnResult>>,
-        route_result: oneshot::Sender<Result<PromptRouteKind>>,
-    },
-    Cancel {
-        key: TurnKey,
-        result: oneshot::Sender<Result<()>>,
-    },
-    CancelActive {
-        result: oneshot::Sender<Result<()>>,
-    },
-    Preconnect {
-        result: oneshot::Sender<Result<()>>,
     },
     Fork {
         origin: crate::Origin,
@@ -60,7 +62,6 @@ pub(super) enum Command {
         policy: Option<Arc<dyn execution::ExecutionPolicy>>,
         result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
     },
-
     ChildSnapshot {
         result: oneshot::Sender<Result<ChildState>>,
     },
@@ -75,31 +76,6 @@ pub(super) enum Command {
         observer: Option<Arc<SpawnObserver>>,
         host_context: Option<Arc<str>>,
         result: oneshot::Sender<Result<Vec<(Agent, AgentEvents)>>>,
-    },
-    SetModel {
-        model: Model,
-        result: oneshot::Sender<Result<()>>,
-    },
-    SetThinking {
-        thinking: Thinking,
-        result: oneshot::Sender<Result<()>>,
-    },
-    SetAutoCompactTokenLimit {
-        limit: Option<u64>,
-        result: oneshot::Sender<Result<()>>,
-    },
-    SetCompactionThinking {
-        thinking: Option<Thinking>,
-        result: oneshot::Sender<Result<()>>,
-    },
-    SetServiceTier {
-        service_tier: ServiceTier,
-        result: oneshot::Sender<Result<()>>,
-    },
-    Compact {
-        parent: Option<nanocode_trace::Span>,
-        instructions: Option<String>,
-        result: oneshot::Sender<Result<()>>,
     },
     AppendDeveloperMessage {
         text: String,
@@ -153,50 +129,64 @@ impl DeveloperMessageResult {
 
 pub(super) enum ForkFrom {
     Latest,
-
     Live(Arc<CommittedSession>),
-
     Snapshot(Box<SessionSnapshot>),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum OperationKind {
+    Caller,
+    Automatic,
+    Admitted,
+    AdmittedCaller,
+    Recovered,
+}
+
 #[derive(Clone)]
-pub(super) enum ExecutionOperation {
-    Caller(String),
-    Automatic(String),
-    Admitted(String),
-    AdmittedCaller(String),
-    Recovered(String),
+pub(super) struct ExecutionOperation {
+    pub(super) id: String,
+    pub(super) kind: OperationKind,
 }
 
 impl ExecutionOperation {
+    pub(super) const fn new(kind: OperationKind, id: String) -> Self {
+        Self { id, kind }
+    }
+
+    pub(super) fn admitted(id: String, caller: bool) -> Self {
+        Self::new(
+            if caller {
+                OperationKind::AdmittedCaller
+            } else {
+                OperationKind::Admitted
+            },
+            id,
+        )
+    }
+
     pub(super) fn into_id(self) -> String {
-        match self {
-            Self::Caller(operation_id)
-            | Self::Automatic(operation_id)
-            | Self::Admitted(operation_id)
-            | Self::AdmittedCaller(operation_id)
-            | Self::Recovered(operation_id) => operation_id,
-        }
+        self.id
     }
 
     pub(super) fn id(&self) -> &str {
-        match self {
-            Self::Caller(operation_id)
-            | Self::Automatic(operation_id)
-            | Self::Admitted(operation_id)
-            | Self::AdmittedCaller(operation_id)
-            | Self::Recovered(operation_id) => operation_id,
-        }
+        &self.id
     }
 
     pub(super) const fn is_recovered(&self) -> bool {
-        matches!(self, Self::Recovered(_))
+        matches!(self.kind, OperationKind::Recovered)
+    }
+
+    pub(super) const fn is_caller(&self) -> bool {
+        matches!(
+            self.kind,
+            OperationKind::Caller | OperationKind::AdmittedCaller
+        )
     }
 
     pub(super) const fn survives_shutdown(&self) -> bool {
         matches!(
-            self,
-            Self::Caller(_) | Self::AdmittedCaller(_) | Self::Recovered(_)
+            self.kind,
+            OperationKind::Caller | OperationKind::AdmittedCaller | OperationKind::Recovered
         )
     }
 }
@@ -206,35 +196,13 @@ pub(super) enum PromptRouteKind {
     Steered,
 }
 
-pub(super) enum QueuedTurn {
-    Pending {
-        key: TurnKey,
-        prompt: Prompt,
-        carried_steers: Vec<(String, Prompt)>,
-        execution_operation: Option<ExecutionOperation>,
-        thinking: Thinking,
-        service_tier: ServiceTier,
-        parent: Option<nanocode_trace::Span>,
-        events: EventSink,
-        result: oneshot::Sender<Result<TurnResult>>,
-    },
-    Cancelled {
-        key: TurnKey,
-        prompt: Prompt,
-        execution_operation: Option<ExecutionOperation>,
-        cancellation_committed: bool,
-        thinking: Thinking,
-        service_tier: ServiceTier,
-        parent: Option<nanocode_trace::Span>,
-        events: EventSink,
-        result: oneshot::Sender<Result<TurnResult>>,
-    },
-    Stopped {
-        prompt: Prompt,
-        operation_id: String,
-        thinking: Thinking,
-        service_tier: ServiceTier,
-        events: EventSink,
-        result: oneshot::Sender<Result<TurnResult>>,
-    },
+pub(super) enum QueuedState {
+    Pending,
+    Cancelled { committed: bool },
+    Stopped { operation_id: String },
+}
+
+pub(super) struct QueuedTurn {
+    pub(super) turn: PromptCommand,
+    pub(super) state: QueuedState,
 }

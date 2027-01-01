@@ -1,111 +1,96 @@
+use crate::sim::{Mutation, mutated};
+use nanocode_agent_core::{NanocodeError, Result};
+use nanocode_platform::MaybeSend;
+use nanocode_sync::future::{self, Either};
+use nanocode_sync::{FutureExt as _, mpsc, oneshot};
+use nanocode_trace::Instrument as _;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-
-use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_platform::MaybeSend;
-use nanocode_sync::future::{self, Either};
-use nanocode_sync::{FutureExt as _, mpsc, oneshot};
-use nanocode_trace::Instrument as _;
-
-use crate::sim::{Mutation, mutated};
-
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
 pub type Work<R> = Pin<Box<dyn Future<Output = R> + Send>>;
 #[cfg(target_family = "wasm")]
 #[doc(hidden)]
 pub type Work<R> = Pin<Box<dyn Future<Output = R>>>;
-
 type Admitted = Box<dyn FnOnce() -> Work<()> + Send>;
 type Persisted = Box<dyn FnOnce(u64) -> Work<bool> + Send>;
 type Reply<R> = oneshot::Sender<std::thread::Result<R>>;
-
 #[doc(hidden)]
 pub struct Session {
     admissions: mpsc::UnboundedSender<Admitted>,
     persists: mpsc::UnboundedSender<Persisted>,
     revision: Arc<AtomicU64>,
 }
-
+struct Lane<J, R> {
+    rx: mpsc::UnboundedReceiver<J>,
+    closed: bool,
+    active: Option<Work<R>>,
+}
+impl<J, R> Lane<J, R> {
+    fn new(rx: mpsc::UnboundedReceiver<J>) -> Self {
+        Self {
+            rx,
+            closed: false,
+            active: None,
+        }
+    }
+    fn poll_step(&mut self, cx: &mut Context<'_>, start: impl FnOnce(J) -> Work<R>) -> Option<R> {
+        if self.active.is_none() && !self.closed {
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(job)) => self.active = Some(start(job)),
+                Poll::Ready(None) => self.closed = true,
+                Poll::Pending => {}
+            }
+        }
+        let Poll::Ready(out) = self.active.as_mut()?.as_mut().poll(cx) else {
+            return None;
+        };
+        self.active = None;
+        Some(out)
+    }
+    fn done(&self) -> bool {
+        self.closed && self.active.is_none()
+    }
+}
 struct Lanes {
-    admissions: mpsc::UnboundedReceiver<Admitted>,
-    persists: mpsc::UnboundedReceiver<Persisted>,
-    admissions_closed: bool,
-    persists_closed: bool,
-    admitting: Option<Work<()>>,
-    persisting: Option<Work<bool>>,
+    admissions: Lane<Admitted, ()>,
+    persists: Lane<Persisted, bool>,
     revision: u64,
     published: Arc<AtomicU64>,
 }
-
 impl Lanes {
-    fn poll_admission(&mut self, context: &mut Context<'_>) -> bool {
-        if self.admitting.is_none() && !self.admissions_closed {
-            match self.admissions.poll_recv(context) {
-                Poll::Ready(Some(job)) => self.admitting = Some(job()),
-                Poll::Ready(None) => self.admissions_closed = true,
-                Poll::Pending => {}
-            }
-        }
-        let Some(work) = self.admitting.as_mut() else {
-            return false;
-        };
-        if work.as_mut().poll(context).is_pending() {
-            return false;
-        }
-        self.admitting = None;
-        true
-    }
-
-    fn poll_persistence(&mut self, context: &mut Context<'_>) -> bool {
-        if self.persisting.is_none() && !self.persists_closed {
-            match self.persists.poll_recv(context) {
-                Poll::Ready(Some(job)) => self.persisting = Some(job(self.revision)),
-                Poll::Ready(None) => self.persists_closed = true,
-                Poll::Pending => {}
-            }
-        }
-        let Some(work) = self.persisting.as_mut() else {
-            return false;
-        };
-        let Poll::Ready(ran) = work.as_mut().poll(context) else {
-            return false;
-        };
-        self.persisting = None;
-        if ran {
-            self.revision = self
-                .revision
-                .checked_add(1)
-                .expect("a session boundary revision never wraps");
-            self.published.store(self.revision, Ordering::Release);
-        }
-        true
-    }
-
-    fn poll_lanes(&mut self, context: &mut Context<'_>) -> Poll<()> {
+    fn poll_lanes(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
-            let admitted = self.poll_admission(context);
-            let persisted = self.poll_persistence(context);
-            if admitted || persisted {
+            let admitted = self.admissions.poll_step(cx, |job| job()).is_some();
+            let rev = self.revision;
+            let persisted = self.persists.poll_step(cx, |job| job(rev));
+            if let Some(ran) = persisted {
+                if ran {
+                    self.revision = self
+                        .revision
+                        .checked_add(1)
+                        .expect("a session boundary revision never wraps");
+                    self.published.store(self.revision, Ordering::Release);
+                }
+            }
+            if admitted || persisted.is_some() {
                 continue;
             }
-            let closed = self.admissions_closed && self.persists_closed;
-            if closed && self.admitting.is_none() && self.persisting.is_none() {
-                return Poll::Ready(());
-            }
-            return Poll::Pending;
+            return if self.admissions.done() && self.persists.done() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            };
         }
     }
 }
-
 async fn serve(mut lanes: Lanes) {
-    std::future::poll_fn(|context| lanes.poll_lanes(context)).await;
+    std::future::poll_fn(|cx| lanes.poll_lanes(cx)).await;
 }
-
 #[cfg(not(target_family = "wasm"))]
 fn start(lanes: Lanes) -> Result<()> {
     nanocode_platform::Handle::try_current()
@@ -113,13 +98,11 @@ fn start(lanes: Lanes) -> Result<()> {
         .spawn(serve(lanes));
     Ok(())
 }
-
 #[cfg(target_family = "wasm")]
 fn start(lanes: Lanes) -> Result<()> {
     nanocode_platform::spawn_local(serve(lanes));
     Ok(())
 }
-
 async fn answered<R>(sent: bool, replied: oneshot::Receiver<std::thread::Result<R>>) -> Result<R> {
     if !sent {
         return Err(NanocodeError::AgentStopped);
@@ -130,24 +113,16 @@ async fn answered<R>(sent: bool, replied: oneshot::Receiver<std::thread::Result<
         Err(_) => Err(NanocodeError::AgentStopped),
     }
 }
-
 async fn served<R>(mut reply: Reply<R>, work: Work<R>, answering: impl FnOnce()) -> bool {
     let work = AssertUnwindSafe(work).catch_unwind();
-    let output = {
-        let abandoned = Box::pin(reply.closed());
-        match future::select(Box::pin(work), abandoned).await {
-            Either::Left((output, _)) => Some(output),
-            Either::Right(_) => None,
-        }
-    };
-    let Some(output) = output else {
+    let Either::Left((output, _)) = future::select(Box::pin(work), Box::pin(reply.closed())).await
+    else {
         return false;
     };
     answering();
     drop(reply.send(output));
     true
 }
-
 impl Session {
     #[doc(hidden)]
     pub fn spawn() -> Result<Self> {
@@ -155,12 +130,8 @@ impl Session {
         let (persists, persisted) = mpsc::unbounded_channel();
         let revision = Arc::new(AtomicU64::new(0));
         start(Lanes {
-            admissions: admitted,
-            persists: persisted,
-            admissions_closed: false,
-            persists_closed: false,
-            admitting: None,
-            persisting: None,
+            admissions: Lane::new(admitted),
+            persists: Lane::new(persisted),
             revision: 0,
             published: Arc::clone(&revision),
         })?;
@@ -170,12 +141,10 @@ impl Session {
             revision,
         })
     }
-
     #[doc(hidden)]
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
     }
-
     #[doc(hidden)]
     pub fn admit<R, F>(&self, work: F) -> impl Future<Output = Result<R>> + MaybeSend + use<R, F>
     where
@@ -196,7 +165,6 @@ impl Session {
         });
         answered(self.admissions.send(job).is_ok(), replied)
     }
-
     #[doc(hidden)]
     pub fn persist<R, F>(&self, work: F) -> impl Future<Output = Result<R>> + MaybeSend + use<R, F>
     where
@@ -210,7 +178,6 @@ impl Session {
                 .expect("an unconditional persistence command always runs"))
         }
     }
-
     #[doc(hidden)]
     pub fn persist_at<R, F>(
         &self,
@@ -223,7 +190,6 @@ impl Session {
     {
         self.persisted(Some(seen), work)
     }
-
     fn persisted<R, F>(
         &self,
         seen: Option<u64>,

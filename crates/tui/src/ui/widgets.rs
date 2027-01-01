@@ -16,11 +16,8 @@ pub struct Clear;
 impl Widget for Clear {
     fn render(self, area: Rect, buffer: &mut Buffer) {
         let area = area.intersection(buffer.area);
-        if area.is_empty() {
-            return;
-        }
-        for x in area.left()..area.right() {
-            for y in area.top()..area.bottom() {
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
                 buffer[(x, y)].reset();
             }
         }
@@ -118,21 +115,20 @@ impl Widget for Paragraph<'_> {
                     break;
                 }
                 line_width += width;
-                graphemes.push((symbol, style));
+                graphemes.push((symbol, style, width));
             }
             let mut x = match line.alignment.unwrap_or(self.alignment) {
                 Alignment::Center => (area.width / 2).saturating_sub(line_width / 2),
                 Alignment::Right => area.width.saturating_sub(line_width),
                 Alignment::Left => 0,
             };
-            for (symbol, style) in &graphemes {
-                let width = symbol_width(symbol);
+            for &(symbol, style, width) in &graphemes {
                 if width == 0 {
                     continue;
                 }
                 buffer[(area.left() + x, area.top() + row)]
                     .set_symbol(symbol)
-                    .set_style(*style);
+                    .set_style(style);
                 x += width;
             }
         }
@@ -158,7 +154,6 @@ impl Borders {
 
 impl BitOr for Borders {
     type Output = Self;
-
     fn bitor(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
@@ -171,41 +166,9 @@ pub enum BorderType {
     Rounded,
 }
 
-struct BorderSet {
-    top_left: &'static str,
-    top_right: &'static str,
-    bottom_left: &'static str,
-    bottom_right: &'static str,
-    vertical: &'static str,
-    horizontal: &'static str,
-}
-
-impl BorderType {
-    const fn set(self) -> BorderSet {
-        let (top_left, top_right, bottom_left, bottom_right) = match self {
-            Self::Plain => ("┌", "┐", "└", "┘"),
-            Self::Rounded => ("╭", "╮", "╰", "╯"),
-        };
-        BorderSet {
-            top_left,
-            top_right,
-            bottom_left,
-            bottom_right,
-            vertical: "│",
-            horizontal: "─",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TitlePosition {
-    Top,
-    Bottom,
-}
-
 #[derive(Default)]
 pub struct Block<'a> {
-    titles: Vec<(TitlePosition, Line<'a>)>,
+    titles: Vec<(bool, Line<'a>)>,
     borders: Borders,
     style: Style,
     border_style: Style,
@@ -244,25 +207,25 @@ impl<'a> Block<'a> {
 
     #[must_use]
     pub fn title(self, title: impl Into<Line<'a>>) -> Self {
-        self.titled(TitlePosition::Top, title.into())
+        self.titled(false, title.into())
     }
 
     #[must_use]
     pub fn title_bottom(self, title: impl Into<Line<'a>>) -> Self {
-        self.titled(TitlePosition::Bottom, title.into())
+        self.titled(true, title.into())
     }
 
-    fn titled(mut self, position: TitlePosition, title: Line<'a>) -> Self {
+    fn titled(mut self, bottom: bool, title: Line<'a>) -> Self {
         assert!(
             matches!(title.alignment, None | Some(Alignment::Left)),
             "block titles are left aligned"
         );
-        self.titles.push((position, title));
+        self.titles.push((bottom, title));
         self
     }
 
-    fn titled_at(&self, position: TitlePosition) -> bool {
-        self.titles.iter().any(|(at, _)| *at == position)
+    fn has_title(&self, bottom: bool) -> bool {
+        self.titles.iter().any(|(at, _)| *at == bottom)
     }
 
     #[must_use]
@@ -272,68 +235,43 @@ impl<'a> Block<'a> {
             inner.x = inner.x.saturating_add(1).min(inner.right());
             inner.width = inner.width.saturating_sub(1);
         }
-        if self.borders.contains(Borders::TOP) || self.titled_at(TitlePosition::Top) {
+        if self.borders.contains(Borders::TOP) || self.has_title(false) {
             inner.y = inner.y.saturating_add(1).min(inner.bottom());
             inner.height = inner.height.saturating_sub(1);
         }
         if self.borders.contains(Borders::RIGHT) {
             inner.width = inner.width.saturating_sub(1);
         }
-        if self.borders.contains(Borders::BOTTOM) || self.titled_at(TitlePosition::Bottom) {
+        if self.borders.contains(Borders::BOTTOM) || self.has_title(true) {
             inner.height = inner.height.saturating_sub(1);
         }
         inner
     }
 
     fn render_borders(&self, area: Rect, buffer: &mut Buffer) {
-        let set = self.border_type.set();
+        let (tl, tr, bl, br) = match self.border_type {
+            BorderType::Plain => ("┌", "┐", "└", "┘"),
+            BorderType::Rounded => ("╭", "╮", "╰", "╯"),
+        };
         let (left, top) = (area.left(), area.top());
         let right = area.right().saturating_sub(1);
         let bottom = area.bottom().saturating_sub(1);
-        let sides = [
-            (
-                Borders::LEFT,
-                Rect::new(left, top, 1, area.height),
-                set.vertical,
-            ),
-            (
-                Borders::TOP,
-                Rect::new(left, top, area.width, 1),
-                set.horizontal,
-            ),
-            (
-                Borders::RIGHT,
-                Rect::new(right, top, 1, area.height),
-                set.vertical,
-            ),
-            (
-                Borders::BOTTOM,
-                Rect::new(left, bottom, area.width, 1),
-                set.horizontal,
-            ),
-        ];
-        for (border, side, symbol) in sides {
+        for (border, side, symbol) in [
+            (Borders::LEFT, Rect::new(left, top, 1, area.height), "│"),
+            (Borders::TOP, Rect::new(left, top, area.width, 1), "─"),
+            (Borders::RIGHT, Rect::new(right, top, 1, area.height), "│"),
+            (Borders::BOTTOM, Rect::new(left, bottom, area.width, 1), "─"),
+        ] {
             if self.borders.contains(border) {
                 buffer.set_symbols(side, symbol, self.border_style);
             }
         }
-        let corners = [
-            (
-                Borders::RIGHT | Borders::BOTTOM,
-                right,
-                bottom,
-                set.bottom_right,
-            ),
-            (Borders::RIGHT | Borders::TOP, right, top, set.top_right),
-            (
-                Borders::LEFT | Borders::BOTTOM,
-                left,
-                bottom,
-                set.bottom_left,
-            ),
-            (Borders::LEFT | Borders::TOP, left, top, set.top_left),
-        ];
-        for (border, x, y, symbol) in corners {
+        for (border, x, y, symbol) in [
+            (Borders::RIGHT | Borders::BOTTOM, right, bottom, br),
+            (Borders::RIGHT | Borders::TOP, right, top, tr),
+            (Borders::LEFT | Borders::BOTTOM, left, bottom, bl),
+            (Borders::LEFT | Borders::TOP, left, top, tl),
+        ] {
             if self.borders.contains(border) {
                 buffer[(x, y)]
                     .set_symbol(symbol)
@@ -342,49 +280,35 @@ impl<'a> Block<'a> {
         }
     }
 
-    fn render_titles(&self, position: TitlePosition, area: Rect, buffer: &mut Buffer) {
-        let left_border = u16::from(self.borders.contains(Borders::LEFT));
-        let right_border = u16::from(self.borders.contains(Borders::RIGHT));
+    fn render_titles(&self, bottom: bool, area: Rect, buffer: &mut Buffer) {
+        let left_b = u16::from(self.borders.contains(Borders::LEFT));
+        let right_b = u16::from(self.borders.contains(Borders::RIGHT));
         let mut titles_area = Rect {
-            x: area.left().saturating_add(left_border),
-            y: match position {
-                TitlePosition::Top => area.top(),
-                TitlePosition::Bottom => area.bottom().saturating_sub(1),
+            x: area.left().saturating_add(left_b),
+            y: if bottom {
+                area.bottom().saturating_sub(1)
+            } else {
+                area.top()
             },
-            width: area
-                .width
-                .saturating_sub(left_border)
-                .saturating_sub(right_border),
+            width: area.width.saturating_sub(left_b).saturating_sub(right_b),
             height: 1,
         };
-        for (_, title) in self.titles.iter().filter(|(at, _)| *at == position) {
+        for (_, title) in self.titles.iter().filter(|(at, _)| *at == bottom) {
             if titles_area.is_empty() {
                 break;
             }
-            let title_width =
-                u16::try_from(title.width().min(usize::from(u16::MAX))).expect("clamped to u16");
-            let title_area = Rect {
-                width: title_width.min(titles_area.width),
-                ..titles_area
-            };
-            title.render(title_area, buffer);
-            let advance = title_width.saturating_add(1);
+            let w = title.width().min(usize::from(u16::MAX)) as u16;
+            title.render(
+                Rect {
+                    width: w.min(titles_area.width),
+                    ..titles_area
+                },
+                buffer,
+            );
+            let advance = w.saturating_add(1);
             titles_area.x = titles_area.x.saturating_add(advance);
             titles_area.width = titles_area.width.saturating_sub(advance);
         }
-    }
-}
-
-impl Widget for Block<'_> {
-    fn render(self, area: Rect, buffer: &mut Buffer) {
-        let area = area.intersection(buffer.area);
-        if area.is_empty() {
-            return;
-        }
-        buffer.set_style(area, self.style);
-        self.render_borders(area, buffer);
-        self.render_titles(TitlePosition::Top, area, buffer);
-        self.render_titles(TitlePosition::Bottom, area, buffer);
     }
 }
 
@@ -396,7 +320,13 @@ impl Widget for &Block<'_> {
         }
         buffer.set_style(area, self.style);
         self.render_borders(area, buffer);
-        self.render_titles(TitlePosition::Top, area, buffer);
-        self.render_titles(TitlePosition::Bottom, area, buffer);
+        self.render_titles(false, area, buffer);
+        self.render_titles(true, area, buffer);
+    }
+}
+
+impl Widget for Block<'_> {
+    fn render(self, area: Rect, buffer: &mut Buffer) {
+        (&self).render(area, buffer);
     }
 }

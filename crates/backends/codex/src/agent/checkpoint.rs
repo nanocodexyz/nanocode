@@ -5,10 +5,8 @@ use crate::{HarnessFamily, ModelSelection};
 struct CodexPayload {
     #[serde(flatten, with = "crate::service_tier_serde")]
     service_tier: ServiceTier,
-
     #[serde(default)]
     stateless_http: bool,
-
     conversation: Option<SessionSnapshot>,
 }
 
@@ -34,17 +32,12 @@ impl ChildState {
                 found: checkpoint.family(),
             });
         };
-        let session_id = checkpoint.session_id().to_owned();
-        let thinking = checkpoint.thinking();
-        let reasoning_mode = checkpoint.reasoning_mode();
-        let lineage = checkpoint.lineage().clone();
         let conversation_id = Arc::<str>::from(checkpoint.conversation_id());
-        let has_conversation = checkpoint.has_conversation();
         let payload: CodexPayload = checkpoint
             .payload()
             .decode()
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
-        if payload.conversation.is_some() != has_conversation {
+        if payload.conversation.is_some() != checkpoint.has_conversation() {
             return Err(NanocodeError::InvalidCheckpoint(
                 "checkpoint conversation flag does not match its payload".into(),
             ));
@@ -59,14 +52,14 @@ impl ChildState {
             ));
         }
         let state = Self {
-            session_id,
+            session_id: checkpoint.session_id().to_owned(),
             model,
-            thinking,
-            reasoning_mode,
+            thinking: checkpoint.thinking(),
+            reasoning_mode: checkpoint.reasoning_mode(),
             service_tier: payload.service_tier,
             stateless_http: payload.stateless_http,
             conversation: payload.conversation,
-            lineage,
+            lineage: checkpoint.lineage().clone(),
             conversation_id,
         };
         state.validate()?;
@@ -114,13 +107,16 @@ impl ChildState {
         .with_service_tier(Some(self.service_tier))
         .with_reasoning_mode(self.reasoning_mode))
     }
+
+    fn validate_and_encode(self) -> Result<SessionCheckpoint> {
+        self.validate()?;
+        self.into_checkpoint()
+    }
 }
 
 pub trait CodexCheckpointExt: Sized {
     fn from_legacy_codex_child(value: serde_json::Value, lineage: Lineage) -> Result<Self>;
-
     fn codex_snapshot(&self) -> Result<Option<SessionSnapshot>>;
-
     fn codex(
         session_id: impl Into<String>,
         lineage: Lineage,
@@ -128,6 +124,7 @@ pub trait CodexCheckpointExt: Sized {
         snapshot: SessionSnapshot,
     ) -> Result<Self>;
 }
+
 impl CodexCheckpointExt for SessionCheckpoint {
     #[doc(hidden)]
     fn codex(
@@ -136,7 +133,7 @@ impl CodexCheckpointExt for SessionCheckpoint {
         thinking: Thinking,
         snapshot: SessionSnapshot,
     ) -> Result<Self> {
-        let state = ChildState {
+        ChildState {
             session_id: session_id.into(),
             model: snapshot.model()?,
             thinking: snapshot.thinking().unwrap_or(thinking),
@@ -146,9 +143,8 @@ impl CodexCheckpointExt for SessionCheckpoint {
             lineage,
             conversation_id: Arc::from(snapshot.lineage_id()),
             conversation: Some(snapshot),
-        };
-        state.validate()?;
-        state.into_checkpoint()
+        }
+        .validate_and_encode()
     }
 
     #[doc(hidden)]
@@ -169,7 +165,7 @@ impl CodexCheckpointExt for SessionCheckpoint {
             || Arc::from(legacy.session_id.as_str()),
             |conversation| Arc::from(conversation.lineage_id()),
         );
-        let state = ChildState {
+        ChildState {
             session_id: legacy.session_id,
             model: legacy.model,
             thinking: legacy.thinking,
@@ -179,9 +175,8 @@ impl CodexCheckpointExt for SessionCheckpoint {
             conversation: payload.conversation,
             lineage,
             conversation_id,
-        };
-        state.validate()?;
-        state.into_checkpoint()
+        }
+        .validate_and_encode()
     }
 
     #[doc(hidden)]

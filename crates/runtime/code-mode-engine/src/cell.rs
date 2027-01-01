@@ -12,18 +12,20 @@ use djs_embed::{
     Builder, CallId, HostCall, Instance, JsonSink, Limits, Snapshot, Source, StringifyError, Throw,
     ValueRef,
 };
+use nanocode_cell_journal::{CellJournaling, JournalEntry, JournalWriter};
 use nanocode_platform::Instant;
 use nanocode_sync::{Atom, Slot};
+use nanocode_tool_contracts::ToolOutputContent;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, value::RawValue};
 
-use nanocode_tool_contracts::ToolOutputContent;
-
-use nanocode_cell_journal::{CellJournaling, JournalEntry, JournalWriter};
 pub(crate) use crate::setup::{BOOTSTRAP_MODULE, NEXT, RUN_CELL};
-use crate::setup::{
-    CATALOG, CLEAR_TIMEOUT, CONTENT, Definitions, EXIT, LOAD, NOTIFY, SET_TIMEOUT, SETTLE, SETTLED,
-    STORE, SYNC_TOOL, TEXT, TOOL, VALUE, YIELD,
+use crate::{
+    schema::CompiledSchema,
+    setup::{
+        CATALOG, CLEAR_TIMEOUT, CONTENT, EXIT, LOAD, NOTIFY, SET_TIMEOUT, SETTLE, SETTLED, STORE,
+        SYNC_TOOL, TEXT, TOOL, VALUE, YIELD,
+    },
 };
 
 pub enum RuntimeEvent {
@@ -75,7 +77,7 @@ impl RuntimeEvent {
             Self::ToolCall { cell_id, .. }
             | Self::Notify { cell_id, .. }
             | Self::Content { cell_id, .. }
-            | Self::Yielded { cell_id, .. }
+            | Self::Yielded { cell_id }
             | Self::Done { cell_id, .. }
             | Self::Error { cell_id, .. }
             | Self::Held { cell_id }
@@ -100,29 +102,24 @@ pub(crate) enum Unprepared {
     Bootstrap(String),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum PreludeRuns {
-    AtSetup,
-    InCell,
+fn bootstrap_error(message: impl std::fmt::Display) -> Unprepared {
+    Unprepared::Bootstrap(format!(
+        "failed to compile the embedded Code Mode bootstrap: {message}"
+    ))
 }
 
-fn build(
-    tools: &CellTools,
-    prelude: Option<&str>,
-    runs: PreludeRuns,
-) -> Result<Snapshot, Unprepared> {
+fn build(tools: &CellTools, prelude: Option<&str>, at_setup: bool) -> Result<Snapshot, Unprepared> {
     let Some(source) = prelude else {
         return per_cell_snapshot();
     };
     let defs = tools.definitions().map_err(bootstrap_error)?;
     stored(|| {
-        let definitions = Definitions::AtSetup(defs);
-        let builder = crate::setup::builder(&definitions, runs == PreludeRuns::AtSetup)
+        let builder = crate::setup::builder(Some(defs), at_setup)
             .source(Source::script(
                 PRELUDE_SCRIPT,
                 format!("globalThis.__nanocodePrelude = function (tools, call, callSync) {{\n{source}\n}};\n"),
             ))
-            .source(crate::setup::bootstrap(&definitions).map_err(bootstrap_error)?);
+            .source(crate::setup::bootstrap().map_err(bootstrap_error)?);
         Ok(crate::setup::node(builder))
     })
 }
@@ -132,8 +129,7 @@ fn per_cell_snapshot() -> Result<Snapshot, Unprepared> {
     if let Some(snapshot) = SHARED.get() {
         return Ok(snapshot.clone());
     }
-    let builder = crate::setup::per_cell().map_err(bootstrap_error)?;
-    let snapshot = match embedded(builder) {
+    let snapshot = match embedded(crate::setup::per_cell().map_err(bootstrap_error)?) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             nanocode_trace::warn!(%error, "the build-time Code Mode snapshot did not load; building it");
@@ -144,21 +140,17 @@ fn per_cell_snapshot() -> Result<Snapshot, Unprepared> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn per_cell_image() -> Result<&'static [u8], String> {
-    static IMAGE: OnceLock<Box<[u8]>> = OnceLock::new();
-    if crate::sim::mutated(crate::sim::Mutation::ImageNotInflated) {
-        return Ok(PER_CELL_IMAGE);
-    }
-    if let Some(image) = IMAGE.get() {
-        return Ok(image);
-    }
-    let image = crate::image::unpack(PER_CELL_IMAGE)?;
-    Ok(IMAGE.get_or_init(|| image.into_boxed_slice()))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn embedded(builder: Builder) -> Result<Snapshot, String> {
-    Snapshot::from_static(builder, per_cell_image()?).map_err(|error| error.to_string())
+    static IMAGE: OnceLock<Box<[u8]>> = OnceLock::new();
+    let image = if crate::sim::mutated(crate::sim::Mutation::ImageNotInflated) {
+        PER_CELL_IMAGE
+    } else if let Some(image) = IMAGE.get() {
+        image
+    } else {
+        let unpacked = crate::image::unpack(PER_CELL_IMAGE)?;
+        IMAGE.get_or_init(|| unpacked.into_boxed_slice())
+    };
+    Snapshot::from_static(builder, image).map_err(|e| e.to_string())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -170,14 +162,8 @@ pub fn embedded_snapshot_loads() -> Result<(), String> {
     embedded(crate::setup::per_cell()?).map(drop)
 }
 
-fn bootstrap_error(message: String) -> Unprepared {
-    Unprepared::Bootstrap(format!(
-        "failed to compile the embedded Code Mode bootstrap: {message}"
-    ))
-}
-
 fn stored(make: impl Fn() -> Result<Builder, Unprepared>) -> Result<Snapshot, Unprepared> {
-    let builder = make()?;
+    let mut builder = make()?;
     let Some(store) = SNAPSHOT_STORE.read(Clone::clone) else {
         return compile(builder);
     };
@@ -191,11 +177,9 @@ fn stored(make: impl Fn() -> Result<Builder, Unprepared>) -> Result<Snapshot, Un
             Ok(snapshot) => return Ok(snapshot),
             Err(error) => {
                 nanocode_trace::warn!(%error, setup, "a stored Code Mode snapshot did not load; building it");
+                builder = make()?;
             }
         }
-        let snapshot = compile(make()?)?;
-        store.save(setup, snapshot.to_bytes());
-        return Ok(snapshot.stored(load));
     }
     let snapshot = compile(builder)?;
     store.save(setup, snapshot.to_bytes());
@@ -204,10 +188,7 @@ fn stored(make: impl Fn() -> Result<Builder, Unprepared>) -> Result<Snapshot, Un
 
 fn compile(builder: Builder) -> Result<Snapshot, Unprepared> {
     #[cfg(target_arch = "wasm32")]
-    let built = {
-        let base = crate::image::unpack(BASE_IMAGE).map_err(bootstrap_error)?;
-        builder.build_with_base(base)
-    };
+    let built = builder.build_with_base(crate::image::unpack(BASE_IMAGE).map_err(bootstrap_error)?);
     #[cfg(not(target_arch = "wasm32"))]
     let built = builder.build();
     built.map_err(|error| match error {
@@ -216,9 +197,7 @@ fn compile(builder: Builder) -> Result<Snapshot, Unprepared> {
                 "failed to compile the Code Mode prelude: {message}"
             ))
         }
-        error => Unprepared::Bootstrap(format!(
-            "failed to compile the embedded Code Mode bootstrap: {error}"
-        )),
+        error => bootstrap_error(error),
     })
 }
 
@@ -226,13 +205,13 @@ pub(crate) struct Prepared {
     tools: Weak<CellTools>,
     definitions: Box<str>,
     prelude: Option<Arc<str>>,
-    prelude_in_cell: bool,
+    pub(crate) prelude_in_cell: bool,
     snapshot: Snapshot,
     spares: Box<[Slot<Instance>]>,
 }
 
 static CELL_MEMORY: LazyLock<AtomicUsize> =
-    LazyLock::new(|| AtomicUsize::new(crate::memory::machine_cell_memory()));
+    LazyLock::new(|| AtomicUsize::new(machine_cell_memory()));
 
 pub trait SnapshotStore: Send + Sync {
     fn load(&self, setup: u64) -> Option<Vec<u8>>;
@@ -255,20 +234,42 @@ pub fn cell_memory() -> usize {
 }
 
 impl Prepared {
-    pub(crate) fn check_unbound_globals(&self) -> bool {
-        !self.prelude_in_cell
+    fn new(
+        tools: Weak<CellTools>,
+        definitions: Box<str>,
+        prelude: Option<Arc<str>>,
+        prelude_in_cell: bool,
+        snapshot: Snapshot,
+    ) -> Arc<Self> {
+        let count = if snapshot.is_stored() {
+            0
+        } else {
+            std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+        };
+        Arc::new(Self {
+            tools,
+            definitions,
+            prelude,
+            prelude_in_cell,
+            snapshot,
+            spares: (0..count).map(|_| Slot::default()).collect(),
+        })
     }
 
     pub(crate) fn instance(&self) -> Result<Instance, djs_embed::Error> {
         let memory = CELL_MEMORY.load(Ordering::Relaxed);
-        match self.spare().filter(|spare| spare.limits().memory == memory) {
-            Some(instance) => Ok(instance),
-            None => self.snapshot.instantiate(Limits {
-                memory,
-                fuel: u64::MAX,
-                ..Limits::default()
-            }),
-        }
+        self.spare()
+            .filter(|s| s.limits().memory == memory)
+            .map_or_else(
+                || {
+                    self.snapshot.instantiate(Limits {
+                        memory,
+                        fuel: u64::MAX,
+                        ..Limits::default()
+                    })
+                },
+                Ok,
+            )
     }
 
     pub(crate) fn spare(&self) -> Option<Instance> {
@@ -282,121 +283,93 @@ impl Prepared {
     }
 
     pub(crate) fn keep(&self, mut instance: Instance) {
-        for slot in &self.spares {
-            if slot.is_empty() {
-                match slot.put(instance) {
-                    Some(displaced) => instance = displaced,
-                    None => return,
-                }
+        for slot in self.spares.iter().filter(|s| s.is_empty()) {
+            match slot.put(instance) {
+                Some(displaced) => instance = displaced,
+                None => return,
             }
         }
     }
 }
 
-fn with_prelude(
-    tools: &CellTools,
-    prelude: Option<&Arc<str>>,
-) -> Result<(Snapshot, bool), Unprepared> {
+fn with_prelude(tools: &CellTools, prelude: &Arc<str>) -> Result<(Snapshot, bool), Unprepared> {
     static IN_CELL: OnceLock<Atom<Vec<Weak<str>>>> = OnceLock::new();
-    let Some(prelude) = prelude else {
-        return build(tools, None, PreludeRuns::InCell).map(|snapshot| (snapshot, false));
-    };
     let in_cell = IN_CELL.get_or_init(Atom::default);
-    let known = in_cell.read(|preludes| {
-        preludes
-            .iter()
+    let known = in_cell.read(|list| {
+        list.iter()
             .filter_map(Weak::upgrade)
-            .any(|known| Arc::ptr_eq(&known, prelude) || *known == **prelude)
+            .any(|k| Arc::ptr_eq(&k, prelude) || *k == **prelude)
     });
     if !known {
-        match build(tools, Some(prelude), PreludeRuns::AtSetup) {
+        match build(tools, Some(prelude), true) {
             Ok(snapshot) => return Ok((snapshot, false)),
-            Err(Unprepared::Prelude(message)) => return Err(Unprepared::Prelude(message)),
-            Err(Unprepared::Bootstrap(_)) => in_cell.update(|preludes| {
-                preludes.retain(|known| known.strong_count() > 0);
-                preludes.push(Arc::downgrade(prelude));
+            Err(err @ Unprepared::Prelude(_)) => return Err(err),
+            Err(Unprepared::Bootstrap(_)) => in_cell.update(|list| {
+                list.retain(|k| k.strong_count() > 0);
+                list.push(Arc::downgrade(prelude));
             }),
         }
     }
-    build(tools, Some(prelude), PreludeRuns::InCell).map(|snapshot| (snapshot, true))
+    build(tools, Some(prelude), false).map(|s| (s, true))
 }
 
 pub(crate) fn prepared(
     tools: &Arc<CellTools>,
     prelude: Option<&Arc<str>>,
 ) -> Result<Arc<Prepared>, Unprepared> {
-    if prelude.is_none() {
+    let Some(prelude) = prelude else {
         static SHARED_PREPARED: OnceLock<Arc<Prepared>> = OnceLock::new();
-        if let Some(prepared) = SHARED_PREPARED.get() {
-            return Ok(Arc::clone(prepared));
+        if let Some(p) = SHARED_PREPARED.get() {
+            return Ok(Arc::clone(p));
         }
-        let snapshot = per_cell_snapshot()?;
-        let spares = if snapshot.is_stored() {
-            0
-        } else {
-            std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-        };
-        let prepared = Arc::new(Prepared {
-            tools: Weak::new(),
-            definitions: Box::from(""),
-            prelude: None,
-            prelude_in_cell: false,
-            snapshot,
-            spares: (0..spares).map(|_| Slot::default()).collect(),
-        });
-        return Ok(Arc::clone(SHARED_PREPARED.get_or_init(|| prepared)));
-    }
-    type Snapshots = Vec<Arc<Prepared>>;
-    static SNAPSHOTS: OnceLock<Atom<Snapshots>> = OnceLock::new();
+        let p = Prepared::new(
+            Weak::new(),
+            Box::from(""),
+            None,
+            false,
+            per_cell_snapshot()?,
+        );
+        return Ok(Arc::clone(SHARED_PREPARED.get_or_init(|| p)));
+    };
+    static SNAPSHOTS: OnceLock<Atom<Vec<Arc<Prepared>>>> = OnceLock::new();
     let snapshots = SNAPSHOTS.get_or_init(Atom::default);
     let defs = tools.definitions().map_err(bootstrap_error)?;
-    let find = |list: &Snapshots| {
-        list.iter().position(|prepared| {
-            (std::ptr::eq(prepared.tools.as_ptr(), Arc::as_ptr(tools))
-                || &*prepared.definitions == defs)
-                && prepared.prelude.as_deref() == prelude.map(|prelude| &**prelude)
+    let find = |list: &Vec<Arc<Prepared>>| {
+        list.iter().position(|p| {
+            (std::ptr::eq(p.tools.as_ptr(), Arc::as_ptr(tools)) || &*p.definitions == defs)
+                && p.prelude.as_deref() == Some(&**prelude)
         })
     };
-    let found =
-        snapshots.read(|list| find(list).map(|at| (at + 1 == list.len(), Arc::clone(&list[at]))));
-    match found {
-        Some((true, prepared)) => return Ok(prepared),
-        Some((false, _)) => {
-            let recent = snapshots.update(|list| {
-                find(list).map(|at| {
-                    let prepared = list.remove(at);
-                    list.push(Arc::clone(&prepared));
-                    prepared
-                })
-            });
-            if let Some(prepared) = recent {
-                return Ok(prepared);
-            }
+    if let Some((last, found)) =
+        snapshots.read(|l| find(l).map(|i| (i + 1 == l.len(), Arc::clone(&l[i]))))
+    {
+        if last {
+            return Ok(found);
         }
-        None => {}
+        if let Some(p) = snapshots.update(|l| {
+            let p = l.remove(find(l)?);
+            l.push(Arc::clone(&p));
+            Some(p)
+        }) {
+            return Ok(p);
+        }
     }
-    let (snapshot, prelude_in_cell) = with_prelude(tools, prelude)?;
-    let spares = if snapshot.is_stored() {
-        0
-    } else {
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-    };
-    let prepared = Arc::new(Prepared {
-        tools: Arc::downgrade(tools),
-        definitions: defs.to_owned().into_boxed_str(),
-        prelude: prelude.cloned(),
-        prelude_in_cell,
+    let (snapshot, in_cell) = with_prelude(tools, prelude)?;
+    let created = Prepared::new(
+        Arc::downgrade(tools),
+        defs.into(),
+        Some(Arc::clone(prelude)),
+        in_cell,
         snapshot,
-        spares: (0..spares).map(|_| Slot::default()).collect(),
-    });
-    Ok(snapshots.update(|list| match find(list) {
-        Some(at) => Arc::clone(&list[at]),
+    );
+    Ok(snapshots.update(|l| match find(l) {
+        Some(i) => Arc::clone(&l[i]),
         None => {
-            let recent = list.pop();
-            list.retain(|prepared| prepared.tools.strong_count() > 0);
-            list.extend(recent);
-            list.push(Arc::clone(&prepared));
-            Arc::clone(&prepared)
+            let recent = l.pop();
+            l.retain(|p| p.tools.strong_count() > 0);
+            l.extend(recent);
+            l.push(Arc::clone(&created));
+            Arc::clone(&created)
         }
     }))
 }
@@ -422,26 +395,9 @@ pub(crate) struct PendingTool {
     pub(crate) name: String,
 }
 
-pub(crate) struct ExecutionState {
-    pub(crate) execution_id: u64,
-    pub(crate) events: VecDeque<RuntimeEvent>,
-    stored: HashMap<String, Arc<RawValue>>,
-    written: HashMap<String, Arc<RawValue>>,
-    tools: Option<Arc<CellTools>>,
-    pending_tools: HashMap<u64, PendingTool>,
-    settles: HashMap<u64, (CallId, bool)>,
-    pending_timeouts: HashMap<u64, PendingTimeout>,
-    timeout_order: BTreeSet<(Instant, u64)>,
-    next_tool_id: u64,
-    next_timeout_id: u64,
-    pending_text: Option<String>,
-    journal: Option<JournalWriter>,
-    replay: Option<Replay>,
-    settling: Option<Option<String>>,
-    exited: Option<Option<String>>,
-    started: Instant,
-    monotonic_base: f64,
-    monotonic_floor: f64,
+struct PendingTimeout {
+    deadline: Option<Instant>,
+    planned: Option<(u64, u64)>,
 }
 
 struct Replay {
@@ -462,33 +418,38 @@ pub(crate) enum Replaying {
     Diverged(String),
 }
 
-const PENDING_TEXT_BYTES: usize = 64 * 1024;
+struct Clock(Instant);
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self(nanocode_platform::now())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ExecutionState {
+    pub(crate) execution_id: u64,
+    pub(crate) events: VecDeque<RuntimeEvent>,
+    stored: HashMap<String, Arc<RawValue>>,
+    pub(crate) written: HashMap<String, Arc<RawValue>>,
+    tools: Option<Arc<CellTools>>,
+    pub(crate) pending_tools: HashMap<u64, PendingTool>,
+    pub(crate) settles: HashMap<u64, (CallId, bool)>,
+    pending_timeouts: HashMap<u64, PendingTimeout>,
+    timeout_order: BTreeSet<(Instant, u64)>,
+    next_tool_id: u64,
+    next_timeout_id: u64,
+    pending_text: Option<String>,
+    journal: Option<JournalWriter>,
+    replay: Option<Replay>,
+    pub(crate) settling: Option<Option<String>>,
+    pub(crate) exited: Option<Option<String>>,
+    started: Clock,
+    monotonic_base: f64,
+    monotonic_floor: f64,
+}
 
 impl ExecutionState {
-    pub(crate) fn new() -> Self {
-        Self {
-            execution_id: 0,
-            events: VecDeque::new(),
-            stored: HashMap::new(),
-            written: HashMap::new(),
-            tools: None,
-            pending_tools: HashMap::new(),
-            settles: HashMap::new(),
-            pending_timeouts: HashMap::new(),
-            timeout_order: BTreeSet::new(),
-            next_tool_id: 1,
-            next_timeout_id: 1,
-            pending_text: None,
-            journal: None,
-            replay: None,
-            settling: None,
-            exited: None,
-            started: nanocode_platform::now(),
-            monotonic_base: 0.0,
-            monotonic_floor: 0.0,
-        }
-    }
-
     pub(crate) fn begin(
         &mut self,
         execution_id: u64,
@@ -496,42 +457,29 @@ impl ExecutionState {
         tools: Arc<CellTools>,
         journaling: Option<CellJournaling>,
     ) {
-        let (journal, replay, monotonic_base) =
-            journaling.map_or((None, None, 0.0), |journaling| {
-                let monotonic_base = journaling
-                    .started_at_ms
-                    .filter(|_| journaling.replay.is_some())
-                    .map_or(0.0, |started_at_ms| {
-                        wall_since(started_at_ms).as_secs_f64() * 1000.0
-                    });
-                (
-                    Some(journaling.journal.writer()),
-                    journaling.replay.map(|entries| Replay {
-                        entries,
-                        pos: 0,
-                        diverged: None,
-                    }),
-                    monotonic_base,
-                )
+        let (journal, replay, monotonic_base) = journaling.map_or((None, None, 0.0), |j| {
+            let base = j
+                .started_at_ms
+                .filter(|_| j.replay.is_some())
+                .map_or(0.0, |ms| wall_since(ms).as_secs_f64() * 1000.0);
+            let replay = j.replay.map(|entries| Replay {
+                entries,
+                pos: 0,
+                diverged: None,
             });
-        self.execution_id = execution_id;
-        self.stored = stored;
-        self.written.clear();
-        self.tools = Some(tools);
-        self.pending_tools.clear();
-        self.settles.clear();
-        self.pending_timeouts.clear();
-        self.timeout_order.clear();
-        self.next_tool_id = 1;
-        self.next_timeout_id = 1;
-        self.pending_text = None;
-        self.journal = journal;
-        self.replay = replay;
-        self.settling = None;
-        self.exited = None;
-        self.started = nanocode_platform::now();
-        self.monotonic_base = monotonic_base;
-        self.monotonic_floor = 0.0;
+            (Some(j.journal.writer()), replay, base)
+        });
+        let events = std::mem::take(&mut self.events);
+        *self = Self {
+            execution_id,
+            events,
+            stored,
+            tools: Some(tools),
+            journal,
+            replay,
+            monotonic_base,
+            ..Self::default()
+        };
     }
 
     pub(crate) fn clear(&mut self) {
@@ -549,8 +497,8 @@ impl ExecutionState {
     }
 
     fn record(&mut self, entry: JournalEntry, weight: usize) {
-        if let Some(journal) = &mut self.journal {
-            journal.record(entry, weight);
+        if let Some(j) = &mut self.journal {
+            j.record(entry, weight);
         }
     }
 
@@ -558,7 +506,7 @@ impl ExecutionState {
         if self
             .replay
             .as_ref()
-            .is_some_and(|replay| replay.diverged.is_none() && replay.pos >= replay.entries.len())
+            .is_some_and(|r| r.diverged.is_none() && r.pos >= r.entries.len())
         {
             self.finish_replay();
         }
@@ -578,7 +526,18 @@ impl ExecutionState {
                 Expectation::Replayed(found)
             }
             found => {
-                replay.diverged = Some(divergence(replay.pos, found.as_ref(), &wanted));
+                replay.diverged = Some(match found.as_ref() {
+                    Some(f) => format!(
+                        "at journal entry {} the script reached {} where the journal recorded {}",
+                        replay.pos,
+                        wanted.describe(),
+                        f.describe()
+                    ),
+                    None => format!(
+                        "the script reached {} past the journal's end",
+                        wanted.describe()
+                    ),
+                });
                 Expectation::Diverged
             }
         }
@@ -589,19 +548,16 @@ impl ExecutionState {
             return;
         }
         let now = nanocode_platform::now();
-        let mut scheduled = Vec::new();
-        for (id, timeout) in &mut self.pending_timeouts {
-            let Some((at_ms, delay_ms)) = timeout.planned.take() else {
-                continue;
-            };
-            let due =
-                Duration::from_millis(delay_ms.saturating_add(1)).saturating_sub(wall_since(at_ms));
-            timeout.deadline = now.checked_add(due);
-            if let Some(deadline) = timeout.deadline {
-                scheduled.push((deadline, *id));
+        for (&id, timeout) in &mut self.pending_timeouts {
+            if let Some((at_ms, delay_ms)) = timeout.planned.take() {
+                let due = Duration::from_millis(delay_ms.saturating_add(1))
+                    .saturating_sub(wall_since(at_ms));
+                timeout.deadline = now.checked_add(due);
+                if let Some(d) = timeout.deadline {
+                    self.timeout_order.insert((d, id));
+                }
             }
         }
-        self.timeout_order.extend(scheduled);
         self.send(RuntimeEvent::Replayed {
             cell_id: self.execution_id,
         });
@@ -614,14 +570,14 @@ impl ExecutionState {
         if let Some(reason) = &replay.diverged {
             return Replaying::Diverged(reason.clone());
         }
-        let position = replay.pos;
-        let Some(entry) = replay.entries.get(position).cloned() else {
+        let pos = replay.pos;
+        let Some(entry) = replay.entries.get(pos).cloned() else {
             self.finish_replay();
             return Replaying::Live;
         };
         if finished {
             return Replaying::Diverged(format!(
-                "the script finished before journal entry {position} ({})",
+                "the script finished before journal entry {pos} ({})",
                 entry.describe()
             ));
         }
@@ -632,12 +588,12 @@ impl ExecutionState {
         };
         if !known {
             return Replaying::Diverged(format!(
-                "the script did not reach {} that the journal recorded at entry {position}",
+                "the script did not reach {} that the journal recorded at entry {pos}",
                 entry.describe()
             ));
         }
-        if let Some(replay) = self.replay.as_mut() {
-            replay.pos += 1;
+        if let Some(r) = self.replay.as_mut() {
+            r.pos += 1;
         }
         Replaying::Input(entry)
     }
@@ -646,104 +602,84 @@ impl ExecutionState {
         if !self.journaling() {
             return live;
         }
-        let length = live.len();
-        match self.expect(JournalEntry::Bytes { data: live }, length) {
+        let len = live.len();
+        match self.expect(JournalEntry::Bytes { data: live }, len) {
             Expectation::Live(JournalEntry::Bytes { data })
             | Expectation::Replayed(JournalEntry::Bytes { data }) => data,
-            _ => vec![0; length],
+            _ => vec![0; len],
         }
     }
 
     pub(crate) fn send(&mut self, event: RuntimeEvent) {
         self.flush_text();
-        if let Some(journal) = &mut self.journal {
-            journal.publish();
+        if let Some(j) = &mut self.journal {
+            j.publish();
         }
         self.events.push_back(event);
     }
 
     pub(crate) fn flush_text(&mut self) {
-        let Some(text) = self.pending_text.take() else {
-            return;
-        };
-        self.events.push_back(RuntimeEvent::Content {
-            cell_id: self.execution_id,
-            content: ToolOutputContent::InputText { text },
-        });
+        if let Some(text) = self.pending_text.take() {
+            self.events.push_back(RuntimeEvent::Content {
+                cell_id: self.execution_id,
+                content: ToolOutputContent::InputText { text },
+            });
+        }
     }
 
     fn push_text(&mut self, text: String) {
         let text = without_data_urls(text);
-        match self.pending_text.as_mut() {
-            Some(buffered) => {
-                buffered.push('\n');
-                buffered.push_str(&text);
+        match &mut self.pending_text {
+            Some(buf) => {
+                buf.push('\n');
+                buf.push_str(&text);
             }
-            None => self.pending_text = Some(text),
+            slot => *slot = Some(text),
         }
         if self
             .pending_text
             .as_ref()
-            .is_some_and(|buffered| buffered.len() >= PENDING_TEXT_BYTES)
+            .is_some_and(|b| b.len() >= 64 * 1024)
         {
             self.flush_text();
         }
     }
 
-    pub(crate) fn settling(&mut self) -> Option<Option<String>> {
-        self.settling.take()
-    }
-
-    pub(crate) const fn exited(&mut self) -> Option<Option<String>> {
-        self.exited.take()
-    }
-
     pub(crate) fn host_call(&mut self, call: &HostCall<'_>) -> Result<Reply<'_>, Throw> {
+        let num = |i| call.arg(i).as_number().unwrap_or(0.0);
+        let flag = |i| call.arg(i).as_bool().unwrap_or(false);
         match call.fn_id() {
-            TOOL => {
+            id @ (TOOL | SYNC_TOOL) => {
                 let name = call
                     .arg(0)
                     .as_str()
-                    .ok_or_else(|| Throw::type_error("argument 0 must be a string".to_owned()))?;
-                let host = call.arg(2).as_bool().unwrap_or(false);
-                let preencoded = call.arg(3).as_bool().unwrap_or(false);
-                let Some((input, weight_hint)) = decode_tool_arg(call.arg(1), preencoded)? else {
+                    .ok_or_else(|| Throw::type_error("argument 0 must be a string"))?;
+                let Some((input, weight)) = decode_tool_arg(call.arg(1), flag(3))? else {
                     return Ok(Reply::Nothing);
                 };
-                self.tool(&name, input, weight_hint, host)
-                    .map(Reply::Promise)
-            }
-            SYNC_TOOL => {
-                let name = call
-                    .arg(0)
-                    .as_str()
-                    .ok_or_else(|| Throw::type_error("argument 0 must be a string".to_owned()))?;
-                let host = call.arg(2).as_bool().unwrap_or(false);
-                let preencoded = call.arg(3).as_bool().unwrap_or(false);
-                let Some((input, weight_hint)) = decode_tool_arg(call.arg(1), preencoded)? else {
-                    return Ok(Reply::Nothing);
-                };
-                self.tool(&name, input, weight_hint, host).map(Reply::Block)
+                let tool_id = self.tool(&name, input, weight, flag(2))?;
+                Ok(if id == TOOL {
+                    Reply::Promise(tool_id)
+                } else {
+                    Reply::Block(tool_id)
+                })
             }
             CONTENT => self.content(&text(call, 0)?).map(|()| Reply::Nothing),
             TEXT => {
                 self.push_text(text(call, 0)?);
                 Ok(Reply::Nothing)
             }
-            LOAD => {
-                let key = text(call, 0)?;
-                Ok(self.stored.get(&key).map_or(Reply::Nothing, |value| {
-                    Reply::Text(Cow::Borrowed(value.get()))
-                }))
-            }
+            LOAD => Ok(self
+                .stored
+                .get(&text(call, 0)?)
+                .map_or(Reply::Nothing, |v| Reply::Text(Cow::Borrowed(v.get())))),
             STORE => {
-                let key = text(call, 0)?;
-                let encoded = text(call, 1)?;
+                let (key, encoded) = (text(call, 0)?, text(call, 1)?);
                 let value = serde_json::from_str::<Value>(&encoded)
                     .and_then(|_| RawValue::from_string(encoded))
-                    .map_err(|error| {
+                    .map_err(|e| {
                         Throw::type_error(format!(
-                            "Unable to store {}: {error}",
+                            "Unable to store {}: {e}",
                             Value::from(key.as_str())
                         ))
                     })?;
@@ -764,83 +700,100 @@ impl ExecutionState {
                 });
                 Ok(Reply::Nothing)
             }
-            SET_TIMEOUT => {
-                let delay_ms = normalize_delay_ms(call.arg(0).as_number().unwrap_or(0.0));
-                Ok(Reply::Number(self.set_timeout(delay_ms) as f64))
-            }
+            SET_TIMEOUT => Ok(Reply::Number(
+                self.set_timeout(normalize_delay_ms(num(0))) as f64
+            )),
             CLEAR_TIMEOUT => {
-                let id = normalize_delay_ms(call.arg(0).as_number().unwrap_or(0.0));
-                if let Some(deadline) = self
-                    .pending_timeouts
-                    .remove(&id)
-                    .and_then(|timeout| timeout.deadline)
-                {
-                    self.timeout_order.remove(&(deadline, id));
+                let id = normalize_delay_ms(num(0));
+                if let Some(d) = self.pending_timeouts.remove(&id).and_then(|t| t.deadline) {
+                    self.timeout_order.remove(&(d, id));
                 }
                 Ok(Reply::Nothing)
             }
             VALUE => {
-                let kind = call.arg(0).as_number().unwrap_or(0.0) as u8;
+                let kind = num(0) as u8;
                 let live = match kind {
                     0 => wall_ms() as f64,
                     1 => {
                         self.monotonic_base
-                            + nanocode_platform::elapsed(self.started).as_secs_f64() * 1000.0
+                            + nanocode_platform::elapsed(self.started.0).as_secs_f64() * 1000.0
                     }
-                    _ => call.arg(1).as_number().unwrap_or(0.0),
+                    _ => num(1),
                 };
                 Ok(Reply::Number(self.value(kind, live)))
             }
-            SETTLED => {
+            id @ (SETTLED | EXIT) => {
                 let arg = call.arg(0);
-                let error = if arg.is_undefined() || arg.is_null() {
-                    None
+                let err = (!(arg.is_undefined() || arg.is_null()))
+                    .then(|| text(call, 0))
+                    .transpose()?;
+                *(if id == SETTLED {
+                    &mut self.settling
                 } else {
-                    Some(text(call, 0)?)
-                };
-                self.settling = Some(error);
-                Ok(Reply::Nothing)
-            }
-            EXIT => {
-                let arg = call.arg(0);
-                let error = if arg.is_undefined() || arg.is_null() {
-                    None
-                } else {
-                    Some(text(call, 0)?)
-                };
-                self.exited = Some(error);
+                    &mut self.exited
+                }) = Some(err);
                 Ok(Reply::Nothing)
             }
             SETTLE => {
-                let id = call.arg(0).as_number().unwrap_or(0.0) as u64;
-                let fulfilled = call.arg(2).as_bool().unwrap_or(false);
+                let fulfilled = flag(2);
                 Ok(self
                     .settles
-                    .remove(&id)
+                    .remove(&(num(0) as u64))
                     .map_or(Reply::Nothing, |(call, host)| Reply::Settle {
                         call,
                         fulfilled,
                         handled: !host && !fulfilled,
                     }))
             }
-            CATALOG => {
-                let kind = call.arg(0).as_number().unwrap_or(0.0) as u8;
-                let Some(tools) = self.tools.as_ref() else {
-                    return Ok(Reply::Nothing);
-                };
-                if kind == 2 {
-                    let defs = tools.definitions().map_err(Throw::type_error)?;
-                    return Ok(Reply::Text(Cow::Borrowed(defs)));
-                }
-                let encoded = if kind == 1 {
-                    tools.schemas()
-                } else {
-                    tools.descriptions()
-                };
-                Ok(Reply::Text(Cow::Owned(encoded.map_err(Throw::type_error)?)))
-            }
+            CATALOG => match self.tools.as_ref() {
+                Some(tools) => tools
+                    .catalog(num(0) as u8)
+                    .map(Reply::Text)
+                    .map_err(Throw::type_error),
+                None => Ok(Reply::Nothing),
+            },
             _ => crate::bytes::host_call(self, call),
         }
+    }
+
+    fn resolve_tool_input(
+        &self,
+        name: &str,
+        decoded: Option<Value>,
+        host: bool,
+    ) -> Result<(String, Value), Throw> {
+        let Some(tools) = (!host).then_some(self.tools.as_ref()).flatten() else {
+            return Ok((name.to_owned(), decoded.unwrap_or(Value::Null)));
+        };
+        if let Some(meta) = tools.by_name.get(name) {
+            let input = decoded.unwrap_or_else(|| {
+                if meta.is_function {
+                    Value::Object(serde_json::Map::new())
+                } else {
+                    Value::Null
+                }
+            });
+            if let Some(schema) = meta.schema(&tools.tools)
+                && let Err(reason) = schema.validate_root(&input)
+            {
+                return Err(Throw::type_error(format!(
+                    "Invalid arguments for tool {name}: {reason}"
+                )));
+            }
+            return Ok((meta.tool_name.clone(), input));
+        }
+        if let Some((prefix, method)) = split_mcp_deferred(name)
+            && let Some(caller) = tools.mcp_callers.get(prefix)
+        {
+            let args = decoded
+                .filter(|v| !v.is_null())
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            let mut map = serde_json::Map::with_capacity(2);
+            map.insert("name".into(), Value::String(method.into()));
+            map.insert("arguments".into(), args);
+            return Ok((caller.clone(), Value::Object(map)));
+        }
+        Ok((name.to_owned(), decoded.unwrap_or(Value::Null)))
     }
 
     fn tool(
@@ -850,40 +803,9 @@ impl ExecutionState {
         weight_hint: usize,
         host: bool,
     ) -> Result<u64, Throw> {
-        let (name, input) = if !host && let Some(tools) = self.tools.as_ref() {
-            if let Some(meta) = tools.by_name.get(name) {
-                let input = match decoded {
-                    Some(v) => v,
-                    None if meta.is_function => Value::Object(serde_json::Map::new()),
-                    None => Value::Null,
-                };
-                if let Some(schema) = meta.schema(&tools.tools)
-                    && let Err(reason) = schema.validate_root(&input)
-                {
-                    return Err(Throw::type_error(format!(
-                        "Invalid arguments for tool {name}: {reason}"
-                    )));
-                }
-                (meta.tool_name.clone(), input)
-            } else if let Some((prefix, method)) = split_mcp_deferred(name)
-                && let Some(caller) = tools.mcp_callers.get(prefix)
-            {
-                let args = match decoded {
-                    Some(v) if !v.is_null() => v,
-                    _ => Value::Object(serde_json::Map::new()),
-                };
-                let mut map = serde_json::Map::with_capacity(2);
-                map.insert("name".to_owned(), Value::String(method.to_owned()));
-                map.insert("arguments".to_owned(), args);
-                (caller.clone(), Value::Object(map))
-            } else {
-                (name.to_owned(), decoded.unwrap_or(Value::Null))
-            }
-        } else {
-            (name.to_owned(), decoded.unwrap_or(Value::Null))
-        };
-        let id = self.next_tool_id;
+        let (name, input) = self.resolve_tool_input(name, decoded, host)?;
         self.next_tool_id = self.next_tool_id.saturating_add(1);
+        let id = self.next_tool_id;
         self.pending_tools.insert(
             id,
             PendingTool {
@@ -892,59 +814,51 @@ impl ExecutionState {
                 name: name.clone(),
             },
         );
-        let cell_id = self.execution_id;
-        if !self.journaling() {
+        let live = if !self.journaling() {
+            Some((name, input, host))
+        } else {
+            let weight = name.len().saturating_add(weight_hint);
+            match self.expect(
+                JournalEntry::Call {
+                    id,
+                    name,
+                    input,
+                    host,
+                },
+                weight,
+            ) {
+                Expectation::Live(JournalEntry::Call {
+                    name, input, host, ..
+                }) => Some((name, input, host)),
+                Expectation::Live(_) | Expectation::Replayed(_) => {
+                    self.flush_text();
+                    None
+                }
+                Expectation::Diverged => None,
+            }
+        };
+        if let Some((name, input, host)) = live {
             self.send(RuntimeEvent::ToolCall {
-                cell_id,
+                cell_id: self.execution_id,
                 id,
                 name,
                 input,
                 host,
             });
-            return Ok(id);
-        }
-        let weight = name.len().saturating_add(weight_hint);
-        match self.expect(
-            JournalEntry::Call {
-                id,
-                name,
-                input,
-                host,
-            },
-            weight,
-        ) {
-            Expectation::Live(JournalEntry::Call {
-                id,
-                name,
-                input,
-                host,
-            }) => self.send(RuntimeEvent::ToolCall {
-                cell_id,
-                id,
-                name,
-                input,
-                host,
-            }),
-            Expectation::Live(_) | Expectation::Replayed(_) => self.flush_text(),
-            Expectation::Diverged => {}
         }
         Ok(id)
     }
 
     fn content(&mut self, content_json: &str) -> Result<(), Throw> {
-        let content: ToolOutputContent = serde_json::from_str(content_json)
-            .map_err(|error| Throw::type_error(format!("invalid output content: {error}")))?;
-        let content = match content {
-            ToolOutputContent::InputAudio { ref audio_url }
-                if crate::audio::wav_duration_seconds(audio_url)
-                    .is_some_and(|duration| duration < 0.025) =>
-            {
-                ToolOutputContent::InputText {
-                    text: "Audio output omitted because the clip is shorter than 25 ms; use a longer clip.".to_owned(),
-                }
-            }
-            content => content,
-        };
+        let mut content: ToolOutputContent = serde_json::from_str(content_json)
+            .map_err(|e| Throw::type_error(format!("invalid output content: {e}")))?;
+        if let ToolOutputContent::InputAudio { ref audio_url } = content
+            && wav_duration_seconds(audio_url).is_some_and(|d| d < 0.025)
+        {
+            content = ToolOutputContent::InputText {
+                text: "Audio output omitted because the clip is shorter than 25 ms; use a longer clip.".into(),
+            };
+        }
         match content {
             ToolOutputContent::InputText { text } => self.push_text(text),
             content => self.send(RuntimeEvent::Content {
@@ -956,27 +870,29 @@ impl ExecutionState {
     }
 
     fn set_timeout(&mut self, delay_ms: u64) -> u64 {
-        let id = self.next_timeout_id;
         self.next_timeout_id = self.next_timeout_id.saturating_add(1);
+        let id = self.next_timeout_id;
         let mut deadline = nanocode_platform::now().checked_add(Duration::from_millis(delay_ms));
         let mut planned = None;
         if self.journaling() {
-            let wanted = JournalEntry::Timeout {
-                id,
-                delay_ms,
-                at_ms: wall_ms(),
-            };
-            match self.expect(wanted, 0) {
+            match self.expect(
+                JournalEntry::Timeout {
+                    id,
+                    delay_ms,
+                    at_ms: wall_ms(),
+                },
+                0,
+            ) {
                 Expectation::Replayed(JournalEntry::Timeout { at_ms, .. }) => {
                     planned = Some((at_ms, delay_ms));
                     deadline = None;
                 }
                 Expectation::Diverged => deadline = None,
-                Expectation::Live(_) | Expectation::Replayed(_) => {}
+                _ => {}
             }
         }
-        if let Some(deadline) = deadline {
-            self.timeout_order.insert((deadline, id));
+        if let Some(d) = deadline {
+            self.timeout_order.insert((d, id));
         }
         self.pending_timeouts
             .insert(id, PendingTimeout { deadline, planned });
@@ -1007,27 +923,15 @@ impl ExecutionState {
         }
     }
 
-    pub(crate) fn bind_tool(&mut self, id: u64, call: CallId) {
-        if let Some(tool) = self.pending_tools.get_mut(&id) {
-            tool.call = Some(call);
-        }
-    }
-
-    pub(crate) fn settle_later(&mut self, id: u64, call: CallId, host: bool) {
-        self.settles.insert(id, (call, host));
-    }
-
     pub(crate) fn resolve_tool(
         &mut self,
         id: u64,
         encoded: &str,
         success: bool,
     ) -> Result<PendingTool, String> {
-        let Some(tool) = self.pending_tools.remove(&id) else {
-            return Err(format!(
-                "embedded Code Mode received a result for unknown tool call {id}"
-            ));
-        };
+        let tool = self.pending_tools.remove(&id).ok_or_else(|| {
+            format!("embedded Code Mode received a result for unknown tool call {id}")
+        })?;
         if self.journal.is_some() {
             self.record(
                 JournalEntry::Result {
@@ -1041,16 +945,12 @@ impl ExecutionState {
         Ok(tool)
     }
 
-    pub(crate) fn awaits_tools(&self) -> bool {
-        !self.pending_tools.is_empty()
-    }
-
     pub(crate) fn fire_timeout(&mut self, id: u64) -> bool {
         let Some(timeout) = self.pending_timeouts.remove(&id) else {
             return false;
         };
-        if let Some(deadline) = timeout.deadline {
-            self.timeout_order.remove(&(deadline, id));
+        if let Some(d) = timeout.deadline {
+            self.timeout_order.remove(&(d, id));
         }
         self.record(JournalEntry::Timer { id }, 0);
         true
@@ -1060,101 +960,75 @@ impl ExecutionState {
         let now = nanocode_platform::now();
         self.timeout_order
             .first()
-            .map(|(deadline, _)| deadline.saturating_duration_since(now))
+            .map(|(d, _)| d.saturating_duration_since(now))
     }
 
     pub(crate) fn next_due_timeout(&self, at: Instant) -> Option<u64> {
         self.timeout_order
             .first()
-            .filter(|(deadline, _)| *deadline <= at)
+            .filter(|(d, _)| *d <= at)
             .map(|(_, id)| *id)
     }
 
-    pub(crate) fn send_terminal(&mut self, error: Option<String>) -> Result<(), String> {
-        let cell_id = self.execution_id;
-        let stored = self.take_written();
-        let event = match error {
+    pub(crate) fn send_terminal(&mut self, error: Option<String>) {
+        let (cell_id, stored) = (self.execution_id, std::mem::take(&mut self.written));
+        self.send(match error {
             None => RuntimeEvent::Done { cell_id, stored },
             Some(message) => RuntimeEvent::Error {
                 cell_id,
                 message,
                 stored,
             },
+        });
+    }
+
+    pub(crate) fn send_waiting(&mut self, checkpoint_only: bool) {
+        let ready = if checkpoint_only {
+            self.replay.is_none()
+                && self
+                    .journal
+                    .as_ref()
+                    .is_some_and(JournalWriter::unpublished)
+        } else {
+            self.journal.is_some()
         };
-        self.send(event);
-        Ok(())
-    }
-
-    pub(crate) fn take_written(&mut self) -> HashMap<String, Arc<RawValue>> {
-        std::mem::take(&mut self.written)
-    }
-
-    pub(crate) fn send_waiting(&mut self) {
-        if self.journal.is_some() {
+        if ready {
             self.send(RuntimeEvent::Waiting {
                 cell_id: self.execution_id,
             });
         }
     }
-
-    pub(crate) fn send_checkpoint(&mut self) {
-        if self.replay.is_none()
-            && self
-                .journal
-                .as_ref()
-                .is_some_and(JournalWriter::unpublished)
-        {
-            self.send(RuntimeEvent::Waiting {
-                cell_id: self.execution_id,
-            });
-        }
-    }
-}
-
-struct PendingTimeout {
-    deadline: Option<Instant>,
-    planned: Option<(u64, u64)>,
-}
-
-const DATA_SCHEME: &str = "data:";
-const BASE64_MARK: &str = ";base64,";
-const MEDIA_NAME_BYTES: usize = 127;
-
-fn media_type(text: &str) -> bool {
-    let name = |part: &str| {
-        !part.is_empty()
-            && part.len() <= MEDIA_NAME_BYTES
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-'))
-    };
-    text.split_once('/')
-        .is_some_and(|(kind, subtype)| name(kind) && name(subtype))
 }
 
 fn without_data_urls(text: String) -> String {
-    let mut out = String::new();
-    let mut from = 0;
-    let mut search = 0;
-    while let Some(found) = text[search..].find(DATA_SCHEME) {
-        let media = search + found + DATA_SCHEME.len();
-        let window_end = text.floor_char_boundary(
-            (media + MEDIA_NAME_BYTES + 1 + MEDIA_NAME_BYTES + BASE64_MARK.len()).min(text.len()),
-        );
-        let window = &text[media..window_end];
-        let Some(mark) = window
-            .find(BASE64_MARK)
-            .filter(|mark| media_type(&window[..*mark]))
-        else {
+    const SCHEME: &str = "data:";
+    const MARK: &str = ";base64,";
+    const MAX_PART: usize = 127;
+    let valid = |p: &str| {
+        !p.is_empty()
+            && p.len() <= MAX_PART
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+    };
+    let (mut out, mut from, mut search) = (String::new(), 0, 0);
+    while let Some(found) = text[search..].find(SCHEME) {
+        let media = search + found + SCHEME.len();
+        let end = text.floor_char_boundary((media + MAX_PART * 2 + 1 + MARK.len()).min(text.len()));
+        let window = &text[media..end];
+        let Some(mark) = window.find(MARK).filter(|&m| {
+            window[..m]
+                .split_once('/')
+                .is_some_and(|(a, b)| valid(a) && valid(b))
+        }) else {
             search = media;
             continue;
         };
         let kind = window[..mark].to_ascii_lowercase();
-        let start = media + mark + BASE64_MARK.len();
+        let start = media + mark + MARK.len();
         let length = text.as_bytes()[start..]
             .iter()
-            .take_while(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
             })
             .count();
         let advice = if kind.starts_with("image/") {
@@ -1196,71 +1070,43 @@ fn wall_since(at_ms: u64) -> Duration {
 fn wall_ms() -> u64 {
     nanocode_platform::system_time()
         .duration_since(nanocode_platform::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
-fn divergence(position: usize, found: Option<&JournalEntry>, wanted: &JournalEntry) -> String {
-    match found {
-        Some(found) => format!(
-            "at journal entry {position} the script reached {} where the journal recorded {}",
-            wanted.describe(),
-            found.describe()
-        ),
-        None => format!(
-            "the script reached {} past the journal's end",
-            wanted.describe()
-        ),
-    }
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 struct ToolMeta {
     tool_name: String,
     is_function: bool,
     raw_index: usize,
-    input_schema: OnceLock<Option<Box<crate::schema::CompiledSchema>>>,
-    output_schema: OnceLock<Option<Box<crate::schema::CompiledSchema>>>,
+    input_schema: OnceLock<Option<Box<CompiledSchema>>>,
+    output_schema: OnceLock<Option<Box<CompiledSchema>>>,
 }
 
 impl ToolMeta {
-    #[inline]
-    fn schema(&self, tools: &[Arc<Value>]) -> Option<&crate::schema::CompiledSchema> {
-        if !self.is_function {
-            return None;
-        }
-        self.input_schema
-            .get_or_init(|| {
-                tools
-                    .get(self.raw_index)
-                    .and_then(|tool| tool.get("input_schema"))
-                    .and_then(crate::schema::CompiledSchema::compile)
-                    .map(Box::new)
-            })
-            .as_deref()
+    fn cached_schema<'a>(
+        &'a self,
+        tools: &[Arc<Value>],
+        slot: &'a OnceLock<Option<Box<CompiledSchema>>>,
+        field: &str,
+    ) -> Option<&'a CompiledSchema> {
+        slot.get_or_init(|| {
+            tools
+                .get(self.raw_index)?
+                .get(field)
+                .and_then(CompiledSchema::compile)
+                .map(Box::new)
+        })
+        .as_deref()
     }
 
-    #[inline]
-    fn output_schema(&self, tools: &[Arc<Value>]) -> Option<&crate::schema::CompiledSchema> {
-        self.output_schema
-            .get_or_init(|| {
-                tools
-                    .get(self.raw_index)
-                    .and_then(|tool| tool.get("output_schema"))
-                    .and_then(crate::schema::CompiledSchema::compile)
-                    .map(Box::new)
-            })
-            .as_deref()
+    fn schema(&self, tools: &[Arc<Value>]) -> Option<&CompiledSchema> {
+        self.is_function
+            .then(|| self.cached_schema(tools, &self.input_schema, "input_schema"))
+            .flatten()
     }
 }
 
 fn split_mcp_deferred(name: &str) -> Option<(&str, &str)> {
-    let rest = name.strip_prefix("mcp__")?;
-    let sep = rest.find("__")?;
-    if sep == 0 {
-        return None;
-    }
-    let split = 5 + sep + 2;
+    let split = 7 + name.strip_prefix("mcp__")?.find("__").filter(|&s| s > 0)?;
     (split < name.len()).then_some((&name[..split], &name[split..]))
 }
 
@@ -1280,8 +1126,7 @@ impl CellTools {
     }
 
     pub fn shared(tools: Arc<[Arc<Value>]>) -> Result<Self, String> {
-        let mut by_name = HashMap::with_capacity(tools.len());
-        let mut mcp_callers = HashMap::new();
+        let (mut by_name, mut mcp_callers) = (HashMap::with_capacity(tools.len()), HashMap::new());
         for (raw_index, tool) in tools.iter().enumerate() {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
@@ -1291,7 +1136,6 @@ impl CellTools {
                 .and_then(Value::as_str)
                 .unwrap_or(name)
                 .to_owned();
-            let is_function = tool.get("kind").and_then(Value::as_str) == Some("function");
             if let Some(prefix) = name.strip_suffix("call_tool")
                 && prefix.starts_with("mcp__")
                 && prefix.ends_with("__")
@@ -1303,7 +1147,7 @@ impl CellTools {
                 name.to_owned(),
                 ToolMeta {
                     tool_name,
-                    is_function,
+                    is_function: tool.get("kind").and_then(Value::as_str) == Some("function"),
                     raw_index,
                     input_schema: OnceLock::new(),
                     output_schema: OnceLock::new(),
@@ -1318,15 +1162,14 @@ impl CellTools {
         })
     }
 
-    pub(crate) fn schema_for(&self, name: &str) -> Option<(&crate::schema::CompiledSchema, bool)> {
+    pub(crate) fn schema_for(&self, name: &str) -> Option<(&CompiledSchema, bool)> {
         let meta = self.by_name.get(name)?;
-        let schema = meta.schema(&self.tools)?;
-        Some((schema, meta.is_function))
+        Some((meta.schema(&self.tools)?, meta.is_function))
     }
 
-    pub(crate) fn output_schema_for(&self, name: &str) -> Option<&crate::schema::CompiledSchema> {
+    pub(crate) fn output_schema_for(&self, name: &str) -> Option<&CompiledSchema> {
         let meta = self.by_name.get(name)?;
-        meta.output_schema(&self.tools)
+        meta.cached_schema(&self.tools, &meta.output_schema, "output_schema")
     }
 
     fn definitions(&self) -> Result<&str, String> {
@@ -1334,52 +1177,51 @@ impl CellTools {
             return Ok(defs.as_str());
         }
         struct Definition<'a>(&'a Value);
-
         impl Serialize for Definition<'_> {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 match self.0 {
-                    Value::Object(fields) => {
-                        serializer.collect_map(fields.iter().filter(|(key, _)| {
-                            *key != DESCRIPTION_FIELD && !SCHEMA_FIELDS.contains(&key.as_str())
-                        }))
-                    }
-                    other => other.serialize(serializer),
+                    Value::Object(fields) => s.collect_map(fields.iter().filter(|(k, _)| {
+                        *k != DESCRIPTION_FIELD && !SCHEMA_FIELDS.contains(&k.as_str())
+                    })),
+                    other => other.serialize(s),
                 }
             }
         }
-
-        let definitions = serde_json::to_string(
-            &self
-                .tools
-                .iter()
-                .map(|tool| Definition(tool))
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|error| format!("failed to encode Code Mode tool metadata: {error}"))?;
-        Ok(self.definitions.get_or_init(|| definitions).as_str())
+        let encoded = encode_tool_json(
+            "metadata",
+            &self.tools.iter().map(|t| Definition(t)).collect::<Vec<_>>(),
+        )?;
+        Ok(self.definitions.get_or_init(|| encoded).as_str())
     }
 
-    fn descriptions(&self) -> Result<String, String> {
-        serde_json::to_string(
-            &self
-                .tools
-                .iter()
-                .map(|tool| tool.get(DESCRIPTION_FIELD).unwrap_or(&Value::Null))
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|error| format!("failed to encode Code Mode tool descriptions: {error}"))
+    fn catalog(&self, kind: u8) -> Result<Cow<'_, str>, String> {
+        match kind {
+            2 => self.definitions().map(Cow::Borrowed),
+            1 => encode_tool_json(
+                "schemas",
+                &self
+                    .tools
+                    .iter()
+                    .map(|t| SCHEMA_FIELDS.map(|f| t.get(f).unwrap_or(&Value::Null)))
+                    .collect::<Vec<_>>(),
+            )
+            .map(Cow::Owned),
+            _ => encode_tool_json(
+                "descriptions",
+                &self
+                    .tools
+                    .iter()
+                    .map(|t| t.get(DESCRIPTION_FIELD).unwrap_or(&Value::Null))
+                    .collect::<Vec<_>>(),
+            )
+            .map(Cow::Owned),
+        }
     }
+}
 
-    fn schemas(&self) -> Result<String, String> {
-        serde_json::to_string(
-            &self
-                .tools
-                .iter()
-                .map(|tool| SCHEMA_FIELDS.map(|field| tool.get(field).unwrap_or(&Value::Null)))
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|error| format!("failed to encode Code Mode tool schemas: {error}"))
-    }
+fn encode_tool_json(label: &str, value: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string(value)
+        .map_err(|e| format!("failed to encode Code Mode tool {label}: {e}"))
 }
 
 fn normalize_delay_ms(value: f64) -> u64 {
@@ -1395,6 +1237,7 @@ enum SinkFrame {
     Object(serde_json::Map<String, Value>, Option<String>),
 }
 
+#[derive(Default)]
 struct ValueSink {
     stack: Vec<SinkFrame>,
     root: Option<Value>,
@@ -1402,16 +1245,8 @@ struct ValueSink {
 }
 
 impl ValueSink {
-    fn new() -> Self {
-        Self {
-            stack: Vec::with_capacity(8),
-            root: None,
-            weight: 0,
-        }
-    }
-
-    #[inline]
-    fn push_val(&mut self, v: Value) {
+    fn push(&mut self, v: Value, w: usize) {
+        self.weight += w;
         match self.stack.last_mut() {
             Some(SinkFrame::Array(arr)) => arr.push(v),
             Some(SinkFrame::Object(map, key)) => {
@@ -1423,123 +1258,85 @@ impl ValueSink {
         }
     }
 
-    #[inline]
-    fn decode_latin1(bytes: &[u8]) -> String {
-        if let Ok(s) = std::str::from_utf8(bytes)
-            && bytes.is_ascii()
-        {
-            s.to_owned()
-        } else {
-            let mut s = String::with_capacity(bytes.len() * 2);
-            for &b in bytes {
-                s.push(b as char);
-            }
-            s
+    fn set_key(&mut self, k: String, w: usize) {
+        self.weight += w + 3;
+        if let Some(SinkFrame::Object(_, key)) = self.stack.last_mut() {
+            *key = Some(k);
         }
     }
 
+    fn decode_latin1(bytes: &[u8]) -> String {
+        if bytes.is_ascii()
+            && let Ok(s) = std::str::from_utf8(bytes)
+        {
+            return s.to_owned();
+        }
+        bytes.iter().map(|&b| b as char).collect()
+    }
+
     fn decode_utf16(bytes: &[u8]) -> String {
-        let units = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]));
-        char::decode_utf16(units)
-            .map(|r| r.unwrap_or('�'))
-            .collect()
+        char::decode_utf16(
+            bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]])),
+        )
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
     }
 }
 
 impl JsonSink for ValueSink {
-    #[inline]
     fn null(&mut self) {
-        self.weight += 4;
-        self.push_val(Value::Null);
+        self.push(Value::Null, 4);
     }
-
-    #[inline]
     fn bool(&mut self, v: bool) {
-        self.weight += if v { 4 } else { 5 };
-        self.push_val(Value::Bool(v));
+        self.push(Value::Bool(v), if v { 4 } else { 5 });
     }
-
-    #[inline]
     fn int(&mut self, v: i32) {
-        self.weight += 6;
-        self.push_val(Value::Number(v.into()));
+        self.push(Value::Number(v.into()), 6);
     }
-
-    #[inline]
     fn float(&mut self, v: f64) {
-        self.weight += 12;
-        let val = serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number);
-        self.push_val(val);
+        self.push(
+            serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number),
+            12,
+        );
     }
-
-    #[inline]
-    fn str_latin1(&mut self, bytes: &[u8]) {
-        self.weight += bytes.len() + 2;
-        self.push_val(Value::String(Self::decode_latin1(bytes)));
+    fn str_latin1(&mut self, b: &[u8]) {
+        self.push(Value::String(Self::decode_latin1(b)), b.len() + 2);
     }
-
-    #[inline]
     fn str_utf8(&mut self, s: &str) {
-        self.weight += s.len() + 2;
-        self.push_val(Value::String(s.to_owned()));
+        self.push(Value::String(s.to_owned()), s.len() + 2);
     }
-
-    #[inline]
-    fn str_utf16(&mut self, bytes: &[u8]) {
-        self.weight += bytes.len() + 2;
-        self.push_val(Value::String(Self::decode_utf16(bytes)));
+    fn str_utf16(&mut self, b: &[u8]) {
+        self.push(Value::String(Self::decode_utf16(b)), b.len() + 2);
     }
-
-    #[inline]
-    fn start_array(&mut self, len_hint: usize) {
+    fn start_array(&mut self, len: usize) {
         self.weight += 2;
-        self.stack
-            .push(SinkFrame::Array(Vec::with_capacity(len_hint)));
+        self.stack.push(SinkFrame::Array(Vec::with_capacity(len)));
     }
-
-    #[inline]
     fn end_array(&mut self) {
         if let Some(SinkFrame::Array(arr)) = self.stack.pop() {
-            self.push_val(Value::Array(arr));
+            self.push(Value::Array(arr), 0);
         }
     }
-
-    #[inline]
-    fn start_object(&mut self, len_hint: usize) {
+    fn start_object(&mut self, len: usize) {
         self.weight += 2;
-        self.stack.push(SinkFrame::Object(
-            serde_json::Map::with_capacity(len_hint),
-            None,
-        ));
+        self.stack
+            .push(SinkFrame::Object(serde_json::Map::with_capacity(len), None));
     }
-
-    #[inline]
-    fn key_latin1(&mut self, bytes: &[u8]) {
-        self.weight += bytes.len() + 3;
-        if let Some(SinkFrame::Object(_, key)) = self.stack.last_mut() {
-            *key = Some(Self::decode_latin1(bytes));
-        }
+    fn key_latin1(&mut self, b: &[u8]) {
+        self.set_key(Self::decode_latin1(b), b.len());
     }
-
-    #[inline]
-    fn key_utf16(&mut self, bytes: &[u8]) {
-        self.weight += bytes.len() + 3;
-        if let Some(SinkFrame::Object(_, key)) = self.stack.last_mut() {
-            *key = Some(Self::decode_utf16(bytes));
-        }
+    fn key_utf16(&mut self, b: &[u8]) {
+        self.set_key(Self::decode_utf16(b), b.len());
     }
-
-    #[inline]
     fn end_object(&mut self) {
         if let Some(SinkFrame::Object(map, _)) = self.stack.pop() {
-            self.push_val(Value::Object(map));
+            self.push(Value::Object(map), 0);
         }
     }
 }
 
-/// Returns Ok(None) when the caller should fall back to JS JSON.stringify (slow path).
 fn decode_tool_arg(
     arg: ValueRef<'_>,
     preencoded: bool,
@@ -1550,25 +1347,130 @@ fn decode_tool_arg(
     if preencoded {
         let json = arg
             .as_str()
-            .ok_or_else(|| Throw::type_error("argument 1 must be a string".to_owned()))?;
-        let val: Value = serde_json::from_str(&json)
-            .map_err(|error| Throw::type_error(format!("invalid tool input: {error}")))?;
+            .ok_or_else(|| Throw::type_error("argument 1 must be a string"))?;
+        let val = serde_json::from_str(&json)
+            .map_err(|e| Throw::type_error(format!("invalid tool input: {e}")))?;
         return Ok(Some((Some(val), json.len())));
     }
-    let mut sink = ValueSink::new();
+    let mut sink = ValueSink {
+        stack: Vec::with_capacity(8),
+        ..ValueSink::default()
+    };
     match arg.visit_json(&mut sink) {
         Ok(true) => Ok(Some((Some(sink.root.unwrap_or(Value::Null)), sink.weight))),
-        Ok(false) => Err(Throw::type_error("argument 1 must be a string".to_owned())),
-        Err(StringifyError::BigInt) => Err(Throw::type_error(
-            "Do not know how to serialize a BigInt".to_owned(),
-        )),
-        Err(StringifyError::Circular) => Err(Throw::type_error(
-            "Converting circular structure to JSON".to_owned(),
-        )),
+        Ok(false) => Err(Throw::type_error("argument 1 must be a string")),
+        Err(StringifyError::BigInt) => {
+            Err(Throw::type_error("Do not know how to serialize a BigInt"))
+        }
+        Err(StringifyError::Circular) => {
+            Err(Throw::type_error("Converting circular structure to JSON"))
+        }
         Err(StringifyError::Slow) => Ok(None),
-        Err(StringifyError::StackOverflow) => Err(Throw::range_error(
-            "Maximum call stack size exceeded".to_owned(),
-        )),
-        Err(StringifyError::Heap(_)) => Err(Throw::error("out of memory".to_owned())),
+        Err(StringifyError::StackOverflow) => {
+            Err(Throw::range_error("Maximum call stack size exceeded"))
+        }
+        Err(StringifyError::Heap(_)) => Err(Throw::error("out of memory")),
     }
+}
+
+fn wav_duration_seconds(audio_url: &str) -> Option<f64> {
+    let (meta, payload) = audio_url.split_once(',')?;
+    if !meta
+        .split(';')
+        .skip(1)
+        .any(|p| p.eq_ignore_ascii_case("base64"))
+        || payload.len() > (50 * 1024 * 1024usize).div_ceil(3) * 4
+    {
+        return None;
+    }
+    let bytes = nanocode_sys::base64::STANDARD.decode(payload).ok()?;
+    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
+        return None;
+    }
+    let le16 = |b: &[u8], o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?));
+    let le32 = |b: &[u8], o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    let (mut chunks, mut format) = (bytes.get(12..)?, None);
+    while chunks.len() >= 8 {
+        let size = le32(chunks, 4)? as usize;
+        let rem = &chunks[8..];
+        let chunk = &rem[..size.min(rem.len())];
+        match &chunks[..4] {
+            b"fmt " => {
+                let mut enc = le16(chunk, 0)?;
+                if enc == 0xfffe {
+                    if chunk.get(26..40)?
+                        != [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]
+                    {
+                        return None;
+                    }
+                    enc = le16(chunk, 24)?;
+                }
+                let (rate, align) = (le32(chunk, 4)?, le16(chunk, 12)?);
+                if !matches!(enc, 1 | 3) || rate == 0 || align == 0 {
+                    return None;
+                }
+                format = Some((rate, align));
+            }
+            b"data" => {
+                let (rate, align) = format?;
+                return Some((chunk.len() / usize::from(align)) as f64 / f64::from(rate));
+            }
+            _ => {}
+        }
+        chunks = rem.get(size.checked_add(size % 2)?..)?;
+    }
+    None
+}
+
+fn machine_cell_memory() -> usize {
+    available_memory()
+        .and_then(|b| usize::try_from(b / 2).ok())
+        .unwrap_or(usize::MAX)
+}
+
+#[cfg(target_os = "linux")]
+fn available_memory() -> Option<u64> {
+    use std::{fs, path::Path};
+    let parse = |text: &str, pre: &str, suf: &str| {
+        text.lines().find_map(|l| {
+            l.strip_prefix(pre)?
+                .trim()
+                .strip_suffix(suf)?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+    };
+    let machine = parse(
+        &fs::read_to_string("/proc/meminfo").ok()?,
+        "MemAvailable:",
+        "kB",
+    )?
+    .checked_mul(1024)?;
+    let cgroups = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let Some(path) = cgroups.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return Some(machine);
+    };
+    let root = Path::new("/sys/fs/cgroup");
+    let (mut dir, mut room) = (root.join(path.trim_start_matches('/')), machine);
+    loop {
+        let read = |name| fs::read_to_string(dir.join(name)).ok();
+        if let (Some(max), Some(cur)) = (
+            read("memory.max").and_then(|s| s.trim().parse::<u64>().ok()),
+            read("memory.current").and_then(|s| s.trim().parse::<u64>().ok()),
+        ) {
+            let inactive = read("memory.stat")
+                .and_then(|s| parse(&s, "inactive_file ", ""))
+                .unwrap_or(0);
+            room = room.min(max.saturating_sub(cur.saturating_sub(inactive)));
+        }
+        if dir == root || !dir.pop() {
+            return Some(room);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn available_memory() -> Option<u64> {
+    None
 }

@@ -7,38 +7,43 @@ use std::{
 };
 
 use nanocode_executor::TcpStream;
-use nanocode_http::layer::retry;
-use nanocode_http::types::{HeaderValue, header};
+use nanocode_http::{
+    layer::retry,
+    types::{HeaderMap, HeaderValue, header},
+};
 use nanocode_platform::timeout;
-use nanocode_sync::{FutureExt, SinkExt, StreamExt};
-use nanocode_sync::{mpsc, oneshot};
+use nanocode_sync::{FutureExt, SinkExt, StreamExt, mpsc, oneshot};
 use nanocode_websocket::{
     CloseCode, Error as WebSocketError, Frame, IntoClientRequest, MaybeTlsStream, Message, OpCode,
     ProtocolError, Utf8Bytes, WebSocketStream,
 };
 
-use crate::client::{
-    EncodedRequest, OpenAiAuthSnapshot, ResponsesError,
-    connector::connect_deflate,
-    transport::{
-        SendOutcome,
-        deflate::{self, InflateStream},
-        idle::STREAM_IDLE_TIMEOUT,
+use super::{
+    RetryReceipt, SendOutcome,
+    deflate::{self, InflateStream},
+    idle::STREAM_IDLE_TIMEOUT,
+    wire::{
+        CommonHeaders, HeaderErr, MAX_MESSAGE_BYTES_HEADER, RESPONSES_WEBSOCKETS_BETA,
+        TURN_STATE_HEADER, header_str, turn_state_from_event, write_common_headers,
     },
 };
-use crate::client::{monotonic_now_ns, transport::wire::turn_state_from_event};
+use crate::client::{
+    EncodedRequest, OpenAiAuthSnapshot, ResponsesError, connector::connect_deflate,
+    monotonic_now_ns,
+};
 
 pub(crate) use crate::client::transport::wire::decode_event;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
-const SOCKET_BATCH_CAPACITY: usize = 32;
-const RESPONSES_WEBSOCKETS_BETA: &str = "responses_websockets=2026-02-06";
-const RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
-const TURN_STATE_HEADER: &str = "x-codex-turn-state";
-const MAX_MESSAGE_BYTES_HEADER: &str = "x-codex-websocket-max-message-bytes";
 
 type Socket = WebSocketStream<InflateStream<MaybeTlsStream<TcpStream>>>;
+type WsResult = Result<Message, WebSocketError>;
+type Batch = (Vec<WsResult>, u64, RetryReceipt);
+type Cmd = (
+    Message,
+    oneshot::Sender<Result<SendOutcome, WebSocketError>>,
+);
 
 pub(crate) struct ConnectionMetadata {
     pub status: u16,
@@ -59,40 +64,15 @@ pub(crate) struct ResponsesSocket {
 pub(crate) struct ReceivedText {
     pub text: Utf8Bytes,
     pub received_ns: u64,
-    pub retry_receipt: super::RetryReceipt,
+    pub retry_receipt: RetryReceipt,
 }
 
 struct SocketPump {
-    commands: mpsc::Sender<SocketCommand>,
-    messages: mpsc::Receiver<PumpBatch>,
-    batch: Option<ReceivedBatch>,
+    commands: mpsc::Sender<Cmd>,
+    messages: mpsc::Receiver<Batch>,
+    batch: Option<(std::vec::IntoIter<WsResult>, u64, RetryReceipt)>,
     task: nanocode_executor::JoinHandle<()>,
     stopped: Arc<AtomicBool>,
-}
-
-struct PumpBatch {
-    messages: Vec<std::result::Result<Message, WebSocketError>>,
-    received_ns: u64,
-    retry_receipt: super::RetryReceipt,
-}
-
-struct ReceivedBatch {
-    messages: std::vec::IntoIter<std::result::Result<Message, WebSocketError>>,
-    received_ns: u64,
-    retry_receipt: super::RetryReceipt,
-}
-
-struct PumpMessage {
-    message: std::result::Result<Message, WebSocketError>,
-    received_ns: u64,
-    retry_receipt: super::RetryReceipt,
-}
-
-enum SocketCommand {
-    Send {
-        message: Message,
-        result: oneshot::Sender<std::result::Result<SendOutcome, WebSocketError>>,
-    },
 }
 
 impl ResponsesSocket {
@@ -104,91 +84,42 @@ impl ResponsesSocket {
         turn_state: Option<&str>,
         responses_lite: bool,
     ) -> Result<nanocode_http::types::Request<()>, ResponsesError> {
-        let mut request =
-            endpoint
-                .into_client_request()
-                .map_err(|error| ResponsesError::InvalidUrl {
-                    detail: error.to_string(),
-                })?;
-        let authorization =
-            HeaderValue::from_str(&format!("Bearer {}", auth.bearer())).map_err(|error| {
-                ResponsesError::InvalidAuthorization {
-                    detail: error.to_string(),
-                }
+        let mut req = endpoint
+            .into_client_request()
+            .map_err(|e| ResponsesError::InvalidUrl {
+                detail: e.to_string(),
             })?;
-        request
-            .headers_mut()
-            .insert(header::AUTHORIZATION, authorization);
-        if let Some(account_id) = auth.account_id() {
-            request.headers_mut().insert(
-                "ChatGPT-Account-ID",
-                HeaderValue::from_str(account_id).map_err(|error| {
-                    ResponsesError::InvalidAuthorization {
-                        detail: error.to_string(),
-                    }
-                })?,
-            );
-        }
-        if auth.is_fedramp() {
-            request
-                .headers_mut()
-                .insert("X-OpenAI-Fedramp", HeaderValue::from_static("true"));
-        }
-        request.headers_mut().insert(
-            "OpenAI-Beta",
+        let cfg = CommonHeaders {
+            bearer: Some(auth.bearer()),
+            account_id: auth.account_id(),
+            fedramp: auth.is_fedramp(),
+            session_id,
+            thread_id,
+            turn_state,
+            responses_lite,
+        };
+        write_common_headers(req.headers_mut(), &cfg).map_err(|(kind, e)| match kind {
+            HeaderErr::Auth(_) => ResponsesError::InvalidAuthorization {
+                detail: e.to_string(),
+            },
+            HeaderErr::Session(_) => ResponsesError::InvalidSessionId {
+                detail: e.to_string(),
+            },
+        })?;
+        let h = req.headers_mut();
+        h.insert(
+            "openai-beta",
             HeaderValue::from_static(RESPONSES_WEBSOCKETS_BETA),
         );
-        if responses_lite {
-            request
-                .headers_mut()
-                .insert(RESPONSES_LITE_HEADER, HeaderValue::from_static("true"));
-            request.headers_mut().insert(
-                super::BETA_FEATURES_HEADER,
-                HeaderValue::from_static(super::REMOTE_COMPACTION_V2_FEATURE),
-            );
-        }
-        request.headers_mut().insert(
-            "session-id",
-            HeaderValue::from_str(session_id).map_err(|error| {
-                ResponsesError::InvalidSessionId {
-                    detail: error.to_string(),
-                }
-            })?,
-        );
-        for name in ["thread-id", "x-client-request-id"] {
-            request.headers_mut().insert(
-                name,
-                HeaderValue::from_str(thread_id).map_err(|error| {
-                    ResponsesError::InvalidSessionId {
-                        detail: error.to_string(),
-                    }
-                })?,
-            );
-        }
-        if let Some(turn_state) = turn_state.and_then(|state| HeaderValue::from_str(state).ok()) {
-            request.headers_mut().insert(TURN_STATE_HEADER, turn_state);
-        }
-        request.headers_mut().insert(
-            super::EXCLUDE_HEADER,
-            HeaderValue::from_static(super::EXCLUDED_FIELDS),
-        );
-        request.headers_mut().insert(
-            super::EXCLUDE_STREAM_FIELDS_HEADER,
-            HeaderValue::from_static(super::EXCLUDED_STREAM_FIELDS),
-        );
-        request.headers_mut().insert(
+        h.insert(
             "x-responsesapi-include-timing-metrics",
             HeaderValue::from_static("true"),
         );
-        request.headers_mut().insert(
-            header::USER_AGENT,
-            HeaderValue::from_static(concat!("nanocode/", env!("CARGO_PKG_VERSION"))),
-        );
-        request.headers_mut().insert(
+        h.insert(
             header::SEC_WEBSOCKET_EXTENSIONS,
             HeaderValue::from_static(deflate::OFFER),
         );
-        Ok(request)
+        Ok(req)
     }
 
     pub(crate) async fn connect(
@@ -199,7 +130,7 @@ impl ResponsesSocket {
         turn_state: Option<&str>,
         responses_lite: bool,
     ) -> Result<(Self, ConnectionMetadata), ResponsesError> {
-        let request = Self::build_connect_request(
+        let req = Self::build_connect_request(
             endpoint,
             auth,
             session_id,
@@ -207,31 +138,29 @@ impl ResponsesSocket {
             turn_state,
             responses_lite,
         )?;
-        let (socket, response) = timeout(CONNECT_TIMEOUT, connect_deflate(request))
+        let (socket, response) = timeout(CONNECT_TIMEOUT, connect_deflate(req))
             .await
             .map_err(|_| ResponsesError::HandshakeTimeout {
                 seconds: CONNECT_TIMEOUT.as_secs(),
             })?
             .map_err(map_handshake_error)?;
-        let turn_state = header_string(response.headers(), TURN_STATE_HEADER);
-        let metadata = ConnectionMetadata {
+        let h = response.headers();
+        let turn_state = header_str(h, TURN_STATE_HEADER);
+        let meta = ConnectionMetadata {
             status: response.status().as_u16(),
-            request_id: header_string(response.headers(), "x-request-id"),
-            server_model: header_string(response.headers(), "openai-model"),
-            reasoning_included: response.headers().contains_key("x-reasoning-included"),
+            request_id: header_str(h, "x-request-id"),
+            server_model: header_str(h, "openai-model"),
+            reasoning_included: h.contains_key("x-reasoning-included"),
             turn_state: turn_state.clone(),
         };
-        Ok((
-            Self {
-                pump: SocketPump::new(socket),
-                turn_state,
-                deflate: deflate::negotiated(response.headers()),
-                max_message_bytes: header_string(response.headers(), MAX_MESSAGE_BYTES_HEADER)
-                    .and_then(|value| value.parse().ok()),
-                answered: AtomicBool::new(false),
-            },
-            metadata,
-        ))
+        let sock = Self {
+            pump: SocketPump::new(socket),
+            turn_state,
+            deflate: deflate::negotiated(h),
+            max_message_bytes: header_str(h, MAX_MESSAGE_BYTES_HEADER).and_then(|v| v.parse().ok()),
+            answered: AtomicBool::new(false),
+        };
+        Ok((sock, meta))
     }
 
     pub(crate) async fn send(
@@ -248,11 +177,15 @@ impl ResponsesSocket {
         }
         self.answered.store(false, Ordering::Release);
         let message = if self.deflate {
+            let err = |e: &dyn std::error::Error| ResponsesError::Send {
+                reconnectable: false,
+                detail: format!("deflate request: {e}"),
+            };
             let payload =
                 nanocode_platform::spawn_blocking(move || deflate::deflate(text.as_bytes()))
                     .await
-                    .map_err(|error| deflate_error(&error))?
-                    .map_err(|error| deflate_error(&error))?;
+                    .map_err(|e| err(&e))?
+                    .map_err(|e| err(&e))?;
             nanocode_trace::Span::current().record("request.deflate_bytes", payload.len());
             let mut frame = Frame::message(payload, OpCode::Text, true);
             frame.header_mut().rsv1 = true;
@@ -265,7 +198,10 @@ impl ResponsesSocket {
             .map_err(|_| ResponsesError::SendTimeout {
                 seconds: SEND_TIMEOUT.as_secs(),
             })?
-            .map_err(map_send_error)
+            .map_err(|e| ResponsesError::Send {
+                reconnectable: is_transient_ws(&e),
+                detail: e.to_string(),
+            })
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -274,21 +210,21 @@ impl ResponsesSocket {
 
     pub(crate) async fn next_text(&mut self) -> Result<ReceivedText, ResponsesError> {
         loop {
-            let received = timeout(STREAM_IDLE_TIMEOUT, self.pump.next())
+            let rec = timeout(STREAM_IDLE_TIMEOUT, self.pump.next())
                 .await
                 .map_err(|_| ResponsesError::ReceiveTimeout {
                     seconds: STREAM_IDLE_TIMEOUT.as_secs(),
                 })?
                 .ok_or(ResponsesError::UnexpectedEnd)?;
-            if let Some(text) = self.received_text(received)? {
+            if let Some(text) = self.received_text(rec)? {
                 return Ok(text);
             }
         }
     }
 
     pub(crate) fn try_next_text(&mut self) -> Result<Option<ReceivedText>, ResponsesError> {
-        while let Some(received) = self.pump.try_next() {
-            if let Some(text) = self.received_text(received)? {
+        while let Some(rec) = self.pump.try_next() {
+            if let Some(text) = self.received_text(rec)? {
                 return Ok(Some(text));
             }
         }
@@ -297,34 +233,38 @@ impl ResponsesSocket {
 
     fn received_text(
         &mut self,
-        received: PumpMessage,
+        (msg, received_ns, retry_receipt): (WsResult, u64, RetryReceipt),
     ) -> Result<Option<ReceivedText>, ResponsesError> {
-        match received.message.map_err(map_receive_error)? {
+        match msg.map_err(|e| ResponsesError::Receive {
+            reconnectable: is_transient_ws(&e),
+            detail: e.to_string(),
+        })? {
             Message::Text(text) => {
                 self.answered.store(true, Ordering::Release);
-                self.capture_turn_state(text.as_str());
+                if self.turn_state.is_none() {
+                    self.turn_state = turn_state_from_event(text.as_str());
+                }
                 Ok(Some(ReceivedText {
                     text,
-                    received_ns: received.received_ns,
-                    retry_receipt: received.retry_receipt,
+                    received_ns,
+                    retry_receipt,
                 }))
             }
             Message::Binary(_) => Err(ResponsesError::UnexpectedBinary),
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(None),
-            Message::Close(Some(frame))
-                if frame.code == CloseCode::Size && !self.answered.load(Ordering::Acquire) =>
+            Message::Close(Some(f))
+                if f.code == CloseCode::Size && !self.answered.load(Ordering::Acquire) =>
             {
                 Err(ResponsesError::MessageTooLarge {
-                    detail: format!("closed with code {}: {}", frame.code, frame.reason),
+                    detail: format!("closed with code {}: {}", f.code, f.reason),
                 })
             }
-            Message::Close(frame) => {
-                let detail = frame.map_or_else(
+            Message::Close(frame) => Err(ResponsesError::Closed {
+                detail: frame.map_or_else(
                     || "without a reason".to_owned(),
-                    |frame| format!("with code {}: {}", frame.code, frame.reason),
-                );
-                Err(ResponsesError::Closed { detail })
-            }
+                    |f| format!("with code {}: {}", f.code, f.reason),
+                ),
+            }),
         }
     }
 
@@ -336,98 +276,63 @@ impl ResponsesSocket {
     pub(crate) fn reset_turn_state(&mut self) {
         self.turn_state = None;
     }
-
-    fn capture_turn_state(&mut self, text: &str) {
-        if self.turn_state.is_some() {
-            return;
-        }
-        self.turn_state = turn_state_from_event(text);
-    }
 }
 
 impl SocketPump {
     fn new(mut socket: Socket) -> Self {
-        let (commands, mut command_receiver) = mpsc::channel(32);
-        let (message_sender, messages) = mpsc::channel(SOCKET_BATCH_CAPACITY);
+        let (commands, mut cmd_rx) = mpsc::channel::<Cmd>(32);
+        let (msg_tx, messages) = mpsc::channel::<Batch>(32);
         let stopped = Arc::new(AtomicBool::new(false));
-        let completion = Arc::clone(&stopped);
+        let done = Arc::clone(&stopped);
         let task = nanocode_platform::spawn_task(async move {
             loop {
                 nanocode_sync::select! {
-                    command = command_receiver.recv() => {
-                        let Some(command) = command else {
-                            break;
+                    cmd = cmd_rx.recv() => {
+                        let Some((msg, tx)) = cmd else { break; };
+                        let res = socket.send(msg).await;
+                        let failed = res.is_err();
+                        let out = match res {
+                            Ok(()) => Ok(SendOutcome::Sent),
+                            Err(WebSocketError::AlreadyClosed | WebSocketError::Protocol(ProtocolError::SendAfterClosing)) => Ok(SendOutcome::Disconnected),
+                            Err(e) => Err(e),
                         };
-                        match command {
-                            SocketCommand::Send { message, result } => {
-                                let send_result = socket.send(message).await;
-                                let should_stop = send_result.is_err();
-                                let send_result = match send_result {
-                                    Ok(()) => Ok(SendOutcome::Sent),
-                                    Err(WebSocketError::AlreadyClosed | WebSocketError::Protocol(ProtocolError::SendAfterClosing)) => Ok(SendOutcome::Disconnected),
-                                    Err(error) => Err(error),
-                                };
-                                drop(result.send(send_result));
-                                if should_stop {
-                                    break;
-                                }
-                            }
-                        }
+                        drop(tx.send(out));
+                        if failed { break; }
                     }
-                    message = socket.next() => {
-                        let Some(message) = message else {
-                            break;
-                        };
-                        let received_ns = monotonic_now_ns();
-                        let retry_receipt = super::RetryReceipt::now();
-                        let mut messages = Vec::new();
-                        let mut next = Some(message);
-                        let mut should_stop = false;
-                        while let Some(message) = next.take() {
-                            match message {
-                                Ok(Message::Ping(payload)) => {
-                                    if let Err(error) = socket.send(Message::Pong(payload)).await {
-                                        messages.push(Err(error));
-                                        should_stop = true;
+                    first = socket.next() => {
+                        let Some(first) = first else { break; };
+                        let (ns, receipt) = (monotonic_now_ns(), RetryReceipt::now());
+                        let (mut batch, mut next, mut stop) = (Vec::new(), Some(first), false);
+                        while let Some(msg) = next.take() {
+                            match msg {
+                                Ok(Message::Ping(p)) => {
+                                    if let Err(e) = socket.send(Message::Pong(p)).await {
+                                        batch.push(Err(e));
+                                        stop = true;
                                         break;
                                     }
                                 }
                                 Ok(Message::Pong(_)) => {}
-                                Ok(message) => {
-                                    should_stop = matches!(message, Message::Close(_));
-                                    messages.push(Ok(message));
-                                    if should_stop {
-                                        break;
-                                    }
+                                Ok(m) => {
+                                    stop = matches!(m, Message::Close(_));
+                                    batch.push(Ok(m));
+                                    if stop { break; }
                                 }
-                                Err(error) => {
-                                    messages.push(Err(error));
-                                    should_stop = true;
-                                    break;
-                                }
+                                Err(e) => { batch.push(Err(e)); stop = true; break; }
                             }
                             match socket.next().now_or_never() {
-                                Some(Some(message)) => next = Some(message),
-                                Some(None) => should_stop = true,
+                                Some(Some(m)) => next = Some(m),
+                                Some(None) => stop = true,
                                 None => {}
                             }
                         }
-                        let sent = messages.is_empty()
-                            || message_sender
-                                .send(PumpBatch {
-                                    messages,
-                                    received_ns,
-                                    retry_receipt,
-                                })
-                                .await
-                                .is_ok();
-                        if !sent || should_stop {
+                        if (!batch.is_empty() && msg_tx.send((batch, ns, receipt)).await.is_err()) || stop {
                             break;
                         }
                     }
                 }
             }
-            completion.store(true, Ordering::Release);
+            done.store(true, Ordering::Release);
         });
         Self {
             commands,
@@ -438,57 +343,39 @@ impl SocketPump {
         }
     }
 
-    async fn send(&self, message: Message) -> std::result::Result<SendOutcome, WebSocketError> {
-        let (result, receiver) = oneshot::channel();
-        if self
-            .commands
-            .send(SocketCommand::Send { message, result })
-            .await
-            .is_err()
-        {
+    async fn send(&self, msg: Message) -> Result<SendOutcome, WebSocketError> {
+        let (tx, rx) = oneshot::channel();
+        if self.commands.send((msg, tx)).await.is_err() {
             return Ok(SendOutcome::Disconnected);
         }
-        match receiver.await {
-            Ok(result) => result,
+        match rx.await {
+            Ok(res) => res,
             Err(_) if self.stopped.load(Ordering::Acquire) => Ok(SendOutcome::Disconnected),
             Err(_) => Err(WebSocketError::ConnectionClosed),
         }
     }
 
-    async fn next(&mut self) -> Option<PumpMessage> {
-        if let Some(message) = self.buffered() {
-            return Some(message);
+    async fn next(&mut self) -> Option<(WsResult, u64, RetryReceipt)> {
+        if let Some(m) = self.buffered() {
+            return Some(m);
         }
-        let batch = self.messages.recv().await?;
-        self.install(batch);
+        let (msgs, ns, receipt) = self.messages.recv().await?;
+        self.batch = Some((msgs.into_iter(), ns, receipt));
         self.buffered()
     }
 
-    fn try_next(&mut self) -> Option<PumpMessage> {
-        if let Some(message) = self.buffered() {
-            return Some(message);
+    fn try_next(&mut self) -> Option<(WsResult, u64, RetryReceipt)> {
+        if let Some(m) = self.buffered() {
+            return Some(m);
         }
-        let batch = self.messages.try_recv().ok()?;
-        self.install(batch);
+        let (msgs, ns, receipt) = self.messages.try_recv().ok()?;
+        self.batch = Some((msgs.into_iter(), ns, receipt));
         self.buffered()
     }
 
-    fn install(&mut self, batch: PumpBatch) {
-        self.batch = Some(ReceivedBatch {
-            messages: batch.messages.into_iter(),
-            received_ns: batch.received_ns,
-            retry_receipt: batch.retry_receipt,
-        });
-    }
-
-    fn buffered(&mut self) -> Option<PumpMessage> {
-        let batch = self.batch.as_mut()?;
-        let message = batch.messages.next()?;
-        Some(PumpMessage {
-            message,
-            received_ns: batch.received_ns,
-            retry_receipt: batch.retry_receipt,
-        })
+    fn buffered(&mut self) -> Option<(WsResult, u64, RetryReceipt)> {
+        let (iter, ns, receipt) = self.batch.as_mut()?;
+        Some((iter.next()?, *ns, *receipt))
     }
 }
 
@@ -499,90 +386,61 @@ impl Drop for SocketPump {
 }
 
 fn map_handshake_error(error: WebSocketError) -> ResponsesError {
-    let WebSocketError::Http(response) = error else {
+    let WebSocketError::Http(resp) = error else {
         return ResponsesError::Handshake {
-            reconnectable: is_transient_websocket(&error),
+            reconnectable: is_transient_ws(&error),
             detail: error.to_string(),
         };
     };
-    ResponsesError::HandshakeRejected {
-        status: response.status().as_u16(),
-        body: handshake_rejection_detail(response.body().as_deref(), response.headers()),
-        retry_after: crate::client::RetryAfter::from_headers(response.headers()),
-        should_retry: retry::should_retry(response.headers()),
-    }
-}
-
-fn handshake_rejection_detail(
-    body: Option<&[u8]>,
-    headers: &nanocode_http::types::HeaderMap,
-) -> String {
-    let body = body.map_or_else(String::new, |body| {
-        String::from_utf8_lossy(body).into_owned()
-    });
-    if !body.trim().is_empty() {
-        return body;
-    }
-
-    let request_id = header_string(headers, "x-request-id")
-        .or_else(|| header_string(headers, "x-oai-request-id"));
-    let diagnostics = [
-        header_string(headers, "cf-ray").map(|value| format!("cf-ray={value}")),
-        request_id.map(|value| format!("request-id={value}")),
-        header_string(headers, "x-openai-authorization-error")
-            .map(|value| format!("authorization-error={value}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    if diagnostics.is_empty() {
-        "empty response body".to_owned()
+    let h = resp.headers();
+    let raw = resp
+        .body()
+        .as_deref()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let body = if !raw.trim().is_empty() {
+        raw
     } else {
-        format!("empty response body ({})", diagnostics.join(", "))
+        let req_id = header_str(h, "x-request-id").or_else(|| header_str(h, "x-oai-request-id"));
+        let diag: Vec<_> = [
+            header_str(h, "cf-ray").map(|v| format!("cf-ray={v}")),
+            req_id.map(|v| format!("request-id={v}")),
+            header_str(h, "x-openai-authorization-error")
+                .map(|v| format!("authorization-error={v}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if diag.is_empty() {
+            "empty response body".to_owned()
+        } else {
+            format!("empty response body ({})", diag.join(", "))
+        }
+    };
+    ResponsesError::HandshakeRejected {
+        status: resp.status().as_u16(),
+        body,
+        retry_after: crate::client::RetryAfter::from_headers(h),
+        should_retry: retry::should_retry(h),
     }
 }
 
-fn deflate_error(error: &dyn std::error::Error) -> ResponsesError {
-    ResponsesError::Send {
-        reconnectable: false,
-        detail: format!("deflate request: {error}"),
-    }
-}
-
-fn map_send_error(error: WebSocketError) -> ResponsesError {
-    ResponsesError::Send {
-        reconnectable: is_transient_websocket(&error),
-        detail: error.to_string(),
-    }
-}
-
-fn map_receive_error(error: WebSocketError) -> ResponsesError {
-    ResponsesError::Receive {
-        reconnectable: is_transient_websocket(&error),
-        detail: error.to_string(),
-    }
-}
-
-fn is_transient_websocket(error: &WebSocketError) -> bool {
+fn is_transient_ws(error: &WebSocketError) -> bool {
     match error {
-        WebSocketError::Io(error) => !nanocode_http::connect::untrusted_certificate(error),
-        _ => matches!(
-            error,
-            WebSocketError::ConnectionClosed
-                | WebSocketError::AlreadyClosed
-                | WebSocketError::Protocol(
-                    ProtocolError::HandshakeIncomplete
-                        | ProtocolError::ResetWithoutClosingHandshake
-                        | ProtocolError::SendAfterClosing
-                )
-        ),
+        WebSocketError::Io(e) => !nanocode_http::connect::untrusted_certificate(e),
+        WebSocketError::ConnectionClosed
+        | WebSocketError::AlreadyClosed
+        | WebSocketError::Protocol(
+            ProtocolError::HandshakeIncomplete
+            | ProtocolError::ResetWithoutClosingHandshake
+            | ProtocolError::SendAfterClosing,
+        ) => true,
+        _ => false,
     }
 }
 
 #[doc(hidden)]
-pub fn socket_headers_for_sim(
-    responses_lite: bool,
-) -> Result<nanocode_http::types::HeaderMap, ResponsesError> {
+pub fn socket_headers_for_sim(responses_lite: bool) -> Result<HeaderMap, ResponsesError> {
     let auth = OpenAiAuthSnapshot::new(
         crate::client::OpenAiAuthMode::ApiKey,
         "tok",
@@ -590,7 +448,7 @@ pub fn socket_headers_for_sim(
         false,
         0,
     );
-    let request = ResponsesSocket::build_connect_request(
+    let req = ResponsesSocket::build_connect_request(
         "wss://api.openai.com/v1/responses",
         &auth,
         "sess",
@@ -598,12 +456,5 @@ pub fn socket_headers_for_sim(
         None,
         responses_lite,
     )?;
-    Ok(request.headers().clone())
-}
-
-fn header_string(headers: &nanocode_http::types::HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
+    Ok(req.headers().clone())
 }

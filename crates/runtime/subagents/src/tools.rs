@@ -7,72 +7,30 @@ use super::{
     },
     policy::{SpawnParent, SpawnPolicy, SpawnPolicyError, SpawnProvider},
     runtime::{
-        AgentDirectoryEntry, AgentSummary, OutputContract, Registry, SubmissionOutcome,
-        UnstartedState, forward_events,
+        AgentDirectoryEntry, AgentSummary, OutputContract, Registry, RegistryFuture,
+        SubmissionOutcome, UnstartedState, WaitCall, forward_events,
     },
 };
-use crate::runtime::{RegistryFuture, WaitCall};
 use nanocode_agent_core::usage::{UsdAmount, usd_number};
 use nanocode_agent_core::{
-    AgentHandle, ClaudeModel, ForkRequest, HarnessFamily, Model, ModelSelection, ReasoningMode,
-    SpawnOptions, Thinking,
+    Agent, AgentEvents, AgentHandle, ClaudeModel, ForkRequest, HarnessFamily, Model,
+    ModelSelection, ReasoningMode, SpawnOptions, Thinking,
 };
-use nanocode_sync::Atom;
-use nanocode_sync::oneshot;
+use nanocode_sync::{Atom, oneshot};
 use nanocode_tool_contracts::{
-    Tool, ToolCollection, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
+    Tool, ToolCallFuture, ToolCollection, ToolContext, ToolDefinition, ToolInput, ToolOutput,
+    ToolResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, LazyLock, Weak},
     time::Duration,
 };
 
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-macro_rules! recovers {
-    ($this:ident, $input:ident, $context:ident, $answer:expr) => {
-        #[cfg(not(target_family = "wasm"))]
-        fn recover<'life0, 'life1, 'async_trait>(
-            &'life0 $this,
-            $input: ToolInput,
-            $context: ToolContext<'life1>,
-        ) -> Option<
-            std::pin::Pin<
-                Box<dyn std::future::Future<Output = Option<ToolOutput>> + Send + 'async_trait>,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            Some(Box::pin(async move { Some(answered($answer.await)) }))
-        }
-
-        #[cfg(target_family = "wasm")]
-        fn recover<'life0, 'life1, 'async_trait>(
-            &'life0 $this,
-            $input: ToolInput,
-            $context: ToolContext<'life1>,
-        ) -> Option<
-            std::pin::Pin<Box<dyn std::future::Future<Output = Option<ToolOutput>> + 'async_trait>>,
-        >
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            Some(Box::pin(async move { Some(answered($answer.await)) }))
-        }
-    };
-}
-
-fn answered(result: ToolResult) -> ToolOutput {
-    result.unwrap_or_else(|error| ToolOutput::error(error.to_string()))
-}
 pub(crate) const SPAWN_AGENT_TOOL: &str = "spawn_agent";
 pub(crate) const SUBMIT_RESULT_TOOL: &str = "submit_result";
 pub(crate) const SEND_AGENT_MESSAGE_TOOL: &str = "send_agent_message";
@@ -80,6 +38,20 @@ const LIST_AGENTS_TOOL: &str = "list_agents";
 const LIST_MODELS_TOOL: &str = "list_models";
 const LIST_AGENT_MODELS_TOOL: &str = "list_agent_models";
 const WAIT_AGENT_TOOL: &str = "wait_agent";
+
+fn answered(result: ToolResult) -> ToolOutput {
+    result.unwrap_or_else(|error| ToolOutput::error(error.to_string()))
+}
+
+fn live_registry(registry: &Weak<Registry>) -> std::io::Result<Arc<Registry>> {
+    registry
+        .upgrade()
+        .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))
+}
+
+fn schema(text: &str) -> Value {
+    serde_json::from_str(text).expect("subagent tool schemas are valid JSON")
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,26 +87,25 @@ impl OutputContractNode {
     fn into_schema(self) -> std::io::Result<Value> {
         Ok(match self {
             Self::Object { fields } => {
-                let mut deduplicated = BTreeMap::new();
-                for field in fields {
-                    let name = field.name;
-                    if deduplicated.contains_key(&name) {
+                let mut dedup = BTreeMap::new();
+                for f in fields {
+                    if dedup.contains_key(&f.name) {
                         return Err(std::io::Error::other(format!(
-                            "duplicate output_contract field name: {name}"
+                            "duplicate output_contract field name: {}",
+                            f.name
                         )));
                     }
-                    deduplicated.insert(name, (field.schema, field.required));
+                    dedup.insert(f.name, (f.schema, f.required));
                 }
                 let mut properties = Map::new();
                 let mut required = Vec::new();
-                for (name, (schema, is_required)) in deduplicated {
-                    if is_required {
+                for (name, (schema, req)) in dedup {
+                    if req {
                         required.push(name.clone());
                     }
                     properties.insert(name, schema.into_schema()?);
                 }
-                json!({ "type": "object", "properties": properties,
-                    "required": required, "additionalProperties": false })
+                json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
             }
             Self::Array { items } => json!({ "type": "array", "items": items.into_schema()? }),
             Self::String => json!({ "type": "string" }),
@@ -170,7 +141,6 @@ struct SpawnAgentTask {
     reasoning_mode: Option<ReasoningMode>,
     #[serde(default, with = "usd_number")]
     budget_usd: Option<UsdAmount>,
-
     #[serde(default)]
     output_schema: Option<Value>,
     #[serde(default)]
@@ -183,7 +153,6 @@ impl SpawnAgentTask {
         parent: Option<HarnessFamily>,
         policy: &SpawnPolicy,
     ) -> std::io::Result<(AgentTask, SpawnOptions, Option<UsdAmount>)> {
-        let providers = policy.providers.as_deref();
         let output_schema = match (self.output_contract, self.output_schema) {
             (Some(contract), None) => contract.into_schema()?,
             (None, Some(schema)) => schema,
@@ -199,38 +168,37 @@ impl SpawnAgentTask {
             options = options.reasoning_mode(mode);
         }
         if let Some(model) = self.model {
-            let routed = providers.unwrap_or_default().iter().find_map(|provider| {
-                let id = model
-                    .strip_prefix(provider.name.as_str())?
-                    .strip_prefix('/')?;
-                Some((provider, id.to_owned()))
+            let providers = policy.providers.as_deref().unwrap_or_default();
+            let routed = providers.iter().find_map(|p| {
+                let id = model.strip_prefix(p.name.as_str())?.strip_prefix('/')?;
+                Some((p, id.to_owned()))
             });
             let (provider, model) = match routed {
-                Some((provider, id)) => (Some(provider), id),
+                Some((p, id)) => (Some(p), id),
                 None => (None, model),
             };
             let backend = match self.harness.clone() {
                 Some(harness) => harness,
                 None => match provider
-                    .and_then(|provider| listed_family(provider, &model))
+                    .and_then(|p| listed_family(p, &model))
                     .or_else(|| offered_family(policy, parent.as_ref(), &model))
                 {
                     Some(family) => family,
                     None => inferred_harness(parent, &model)?,
                 },
             };
-            let model = ModelSelection::new(backend, model);
-            let model = if let Some(known) = model.as_codex() {
+            let sel = ModelSelection::new(backend, model);
+            let sel = if let Some(known) = sel.as_codex() {
                 ModelSelection::Codex(known)
-            } else if let Some(known) = model.as_claude() {
+            } else if let Some(known) = sel.as_claude() {
                 ModelSelection::Claude(known)
             } else {
-                model
+                sel
             };
-            if let Some(provider) = provider {
-                options = options.provider(&provider.name);
+            if let Some(p) = provider {
+                options = options.provider(&p.name);
             }
-            options = options.harness_model(model);
+            options = options.harness_model(sel);
         }
         if let Some(harness) = self.harness {
             options = options.harness(harness);
@@ -268,6 +236,20 @@ pub struct AgentStartReport {
     pub budget_usd: Option<UsdAmount>,
 }
 
+impl AgentStartReport {
+    fn running(descriptor: &AgentDescriptor) -> Self {
+        Self {
+            agent_id: descriptor.id,
+            role: descriptor.role.clone(),
+            status: AgentStatus::Running,
+            model: descriptor.model.clone(),
+            thinking: descriptor.thinking,
+            reasoning_mode: descriptor.reasoning_mode,
+            budget_usd: descriptor.budget_usd,
+        }
+    }
+}
+
 fn listed_family(provider: &SpawnProvider, model: &str) -> Option<HarnessFamily> {
     provider
         .models
@@ -281,13 +263,13 @@ fn offered_family(
     parent: Option<&HarnessFamily>,
     model: &str,
 ) -> Option<HarnessFamily> {
-    let families: Vec<HarnessFamily> = policy
+    let families: Vec<_> = policy
         .offered_models()?
         .iter()
         .filter(|offered| offered.as_str() == model)
         .map(ModelSelection::family)
         .collect();
-    if parent.is_some_and(|parent| families.contains(parent)) {
+    if parent.is_some_and(|p| families.contains(p)) {
         return None;
     }
     match families.as_slice() {
@@ -300,15 +282,14 @@ fn inferred_harness(parent: Option<HarnessFamily>, model: &str) -> std::io::Resu
     let parent = parent
         .ok_or_else(|| std::io::Error::other("a model requires a backend selection or parent"))?;
     if Model::known(model).is_some() {
-        return Ok(HarnessFamily::Codex);
+        Ok(HarnessFamily::Codex)
+    } else if model.parse::<ClaudeModel>().is_ok() {
+        Ok(HarnessFamily::Claude)
+    } else if model.to_ascii_lowercase().starts_with("gemini-") {
+        Ok(HarnessFamily::new("antigravity"))
+    } else {
+        Ok(parent)
     }
-    if model.parse::<ClaudeModel>().is_ok() {
-        return Ok(HarnessFamily::Claude);
-    }
-    if model.to_ascii_lowercase().starts_with("gemini-") {
-        return Ok(HarnessFamily::new("antigravity"));
-    }
-    Ok(parent)
 }
 
 #[inline(never)]
@@ -361,8 +342,47 @@ fn admit_options(
     Ok(options)
 }
 
+async fn resolve_route(
+    router: &Option<Arc<dyn crate::SpawnRouter>>,
+    session_id: &str,
+    role: &str,
+    task: &str,
+    options: &SpawnOptions,
+    host_context: Option<&str>,
+) -> AgentToolResult<Option<crate::SpawnDecision>> {
+    let Some(router) = router else {
+        return Ok(None);
+    };
+    let route = router
+        .resolve_spawn(session_id, role, task, options.clone(), host_context)
+        .await?;
+    route.validate(options.clone())?;
+    Ok(Some(route))
+}
+
+async fn bind_child_route(
+    router: &Option<Arc<dyn crate::SpawnRouter>>,
+    route: &Option<crate::SpawnDecision>,
+    parent_session: &str,
+    child: &Agent,
+    host_context: Option<&str>,
+) -> AgentToolResult<()> {
+    if let (Some(router), Some(route)) = (router, route)
+        && let Err(error) = router.bind(
+            parent_session,
+            child.session_id(),
+            route.reference(),
+            host_context,
+        )
+    {
+        let _ = child.shutdown().await;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 async fn child_settings(
-    child: &nanocode_agent_core::Agent,
+    child: &Agent,
     policy: Option<(&Registry, &SpawnParent)>,
 ) -> std::io::Result<(Option<ModelSelection>, Option<Thinking>, ReasoningMode)> {
     match child.settings().await {
@@ -383,6 +403,25 @@ async fn child_settings(
             }
             _ => Ok((None, None, ReasoningMode::Standard)),
         },
+    }
+}
+
+async fn child_settings_or_abandon(
+    child: &Agent,
+    policy: Option<(&Registry, &SpawnParent)>,
+) -> AgentToolResult<(Option<ModelSelection>, Option<Thinking>, ReasoningMode)> {
+    match child_settings(child, policy).await {
+        Ok(settings) => Ok(settings),
+        Err(error) => {
+            child.abandon_created().await;
+            Err(error.into())
+        }
+    }
+}
+
+async fn abandon_all(children: &[(Agent, AgentEvents)]) {
+    for (child, _) in children {
+        child.abandon_created().await;
     }
 }
 
@@ -454,20 +493,9 @@ struct SendMessageTask {
     in_reply_to: Option<MessageId>,
 }
 
-#[derive(Serialize)]
-struct WaitReport {
-    agents: Vec<Value>,
-    timed_out: bool,
-}
-
-#[derive(Serialize)]
-struct LifecycleReport {
-    agents: Vec<Value>,
-}
-
 fn agent_reports(
     agents: Vec<AgentSummary>,
-    delivered: &std::collections::HashSet<AgentId>,
+    delivered: &HashSet<AgentId>,
 ) -> serde_json::Result<Vec<Value>> {
     agents
         .into_iter()
@@ -520,9 +548,14 @@ pub async fn start_agents_observed(
     observe_session: impl Fn(&str) + Send + Sync + 'static,
 ) -> AgentToolResult<Vec<AgentStartReport>> {
     registry.register_handle(parent.clone());
-
     let policy_parent = spawn_parent(parent, registry, session_id).await?;
-    let prepared = prepare_batch(tasks)?;
+    let prepared: Vec<_> = tasks
+        .into_iter()
+        .map(|task| {
+            let contract = OutputContract::compile(&task.output_schema)?;
+            Ok::<_, std::io::Error>((task, contract))
+        })
+        .collect::<Result<_, _>>()?;
     let capacities = registry.reserve_turns(prepared.len()).await?;
     registry.admit_spawn(session_id).await?;
     let mut startup = registry.batch_startup();
@@ -538,101 +571,94 @@ pub async fn start_agents_observed(
         })
         .collect();
     let mut used = Vec::with_capacity(prepared.len());
-    let children = if let Some(router) = registry.spawn_router() {
-        let mut routes = Vec::with_capacity(prepared.len());
-        for (task, _) in &prepared {
-            let route = router
-                .resolve_spawn(
-                    session_id,
-                    &task.role,
-                    &task.task,
-                    SpawnOptions::new(),
-                    host_context.as_deref(),
-                )
-                .await?;
-            route.validate(SpawnOptions::new())?;
-            let options = admit_options(
+    let router = registry.spawn_router();
+    let children = if router.is_none()
+        && registry.spawn_policy().default_model.is_none()
+        && ledger.is_none()
+    {
+        admit_options(
+            &registry.spawn_policy(),
+            &policy_parent,
+            SpawnOptions::new(),
+        )?;
+        parent
+            .spawn_many_observed_with_host_context(
+                prepared.len(),
+                observe_session,
+                host_context.clone(),
+            )
+            .await?
+    } else {
+        let mut plan = Vec::with_capacity(prepared.len());
+        if let Some(router) = &router {
+            for (task, _) in &prepared {
+                let route = router
+                    .resolve_spawn(
+                        session_id,
+                        &task.role,
+                        &task.task,
+                        SpawnOptions::new(),
+                        host_context.as_deref(),
+                    )
+                    .await?;
+                route.validate(SpawnOptions::new())?;
+                let opts = admit_options(
+                    &registry.spawn_policy(),
+                    &policy_parent,
+                    route.options(SpawnOptions::new()),
+                )?;
+                plan.push((Some(route), opts));
+            }
+        } else {
+            let opts = admit_options(
                 &registry.spawn_policy(),
                 &policy_parent,
-                route.options(SpawnOptions::new()),
+                SpawnOptions::new(),
             )?;
-            routes.push((route, options));
+            for _ in 0..prepared.len() {
+                plan.push((None, opts.clone()));
+            }
         }
-        let mut children: Vec<(nanocode_agent_core::Agent, nanocode_agent_core::AgentEvents)> =
-            Vec::with_capacity(routes.len());
-        for (index, (route, options)) in routes.into_iter().enumerate() {
-            let options = match admit_options(&registry.spawn_policy(), &policy_parent, options) {
-                Ok(options) => sessioned(options, &sessions, index),
+        let mut children = Vec::with_capacity(plan.len());
+        for (index, (route, opts)) in plan.into_iter().enumerate() {
+            let opts = match if route.is_some() {
+                admit_options(&registry.spawn_policy(), &policy_parent, opts)
+            } else {
+                Ok(opts)
+            } {
+                Ok(opts) => sessioned(opts, &sessions, index),
                 Err(error) => {
-                    for (child, _) in &children {
-                        child.abandon_created().await;
-                    }
+                    abandon_all(&children).await;
                     return Err(error);
                 }
             };
-            used.push(options.clone());
-            let outcome = parent
-                .spawn_with_host_context(options, host_context.as_ref().map(Arc::clone))
-                .await;
-            let child = match outcome {
+            used.push(opts.clone());
+            let child = match parent
+                .spawn_with_host_context(opts, host_context.clone())
+                .await
+            {
                 Ok(child) => child,
                 Err(error) => {
-                    for (child, _) in &children {
-                        child.abandon_created().await;
-                    }
+                    abandon_all(&children).await;
                     return Err(error.into());
                 }
             };
             observe_session(child.0.session_id());
-            if let Err(error) = router.bind(
-                session_id,
-                child.0.session_id(),
-                route.reference(),
-                host_context.as_deref(),
-            ) {
+            if let (Some(router), Some(route)) = (&router, &route)
+                && let Err(error) = router.bind(
+                    session_id,
+                    child.0.session_id(),
+                    route.reference(),
+                    host_context.as_deref(),
+                )
+            {
                 child.0.abandon_created().await;
-                for (child, _) in &children {
-                    child.abandon_created().await;
-                }
+                abandon_all(&children).await;
                 return Err(error.into());
             }
             children.push(child);
         }
         children
-    } else {
-        let policy = registry.spawn_policy();
-        let options = admit_options(&policy, &policy_parent, SpawnOptions::new())?;
-        if policy.default_model.is_some() || ledger.is_some() {
-            let mut children: Vec<(nanocode_agent_core::Agent, nanocode_agent_core::AgentEvents)> =
-                Vec::with_capacity(prepared.len());
-            for index in 0..prepared.len() {
-                let options = sessioned(options.clone(), &sessions, index);
-                used.push(options.clone());
-                let outcome = parent
-                    .spawn_with_host_context(options, host_context.as_ref().map(Arc::clone))
-                    .await;
-                let child = match outcome {
-                    Ok(child) => child,
-                    Err(error) => {
-                        for (child, _) in &children {
-                            child.abandon_created().await;
-                        }
-                        return Err(error.into());
-                    }
-                };
-                observe_session(child.0.session_id());
-                children.push(child);
-            }
-            children
-        } else {
-            parent
-                .spawn_many_observed_with_host_context(
-                    prepared.len(),
-                    observe_session,
-                    host_context.as_ref().map(Arc::clone),
-                )
-                .await?
-        }
     };
 
     let mut settings = Vec::with_capacity(children.len());
@@ -640,118 +666,96 @@ pub async fn start_agents_observed(
         match child_settings(child, Some((registry, &policy_parent))).await {
             Ok(value) => settings.push(value),
             Err(error) => {
-                for (child, _) in &children {
-                    child.abandon_created().await;
-                }
+                abandon_all(&children).await;
                 return Err(error.into());
             }
         }
     }
 
     if let Some(ledger) = &ledger {
-        let ids: Vec<AgentId> = reservations
-            .iter()
-            .map(|reservation| reservation.id)
-            .collect();
-        let recorded = record_batch(ledger, &ids, &prepared, &used, &children, &sessions).await;
-        if let Err(error) = recorded {
-            for (child, _) in &children {
-                child.abandon_created().await;
-            }
+        let ids: Vec<AgentId> = reservations.iter().map(|r| r.id).collect();
+        if let Err(error) = record_batch(ledger, &ids, &prepared, &used, &children, &sessions).await
+        {
+            abandon_all(&children).await;
             return Err(error);
         }
     }
-    let mut calls = (0..prepared.len() as u64)
-        .map(|index| ledger.as_ref().map(|ledger| ledger.call(index)))
-        .collect::<Vec<_>>()
-        .into_iter();
     let mut reports = Vec::with_capacity(prepared.len());
     let mut launches = Vec::with_capacity(prepared.len());
     let mut additions = Vec::with_capacity(prepared.len());
     for (
-        (((reservation, (task, contract)), (child, events)), capacity),
-        (model, thinking, reasoning_mode),
+        index,
+        ((((res, (task, contract)), (child, events)), capacity), (model, thinking, mode)),
     ) in reservations
         .into_iter()
         .zip(prepared)
         .zip(children)
         .zip(capacities)
         .zip(settings)
+        .enumerate()
     {
-        let id = reservation.id;
+        let id = res.id;
         let descriptor = AgentDescriptor {
             id,
             session_id: child.session_id().to_string(),
-            role: task.role.clone(),
+            role: task.role,
             task: task.task.clone(),
-            parent: reservation.parent,
-            model: model.clone(),
+            parent: res.parent,
+            model,
             thinking,
-            reasoning_mode,
+            reasoning_mode: mode,
             budget_usd: None,
         };
         let (start_events, events_ready) = oneshot::channel();
         let event_task = forward_events(
-            reservation.root_session_id.clone(),
+            res.root_session_id.clone(),
             id,
-            reservation.parent,
+            res.parent,
             events,
             events_ready,
             Arc::downgrade(registry),
             registry.updates.clone(),
         );
+        let spawned = ledger.as_ref().map(|l| super::durable::Spawned {
+            session: session_id.to_owned(),
+            call: l.call(index as u64),
+        });
         let marks = match registry
             .insert(
-                reservation.root_session_id.clone(),
+                res.root_session_id.clone(),
                 descriptor.clone(),
-                host_context.as_ref().map(Arc::clone),
+                host_context.clone(),
                 child,
                 event_task,
                 contract,
-                calls.next().flatten().map(|call| super::durable::Spawned {
-                    session: session_id.to_owned(),
-                    call,
-                }),
+                spawned,
             )
             .await
         {
             Ok(marks) => marks,
             Err(error) => return Err(startup.fail(error).await.into()),
         };
-        startup.track(&reservation.root_session_id, id);
-        reports.push(AgentStartReport {
-            agent_id: id,
-            role: task.role,
-            status: AgentStatus::Running,
-            model: model.clone(),
-            thinking,
-            reasoning_mode,
-            budget_usd: None,
-        });
-        additions.push((
-            reservation.root_session_id.clone(),
-            descriptor,
-            start_events,
-            marks,
-        ));
+        startup.track(&res.root_session_id, id);
+        reports.push(AgentStartReport::running(&descriptor));
+        additions.push((res.root_session_id.clone(), descriptor, start_events, marks));
         launches.push((
-            reservation.root_session_id,
+            res.root_session_id,
             id,
             agent_prompt(id, &task.task, None),
             capacity,
         ));
     }
 
-    for (root_session_id, descriptor, start_events, marks) in additions {
-        registry.send(&root_session_id, AgentUpdate::Added(descriptor));
+    for (root, descriptor, start_events, marks) in additions {
+        registry.send(&root, AgentUpdate::Added(descriptor));
         let _ = start_events.send((0, marks));
     }
 
     let launches = launches
         .into_iter()
-        .map(|(root_session_id, id, prompt, capacity)| async move {
+        .map(|(root, id, prompt, capacity)| async move {
             registry
-                .launch_initial_turn(&root_session_id, id, prompt, capacity)
+                .launch_initial_turn(&root, id, prompt, capacity)
                 .await
         });
     if let Some(error) = nanocode_sync::join_in_order(launches)
@@ -772,11 +776,10 @@ fn sessioned(options: SpawnOptions, sessions: &[Option<String>], index: usize) -
     }
 }
 
-fn opened_as(child: &nanocode_agent_core::Agent, session: Option<&String>) -> AgentToolResult<()> {
+fn opened_as(child: &Agent, session: Option<&String>) -> AgentToolResult<()> {
     match session {
         Some(session) if child.session_id() != session => Err(format!(
-            "internal error, not retryable: the child opened session {} instead of {session}; \
-             spawning again fails the same way",
+            "internal error, not retryable: the child opened session {} instead of {session};              spawning again fails the same way",
             child.session_id()
         )
         .into()),
@@ -789,7 +792,7 @@ async fn record_batch(
     ids: &[AgentId],
     prepared: &[(AgentTask, OutputContract)],
     used: &[SpawnOptions],
-    children: &[(nanocode_agent_core::Agent, nanocode_agent_core::AgentEvents)],
+    children: &[(Agent, AgentEvents)],
     sessions: &[Option<String>],
 ) -> AgentToolResult<()> {
     assert_eq!(
@@ -805,7 +808,10 @@ async fn record_batch(
     for ((child, _), session) in children.iter().zip(sessions) {
         opened_as(child, session.as_ref())?;
     }
-    let spawns: Vec<crate::facts::Spawn> = ids
+    if crate::sim::mutated(crate::sim::Mutation::FactsBatchSpawnUnlogged) {
+        return Ok(());
+    }
+    let spawns: Vec<_> = ids
         .iter()
         .zip(prepared)
         .zip(used)
@@ -822,9 +828,6 @@ async fn record_batch(
             nested: None,
         })
         .collect();
-    if crate::sim::mutated(crate::sim::Mutation::FactsBatchSpawnUnlogged) {
-        return Ok(());
-    }
     ledger
         .record(&spawns)
         .await
@@ -832,14 +835,14 @@ async fn record_batch(
     Ok(())
 }
 
-fn prepare_batch(tasks: Vec<AgentTask>) -> AgentToolResult<Vec<(AgentTask, OutputContract)>> {
-    tasks
-        .into_iter()
-        .map(|task| {
-            let contract = OutputContract::compile(&task.output_schema)?;
-            Ok((task, contract))
-        })
-        .collect()
+#[derive(Default)]
+struct StartArgs<'a> {
+    options: SpawnOptions,
+    budget: Option<UsdAmount>,
+    host_context: Option<Arc<str>>,
+    fork: bool,
+    capacity: Option<TurnCapacity>,
+    called: Option<Called<'a>>,
 }
 
 pub async fn start_agent_with(
@@ -850,7 +853,18 @@ pub async fn start_agent_with(
     options: SpawnOptions,
 ) -> AgentToolResult<AgentStartReport> {
     let host_context = registry.host_context_for_session(session_id).await;
-    start_agent_with_host_context(parent, registry, session_id, task, options, host_context).await
+    start_child(
+        parent,
+        registry,
+        session_id,
+        task,
+        StartArgs {
+            options,
+            host_context,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 #[doc(hidden)]
@@ -867,12 +881,32 @@ pub async fn start_agent_called(
         registry,
         session_id,
         task,
-        SpawnOptions::new(),
-        None,
-        host_context,
-        false,
-        None,
-        Some(Called::Direct(call_id)),
+        StartArgs {
+            host_context,
+            called: Some(Called::Direct(call_id)),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub async fn start_fork_agent(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    session_id: &str,
+    task: AgentTask,
+) -> AgentToolResult<AgentStartReport> {
+    let host_context = registry.host_context_for_session(session_id).await;
+    start_child(
+        parent,
+        registry,
+        session_id,
+        task,
+        StartArgs {
+            host_context,
+            fork: true,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -892,18 +926,12 @@ pub async fn list_facts(
     registry: &Arc<Registry>,
     root_session_id: &str,
 ) -> AgentToolResult<crate::facts::Tree> {
-    reopened_facts(
-        parent,
-        registry,
-        root_session_id,
-        if crate::sim::mutated(crate::sim::Mutation::FactsListingResumes) {
-            Reopen::All
-        } else {
-            Reopen::List
-        },
-        &|| {},
-    )
-    .await
+    let mode = if crate::sim::mutated(crate::sim::Mutation::FactsListingResumes) {
+        Reopen::All
+    } else {
+        Reopen::List
+    };
+    reopened_facts(parent, registry, root_session_id, mode, &|| {}).await
 }
 
 pub(crate) enum Reopen<'a> {
@@ -937,7 +965,7 @@ pub(crate) async fn reopened_facts(
         moved,
     )
     .await?;
-    let mut reattached = std::collections::BTreeSet::new();
+    let mut reattached = BTreeSet::new();
     for child in &mut tree.children {
         if !child.started || !child.cut || child.submitted.is_some() {
             continue;
@@ -947,7 +975,10 @@ pub(crate) async fn reopened_facts(
             .as_ref()
             .map(|(turn, _)| turn.clone())
             .unwrap_or_else(|| crate::harness::Delivery::Task.request_id(&child.state));
-        if registry.can_reattach_remote(&child.state, &request_id).await {
+        if registry
+            .can_reattach_remote(&child.state, &request_id)
+            .await
+        {
             child.cut = false;
             child.assign = false;
             reattached.insert(child.state.clone());
@@ -960,23 +991,22 @@ pub(crate) async fn reopened_facts(
     registry.load_providers().await;
     let policy = registry.spawn_policy();
     let host_context = registry.host_context_for_session(root_session_id).await;
-    let mut families = std::collections::BTreeMap::new();
-    families.insert(root_session_id.to_owned(), parent.harness_family());
+    let mut families = BTreeMap::from([(root_session_id.to_owned(), parent.harness_family())]);
     for child in &tree.children {
         if !child.acknowledged && !child.started {
             continue;
         }
-        let immediate_parent_family = families
+        let parent_family = families
             .get(&child.of.parent)
             .cloned()
             .unwrap_or_else(|| parent.harness_family());
         let (task, options, budget) = match child.origin {
             crate::facts::Origin::Call => {
                 serde_json::from_slice::<SpawnAgentTask>(&child.input)?
-                    .into_parts_with_parent(Some(immediate_parent_family.clone()), &policy)?
+                    .into_parts_with_parent(Some(parent_family.clone()), &policy)?
             }
             crate::facts::Origin::Spawned { .. } => {
-                let spawn = serde_json::from_slice::<crate::facts::Spawn>(&child.input)?;
+                let spawn: crate::facts::Spawn = serde_json::from_slice(&child.input)?;
                 let options = spawn.options.options(&child.state);
                 let task = AgentTask {
                     role: spawn.role,
@@ -1001,7 +1031,7 @@ pub(crate) async fn reopened_facts(
             .selected_harness_model()
             .map(|m| m.family())
             .or_else(|| options.selected_harness())
-            .unwrap_or(immediate_parent_family);
+            .unwrap_or(parent_family);
         families.insert(child.state.clone(), child_family);
         let descriptor = AgentDescriptor {
             id: child.of.agent_id,
@@ -1014,12 +1044,11 @@ pub(crate) async fn reopened_facts(
             reasoning_mode: options.selected_reasoning_mode().unwrap_or_default(),
             budget_usd: budget,
         };
-        let reattach = reattached.contains(&child.state);
         let mut unstarted = super::durable::Unstarted::of(&options);
         unstarted.assign = child.started && child.assign;
         unstarted.reopened = child.started
             && (child.open.is_none() || child.cut)
-            && !reattach
+            && !reattached.contains(&child.state)
             && !crate::sim::mutated(crate::sim::Mutation::FactsReopenRestarts);
         let cut = unstarted.reopened && child.cut && child.submitted.is_none();
         let settled = unstarted.reopened && !cut;
@@ -1031,7 +1060,10 @@ pub(crate) async fn reopened_facts(
                 contract,
                 Some(super::durable::Spawned {
                     session: child.of.parent.clone(),
-                    call: child.nested.clone().unwrap_or_else(|| child.of.call.clone()),
+                    call: child
+                        .nested
+                        .clone()
+                        .unwrap_or_else(|| child.of.call.clone()),
                 }),
                 UnstartedState {
                     runtime: unstarted,
@@ -1077,37 +1109,29 @@ pub(crate) async fn reopened_facts(
                 .await;
         }
     }
-    let mut sends: Vec<&crate::facts::Sent> =
-        tree.sends.iter().filter(|sent| sent.acknowledged).collect();
-    sends.sort_by(|left, right| {
-        left.id
-            .is_none()
-            .cmp(&right.id.is_none())
-            .then_with(|| left.id.cmp(&right.id))
-            .then_with(|| left.parent.cmp(&right.parent))
-            .then_with(|| left.call.cmp(&right.call))
+    let mut sends: Vec<_> = tree.sends.iter().filter(|sent| sent.acknowledged).collect();
+    sends.sort_by(|l, r| {
+        l.id.is_none()
+            .cmp(&r.id.is_none())
+            .then_with(|| l.id.cmp(&r.id))
+            .then_with(|| l.parent.cmp(&r.parent))
+            .then_with(|| l.call.cmp(&r.call))
     });
     for sent in sends {
         if tree.is_delivered(&sent.parent, &sent.call) {
             if let Some(id) = sent.id
-                && let Ok(SendMessageTask {
-                    agent_id,
-                    message,
-                    priority,
-                    purpose,
-                    in_reply_to,
-                }) = serde_json::from_slice(&sent.input)
+                && let Ok(msg) = serde_json::from_slice::<SendMessageTask>(&sent.input)
             {
                 registry
                     .restore_fact_message(
                         &sent.parent,
                         id,
                         sent.thread_id,
-                        agent_id,
-                        priority,
-                        purpose,
-                        in_reply_to,
-                        message,
+                        msg.agent_id,
+                        msg.priority,
+                        msg.purpose,
+                        msg.in_reply_to,
+                        msg.message,
                     )
                     .await;
             }
@@ -1116,13 +1140,7 @@ pub(crate) async fn reopened_facts(
         if !resume || crate::sim::mutated(crate::sim::Mutation::FactsReopenForgetsSends) {
             continue;
         }
-        let SendMessageTask {
-            agent_id,
-            message,
-            priority,
-            purpose,
-            in_reply_to,
-        } = serde_json::from_slice(&sent.input)?;
+        let msg: SendMessageTask = serde_json::from_slice(&sent.input)?;
         registry
             .resend_message(
                 &sent.parent,
@@ -1130,61 +1148,16 @@ pub(crate) async fn reopened_facts(
                 sent.id.filter(|_| {
                     !crate::sim::mutated(crate::sim::Mutation::FactsRedeliveryRenumbered)
                 }),
-                agent_id,
-                priority,
-                purpose,
-                in_reply_to,
-                message,
+                msg.agent_id,
+                msg.priority,
+                msg.purpose,
+                msg.in_reply_to,
+                msg.message,
             )
             .await?;
     }
     listed();
     Ok(tree)
-}
-
-pub async fn start_fork_agent(
-    parent: &AgentHandle,
-    registry: &Arc<Registry>,
-    session_id: &str,
-    task: AgentTask,
-) -> AgentToolResult<AgentStartReport> {
-    let host_context = registry.host_context_for_session(session_id).await;
-    start_child(
-        parent,
-        registry,
-        session_id,
-        task,
-        SpawnOptions::new(),
-        None,
-        host_context,
-        true,
-        None,
-        None,
-    )
-    .await
-}
-
-async fn start_agent_with_host_context(
-    parent: &AgentHandle,
-    registry: &Arc<Registry>,
-    session_id: &str,
-    task: AgentTask,
-    options: SpawnOptions,
-    host_context: Option<Arc<str>>,
-) -> AgentToolResult<AgentStartReport> {
-    start_child(
-        parent,
-        registry,
-        session_id,
-        task,
-        options,
-        None,
-        host_context,
-        false,
-        None,
-        None,
-    )
-    .await
 }
 
 #[derive(Clone, Copy)]
@@ -1201,36 +1174,50 @@ impl<'a> Called<'a> {
     }
 }
 
+async fn prepare_spawn(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    session_id: &str,
+    options: &SpawnOptions,
+    budget: Option<UsdAmount>,
+    fork: bool,
+) -> AgentToolResult<SpawnParent> {
+    if let Some(budget) = budget {
+        admit_budget(registry, session_id, budget).await?;
+    }
+    registry.register_handle(parent.clone());
+    let policy_parent = spawn_parent(parent, registry, session_id).await?;
+    if !fork {
+        registry.spawn_policy().admit_reasoning_mode(
+            &policy_parent,
+            options.selected_reasoning_mode().unwrap_or_default(),
+        )?;
+    }
+    Ok(policy_parent)
+}
+
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn start_child<'a>(
     parent: &'a AgentHandle,
     registry: &'a Arc<Registry>,
     session_id: &'a str,
     task: AgentTask,
-    options: SpawnOptions,
-    budget: Option<UsdAmount>,
-    host_context: Option<Arc<str>>,
-    fork: bool,
-    capacity: Option<TurnCapacity>,
-    called: Option<Called<'a>>,
+    args: StartArgs<'a>,
 ) -> RegistryFuture<'a, AgentToolResult<AgentStartReport>> {
     Box::pin(async move {
+        let StartArgs {
+            options,
+            budget,
+            host_context,
+            fork,
+            capacity,
+            called,
+        } = args;
         if fork && parent.session_id() != session_id {
             return Err("child caller identity must match its native parent handle".into());
         }
-        if let Some(budget) = budget {
-            admit_budget(registry, session_id, budget).await?;
-        }
-        registry.register_handle(parent.clone());
-        let policy_parent = spawn_parent(parent, registry, session_id).await?;
-        if !fork {
-            registry.spawn_policy().admit_reasoning_mode(
-                &policy_parent,
-                options.selected_reasoning_mode().unwrap_or_default(),
-            )?;
-        }
-
+        let policy_parent =
+            prepare_spawn(parent, registry, session_id, &options, budget, fork).await?;
         let AgentTask {
             role,
             task,
@@ -1243,28 +1230,22 @@ fn start_child<'a>(
         };
         registry.admit_spawn(session_id).await?;
         let mut startup = registry.batch_startup();
-        let reservation = registry.reserve(session_id).await?;
-        let id = reservation.id;
+        let res = registry.reserve(session_id).await?;
+        let id = res.id;
         let host_context = match host_context {
-            Some(host_context) => Some(host_context),
+            Some(ctx) => Some(ctx),
             None => registry.host_context_for_session(session_id).await,
         };
-        let router = if fork { None } else { registry.spawn_router() };
-        let route = if let Some(router) = &router {
-            let route = router
-                .resolve_spawn(
-                    session_id,
-                    &role,
-                    &task,
-                    options.clone(),
-                    host_context.as_deref(),
-                )
-                .await?;
-            route.validate(options.clone())?;
-            Some(route)
-        } else {
-            None
-        };
+        let router = (!fork).then(|| registry.spawn_router()).flatten();
+        let route = resolve_route(
+            &router,
+            session_id,
+            &role,
+            &task,
+            &options,
+            host_context.as_deref(),
+        )
+        .await?;
         let options = if fork {
             options
         } else {
@@ -1273,13 +1254,13 @@ fn start_child<'a>(
                 &policy_parent,
                 route
                     .as_ref()
-                    .map_or_else(|| options.clone(), |route| route.options(options.clone())),
+                    .map_or_else(|| options.clone(), |r| r.options(options.clone())),
             )?
         };
         let call_id = called.map(Called::id);
         let nested = match called {
             Some(Called::Nested(call)) => Some(call),
-            Some(Called::Direct(_)) | None => None,
+            _ => None,
         };
         let ledger = match called {
             None | Some(Called::Nested(_)) => registry.facts_spawns(session_id).await?,
@@ -1296,14 +1277,14 @@ fn start_child<'a>(
             _ => options,
         };
         let (child, events) = if fork {
-            let request = match &session {
+            let req = match &session {
                 Some(session) => ForkRequest::latest().session_id(session.clone()),
                 None => ForkRequest::latest(),
             };
-            parent.fork(request).await?
+            parent.fork(req).await?
         } else {
             parent
-                .spawn_with_host_context(options.clone(), host_context.as_ref().map(Arc::clone))
+                .spawn_with_host_context(options.clone(), host_context.clone())
                 .await?
         };
         if ledger.is_some()
@@ -1312,30 +1293,12 @@ fn start_child<'a>(
             child.abandon_created().await;
             return Err(error);
         }
-        let (model, thinking, reasoning_mode) = match child_settings(
+        let (model, thinking, reasoning_mode) = child_settings_or_abandon(
             &child,
             (!fork).then_some((registry.as_ref(), &policy_parent)),
         )
-        .await
-        {
-            Ok(settings) => settings,
-            Err(error) => {
-                child.abandon_created().await;
-                return Err(error.into());
-            }
-        };
-        if let (Some(router), Some(route)) = (&router, &route)
-            && let Err(error) = router.bind(
-                session_id,
-                child.session_id(),
-                route.reference(),
-                host_context.as_deref(),
-            )
-        {
-            let _ = child.shutdown().await;
-            return Err(error.into());
-        }
-        let caller = session_id;
+        .await?;
+        bind_child_route(&router, &route, session_id, &child, host_context.as_deref()).await?;
         let spawned = match (&ledger, call_id) {
             (Some(ledger), _) => {
                 let spawn = crate::facts::Spawn {
@@ -1354,33 +1317,34 @@ fn start_child<'a>(
                     return Err(error);
                 }
                 Some(super::durable::Spawned {
-                    session: caller.to_owned(),
+                    session: session_id.to_owned(),
                     call: nested.map_or_else(|| ledger.call(0), str::to_owned),
                 })
             }
             (None, Some(call)) => Some(super::durable::Spawned {
-                session: caller.to_owned(),
+                session: session_id.to_owned(),
                 call: call.to_owned(),
             }),
             (None, None) => None,
         };
-        let session_id = child.session_id().to_string();
+        let child_session = child.session_id().to_string();
         let descriptor = AgentDescriptor {
             id,
-            session_id: session_id.clone(),
-            role: role.clone(),
+            session_id: child_session.clone(),
+            role,
             task: task.clone(),
-            parent: reservation.parent,
-            model: model.clone(),
+            parent: res.parent,
+            model,
             thinking,
             reasoning_mode,
             budget_usd: budget,
         };
+        let report = AgentStartReport::running(&descriptor);
         let (start_events, events_ready) = oneshot::channel();
         let event_task = forward_events(
-            reservation.root_session_id.clone(),
+            res.root_session_id.clone(),
             id,
-            reservation.parent,
+            res.parent,
             events,
             events_ready,
             Arc::downgrade(registry),
@@ -1388,7 +1352,7 @@ fn start_child<'a>(
         );
         let marks = registry
             .insert(
-                reservation.root_session_id.clone(),
+                res.root_session_id.clone(),
                 descriptor.clone(),
                 host_context,
                 child,
@@ -1397,17 +1361,16 @@ fn start_child<'a>(
                 spawned,
             )
             .await?;
-        startup.track(&reservation.root_session_id, id);
-        registry.send(&reservation.root_session_id, AgentUpdate::Added(descriptor));
+        startup.track(&res.root_session_id, id);
+        registry.send(&res.root_session_id, AgentUpdate::Added(descriptor));
         let _ = start_events.send((0, marks));
-        let brief = match registry.briefed(&session_id, &task).await {
+        let brief = match registry.briefed(&child_session, &task).await {
             Ok(brief) => brief,
             Err(error) => return Err(startup.fail(error).await.into()),
         };
-
         if let Err(error) = registry
             .launch_initial_turn(
-                &reservation.root_session_id,
+                &res.root_session_id,
                 id,
                 agent_prompt(id, &brief, budget),
                 capacity,
@@ -1417,15 +1380,7 @@ fn start_child<'a>(
             return Err(startup.fail(error).await.into());
         }
         startup.commit().await?;
-        Ok(AgentStartReport {
-            agent_id: id,
-            role,
-            status: AgentStatus::Running,
-            model,
-            thinking,
-            reasoning_mode,
-            budget_usd: budget,
-        })
+        Ok(report)
     })
 }
 
@@ -1438,13 +1393,12 @@ async fn record_one(
     } else {
         crate::sim::Mutation::FactsBatchSpawnUnlogged
     };
-    if crate::sim::mutated(unlogged) {
-        return Ok(());
+    if !crate::sim::mutated(unlogged) {
+        ledger
+            .record(&[spawn])
+            .await
+            .map_err(std::io::Error::other)?;
     }
-    ledger
-        .record(&[spawn])
-        .await
-        .map_err(std::io::Error::other)?;
     Ok(())
 }
 
@@ -1460,15 +1414,8 @@ async fn enqueue_child(
     call_id: &str,
     nested: bool,
 ) -> AgentToolResult<AgentStartReport> {
-    if let Some(budget) = budget {
-        admit_budget(registry, session_id, budget).await?;
-    }
-    registry.register_handle(parent.clone());
-    let policy_parent = spawn_parent(parent, registry, session_id).await?;
-    registry.spawn_policy().admit_reasoning_mode(
-        &policy_parent,
-        options.selected_reasoning_mode().unwrap_or_default(),
-    )?;
+    let policy_parent =
+        prepare_spawn(parent, registry, session_id, &options, budget, false).await?;
     let AgentTask {
         role,
         task,
@@ -1480,16 +1427,15 @@ async fn enqueue_child(
         None => admit_options(&registry.spawn_policy(), &policy_parent, options.clone())?,
     };
     registry.admit_spawn(session_id).await?;
-    let ledger = match nested
-        && !crate::sim::mutated(crate::sim::Mutation::FactsQueuedSpawnUnlogged)
-    {
-        true => registry.facts_spawns(session_id).await?,
-        false => None,
+    let ledger = if nested && !crate::sim::mutated(crate::sim::Mutation::FactsQueuedSpawnUnlogged) {
+        registry.facts_spawns(session_id).await?
+    } else {
+        None
     };
-    let reservation = registry.reserve(session_id).await?;
-    let id = reservation.id;
+    let res = registry.reserve(session_id).await?;
+    let id = res.id;
     let host_context = match host_context {
-        Some(host_context) => Some(host_context),
+        Some(ctx) => Some(ctx),
         None => registry.host_context_for_session(session_id).await,
     };
     if let Some(ledger) = &ledger {
@@ -1517,17 +1463,18 @@ async fn enqueue_child(
                 .facts_child(session_id, Some(call_id))
                 .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string()),
         },
-        role: role.clone(),
+        role,
         task,
-        parent: reservation.parent,
+        parent: res.parent,
         model: admitted.selected_harness_model(),
         thinking: admitted.selected_thinking(),
         reasoning_mode: admitted.selected_reasoning_mode().unwrap_or_default(),
         budget_usd: budget,
     };
+    let report = AgentStartReport::running(&descriptor);
     registry
         .insert_unstarted(
-            reservation.root_session_id.clone(),
+            res.root_session_id.clone(),
             descriptor.clone(),
             host_context,
             contract,
@@ -1542,19 +1489,8 @@ async fn enqueue_child(
             },
         )
         .await?;
-    registry.send(
-        &reservation.root_session_id,
-        AgentUpdate::Added(descriptor.clone()),
-    );
-    Ok(AgentStartReport {
-        agent_id: id,
-        role,
-        status: AgentStatus::Running,
-        model: descriptor.model,
-        thinking: descriptor.thinking,
-        reasoning_mode: descriptor.reasoning_mode,
-        budget_usd: budget,
-    })
+    registry.send(&res.root_session_id, AgentUpdate::Added(descriptor));
+    Ok(report)
 }
 
 #[inline(never)]
@@ -1599,27 +1535,21 @@ fn build_unstarted<'a>(
         let policy_parent = spawn_parent(&parent, registry, &child.parent_session).await?;
         let options = child.unstarted.options(&child.descriptor.session_id);
         let router = registry.spawn_router();
-        let route = if let Some(router) = &router {
-            let route = router
-                .resolve_spawn(
-                    &child.parent_session,
-                    &child.descriptor.role,
-                    &child.descriptor.task,
-                    options.clone(),
-                    child.host_context.as_deref(),
-                )
-                .await?;
-            route.validate(options.clone())?;
-            Some(route)
-        } else {
-            None
-        };
+        let route = resolve_route(
+            &router,
+            &child.parent_session,
+            &child.descriptor.role,
+            &child.descriptor.task,
+            &options,
+            child.host_context.as_deref(),
+        )
+        .await?;
         let options = admit_options(
             &registry.spawn_policy(),
             &policy_parent,
             route
                 .as_ref()
-                .map_or_else(|| options.clone(), |route| route.options(options.clone())),
+                .map_or_else(|| options.clone(), |r| r.options(options.clone())),
         )?
         .session_id(&child.descriptor.session_id);
         let schema = OutputContract::compile(&child.output_schema)?.into_schema();
@@ -1648,24 +1578,15 @@ fn build_unstarted<'a>(
             }
         };
         let (model, thinking, reasoning_mode) =
-            match child_settings(&agent, Some((registry.as_ref(), &policy_parent))).await {
-                Ok(settings) => settings,
-                Err(error) => {
-                    agent.abandon_created().await;
-                    return Err(error.into());
-                }
-            };
-        if let (Some(router), Some(route)) = (&router, &route)
-            && let Err(error) = router.bind(
-                &child.parent_session,
-                agent.session_id(),
-                route.reference(),
-                child.host_context.as_deref(),
-            )
-        {
-            let _ = agent.shutdown().await;
-            return Err(error.into());
-        }
+            child_settings_or_abandon(&agent, Some((registry.as_ref(), &policy_parent))).await?;
+        bind_child_route(
+            &router,
+            &route,
+            &child.parent_session,
+            &agent,
+            child.host_context.as_deref(),
+        )
+        .await?;
         registry
             .attach_started(
                 root_session_id,
@@ -1709,12 +1630,11 @@ async fn admit_budget(
     if budget.nano_usd() == 0 {
         return Err("budget_usd must be more than 0".into());
     }
-    let bound = registry
+    if let Some((owner, limit)) = registry
         .budgets(session_id)
         .await
         .into_iter()
-        .min_by_key(|(_, limit)| limit.nano_usd());
-    if let Some((owner, limit)) = bound
+        .min_by_key(|(_, limit)| limit.nano_usd())
         && budget.nano_usd() > limit.nano_usd()
     {
         return Err(format!(
@@ -1737,18 +1657,18 @@ impl Tool for SpawnAgent {
         let Some(registry) = self.registry.upgrade() else {
             return spawn_agent_definition(SpawnPolicy::default(), self.code_mode);
         };
-        let latest = registry.spawn_policy.read(|policy| {
+        let cached = registry.spawn_policy.read(|policy| {
             LATEST.read(|latest| {
                 latest
                     .as_ref()
-                    .filter(|latest| {
-                        std::ptr::eq(Arc::as_ptr(&latest.policy), policy)
-                            && latest.code_mode == self.code_mode
+                    .filter(|l| {
+                        std::ptr::eq(Arc::as_ptr(&l.policy), policy)
+                            && l.code_mode == self.code_mode
                     })
-                    .map(|latest| latest.definition.clone())
+                    .map(|l| l.definition.clone())
             })
         });
-        if let Some(definition) = latest {
+        if let Some(definition) = cached {
             return definition;
         }
         let policy = registry.spawn_policy.get();
@@ -1761,22 +1681,32 @@ impl Tool for SpawnAgent {
         definition
     }
 
-    recovers!(self, input, context, self.spawn(input, context, true));
-
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
+    fn execute<'a, 'b, 'c>(
+        &'a self,
         input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> nanocode_tool_contracts::ToolCallFuture<'async_trait, ToolResult>
+        context: ToolContext<'b>,
+    ) -> ToolCallFuture<'c, ToolResult>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
     {
-        Box::pin(async move {
-            let output: ToolResult = { self.spawn(input, context, false).await };
-            output
-        })
+        Box::pin(self.spawn(input, context, false))
+    }
+
+    fn recover<'a, 'b, 'c>(
+        &'a self,
+        input: ToolInput,
+        context: ToolContext<'b>,
+    ) -> Option<ToolCallFuture<'c, Option<ToolOutput>>>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        Some(Box::pin(async move {
+            Some(answered(self.spawn(input, context, true).await))
+        }))
     }
 }
 
@@ -1794,24 +1724,22 @@ fn spawn_agent_definition(mut policy: SpawnPolicy, code_mode: bool) -> ToolDefin
         provider.note = None;
     }
     let key = format!("{policy:?} {code_mode}");
-    if let Some(definition) = DEFINITIONS.read(|definitions| definitions.get(&key).cloned()) {
+    if let Some(definition) = DEFINITIONS.read(|d| d.get(&key).cloned()) {
         return definition;
     }
-    let description = format!(
-        "Starts a reusable clean-room subagent without inherited conversation history and immediately returns its ID. When the root agent is durable, the task tree survives runtime restarts with the same IDs and interrupted children resume from their latest committed checkpoint; otherwise children are dropped when the parent runtime restarts. Delegate meaningful, separable work and handle trivial or tightly coupled work directly. {}Do not repeat delegated work; double-check results against the relevant evidence before relying on them. Use output contracts that expose the fields downstream stages need, keep concurrent write scopes disjoint, and own final synthesis and verification.",
-        match code_mode {
-            true =>
-                "When Code Mode is available, build multi-agent pipelines in it: start independent subtasks in parallel, await and reduce their results, then dispatch dependent stages. ",
-            false =>
-                "Start independent subtasks in parallel, wait for and reduce their results, then dispatch dependent stages. ",
-        }
-    );
-    let description = match policy.providers {
-        Some(_) => format!(
-            "{description} A model a provider serves runs as <provider>/<model>, paid as that provider charges (list_models lists them), so a question about models or providers can be answered by spawning a subagent on each."
-        ),
-        None => description,
+    let middle = if code_mode {
+        "When Code Mode is available, build multi-agent pipelines in it: start independent subtasks in parallel, await and reduce their results, then dispatch dependent stages. "
+    } else {
+        "Start independent subtasks in parallel, wait for and reduce their results, then dispatch dependent stages. "
     };
+    let tail = if policy.providers.is_some() {
+        " A model a provider serves runs as <provider>/<model>, paid as that provider charges (list_models lists them), so a question about models or providers can be answered by spawning a subagent on each."
+    } else {
+        ""
+    };
+    let description = format!(
+        "Starts a reusable clean-room subagent without inherited conversation history and immediately returns its ID. When the root agent is durable, the task tree survives runtime restarts with the same IDs and interrupted children resume from their latest committed checkpoint; otherwise children are dropped when the parent runtime restarts. Delegate meaningful, separable work and handle trivial or tightly coupled work directly. {middle}Do not repeat delegated work; double-check results against the relevant evidence before relying on them. Use output contracts that expose the fields downstream stages need, keep concurrent write scopes disjoint, and own final synthesis and verification.{tail}"
+    );
     let definition = ToolDefinition::function(
         SPAWN_AGENT_TOOL,
         description,
@@ -1821,50 +1749,33 @@ fn spawn_agent_definition(mut policy: SpawnPolicy, code_mode: bool) -> ToolDefin
     .with_output_schema(nanocode_tool_contracts::lazy_json_schema!(
         spawn_agent_output_schema()
     ));
-    DEFINITIONS.update(|definitions| {
-        definitions.insert(key.clone(), definition.clone());
+    DEFINITIONS.update(|d| {
+        d.insert(key.clone(), definition.clone());
     });
     definition
 }
 
 impl SpawnAgent {
     async fn spawn(&self, input: ToolInput, context: ToolContext<'_>, resumed: bool) -> ToolResult {
-        if resumed {
-            let registry = self
-                .registry
-                .upgrade()
-                .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
-            if let Some(descriptor) = registry
+        let registry = live_registry(&self.registry)?;
+        if resumed
+            && let Some(descriptor) = registry
                 .respawned(context.session_id(), context.call_id())
                 .await?
-            {
-                registry
-                    .spawned_in_turn(context.session_id(), descriptor.id)
-                    .await;
-                return json_output(&AgentStartReport {
-                    agent_id: descriptor.id,
-                    role: descriptor.role,
-                    status: AgentStatus::Running,
-                    model: descriptor.model,
-                    thinking: descriptor.thinking,
-                    reasoning_mode: descriptor.reasoning_mode,
-                    budget_usd: descriptor.budget_usd,
-                });
-            }
+        {
+            registry
+                .spawned_in_turn(context.session_id(), descriptor.id)
+                .await;
+            return json_output(&AgentStartReport::running(&descriptor));
         }
-        let registry = self
-            .registry
-            .upgrade()
-            .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
         registry.load_providers().await;
         let policy = registry.spawn_policy();
         let (task, options, budget) = input
             .decode_json::<SpawnAgentTask>()?
             .into_parts_with_parent(Some(self.parent.harness_family()), &policy)?;
         let host_context = context.host_context().map(Arc::<str>::from);
-        let lineage = Arc::clone(&registry);
-        if registry.queues_spawns() {
-            let report = enqueue_child(
+        let report = if registry.queues_spawns() {
+            enqueue_child(
                 &self.parent,
                 &registry,
                 context.session_id(),
@@ -1875,34 +1786,33 @@ impl SpawnAgent {
                 context.call_id(),
                 context.deferred_output(),
             )
-            .await?;
-            lineage
-                .spawned_in_turn(context.session_id(), report.agent_id)
-                .await;
-            return json_output(&report);
-        }
-        let capacity = registry.reserve_turn().await?;
-        let report = {
+            .await?
+        } else {
+            let capacity = registry.reserve_turn().await?;
             let parent = self.parent.clone();
+            let reg = Arc::clone(&registry);
             let session_id = context.session_id().to_owned();
             let call_id = context.call_id().to_owned();
             let nested = context.deferred_output();
             let pending = super::platform::spawn(async move {
+                let called = if nested {
+                    Called::Nested(&call_id)
+                } else {
+                    Called::Direct(&call_id)
+                };
                 start_child(
                     &parent,
-                    &registry,
+                    &reg,
                     &session_id,
                     task,
-                    options,
-                    budget,
-                    host_context,
-                    false,
-                    Some(capacity),
-                    Some(if nested {
-                        Called::Nested(&call_id)
-                    } else {
-                        Called::Direct(&call_id)
-                    }),
+                    StartArgs {
+                        options,
+                        budget,
+                        host_context,
+                        fork: false,
+                        capacity: Some(capacity),
+                        called: Some(called),
+                    },
                 )
                 .await
             });
@@ -1911,7 +1821,7 @@ impl SpawnAgent {
                 .await
                 .map_err(|_| std::io::Error::other("subagent startup was cancelled"))??
         };
-        lineage
+        registry
             .spawned_in_turn(context.session_id(), report.agent_id)
             .await;
         json_output(&report)
@@ -1921,14 +1831,25 @@ impl SpawnAgent {
 fn memoized(key: &'static str, build: impl FnOnce() -> ToolDefinition) -> ToolDefinition {
     static DEFINITIONS: LazyLock<Atom<HashMap<&'static str, ToolDefinition>>> =
         LazyLock::new(Atom::default);
-    if let Some(definition) = DEFINITIONS.read(|definitions| definitions.get(key).cloned()) {
+    if let Some(definition) = DEFINITIONS.read(|d| d.get(key).cloned()) {
         return definition;
     }
     let definition = build();
-    DEFINITIONS.update(|definitions| {
-        definitions.insert(key, definition.clone());
+    DEFINITIONS.update(|d| {
+        d.insert(key, definition.clone());
     });
     definition
+}
+
+fn unique_nullable(items: impl IntoIterator<Item = Value>) -> Value {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out.push(Value::Null);
+    Value::Array(out)
 }
 
 fn spawn_agent_parameters_for(policy: &SpawnPolicy) -> Value {
@@ -1936,42 +1857,25 @@ fn spawn_agent_parameters_for(policy: &SpawnPolicy) -> Value {
     let mut parameters = PARAMETERS.clone();
     let properties = &mut parameters["properties"];
     if let Some(models) = policy.offered_models() {
-        let mut names = Vec::new();
-        for model in models {
-            let name = json!(model.as_str());
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        names.push(Value::Null);
-        let mut families = Vec::new();
-        for model in models {
-            let family = json!(model.family().as_str());
-            if !families.contains(&family) {
-                families.push(family);
-            }
-        }
-        families.push(Value::Null);
-        properties["model"]["enum"] = Value::Array(names);
-        properties["harness"]["enum"] = Value::Array(families);
+        properties["model"]["enum"] = unique_nullable(models.iter().map(|m| json!(m.as_str())));
+        properties["harness"]["enum"] =
+            unique_nullable(models.iter().map(|m| json!(m.family().as_str())));
     }
     if policy.min_thinking.is_some() || policy.max_thinking.is_some() {
-        let mut levels = policy
-            .offered_thinking()
-            .into_iter()
-            .map(|thinking| json!(thinking.as_str()))
-            .collect::<Vec<_>>();
-        levels.push(Value::Null);
-        properties["thinking"]["enum"] = Value::Array(levels);
+        properties["thinking"]["enum"] = unique_nullable(
+            policy
+                .offered_thinking()
+                .into_iter()
+                .map(|t| json!(t.as_str())),
+        );
     }
     if policy.bounded_by_parent_thinking {
-        let description = format!(
-            "{} A subagent cannot request more effort than its spawning agent's own.",
-            properties["thinking"]["description"]
-                .as_str()
-                .unwrap_or_default()
-        );
-        properties["thinking"]["description"] = json!(description);
+        let base = properties["thinking"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        properties["thinking"]["description"] = json!(format!(
+            "{base} A subagent cannot request more effort than its spawning agent's own."
+        ));
     }
     if let Some(default_model) = &policy.default_model {
         properties["harness"]["description"] = json!(format!(
@@ -1988,16 +1892,15 @@ fn spawn_agent_parameters_for(policy: &SpawnPolicy) -> Value {
     if let Some(providers) = &policy.providers {
         let offered = providers
             .iter()
-            .map(|provider| format!("{}/ ({})", provider.name, provider.about))
+            .map(|p| format!("{}/ ({})", p.name, p.about))
             .collect::<Vec<_>>()
             .join("; ");
-        let description = format!(
-            "{} A model reached through a provider is named <provider>/<model>: {offered}; list_models lists their models.",
-            parameters["properties"]["model"]["description"]
-                .as_str()
-                .unwrap_or_default()
-        );
-        parameters["properties"]["model"]["description"] = json!(description);
+        let base = parameters["properties"]["model"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        parameters["properties"]["model"]["description"] = json!(format!(
+            "{base} A model reached through a provider is named <provider>/<model>: {offered}; list_models lists their models."
+        ));
     }
     if policy.budgets {
         parameters["properties"]["budget_usd"] = json!({
@@ -2011,94 +1914,27 @@ fn spawn_agent_parameters_for(policy: &SpawnPolicy) -> Value {
     parameters
 }
 
-fn schema(text: &str) -> Value {
-    serde_json::from_str(text).expect("subagent tool schemas are valid JSON")
-}
-
 fn spawn_agent_parameters() -> Value {
     schema(
-        r##"{
-        "type": "object",
-        "properties": {
-            "role": { "type": "string", "description": "A short role describing the subagent's specialty." },
-            "task": { "type": "string", "description": "A complete, focused task for the subagent." },
-            "harness": {
-                "type": ["string", "null"],
-                "description": "Native agent-loop family; null inherits the parent's family. A family switch selects that family's defaults."
-            },
-            "model": {
-                "type": ["string", "null"],
-                "description": "Model must belong to the selected harness. Null inherits within the same family; a family switch uses its default model."
-            },
-            "thinking": {
-                "type": ["string", "null"],
-                "enum": ["none", "low", "medium", "high", "xhigh", "max", null],
-                "description": "Reasoning override; null inherits the parent's level for the same model and uses the child model's default otherwise."
-            },
-            "reasoning_mode": {
-                "type": ["string", "null"],
-                "enum": ["standard", "pro", null],
-                "description": "Preferred reasoning mode; null selects standard. Pro requires authority before unsupported models resolve to standard. A child's actual mode bounds its descendants."
-            },
-            "output_contract": {
-                "anyOf": [{ "$ref": "#/$defs/node" }, { "type": "null" }],
-                "description": "The shape of the value the subagent returns with submit_result; null returns a plain string."
-            }
-        },
-        "required": ["role", "task", "harness", "model", "thinking", "reasoning_mode", "output_contract"],
-        "additionalProperties": false,
-        "$defs": {
-            "node": { "anyOf": [
-                { "$ref": "#/$defs/object" },
-                { "$ref": "#/$defs/array" },
-                { "$ref": "#/$defs/string_enum" },
-                { "$ref": "#/$defs/scalar" }
-            ] },
-            "object": {
-                "type": "object",
-                "properties": {
-                    "kind": { "type": "string", "const": "object" },
-                    "fields": { "type": "array", "items": { "$ref": "#/$defs/field" } }
-                },
-                "required": ["kind", "fields"], "additionalProperties": false
-            },
-            "array": {
-                "type": "object",
-                "properties": {
-                    "kind": { "type": "string", "const": "array" },
-                    "items": { "$ref": "#/$defs/node" }
-                },
-                "required": ["kind", "items"], "additionalProperties": false
-            },
-            "string_enum": {
-                "type": "object",
-                "properties": {
-                    "kind": { "type": "string", "const": "string_enum" },
-                    "values": { "type": "array", "minItems": 1, "items": { "type": "string" } }
-                },
-                "required": ["kind", "values"], "additionalProperties": false
-            },
-            "scalar": {
-                "type": "object",
-                "properties": {
-                    "kind": { "type": "string", "enum": [
-                        "string", "integer", "number", "boolean", "null", "any"
-                    ] }
-                },
-                "required": ["kind"], "additionalProperties": false
-            },
-            "field": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "schema": { "$ref": "#/$defs/node" },
-                    "required": { "type": "boolean" }
-                },
-                "required": ["name", "schema", "required"], "additionalProperties": false
-            }
-        }
-    }"##,
+        r##"{"type":"object","properties":{"role":{"type":"string","description":"A short role describing the subagent's specialty."},"task":{"type":"string","description":"A complete, focused task for the subagent."},"harness":{"type":["string","null"],"description":"Native agent-loop family; null inherits the parent's family. A family switch selects that family's defaults."},"model":{"type":["string","null"],"description":"Model must belong to the selected harness. Null inherits within the same family; a family switch uses its default model."},"thinking":{"type":["string","null"],"enum":["none","low","medium","high","xhigh","max",null],"description":"Reasoning override; null inherits the parent's level for the same model and uses the child model's default otherwise."},"reasoning_mode":{"type":["string","null"],"enum":["standard","pro",null],"description":"Preferred reasoning mode; null selects standard. Pro requires authority before unsupported models resolve to standard. A child's actual mode bounds its descendants."},"output_contract":{"anyOf":[{"$ref":"#/$defs/node"},{"type":"null"}],"description":"The shape of the value the subagent returns with submit_result; null returns a plain string."}},"required":["role","task","harness","model","thinking","reasoning_mode","output_contract"],"additionalProperties":false,"$defs":{"node":{"anyOf":[{"$ref":"#/$defs/object"},{"$ref":"#/$defs/array"},{"$ref":"#/$defs/string_enum"},{"$ref":"#/$defs/scalar"}]},"object":{"type":"object","properties":{"kind":{"type":"string","const":"object"},"fields":{"type":"array","items":{"$ref":"#/$defs/field"}}},"required":["kind","fields"],"additionalProperties":false},"array":{"type":"object","properties":{"kind":{"type":"string","const":"array"},"items":{"$ref":"#/$defs/node"}},"required":["kind","items"],"additionalProperties":false},"string_enum":{"type":"object","properties":{"kind":{"type":"string","const":"string_enum"},"values":{"type":"array","minItems":1,"items":{"type":"string"}}},"required":["kind","values"],"additionalProperties":false},"scalar":{"type":"object","properties":{"kind":{"type":"string","enum":["string","integer","number","boolean","null","any"]}},"required":["kind"],"additionalProperties":false},"field":{"type":"object","properties":{"name":{"type":"string"},"schema":{"$ref":"#/$defs/node"},"required":{"type":"boolean"}},"required":["name","schema","required"],"additionalProperties":false}}}"##,
     )
+}
+
+#[derive(Clone, Copy)]
+enum ToolKind {
+    SubmitResult,
+    SendAgentMessage,
+    ListModels,
+    ListAgentModels,
+    ListAgents,
+    WaitAgent,
+    InterruptAgent,
+    CloseAgent,
+}
+
+struct RegistryTool {
+    registry: Weak<Registry>,
+    kind: ToolKind,
 }
 
 #[derive(Deserialize)]
@@ -2107,186 +1943,236 @@ struct SubmitResultArgs {
     output: Value,
 }
 
-struct SubmitResult {
-    registry: Weak<Registry>,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelQuery {
+    #[serde(default)]
+    query: Option<String>,
 }
 
-impl Tool for SubmitResult {
-    fn definition(&self) -> ToolDefinition {
-        memoized(SUBMIT_RESULT_TOOL, || {
-            ToolDefinition::function(
-            SUBMIT_RESULT_TOOL,
-            "Submits the current child subagent turn's final JSON output. Supply only output matching the task schema. After an accepted receipt, send a brief final assistant message with no further tool calls; do not finish with an empty response. If superseded, incorporate pending instructions and submit the updated result. Invalid values can be corrected and retried.",
-            nanocode_tool_contracts::json_schema!({
-                "type": "object",
-                "properties": {
-                    "output": {
-                        "anyOf": [
-                            { "type": "object" }, { "type": "array", "items": {} },
-                            { "type": "string" }, { "type": "number" },
-                            { "type": "boolean" }, { "type": "null" }
-                        ],
-                        "description": "The final JSON value required by this agent's output schema. Pass objects and arrays directly, not as JSON-encoded strings. Use a string only when the output schema permits a string. A JSON-encoded object or array is decoded once only if it matches the required schema; the receipt reports decoded_json_text."
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
 
-                    }
-                },
-                "required": ["output"],
-                "additionalProperties": false
+impl Tool for RegistryTool {
+    fn definition(&self) -> ToolDefinition {
+        match self.kind {
+            ToolKind::SubmitResult => memoized(SUBMIT_RESULT_TOOL, || {
+                ToolDefinition::function(
+                    SUBMIT_RESULT_TOOL,
+                    "Submits the current child subagent turn's final JSON output. Supply only output matching the task schema. After an accepted receipt, send a brief final assistant message with no further tool calls; do not finish with an empty response. If superseded, incorporate pending instructions and submit the updated result. Invalid values can be corrected and retried.",
+                    schema(r##"{"type":"object","properties":{"output":{"anyOf":[{"type":"object"},{"type":"array","items":{}},{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}],"description":"The final JSON value required by this agent's output schema. Pass objects and arrays directly, not as JSON-encoded strings. Use a string only when the output schema permits a string. A JSON-encoded object or array is decoded once only if it matches the required schema; the receipt reports decoded_json_text."}},"required":["output"],"additionalProperties":false}"##),
+                )
+                .with_output_schema(schema(r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"status":{"type":"string","enum":["accepted","superseded"]},"durable":{"type":"boolean"},"note":{"type":"string"},"next":{"type":"string"},"decoded_json_text":{"type":"boolean","const":true}},"required":["accepted","status"],"additionalProperties":false}"##))
             }),
-        )
-        .with_output_schema(nanocode_tool_contracts::json_schema!({
-            "type": "object",
-            "properties": {
-                "accepted": { "type": "boolean" },
-                "status": { "type": "string", "enum": ["accepted", "superseded"] },
-                "durable": { "type": "boolean" },
-                "note": { "type": "string" },
-                "next": { "type": "string" },
-                "decoded_json_text": { "type": "boolean", "const": true }
-            },
-            "required": ["accepted", "status"],
-            "additionalProperties": false
-        }))
-        })
-    }
-
-    recovers!(self, input, context, self.submit(input, context, true));
-
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> nanocode_tool_contracts::ToolCallFuture<'async_trait, ToolResult>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let output: ToolResult = { self.submit(input, context, false).await };
-            output
-        })
-    }
-}
-
-impl SubmitResult {
-    async fn submit(
-        &self,
-        input: ToolInput,
-        context: ToolContext<'_>,
-        resumed: bool,
-    ) -> ToolResult {
-        let SubmitResultArgs { output } = input.decode_json()?;
-        let registry = self
-            .registry
-            .upgrade()
-            .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
-        let (outcome, durable) = registry
-            .submit_result_durably(
-                context.session_id(),
-                context.instruction_revision(),
-                output,
-                resumed,
-            )
-            .await?;
-        let output = match outcome {
-            SubmissionOutcome::Accepted { decoded_json_text } => {
-                let mut receipt = json!({
-                    "accepted": true,
-                    "status": "accepted",
-                    "durable": durable,
-                    "next": "Your parent receives this result, not your final message. End the turn now with one short sentence and no tool calls.",
-                });
-                if !durable {
-                    receipt["note"] = json!(
-                        "Accepted in memory; not yet durable across a restart. Do not submit again."
-                    );
-                }
-                if decoded_json_text {
-                    receipt["decoded_json_text"] = json!(true);
-                }
-                receipt
-            }
-            SubmissionOutcome::Superseded => json!({ "accepted": false, "status": "superseded" }),
-        };
-        Ok(ToolOutput::from_json(output, true))
-    }
-}
-
-struct SendAgentMessage {
-    registry: Weak<Registry>,
-}
-
-impl Tool for SendAgentMessage {
-    fn definition(&self) -> ToolDefinition {
-        memoized(SEND_AGENT_MESSAGE_TOOL, || {
-            ToolDefinition::function(
-                SEND_AGENT_MESSAGE_TOOL,
-                "Sends a bounded directed message to any other agent in the same task tree. Deferred messages start an idle agent or queue for a later turn of the recipient. Do not wait in this turn for a message reply to a queued send. Urgent messages steer a running agent at its next safe model boundary. Delegate messages replace the recipient's assigned task, retain its output schema, and require management authority.",
-                nanocode_tool_contracts::lazy_json_schema!({
-                    let mut parameters = schema(
-                        r##"{
-                "type": "object",
-                "properties": {
-                    "agent_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "The recipient from list_agents. Any non-closing agent in the same task tree can receive coordination messages."
-                    },
-                    "message": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "The focused message body. The runtime enforces a 64 KiB UTF-8 limit."
-                    },
-                    "priority": {
-                        "type": "string",
-                        "enum": ["deferred", "urgent"],
-                        "default": "deferred",
-                        "description": "Urgent steers an active turn; deferred preserves turn boundaries. A queued deferred send waits for a later turn of the recipient."
-                    },
-                    "purpose": {
-                        "type": "string",
-                        "enum": ["delegate", "coordinate", "finding", "question", "reply"],
-                        "default": "coordinate",
-                        "description": "A typed coordination intent, independent of thread correlation. Reply requires in_reply_to and reverses the referenced message direction. Delegate is restricted to agents the sender can manage."
-                    },
-                    "in_reply_to": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Continue the referenced two-party thread without changing purpose. Non-reply messages may continue in either direction, including follow-ups to your own messages. With purpose=reply, answer a received message and reverse its direction."
+            ToolKind::SendAgentMessage => memoized(SEND_AGENT_MESSAGE_TOOL, || {
+                let mut params = schema(
+                    r##"{"type":"object","properties":{"agent_id":{"type":"integer","minimum":1,"description":"The recipient from list_agents. Any non-closing agent in the same task tree can receive coordination messages."},"message":{"type":"string","minLength":1,"description":"The focused message body. The runtime enforces a 64 KiB UTF-8 limit."},"priority":{"type":"string","enum":["deferred","urgent"],"default":"deferred","description":"Urgent steers an active turn; deferred preserves turn boundaries. A queued deferred send waits for a later turn of the recipient."},"purpose":{"type":"string","enum":["delegate","coordinate","finding","question","reply"],"default":"coordinate","description":"A typed coordination intent, independent of thread correlation. Reply requires in_reply_to and reverses the referenced message direction. Delegate is restricted to agents the sender can manage."},"in_reply_to":{"type":"integer","minimum":1,"description":"Continue the referenced two-party thread without changing purpose. Non-reply messages may continue in either direction, including follow-ups to your own messages. With purpose=reply, answer a received message and reverse its direction."}},"required":["agent_id","message"],"additionalProperties":false}"##,
+                );
+                params["properties"]["message"]["maxLength"] = MAX_MESSAGE_BYTES.into();
+                ToolDefinition::function(
+                    SEND_AGENT_MESSAGE_TOOL,
+                    "Sends a bounded directed message to any other agent in the same task tree. Deferred messages start an idle agent or queue for a later turn of the recipient. Do not wait in this turn for a message reply to a queued send. Urgent messages steer a running agent at its next safe model boundary. Delegate messages replace the recipient's assigned task, retain its output schema, and require management authority.",
+                    params,
+                )
+            }),
+            ToolKind::ListModels => memoized(LIST_MODELS_TOOL, || {
+                ToolDefinition::function(
+                    LIST_MODELS_TOOL,
+                    "Lists the models this host reaches through providers, each named <provider>/<model> with the harness that runs it, and what each provider is and how it is paid. Pass one as spawn_agent's model to run a subagent on it.",
+                    schema(
+                        r##"{"type":"object","properties":{"query":{"type":"string","description":"Lists only the models whose name contains this, ignoring case."}},"additionalProperties":false}"##,
+                    ),
+                )
+            }),
+            ToolKind::ListAgentModels => memoized(LIST_AGENT_MODELS_TOOL, || {
+                ToolDefinition::function(
+                    LIST_AGENT_MODELS_TOOL,
+                    "List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, and any selectable service tiers. No arguments.",
+                    schema(r##"{"type":"object","properties":{},"additionalProperties":false}"##),
+                )
+            }),
+            ToolKind::ListAgents => memoized(LIST_AGENTS_TOOL, || {
+                ToolDefinition::function(
+                    LIST_AGENTS_TOOL,
+                    "Lists agents in the same task tree in agent_id order. Pending, running, and recoverable interrupted agents are returned by default. Set include_completed to retrieve terminal statuses and completed results in status.output. After reuse or closure, last_output retains the latest completed result. In a large tree, page with limit: the result's next_after_agent_id, present while more agents remain, is the after_agent_id of the next page.",
+                    schema(
+                        r##"{"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"integer","minimum":1},"description":"Lists only these agents."},"include_output":{"type":"boolean","default":true,"description":"False omits status.output and last_output and leaves completions unread."},"include_completed":{"type":"boolean","default":false,"description":"Also includes completed, failed, closed, and nonrecoverable interrupted agents."},"include_self":{"type":"boolean","default":false,"description":"Includes the calling agent for topology inspection. Self-messaging remains unavailable."},"after_agent_id":{"type":"integer","minimum":0,"description":"Lists only agents whose agent_id is greater than this one."},"limit":{"type":"integer","minimum":1,"description":"Lists at most this many agents."}},"additionalProperties":false}"##,
+                    ),
+                )
+            }),
+            ToolKind::WaitAgent => {
+                let continues = self
+                    .registry
+                    .upgrade()
+                    .is_some_and(|registry| registry.continues_root());
+                let key = if continues {
+                    "wait_agent continued"
+                } else {
+                    WAIT_AGENT_TOOL
+                };
+                memoized(key, || {
+                    let mut description = "Waits until any requested subagent reaches a terminal status and returns a snapshot of every requested agent. The result includes pending, running, and closing agents; consumers must preserve those nonterminal agents and act only on completed, failed, interrupted, or closed entries. Each entry's status is an object; read its terminal state from status.state. Only results this caller has not yet received end the wait: already-reported terminal agents do not, so waiting again with the same IDs blocks for the next result. When every requested agent is terminal and already reported, the snapshot returns immediately; repeating that identical call errors because nothing is left to wait for. Use one call with multiple IDs instead of polling the workspace. Tasks are abbreviated. A completed entry omits status.output when this caller already received that result from an earlier wait_agent call or a completion notice; list_agents with include_completed=true returns it again.".to_owned();
+                    if continues {
+                        description.push_str(" Use wait_agent only while other work still needs this turn to stay alive. When the root agent has no other work and is only waiting on running direct children, end the turn instead of blocking on them: the runtime continues the root when any direct child completes, fails, or is interrupted. Subagents are not continued by their children, so a subagent keeps its turn alive until it can submit its result.");
                     }
-                },
-                "required": ["agent_id", "message"],
-                "additionalProperties": false
-            }"##,
-                    );
-                    parameters["properties"]["message"]["maxLength"] = MAX_MESSAGE_BYTES.into();
-                    parameters
-                }),
-            )
-        })
+                    ToolDefinition::function(
+                        WAIT_AGENT_TOOL,
+                        description,
+                        schema(r##"{"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"integer","minimum":1},"minItems":1,"description":"Agent IDs returned by spawn_agent. Waiting returns when any one becomes terminal."},"timeout_ms":{"type":"integer","minimum":1,"description":"Wait in milliseconds. Defaults to 30000."}},"required":["agent_ids"],"additionalProperties":false}"##),
+                    )
+                    .with_output_schema(wait_agent_output_schema())
+                })
+            }
+            ToolKind::InterruptAgent => memoized("interrupt_agent", || {
+                lifecycle_definition(
+                    "interrupt_agent",
+                    "Interrupts an agent's active turn and every active descendant, waits for their model and tool resources to stop, and keeps the sessions reusable within the running parent runtime.",
+                )
+            }),
+            ToolKind::CloseAgent => memoized("close_agent", || {
+                lifecycle_definition(
+                    "close_agent",
+                    "Closes an agent and its entire descendant subtree, waiting for active model and tool resources to stop before returning. Closed agents remain inspectable within the running parent runtime but are not reusable.",
+                )
+            }),
+        }
     }
 
-    recovers!(self, input, context, self.send(input, context, true));
-
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
+    fn execute<'a, 'b, 'c>(
+        &'a self,
         input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> nanocode_tool_contracts::ToolCallFuture<'async_trait, ToolResult>
+        context: ToolContext<'b>,
+    ) -> ToolCallFuture<'c, ToolResult>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
     {
-        Box::pin(async move {
-            let output: ToolResult = { self.send(input, context, false).await };
-            output
-        })
+        Box::pin(self.run(input, context, false))
+    }
+
+    fn recover<'a, 'b, 'c>(
+        &'a self,
+        input: ToolInput,
+        context: ToolContext<'b>,
+    ) -> Option<ToolCallFuture<'c, Option<ToolOutput>>>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        Some(Box::pin(async move {
+            Some(answered(self.run(input, context, true).await))
+        }))
     }
 }
 
-impl SendAgentMessage {
+fn lifecycle_definition(name: &str, description: &str) -> ToolDefinition {
+    ToolDefinition::function(
+        name,
+        description,
+        schema(
+            r##"{"type":"object","properties":{"agent_id":{"type":"integer","minimum":1,"description":"The root of the subagent subtree to stop."}},"required":["agent_id"],"additionalProperties":false}"##,
+        ),
+    )
+}
+
+impl RegistryTool {
+    async fn run(&self, input: ToolInput, context: ToolContext<'_>, resumed: bool) -> ToolResult {
+        match self.kind {
+            ToolKind::SubmitResult => {
+                let SubmitResultArgs { output } = input.decode_json()?;
+                let registry = live_registry(&self.registry)?;
+                let (outcome, durable) = registry
+                    .submit_result_durably(
+                        context.session_id(),
+                        context.instruction_revision(),
+                        output,
+                        resumed,
+                    )
+                    .await?;
+                let value = match outcome {
+                    SubmissionOutcome::Accepted { decoded_json_text } => {
+                        let mut receipt = json!({
+                            "accepted": true,
+                            "status": "accepted",
+                            "durable": durable,
+                            "next": "Your parent receives this result, not your final message. End the turn now with one short sentence and no tool calls.",
+                        });
+                        if !durable {
+                            receipt["note"] = json!(
+                                "Accepted in memory; not yet durable across a restart. Do not submit again."
+                            );
+                        }
+                        if decoded_json_text {
+                            receipt["decoded_json_text"] = json!(true);
+                        }
+                        receipt
+                    }
+                    SubmissionOutcome::Superseded => {
+                        json!({ "accepted": false, "status": "superseded" })
+                    }
+                };
+                Ok(ToolOutput::from_json(value, true))
+            }
+            ToolKind::SendAgentMessage => self.send(input, context, resumed).await,
+            ToolKind::ListModels => {
+                let ModelQuery { query } = input.decode_json()?;
+                let query = query.unwrap_or_default().to_lowercase();
+                let registry = live_registry(&self.registry)?;
+                registry.load_providers().await;
+                let policy = registry.spawn_policy();
+                let providers: Vec<Value> = policy
+                    .providers
+                    .iter()
+                    .flatten()
+                    .map(|p| {
+                        let models: Vec<Value> = p
+                            .models
+                            .iter()
+                            .map(|m| (format!("{}/{}", p.name, m.as_str()), m.family()))
+                            .filter(|(name, _)| name.to_lowercase().contains(&query))
+                            .map(|(model, harness)| json!({ "model": model, "harness": harness }))
+                            .collect();
+                        let mut obj = json!({ "name": p.name, "about": p.about, "models": models });
+                        if let Some(note) = &p.note {
+                            obj["note"] = json!(note);
+                        }
+                        obj
+                    })
+                    .collect();
+                Ok(ToolOutput::from_json(
+                    json!({ "providers": providers }),
+                    true,
+                ))
+            }
+            ToolKind::ListAgentModels => {
+                let EmptyArgs {} = input.decode_json()?;
+                let registry = live_registry(&self.registry)?;
+                Ok(ToolOutput::text(agent_model_listing(
+                    &registry.spawn_policy(),
+                )))
+            }
+            ToolKind::ListAgents => self.list(input, context).await,
+            ToolKind::WaitAgent => self.wait(input, context, resumed).await,
+            ToolKind::InterruptAgent | ToolKind::CloseAgent => {
+                let TargetAgent { agent_id } = input.decode_json()?;
+                let registry = live_registry(&self.registry)?;
+                let agents = match self.kind {
+                    ToolKind::InterruptAgent => {
+                        registry.interrupt(context.session_id(), agent_id).await?
+                    }
+                    _ => registry.close(context.session_id(), agent_id).await?,
+                };
+                Ok(ToolOutput::from_json(
+                    json!({ "agents": agent_reports(agents, &HashSet::new())? }),
+                    true,
+                ))
+            }
+        }
+    }
+
     async fn send(&self, input: ToolInput, context: ToolContext<'_>, resumed: bool) -> ToolResult {
         let SendMessageTask {
             agent_id,
@@ -2295,29 +2181,23 @@ impl SendAgentMessage {
             purpose,
             in_reply_to,
         } = input.decode_json()?;
-        let registry = self
-            .registry
-            .upgrade()
-            .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
-        if resumed
-            && let Some(receipt) = registry
+        let registry = live_registry(&self.registry)?;
+        if resumed {
+            if let Some(receipt) = registry
                 .resent_to(context.session_id(), context.call_id(), agent_id)
                 .await?
-        {
-            return json_output(&receipt);
-        }
-        if resumed {
-            let to = registry
+            {
+                return json_output(&receipt);
+            }
+            if registry
                 .child_session_id(context.session_id(), agent_id)
                 .await
-                .ok();
-            if to.is_some_and(|to| {
-                registry.facts_delivered(context.session_id(), &to, context.call_id())
-            }) {
-                return json_output(&serde_json::json!({
-                    "to_agent_id": agent_id,
-                    "delivered": true,
-                }));
+                .ok()
+                .is_some_and(|to| {
+                    registry.facts_delivered(context.session_id(), &to, context.call_id())
+                })
+            {
+                return json_output(&json!({ "to_agent_id": agent_id, "delivered": true }));
             }
         }
         #[cfg(not(target_family = "wasm"))]
@@ -2356,273 +2236,7 @@ impl SendAgentMessage {
         };
         json_output(&receipt)
     }
-}
 
-struct ListModels {
-    registry: Weak<Registry>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModelQuery {
-    #[serde(default)]
-    query: Option<String>,
-}
-
-#[derive(Serialize)]
-struct ModelCatalog<'a> {
-    providers: Vec<CatalogProvider<'a>>,
-}
-
-#[derive(Serialize)]
-struct CatalogProvider<'a> {
-    name: &'a str,
-    about: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<&'a str>,
-    models: Vec<CatalogModel>,
-}
-
-#[derive(Serialize)]
-struct CatalogModel {
-    model: String,
-    harness: HarnessFamily,
-}
-
-impl Tool for ListModels {
-    fn definition(&self) -> ToolDefinition {
-        memoized(LIST_MODELS_TOOL, || {
-            ToolDefinition::function(
-                LIST_MODELS_TOOL,
-                "Lists the models this host reaches through providers, each named <provider>/<model> with the harness that runs it, and what each provider is and how it is paid. Pass one as spawn_agent's model to run a subagent on it.",
-                nanocode_tool_contracts::json_schema!({
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Lists only the models whose name contains this, ignoring case."
-                        }
-                    },
-                    "additionalProperties": false
-                }),
-            )
-        })
-    }
-
-    recovers!(self, input, context, self.execute(input, context));
-
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        input: ToolInput,
-        _context: ToolContext<'life1>,
-    ) -> nanocode_tool_contracts::ToolCallFuture<'async_trait, ToolResult>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let output: ToolResult = {
-                let ModelQuery { query } = input.decode_json()?;
-                let query = query.unwrap_or_default().to_lowercase();
-                let registry = self
-                    .registry
-                    .upgrade()
-                    .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
-                registry.load_providers().await;
-                let policy = registry.spawn_policy();
-                json_output(&ModelCatalog {
-                    providers: policy
-                        .providers
-                        .iter()
-                        .flatten()
-                        .map(|provider| CatalogProvider {
-                            name: &provider.name,
-                            about: &provider.about,
-                            note: provider.note.as_deref(),
-                            models: provider
-                                .models
-                                .iter()
-                                .map(|model| CatalogModel {
-                                    model: format!("{}/{}", provider.name, model.as_str()),
-                                    harness: model.family(),
-                                })
-                                .filter(|model| model.model.to_lowercase().contains(&query))
-                                .collect(),
-                        })
-                        .collect(),
-                })
-            };
-            output
-        })
-    }
-}
-
-struct ListAgentModels {
-    registry: Weak<Registry>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListAgentModelsArgs {}
-
-impl Tool for ListAgentModels {
-    fn definition(&self) -> ToolDefinition {
-        memoized(LIST_AGENT_MODELS_TOOL, || {
-            ToolDefinition::function(
-                LIST_AGENT_MODELS_TOOL,
-                "List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, and any selectable service tiers. No arguments.",
-                nanocode_tool_contracts::json_schema!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-            )
-        })
-    }
-
-    recovers!(self, input, context, self.execute(input, context));
-
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        input: ToolInput,
-        _context: ToolContext<'life1>,
-    ) -> nanocode_tool_contracts::ToolCallFuture<'async_trait, ToolResult>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let output: ToolResult = {
-                let ListAgentModelsArgs {} = input.decode_json()?;
-                let registry = self
-                    .registry
-                    .upgrade()
-                    .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
-                Ok(ToolOutput::text(agent_model_listing(
-                    &registry.spawn_policy(),
-                )))
-            };
-            output
-        })
-    }
-}
-
-fn agent_model_listing(policy: &SpawnPolicy) -> String {
-    let models = match policy.offered_models() {
-        Some(models) => models.to_vec(),
-        None => HarnessFamily::builtin()
-            .into_iter()
-            .flat_map(|family| family.models())
-            .collect(),
-    };
-    if models.is_empty() {
-        return "No picker-visible model overrides are currently loaded.".to_owned();
-    }
-    let parameters = spawn_agent_parameters_for(policy);
-    let offered = parameters["properties"]["thinking"]["enum"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|thinking| thinking.as_str()?.parse::<Thinking>().ok())
-        .collect::<Vec<_>>();
-    let lines = models
-        .iter()
-        .map(|model| {
-            let description = match (model.description(), model.as_claude()) {
-                (Some(description), _) => format!(" {description}"),
-                (None, Some(_)) => format!(" {}.", model.display_name()),
-                (None, None) => String::new(),
-            };
-            let default = model.default_thinking();
-            let efforts = offered
-                .iter()
-                .filter(|thinking| model.supports_thinking(**thinking))
-                .map(|thinking| match *thinking == default {
-                    true => format!("{thinking} (default)"),
-                    false => thinking.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let efforts = match efforts.is_empty() {
-                true => String::new(),
-                false => format!(" Reasoning efforts: {efforts}."),
-            };
-            format!("- `{}`:{description}{efforts}", model.as_str())
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("Available model overrides (optional; inherited parent model is preferred):\n{lines}")
-}
-
-struct ListAgents {
-    registry: Weak<Registry>,
-}
-
-impl Tool for ListAgents {
-    fn definition(&self) -> ToolDefinition {
-        memoized(LIST_AGENTS_TOOL, || {
-            ToolDefinition::function(
-                LIST_AGENTS_TOOL,
-                "Lists agents in the same task tree in agent_id order. Pending, running, and recoverable interrupted agents are returned by default. Set include_completed to retrieve terminal statuses and completed results in status.output. After reuse or closure, last_output retains the latest completed result. In a large tree, page with limit: the result's next_after_agent_id, present while more agents remain, is the after_agent_id of the next page.",
-                nanocode_tool_contracts::json_schema!({
-                    "type": "object",
-                    "properties": {
-                        "agent_ids": {
-                            "type": "array",
-                            "items": { "type": "integer", "minimum": 1 },
-                            "description": "Lists only these agents."
-                        },
-                        "include_output": {
-                            "type": "boolean",
-                            "default": true,
-                            "description": "False omits status.output and last_output and leaves completions unread."
-                        },
-                        "include_completed": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "Also includes completed, failed, closed, and nonrecoverable interrupted agents."
-                        },
-                        "include_self": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "Includes the calling agent for topology inspection. Self-messaging remains unavailable."
-                        },
-                        "after_agent_id": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "description": "Lists only agents whose agent_id is greater than this one."
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "description": "Lists at most this many agents."
-                        }
-                    },
-                    "additionalProperties": false
-                }),
-            )
-        })
-    }
-
-    recovers!(self, input, context, self.list(input, context));
-
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> nanocode_tool_contracts::ToolCallFuture<'async_trait, ToolResult>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(self.list(input, context))
-    }
-}
-
-impl ListAgents {
     async fn list(&self, input: ToolInput, context: ToolContext<'_>) -> ToolResult {
         let DirectoryTask {
             agent_ids,
@@ -2632,10 +2246,7 @@ impl ListAgents {
             after_agent_id,
             limit,
         } = input.decode_json()?;
-        let registry = self
-            .registry
-            .upgrade()
-            .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
+        let registry = live_registry(&self.registry)?;
         let agent_ids =
             agent_ids.filter(|_| !crate::sim::mutated(crate::sim::Mutation::DirectoryIgnoresIds));
         let (agents, next_after_agent_id) = registry
@@ -2657,7 +2268,7 @@ impl ListAgents {
         } else {
             None
         };
-        let directory = AgentDirectory {
+        let mut directory = AgentDirectory {
             agents,
             next_after_agent_id,
         };
@@ -2666,106 +2277,32 @@ impl ListAgents {
         {
             json_output(&directory)
         } else {
-            directory_status(directory)
+            for agent in &mut directory.agents {
+                agent.last_output = None;
+                if let AgentStatus::Completed { output } = &mut agent.status {
+                    *output = Value::Null;
+                }
+            }
+            let mut value = serde_json::to_value(directory)?;
+            for row in value["agents"].as_array_mut().into_iter().flatten() {
+                if let Some(status) = row["status"].as_object_mut() {
+                    status.remove("output");
+                }
+            }
+            Ok(ToolOutput::from_json(value, true))
         }?;
         Ok(match receipt {
             Some(receipt) => output.with_receipt(receipt),
             None => output,
         })
     }
-}
 
-fn directory_status(mut directory: AgentDirectory) -> ToolResult {
-    for agent in &mut directory.agents {
-        agent.last_output = None;
-        if let AgentStatus::Completed { output } = &mut agent.status {
-            *output = Value::Null;
-        }
-    }
-    let mut directory = serde_json::to_value(directory)?;
-    for row in directory["agents"].as_array_mut().into_iter().flatten() {
-        if let Some(status) = row["status"].as_object_mut() {
-            status.remove("output");
-        }
-    }
-    Ok(ToolOutput::from_json(directory, true))
-}
-
-struct WaitAgent {
-    registry: Weak<Registry>,
-}
-
-impl Tool for WaitAgent {
-    fn definition(&self) -> ToolDefinition {
-        let continues = self
-            .registry
-            .upgrade()
-            .is_some_and(|registry| registry.continues_root());
-        let key = if continues {
-            "wait_agent continued"
-        } else {
-            WAIT_AGENT_TOOL
-        };
-        memoized(key, || {
-            let mut description = "Waits until any requested subagent reaches a terminal status and returns a snapshot of every requested agent. The result includes pending, running, and closing agents; consumers must preserve those nonterminal agents and act only on completed, failed, interrupted, or closed entries. Each entry's status is an object; read its terminal state from status.state. Only results this caller has not yet received end the wait: already-reported terminal agents do not, so waiting again with the same IDs blocks for the next result. When every requested agent is terminal and already reported, the snapshot returns immediately; repeating that identical call errors because nothing is left to wait for. Use one call with multiple IDs instead of polling the workspace. Tasks are abbreviated. A completed entry omits status.output when this caller already received that result from an earlier wait_agent call or a completion notice; list_agents with include_completed=true returns it again.".to_owned();
-            if continues {
-                description.push_str(" Use wait_agent only while other work still needs this turn to stay alive. When the root agent has no other work and is only waiting on running direct children, end the turn instead of blocking on them: the runtime continues the root when any direct child completes, fails, or is interrupted. Subagents are not continued by their children, so a subagent keeps its turn alive until it can submit its result.");
-            }
-            ToolDefinition::function(
-            WAIT_AGENT_TOOL,
-            description,
-            nanocode_tool_contracts::json_schema!({
-                "type": "object",
-                "properties": {
-                    "agent_ids": {
-                        "type": "array",
-                        "items": { "type": "integer", "minimum": 1 },
-                        "minItems": 1,
-                        "description": "Agent IDs returned by spawn_agent. Waiting returns when any one becomes terminal."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Wait in milliseconds. Defaults to 30000."
-                    }
-                },
-                "required": ["agent_ids"],
-                "additionalProperties": false
-            }),
-        )
-        .with_output_schema(nanocode_tool_contracts::lazy_json_schema!(wait_agent_output_schema()))
-        })
-    }
-
-    recovers!(self, input, context, self.wait(input, context, true));
-
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> nanocode_tool_contracts::ToolCallFuture<'async_trait, ToolResult>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let output: ToolResult = { self.wait(input, context, false).await };
-            output
-        })
-    }
-}
-
-impl WaitAgent {
     async fn wait(&self, input: ToolInput, context: ToolContext<'_>, resumed: bool) -> ToolResult {
         let WaitTask {
             agent_ids,
             timeout_ms,
         } = input.decode_json()?;
-        let registry = self
-            .registry
-            .upgrade()
-            .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
+        let registry = live_registry(&self.registry)?;
         let duration = timeout_ms
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_WAIT_TIMEOUT);
@@ -2789,10 +2326,10 @@ impl WaitAgent {
                     .await?
             }
         };
-        let output = json_output(&WaitReport {
-            agents: agent_reports(agents, &delivered)?,
-            timed_out,
-        })?;
+        let output = ToolOutput::from_json(
+            json!({ "agents": agent_reports(agents, &delivered)?, "timed_out": timed_out }),
+            true,
+        );
         Ok(match receipt {
             Some(receipt) => output.with_receipt(receipt),
             None => output,
@@ -2800,90 +2337,55 @@ impl WaitAgent {
     }
 }
 
-#[derive(Clone, Copy)]
-enum LifecycleOperation {
-    Interrupt,
-    Close,
-}
-
-struct ChangeAgentLifecycle {
-    registry: Weak<Registry>,
-    operation: LifecycleOperation,
-}
-
-impl ChangeAgentLifecycle {
-    const fn tool_name(&self) -> &'static str {
-        match self.operation {
-            LifecycleOperation::Interrupt => "interrupt_agent",
-            LifecycleOperation::Close => "close_agent",
-        }
+fn agent_model_listing(policy: &SpawnPolicy) -> String {
+    let models = match policy.offered_models() {
+        Some(models) => models.to_vec(),
+        None => HarnessFamily::builtin()
+            .into_iter()
+            .flat_map(|f| f.models())
+            .collect(),
+    };
+    if models.is_empty() {
+        return "No picker-visible model overrides are currently loaded.".to_owned();
     }
-}
-
-impl Tool for ChangeAgentLifecycle {
-    fn definition(&self) -> ToolDefinition {
-        memoized(self.tool_name(), || {
-            let description = match self.operation {
-                LifecycleOperation::Interrupt => {
-                    "Interrupts an agent's active turn and every active descendant, waits for their model and tool resources to stop, and keeps the sessions reusable within the running parent runtime."
-                }
-                LifecycleOperation::Close => {
-                    "Closes an agent and its entire descendant subtree, waiting for active model and tool resources to stop before returning. Closed agents remain inspectable within the running parent runtime but are not reusable."
-                }
+    let parameters = spawn_agent_parameters_for(policy);
+    let offered: Vec<_> = parameters["properties"]["thinking"]["enum"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str()?.parse::<Thinking>().ok())
+        .collect();
+    let lines = models
+        .iter()
+        .map(|model| {
+            let description = match (model.description(), model.as_claude()) {
+                (Some(d), _) => format!(" {d}"),
+                (None, Some(_)) => format!(" {}.", model.display_name()),
+                (None, None) => String::new(),
             };
-            ToolDefinition::function(
-                self.tool_name(),
-                description,
-                nanocode_tool_contracts::json_schema!({
-                    "type": "object",
-                    "properties": {
-                        "agent_id": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "description": "The root of the subagent subtree to stop."
-                        }
-                    },
-                    "required": ["agent_id"],
-                    "additionalProperties": false
-                }),
-            )
-        })
-    }
-
-    recovers!(self, input, context, self.execute(input, context));
-
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> nanocode_tool_contracts::ToolCallFuture<'async_trait, ToolResult>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let output: ToolResult = {
-                let TargetAgent { agent_id } = input.decode_json()?;
-                let registry = self
-                    .registry
-                    .upgrade()
-                    .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
-                let agents = match self.operation {
-                    LifecycleOperation::Interrupt => {
-                        registry.interrupt(context.session_id(), agent_id).await?
+            let default = model.default_thinking();
+            let efforts = offered
+                .iter()
+                .filter(|t| model.supports_thinking(**t))
+                .map(|t| {
+                    if *t == default {
+                        format!("{t} (default)")
+                    } else {
+                        t.to_string()
                     }
-                    LifecycleOperation::Close => {
-                        registry.close(context.session_id(), agent_id).await?
-                    }
-                };
-                json_output(&LifecycleReport {
-                    agents: agent_reports(agents, &std::collections::HashSet::new())?,
                 })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let efforts = if efforts.is_empty() {
+                String::new()
+            } else {
+                format!(" Reasoning efforts: {efforts}.")
             };
-            output
+            format!("- `{}`:{description}{efforts}", model.as_str())
         })
-    }
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Available model overrides (optional; inherited parent model is preferred):\n{lines}")
 }
 
 fn shared_tools(
@@ -2892,43 +2394,30 @@ fn shared_tools(
     code_mode: bool,
 ) -> Vec<Arc<dyn Tool>> {
     registry.register_handle(parent.clone());
-    let lists_agent_models = parent.harness_family() == HarnessFamily::Codex;
-    let mut tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(SubmitResult {
+    let reg_tool = |kind| -> Arc<dyn Tool> {
+        Arc::new(RegistryTool {
             registry: Arc::downgrade(registry),
-        }),
+            kind,
+        })
+    };
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
+        reg_tool(ToolKind::SubmitResult),
         Arc::new(SpawnAgent {
-            parent,
+            parent: parent.clone(),
             registry: Arc::downgrade(registry),
             code_mode,
         }),
-        Arc::new(SendAgentMessage {
-            registry: Arc::downgrade(registry),
-        }),
-        Arc::new(ListAgents {
-            registry: Arc::downgrade(registry),
-        }),
-        Arc::new(WaitAgent {
-            registry: Arc::downgrade(registry),
-        }),
-        Arc::new(ChangeAgentLifecycle {
-            registry: Arc::downgrade(registry),
-            operation: LifecycleOperation::Interrupt,
-        }),
-        Arc::new(ChangeAgentLifecycle {
-            registry: Arc::downgrade(registry),
-            operation: LifecycleOperation::Close,
-        }),
+        reg_tool(ToolKind::SendAgentMessage),
+        reg_tool(ToolKind::ListAgents),
+        reg_tool(ToolKind::WaitAgent),
+        reg_tool(ToolKind::InterruptAgent),
+        reg_tool(ToolKind::CloseAgent),
     ];
-    if lists_agent_models {
-        tools.push(Arc::new(ListAgentModels {
-            registry: Arc::downgrade(registry),
-        }));
+    if parent.harness_family() == HarnessFamily::Codex {
+        tools.push(reg_tool(ToolKind::ListAgentModels));
     }
     if registry.spawn_policy().providers.is_some() {
-        tools.push(Arc::new(ListModels {
-            registry: Arc::downgrade(registry),
-        }));
+        tools.push(reg_tool(ToolKind::ListModels));
     }
     tools
 }
@@ -2949,28 +2438,33 @@ pub fn install_direct_tools<T: ToolCollection>(
     tools.add_shared_tools(shared_tools(parent, &registry, false))
 }
 
-pub fn install_claude_tools<T: nanocode_tool_contracts::ToolCollection>(
+fn install_claude<T: ToolCollection>(
     tools: T,
     parent: AgentHandle,
     registry: Arc<Registry>,
+    code_mode: bool,
 ) -> Result<T, T::Error> {
     tools.add_shared_tools(
-        shared_tools(parent, &registry, true)
+        shared_tools(parent, &registry, code_mode)
             .into_iter()
-            .map(|tool| Arc::new(TurnAuthority(tool)) as Arc<dyn nanocode_tool_contracts::Tool>),
+            .map(|tool| Arc::new(TurnAuthority(tool)) as Arc<dyn Tool>),
     )
 }
 
-pub fn install_direct_claude_tools<T: nanocode_tool_contracts::ToolCollection>(
+pub fn install_claude_tools<T: ToolCollection>(
     tools: T,
     parent: AgentHandle,
     registry: Arc<Registry>,
 ) -> Result<T, T::Error> {
-    tools.add_shared_tools(
-        shared_tools(parent, &registry, false)
-            .into_iter()
-            .map(|tool| Arc::new(TurnAuthority(tool)) as Arc<dyn nanocode_tool_contracts::Tool>),
-    )
+    install_claude(tools, parent, registry, true)
+}
+
+pub fn install_direct_claude_tools<T: ToolCollection>(
+    tools: T,
+    parent: AgentHandle,
+    registry: Arc<Registry>,
+) -> Result<T, T::Error> {
+    install_claude(tools, parent, registry, false)
 }
 
 struct TurnAuthority(Arc<dyn Tool>);
@@ -2979,59 +2473,31 @@ impl Tool for TurnAuthority {
     fn definition(&self) -> ToolDefinition {
         self.0.definition()
     }
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> nanocode_tool_contracts::ToolCallFuture<'async_trait, ToolResult>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let output: ToolResult = {
-                let host_context = context.host_context().or(context.turn_id());
-                self.0
-                    .execute(input, context.with_host_context(host_context))
-                    .await
-            };
-            output
-        })
-    }
 
-    #[cfg(not(target_family = "wasm"))]
-    fn recover<'life0, 'life1, 'async_trait>(
-        &'life0 self,
+    fn execute<'a, 'b, 'c>(
+        &'a self,
         input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> Option<
-        std::pin::Pin<
-            Box<dyn std::future::Future<Output = Option<ToolOutput>> + Send + 'async_trait>,
-        >,
-    >
+        context: ToolContext<'b>,
+    ) -> ToolCallFuture<'c, ToolResult>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
     {
         let host_context = context.host_context().or(context.turn_id());
         self.0
-            .recover(input, context.with_host_context(host_context))
+            .execute(input, context.with_host_context(host_context))
     }
 
-    #[cfg(target_family = "wasm")]
-    fn recover<'life0, 'life1, 'async_trait>(
-        &'life0 self,
+    fn recover<'a, 'b, 'c>(
+        &'a self,
         input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> Option<
-        std::pin::Pin<Box<dyn std::future::Future<Output = Option<ToolOutput>> + 'async_trait>>,
-    >
+        context: ToolContext<'b>,
+    ) -> Option<ToolCallFuture<'c, Option<ToolOutput>>>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
     {
         let host_context = context.host_context().or(context.turn_id());
         self.0
@@ -3041,90 +2507,39 @@ impl Tool for TurnAuthority {
 
 fn spawn_agent_output_schema() -> Value {
     schema(
-        r##"{
-        "type": "object",
-        "properties": {
-            "agent_id": { "type": "integer" },
-            "role": { "type": "string" },
-            "model": {},
-            "thinking": { "type": "string" },
-            "reasoning_mode": { "type": "string", "enum": ["standard", "pro"] },
-            "budget_usd": { "type": "number" },
-            "status": {
-                "type": "object",
-                "properties": { "state": { "type": "string", "const": "running" } },
-                "required": ["state"],
-                "additionalProperties": false
-            }
-        },
-        "required": ["agent_id", "role", "status"],
-        "additionalProperties": false
-    }"##,
+        r##"{"type":"object","properties":{"agent_id":{"type":"integer"},"role":{"type":"string"},"model":{},"thinking":{"type":"string"},"reasoning_mode":{"type":"string","enum":["standard","pro"]},"budget_usd":{"type":"number"},"status":{"type":"object","properties":{"state":{"type":"string","const":"running"}},"required":["state"],"additionalProperties":false}},"required":["agent_id","role","status"],"additionalProperties":false}"##,
     )
 }
 
 fn wait_agent_output_schema() -> Value {
-    {
-        let mut output = schema(
-            r##"{
-        "type": "object",
-        "properties": {
-            "agents": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "agent_id": { "type": "integer" },
-                        "role": { "type": "string" },
-                        "task": { "type": "string" },
-                        "parent_agent_id": { "type": ["integer", "null"] },
-                        "model": {},
-                        "thinking": { "type": "string" },
-                        "reasoning_mode": { "type": "string", "enum": ["standard", "pro"] },
-                        "budget_usd": { "type": "number" },
-                        "last_output": {},
-                        "completion_revision": { "type": "integer", "minimum": 0 }
-                    },
-                    "required": ["agent_id", "role", "task", "parent_agent_id", "status"],
-                    "additionalProperties": false
-                }
-            },
-            "timed_out": { "type": "boolean" }
-        },
-        "required": ["agents", "timed_out"],
-        "additionalProperties": false
-    }"##,
-        );
-        output["properties"]["agents"]["items"]["properties"]["status"] = agent_status_schema();
-        output
-    }
+    let mut output = schema(
+        r##"{"type":"object","properties":{"agents":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"integer"},"role":{"type":"string"},"task":{"type":"string"},"parent_agent_id":{"type":["integer","null"]},"model":{},"thinking":{"type":"string"},"reasoning_mode":{"type":"string","enum":["standard","pro"]},"budget_usd":{"type":"number"},"last_output":{},"completion_revision":{"type":"integer","minimum":0}},"required":["agent_id","role","task","parent_agent_id","status"],"additionalProperties":false}},"timed_out":{"type":"boolean"}},"required":["agents","timed_out"],"additionalProperties":false}"##,
+    );
+    output["properties"]["agents"]["items"]["properties"]["status"] = agent_status_schema();
+    output
 }
 
 fn agent_status_schema() -> Value {
-    let state_only = ["pending", "running", "interrupted", "closing", "closed"].map(|state| {
-        json!({
-            "type": "object",
-            "properties": { "state": { "type": "string", "const": state } },
-            "required": ["state"],
-            "additionalProperties": false
+    let mut variants: Vec<_> = ["pending", "running", "interrupted", "closing", "closed"]
+        .into_iter()
+        .map(|state| {
+            json!({
+                "type": "object",
+                "properties": { "state": { "type": "string", "const": state } },
+                "required": ["state"],
+                "additionalProperties": false
+            })
         })
-    });
-    let mut variants = state_only.into_iter().collect::<Vec<_>>();
+        .collect();
     variants.push(json!({
         "type": "object",
-        "properties": {
-            "state": { "type": "string", "const": "completed" },
-            "output": {}
-        },
+        "properties": { "state": { "type": "string", "const": "completed" }, "output": {} },
         "required": ["state"],
         "additionalProperties": false
     }));
     variants.push(json!({
         "type": "object",
-        "properties": {
-            "state": { "type": "string", "const": "failed" },
-            "error": { "type": "string" }
-        },
+        "properties": { "state": { "type": "string", "const": "failed" }, "error": { "type": "string" } },
         "required": ["state", "error"],
         "additionalProperties": false
     }));

@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
-use nanocode_http::layer::{BoxFuture, Error, Layer, Next, Request, Response};
-use nanocode_http::types::{
-    HeaderValue,
-    header::{AUTHORIZATION, InvalidHeaderValue},
+use nanocode_http::{
+    layer::{BoxFuture, Error, Layer, Next, Request, Response},
+    types::{
+        HeaderValue,
+        header::{AUTHORIZATION, InvalidHeaderValue},
+    },
 };
 use serde::Deserialize;
 
@@ -26,10 +28,10 @@ fn named(body: &[u8]) -> Option<&str> {
     let head = body.get(..body.len().min(NAMED_WITHIN))?;
     let start = head
         .windows(MODEL_FIELD.len())
-        .position(|window| window == MODEL_FIELD)?
+        .position(|w| w == MODEL_FIELD)?
         + MODEL_FIELD.len();
-    let length = head.get(start..)?.iter().position(|byte| *byte == b'"')?;
-    std::str::from_utf8(head.get(start..start + length)?).ok()
+    let len = head.get(start..)?.iter().position(|b| *b == b'"')?;
+    std::str::from_utf8(head.get(start..start + len)?).ok()
 }
 
 impl ModelRoute {
@@ -76,14 +78,14 @@ impl ModelRoute {
             Some(body) => named(body).map(str::to_owned).or_else(|| {
                 serde_json::from_slice::<Body>(body)
                     .ok()
-                    .and_then(|body| body.model)
+                    .and_then(|b| b.model)
             }),
             None => named(&request.body.head(NAMED_WITHIN as u64).await?).map(str::to_owned),
         };
-        if !model.is_some_and(|model| self.models.contains(&model)) {
+        if !model.is_some_and(|m| self.models.contains(&m)) {
             return Ok(());
         }
-        let tail = request.url.rsplit_once('/').map_or("", |(_, tail)| tail);
+        let tail = request.url.rsplit_once('/').map_or("", |(_, t)| t);
         request.url = format!("{}/{tail}", self.url.trim_end_matches('/'));
         request
             .headers

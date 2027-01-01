@@ -2,7 +2,6 @@ use crate::ui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-
 use crate::{format::sanitize_terminal_text_inline, theme::Theme, unicode};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,23 +52,22 @@ impl Queue {
     }
 
     pub fn set_state(&mut self, id: &str, state: QueueState) -> bool {
-        self.items
-            .iter_mut()
-            .find(|item| item.id == id)
-            .map(|item| item.state = state)
-            .is_some()
+        self.items.iter_mut().find(|i| i.id == id).is_some_and(|i| {
+            i.state = state;
+            true
+        })
     }
 
     pub fn remove(&mut self, id: &str) -> Option<QueuedPrompt> {
-        let index = self.items.iter().position(|item| item.id == id)?;
-        let removed = self.items.remove(index);
+        let i = self.items.iter().position(|item| item.id == id)?;
+        let removed = self.items.remove(i);
         self.clamp_selection();
         Some(removed)
     }
 
     pub fn remove_first(&mut self, kind: QueueKind) -> Option<QueuedPrompt> {
-        let index = self.items.iter().position(|item| item.kind == kind)?;
-        let removed = self.items.remove(index);
+        let i = self.items.iter().position(|item| item.kind == kind)?;
+        let removed = self.items.remove(i);
         self.clamp_selection();
         Some(removed)
     }
@@ -77,26 +75,23 @@ impl Queue {
     pub fn drain_kind(&mut self, kind: QueueKind) -> Vec<QueuedPrompt> {
         let (drained, kept) = std::mem::take(&mut self.items)
             .into_iter()
-            .partition(|item| item.kind == kind);
+            .partition(|i| i.kind == kind);
         self.items = kept;
         self.clamp_selection();
         drained
     }
 
     pub fn convert(&mut self, id: &str, kind: QueueKind) -> bool {
-        self.items
-            .iter_mut()
-            .find(|item| item.id == id)
-            .map(|item| {
-                item.kind = kind;
-                item.state = QueueState::Pending;
-            })
-            .is_some()
+        self.items.iter_mut().find(|i| i.id == id).is_some_and(|i| {
+            i.kind = kind;
+            i.state = QueueState::Pending;
+            true
+        })
     }
 
     #[must_use]
     pub fn selected(&self) -> Option<&QueuedPrompt> {
-        self.selected.and_then(|index| self.items.get(index))
+        self.selected.and_then(|i| self.items.get(i))
     }
 
     pub const fn select_previous(&mut self) -> bool {
@@ -105,23 +100,19 @@ impl Queue {
         }
         self.selected = Some(match self.selected {
             None => self.items.len() - 1,
-            Some(index) => index.saturating_sub(1),
+            Some(i) => i.saturating_sub(1),
         });
         true
     }
 
     pub const fn select_next(&mut self) -> bool {
-        match self.selected {
-            Some(index) if index + 1 < self.items.len() => {
-                self.selected = Some(index + 1);
-                true
-            }
-            Some(_) => {
-                self.selected = None;
-                true
-            }
-            None => false,
-        }
+        let Some(i) = self.selected else { return false };
+        self.selected = if i + 1 < self.items.len() {
+            Some(i + 1)
+        } else {
+            None
+        };
+        true
     }
 
     pub const fn clear_selection(&mut self) {
@@ -129,11 +120,9 @@ impl Queue {
     }
 
     fn clamp_selection(&mut self) {
-        if self.items.is_empty() {
-            self.selected = None;
-        } else if let Some(index) = self.selected {
-            self.selected = Some(index.min(self.items.len() - 1));
-        }
+        self.selected = self
+            .selected
+            .and_then(|i| self.items.len().checked_sub(1).map(|m| i.min(m)));
     }
 
     #[must_use]
@@ -143,26 +132,29 @@ impl Queue {
         self.items
             .iter()
             .enumerate()
-            .map(|(index, item)| {
+            .map(|(i, item)| {
                 let (label, color) = match (item.kind, item.state) {
                     (_, QueueState::Failed) => ("failed", theme.thinking_max()),
                     (QueueKind::Steer, QueueState::Sent) => ("steering", theme.accent()),
                     (QueueKind::Steer, QueueState::Pending) => ("steer", theme.accent()),
                     (QueueKind::FollowUp, _) => ("queued", theme.muted()),
                 };
-                let selected = self.selected == Some(index);
-                let marker = if selected { "› " } else { "↳ " };
-                let prefix = format!("{marker}{label}: ");
-                let text = sanitize_terminal_text_inline(&item.text).into_owned();
-                let available = usize::from(width).saturating_sub(unicode::width(&prefix));
-                let text = unicode::ellipsize(&text, available);
-                let mut text_style = Style::default().fg(theme.muted());
-                if selected {
-                    text_style = text_style.fg(theme.text()).add_modifier(Modifier::BOLD);
-                }
+                let (mark, st) = if self.selected == Some(i) {
+                    (
+                        "› ",
+                        Style::default()
+                            .fg(theme.text())
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    ("↳ ", Style::default().fg(theme.muted()))
+                };
+                let pre = format!("{mark}{label}: ");
+                let avail = usize::from(width).saturating_sub(unicode::width(&pre));
+                let txt = unicode::ellipsize(&sanitize_terminal_text_inline(&item.text), avail);
                 Line::from(vec![
-                    Span::styled(prefix, Style::default().fg(color)),
-                    Span::styled(text, text_style),
+                    Span::styled(pre, Style::default().fg(color)),
+                    Span::styled(txt, st),
                 ])
             })
             .collect()

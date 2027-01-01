@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::*;
 pub use core::ffi::c_char;
 pub use core::ffi::c_int;
@@ -15,20 +14,11 @@ pub type gid_t = u32;
 pub type id_t = c_uint;
 pub type in_addr_t = u32;
 pub type in_port_t = u16;
-pub type intptr_t = isize;
 pub type pid_t = i32;
 pub type sighandler_t = size_t;
-pub type size_t = usize;
 pub type socklen_t = u32;
 pub type ssize_t = isize;
 pub type uid_t = u32;
-pub type uintptr_t = usize;
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FILE {
-    pub(super) _data: (),
-    pub(super) _marker: ::core::marker::PhantomData<(*mut u8, ::core::marker::PhantomPinned)>,
-}
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub(super) struct Padding<T: Copy>(pub(super) core::mem::MaybeUninit<T>);
@@ -57,30 +47,21 @@ pub struct group {
     pub gr_gid: gid_t,
     pub gr_mem: *mut *mut c_char,
 }
-impl ::core::default::Default for group {
-    #[allow(unused_doc_comments)]
+impl Default for group {
     fn default() -> Self {
         Self {
             gr_name: ptr::null_mut(),
             gr_passwd: ptr::null_mut(),
-            gr_gid: ::core::default::Default::default(),
+            gr_gid: Default::default(),
             gr_mem: ptr::null_mut(),
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 #[repr(align(4))]
 pub struct in6_addr {
     pub s6_addr: [u8; 16],
-}
-impl ::core::default::Default for in6_addr {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            s6_addr: ::core::default::Default::default(),
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -88,46 +69,26 @@ pub struct iovec {
     pub iov_base: *mut c_void,
     pub iov_len: size_t,
 }
-impl ::core::default::Default for iovec {
-    #[allow(unused_doc_comments)]
+impl Default for iovec {
     fn default() -> Self {
         Self {
             iov_base: ptr::null_mut(),
-            iov_len: ::core::default::Default::default(),
+            iov_len: Default::default(),
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct itimerval {
     pub it_interval: timeval,
     pub it_value: timeval,
 }
-impl ::core::default::Default for itimerval {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            it_interval: ::core::default::Default::default(),
-            it_value: ::core::default::Default::default(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct pollfd {
     pub fd: c_int,
     pub events: c_short,
     pub revents: c_short,
-}
-impl ::core::default::Default for pollfd {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            fd: ::core::default::Default::default(),
-            events: ::core::default::Default::default(),
-            revents: ::core::default::Default::default(),
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -136,30 +97,20 @@ pub struct protoent {
     pub p_aliases: *mut *mut c_char,
     pub p_proto: c_int,
 }
-impl ::core::default::Default for protoent {
-    #[allow(unused_doc_comments)]
+impl Default for protoent {
     fn default() -> Self {
         Self {
             p_name: ptr::null_mut(),
             p_aliases: ptr::null_mut(),
-            p_proto: ::core::default::Default::default(),
+            p_proto: Default::default(),
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct rlimit {
     pub rlim_cur: rlim_t,
     pub rlim_max: rlim_t,
-}
-impl ::core::default::Default for rlimit {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            rlim_cur: ::core::default::Default::default(),
-            rlim_max: ::core::default::Default::default(),
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -169,13 +120,12 @@ pub struct servent {
     pub s_port: c_int,
     pub s_proto: *mut c_char,
 }
-impl ::core::default::Default for servent {
-    #[allow(unused_doc_comments)]
+impl Default for servent {
     fn default() -> Self {
         Self {
             s_name: ptr::null_mut(),
             s_aliases: ptr::null_mut(),
-            s_port: ::core::default::Default::default(),
+            s_port: Default::default(),
             s_proto: ptr::null_mut(),
         }
     }
@@ -185,30 +135,20 @@ impl ::core::default::Default for servent {
 pub struct sigval {
     pub sival_ptr: *mut c_void,
 }
-impl ::core::default::Default for sigval {
-    #[allow(unused_doc_comments)]
+impl Default for sigval {
     fn default() -> Self {
         Self {
             sival_ptr: ptr::null_mut(),
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct timeval {
     pub tv_sec: time_t,
     pub tv_usec: suseconds_t,
 }
-impl ::core::default::Default for timeval {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            tv_sec: ::core::default::Default::default(),
-            tv_usec: ::core::default::Default::default(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct tms {
     pub tms_utime: clock_t,
@@ -216,35 +156,13 @@ pub struct tms {
     pub tms_cutime: clock_t,
     pub tms_cstime: clock_t,
 }
-impl ::core::default::Default for tms {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            tms_utime: ::core::default::Default::default(),
-            tms_stime: ::core::default::Default::default(),
-            tms_cutime: ::core::default::Default::default(),
-            tms_cstime: ::core::default::Default::default(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct winsize {
     pub ws_row: c_ushort,
     pub ws_col: c_ushort,
     pub ws_xpixel: c_ushort,
     pub ws_ypixel: c_ushort,
-}
-impl ::core::default::Default for winsize {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            ws_row: ::core::default::Default::default(),
-            ws_col: ::core::default::Default::default(),
-            ws_xpixel: ::core::default::Default::default(),
-            ws_ypixel: ::core::default::Default::default(),
-        }
-    }
 }
 pub const AF_INET: c_int = 2;
 pub const AF_UNSPEC: c_int = 0;
@@ -259,41 +177,10 @@ pub const DT_DIR: u8 = 4;
 pub const DT_LNK: u8 = 10;
 pub const DT_REG: u8 = 8;
 pub const DT_UNKNOWN: u8 = 0;
-pub const E2BIG: c_int = 7;
-pub const EACCES: c_int = 13;
-pub const EBADF: c_int = 9;
-pub const EBUSY: c_int = 16;
-pub const ECHILD: c_int = 10;
 pub const ECHO: tcflag_t = 0x00000008;
-pub const EDOM: c_int = 33;
-pub const EEXIST: c_int = 17;
-pub const EFAULT: c_int = 14;
-pub const EFBIG: c_int = 27;
-pub const EINTR: c_int = 4;
-pub const EINVAL: c_int = 22;
-pub const EIO: c_int = 5;
-pub const EISDIR: c_int = 21;
-pub const EMFILE: c_int = 24;
-pub const EMLINK: c_int = 31;
-pub const ENFILE: c_int = 23;
-pub const ENODEV: c_int = 19;
-pub const ENOENT: c_int = 2;
-pub const ENOEXEC: c_int = 8;
-pub const ENOMEM: c_int = 12;
-pub const ENOSPC: c_int = 28;
 pub const ENOTBLK: c_int = 15;
-pub const ENOTDIR: c_int = 20;
-pub const ENOTTY: c_int = 25;
-pub const ENXIO: c_int = 6;
-pub const EPERM: c_int = 1;
-pub const EPIPE: c_int = 32;
-pub const ERANGE: c_int = 34;
-pub const EROFS: c_int = 30;
-pub const ESPIPE: c_int = 29;
-pub const ESRCH: c_int = 3;
 pub const ETXTBSY: c_int = 26;
 pub const EWOULDBLOCK: c_int = EAGAIN;
-pub const EXDEV: c_int = 18;
 pub const FD_CLOEXEC: c_int = 0x1;
 pub const FD_SETSIZE: usize = 1024;
 pub const F_GETFD: c_int = 1;
@@ -327,21 +214,13 @@ pub const RUSAGE_CHILDREN: c_int = -1;
 pub const RUSAGE_SELF: c_int = 0;
 pub const R_OK: c_int = 4;
 pub const SCM_RIGHTS: c_int = 0x01;
-pub const SEEK_CUR: c_int = 1;
-pub const SEEK_END: c_int = 2;
-pub const SEEK_SET: c_int = 0;
 pub const SIGABRT: c_int = 6;
 pub const SIGALRM: c_int = 14;
-pub const SIGFPE: c_int = 8;
 pub const SIGHUP: c_int = 1;
-pub const SIGILL: c_int = 4;
-pub const SIGINT: c_int = 2;
 pub const SIGKILL: c_int = 9;
 pub const SIGPIPE: c_int = 13;
 pub const SIGPROF: c_int = 27;
 pub const SIGQUIT: c_int = 3;
-pub const SIGSEGV: c_int = 11;
-pub const SIGTERM: c_int = 15;
 pub const SIGTRAP: c_int = 5;
 pub const SIGTTIN: c_int = 21;
 pub const SIGTTOU: c_int = 22;
@@ -386,32 +265,27 @@ pub unsafe extern "C" fn FD_ZERO(set: *mut fd_set) -> () {
         (*set).fds_bits.fill(0);
     }
 }
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct in_addr {
+    pub s_addr: in_addr_t,
+}
 unsafe extern "C" {
-    pub fn _exit(status: c_int) -> !;
-    pub fn abort() -> !;
-    pub fn access(path: *const c_char, amode: c_int) -> c_int;
     pub fn alarm(seconds: c_uint) -> c_uint;
-    pub fn atexit(cb: extern "C" fn()) -> c_int;
     pub fn bind(socket: c_int, address: *const sockaddr, address_len: socklen_t) -> c_int;
-    pub fn chdir(dir: *const c_char) -> c_int;
     pub fn clock_getres(clk_id: clockid_t, tp: *mut timespec) -> c_int;
     pub fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> c_int;
     pub fn connect(socket: c_int, address: *const sockaddr, len: socklen_t) -> c_int;
     pub fn dlerror() -> *mut c_char;
     pub fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    pub fn dup(fd: c_int) -> c_int;
-    pub fn dup2(src: c_int, dst: c_int) -> c_int;
     pub fn execve(
         prog: *const c_char,
         argv: *const *const c_char,
         envp: *const *const c_char,
     ) -> c_int;
-    pub fn exit(status: c_int) -> !;
     pub fn faccessat(dirfd: c_int, pathname: *const c_char, mode: c_int, flags: c_int) -> c_int;
-    pub fn fclose(file: *mut FILE) -> c_int;
     pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    pub fn fdopen(fd: c_int, mode: *const c_char) -> *mut FILE;
     pub fn fork() -> pid_t;
     pub fn fsync(fd: c_int) -> c_int;
     pub fn ftruncate(fd: c_int, length: off_t) -> c_int;
@@ -462,7 +336,6 @@ unsafe extern "C" {
     pub fn grantpt(fd: c_int) -> c_int;
     pub fn if_indextoname(ifindex: c_uint, ifname: *mut c_char) -> *mut c_char;
     pub fn if_nametoindex(ifname: *const c_char) -> c_uint;
-    pub fn isatty(fd: c_int) -> c_int;
     pub fn kill(pid: pid_t, sig: c_int) -> c_int;
     pub fn killpg(pgrp: pid_t, sig: c_int) -> c_int;
     pub fn linkat(
@@ -476,8 +349,6 @@ unsafe extern "C" {
     pub fn localtime_r(time_p: *const time_t, result: *mut tm) -> *mut tm;
     pub fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
     pub fn madvise(addr: *mut c_void, len: size_t, advice: c_int) -> c_int;
-    pub fn memmove(dest: *mut c_void, src: *const c_void, n: size_t) -> *mut c_void;
-    pub fn memset(dest: *mut c_void, c: c_int, n: size_t) -> *mut c_void;
     pub fn mkfifo(path: *const c_char, mode: mode_t) -> c_int;
     pub fn mktime(tm: *mut tm) -> time_t;
     pub fn mmap(
@@ -490,7 +361,6 @@ unsafe extern "C" {
     ) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: size_t) -> c_int;
     pub fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> c_int;
-    pub fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     pub fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
     pub fn pause() -> c_int;
     pub fn pipe(fds: *mut c_int) -> c_int;
@@ -520,10 +390,8 @@ unsafe extern "C" {
     pub fn pthread_self() -> pthread_t;
     pub fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
     pub fn pthread_sigmask(how: c_int, set: *const sigset_t, oldset: *mut sigset_t) -> c_int;
-    pub fn raise(signum: c_int) -> c_int;
     pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t;
     pub fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t;
-    pub fn rename(oldname: *const c_char, newname: *const c_char) -> c_int;
     pub fn renameat(
         olddirfd: c_int,
         oldpath: *const c_char,
@@ -533,7 +401,6 @@ unsafe extern "C" {
     pub fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t;
     pub fn setitimer(which: c_int, new_value: *const itimerval, old_value: *mut itimerval)
     -> c_int;
-    pub fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
     pub fn setpgid(pid: pid_t, pgid: pid_t) -> c_int;
     pub fn setsid() -> pid_t;
     pub fn setsockopt(
@@ -549,14 +416,10 @@ unsafe extern "C" {
     pub fn sigemptyset(set: *mut sigset_t) -> c_int;
     pub fn sigfillset(set: *mut sigset_t) -> c_int;
     pub fn sigismember(set: *const sigset_t, signum: c_int) -> c_int;
-    pub fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
     pub fn sigprocmask(how: c_int, set: *const sigset_t, oldset: *mut sigset_t) -> c_int;
     pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     pub fn statvfs(path: *const c_char, buf: *mut statvfs) -> c_int;
-    pub fn strcoll(cs: *const c_char, ct: *const c_char) -> c_int;
-    pub fn strerror(n: c_int) -> *mut c_char;
     pub fn strsignal(sig: c_int) -> *mut c_char;
-    pub fn strxfrm(s: *mut c_char, ct: *const c_char, n: size_t) -> size_t;
     pub fn sysconf(name: c_int) -> c_long;
     pub fn tcgetattr(fd: c_int, termios: *mut termios) -> c_int;
     pub fn tcsetattr(fd: c_int, optional_actions: c_int, termios: *const termios) -> c_int;

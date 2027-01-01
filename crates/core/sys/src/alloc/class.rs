@@ -37,29 +37,20 @@ const fn slices_of(bytes: usize) -> usize {
     if slices == 0 { 1 } else { slices }
 }
 
-pub static CLASS_BYTES: [usize; CLASSES] = {
-    let mut table = [0; CLASSES];
-    let mut class = 0;
-    while class < CLASSES {
-        table[class] = class_bytes_of(class);
-        class += 1;
+const CLASS_TABLES: ([usize; CLASSES], [usize; CLASSES]) = {
+    let (mut bytes, mut slices, mut c) = ([0; CLASSES], [0; CLASSES], 0);
+    while c < CLASSES {
+        bytes[c] = class_bytes_of(c);
+        slices[c] = slices_of(bytes[c]);
+        c += 1;
     }
-    table
+    (bytes, slices)
 };
 
-pub static CLASS_SLICES: [usize; CLASSES] = {
-    let mut table = [0; CLASSES];
-    let mut class = 0;
-    while class < CLASSES {
-        table[class] = slices_of(class_bytes_of(class));
-        class += 1;
-    }
-    table
-};
-
+pub static CLASS_BYTES: [usize; CLASSES] = CLASS_TABLES.0;
+pub static CLASS_SLICES: [usize; CLASSES] = CLASS_TABLES.1;
 static DIRECT: [u8; DIRECT_STEPS] = {
-    let mut table = [0; DIRECT_STEPS];
-    let mut step = 0;
+    let (mut table, mut step) = ([0; DIRECT_STEPS], 0);
     while step < DIRECT_STEPS {
         table[step] = class_of(step * BLOCK_ALIGN_BYTES) as u8;
         step += 1;
@@ -72,20 +63,21 @@ const _: () = {
     assert!(class_bytes_of(CLASSES - 1) == SMALL_BYTES_MAX);
     assert!(slices_of(SMALL_BYTES_MAX) <= SLICES - HEADER_SLICES);
     assert!(slices_of(SMALL_BYTES_MAX) < u64::BITS as usize);
-    let mut class = 0;
-    while class < CLASSES {
-        assert!(class_bytes_of(class).is_multiple_of(BLOCK_ALIGN_BYTES));
-        assert!(class_of(class_bytes_of(class)) == class);
-        class += 1;
+    let mut c = 0;
+    while c < CLASSES {
+        assert!(class_bytes_of(c).is_multiple_of(BLOCK_ALIGN_BYTES));
+        assert!(class_of(class_bytes_of(c)) == c);
+        c += 1;
     }
 };
 
 #[inline]
 pub fn class_for(bytes: usize) -> usize {
     if bytes <= DIRECT_BYTES_MAX {
-        return usize::from(DIRECT[bytes.div_ceil(BLOCK_ALIGN_BYTES)]);
+        usize::from(DIRECT[bytes.div_ceil(BLOCK_ALIGN_BYTES)])
+    } else {
+        class_of(bytes)
     }
-    class_of(bytes)
 }
 
 #[inline]

@@ -1,7 +1,7 @@
 use crate::libc;
 use std::{
     io,
-    os::fd::{BorrowedFd, FromRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     sync::{
         OnceLock,
         atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
@@ -34,19 +34,19 @@ static INSTALLED: [AtomicBool; SIGNALS] = [const { AtomicBool::new(false) }; SIG
 static PREVIOUS: [AtomicUsize; SIGNALS] = [const { AtomicUsize::new(0) }; SIGNALS];
 static ORIGINAL: [OnceLock<libc::sigaction>; SIGNALS] = [const { OnceLock::new() }; SIGNALS];
 
-#[cfg(target_os = "linux")]
 unsafe fn errno_location() -> *mut libc::c_int {
-    unsafe { libc::__errno_location() }
-}
-
-#[cfg(target_os = "android")]
-unsafe fn errno_location() -> *mut libc::c_int {
-    unsafe { libc::__errno() }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-unsafe fn errno_location() -> *mut libc::c_int {
-    unsafe { libc::__error() }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::__errno_location()
+    }
+    #[cfg(target_os = "android")]
+    unsafe {
+        libc::__errno()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    unsafe {
+        libc::__error()
+    }
 }
 
 extern "C" fn handle(signal: libc::c_int) {
@@ -60,34 +60,29 @@ extern "C" fn handle(signal: libc::c_int) {
             let byte = [0_u8];
             unsafe { libc::write(writer, byte.as_ptr().cast(), 1) };
         }
-        let previous = PREVIOUS[index].load(Ordering::SeqCst);
-        if previous != libc::SIG_DFL && previous != libc::SIG_IGN && previous != 0 {
-            let chained: extern "C" fn(libc::c_int) = unsafe { std::mem::transmute(previous) };
+        let prev = PREVIOUS[index].load(Ordering::SeqCst);
+        if prev != libc::SIG_DFL && prev != libc::SIG_IGN && prev != 0 {
+            let chained: extern "C" fn(libc::c_int) = unsafe { std::mem::transmute(prev) };
             chained(signal);
         }
     }
     unsafe { *errno_location() = saved };
 }
 
-fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    checked(unsafe { libc::pipe(fds.as_mut_ptr()) })?;
-    let reader = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    for fd in [&reader, &writer] {
-        set_close_on_exec(fd, true)?;
-        set_nonblocking(fd, true)?;
-    }
-    Ok((reader, writer))
-}
-
 pub fn wakeups() -> io::Result<BorrowedFd<'static>> {
     match PIPE.get_or_init(|| {
-        let (reader, writer) = pipe()?;
-        WRITER.store(std::os::fd::AsRawFd::as_raw_fd(&writer), Ordering::SeqCst);
+        let mut fds = [0 as libc::c_int; 2];
+        checked(unsafe { libc::pipe(fds.as_mut_ptr()) })?;
+        let (reader, writer) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [&reader, &writer] {
+            set_close_on_exec(fd, true)?;
+            set_nonblocking(fd, true)?;
+        }
+        WRITER.store(writer.as_raw_fd(), Ordering::SeqCst);
         Ok((reader, writer))
     }) {
-        Ok((reader, _)) => Ok(std::os::fd::AsFd::as_fd(reader)),
+        Ok((reader, _)) => Ok(reader.as_fd()),
         Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
     }
 }
@@ -95,7 +90,7 @@ pub fn wakeups() -> io::Result<BorrowedFd<'static>> {
 fn index(signal: libc::c_int) -> io::Result<usize> {
     usize::try_from(signal)
         .ok()
-        .filter(|index| *index > 0 && *index < SIGNALS)
+        .filter(|&i| i > 0 && i < SIGNALS)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid signal number"))
 }
 
@@ -146,17 +141,18 @@ pub fn unlisten(signal: libc::c_int) -> io::Result<bool> {
 
 pub fn raise(signal: libc::c_int) -> io::Result<()> {
     if unsafe { libc::raise(signal) } != 0 {
-        return Err(io::Error::last_os_error());
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 #[must_use]
 pub fn take_pending(signal: libc::c_int) -> bool {
     usize::try_from(signal)
         .ok()
-        .filter(|index| *index < SIGNALS)
-        .is_some_and(|index| PENDING[index].swap(false, Ordering::SeqCst))
+        .filter(|&i| i < SIGNALS)
+        .is_some_and(|i| PENDING[i].swap(false, Ordering::SeqCst))
 }
 
 #[must_use]

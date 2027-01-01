@@ -12,12 +12,18 @@ use nanocode_backend_codex_client::{pricing::ServiceTier, responses::StrictJsonS
 pub mod __private {
     pub use nanocode_backend_codex_client::__private::*;
 
-    pub fn into_openai_parts<F>(openai: super::OpenAi<F>) -> (ModelConfig, F)
-    where
-        F: ResponsesServiceFactory,
-    {
+    pub fn into_openai_parts<F: ResponsesServiceFactory>(
+        openai: super::OpenAi<F>,
+    ) -> (ModelConfig, F) {
         openai.into_parts()
     }
+}
+
+const fn set_stateless_https(config: &mut ModelConfig) {
+    config.responses_transport = ResponsesTransport::Https;
+    config.responses_history = ResponsesHistory::FullReplay;
+    config.store_responses = false;
+    config.websocket_warmup = false;
 }
 
 #[derive(Clone)]
@@ -25,12 +31,6 @@ pub mod __private {
 pub struct OpenAi<F = StandardServiceFactory> {
     config: ModelConfig,
     factory: F,
-}
-
-impl<F> OpenAi<F> {
-    pub(crate) const fn stores_responses(&self) -> bool {
-        self.config.store_responses
-    }
 }
 
 impl OpenAi<StandardServiceFactory> {
@@ -55,16 +55,17 @@ impl OpenAi<StandardServiceFactory> {
 }
 
 impl<F> OpenAi<F> {
+    pub(crate) const fn stores_responses(&self) -> bool {
+        self.config.store_responses
+    }
+
     #[must_use]
     pub const fn config(&self) -> &ModelConfig {
         &self.config
     }
 }
 
-impl<F> OpenAi<F>
-where
-    F: ResponsesServiceFactory,
-{
+impl<F: ResponsesServiceFactory> OpenAi<F> {
     #[must_use]
     pub const fn auth_mode(&self) -> OpenAiAuthMode {
         self.config.auth.mode()
@@ -94,31 +95,24 @@ impl<F> OpenAiBuilder<F> {
     #[must_use]
     pub fn model(mut self, model: Model) -> Self {
         self.config.retarget(model);
-
         if matches!(
             model,
             Model::Glm53 | Model::Kimi | Model::Mimo | Model::Custom(_)
         ) {
-            self.config.responses_transport = ResponsesTransport::Https;
-            self.config.responses_history = ResponsesHistory::FullReplay;
-            self.config.store_responses = false;
-            self.config.websocket_warmup = false;
+            set_stateless_https(&mut self.config);
         }
         if !self.config.thinking_explicit {
             self.config.thinking = model.default_thinking();
         }
-        if let Some(maximum) = model.context_window_limit()
-            && self.config.context_window_tokens > maximum
-        {
-            self.config.context_window_tokens = maximum;
+        if let Some(maximum) = model.context_window_limit() {
+            self.config.context_window_tokens = self.config.context_window_tokens.min(maximum);
         }
         self
     }
 
     #[must_use]
     pub fn model_id_prefix(mut self, prefix: impl Into<String>) -> Self {
-        let prefix = prefix.into();
-        self.config.model_id_prefix = Some(Arc::from(prefix.trim()));
+        self.config.model_id_prefix = Some(Arc::from(prefix.into().trim()));
         self
     }
 
@@ -298,10 +292,7 @@ impl<F> OpenAiBuilder<F> {
     pub fn chat_gateway(mut self, gateway: crate::client::transport::ChatGateway) -> Self {
         self.config.api_base_url = gateway.default_api_base_url().to_owned();
         self.config.chat_gateway = Some(Arc::new(gateway));
-        self.config.responses_transport = ResponsesTransport::Https;
-        self.config.responses_history = ResponsesHistory::FullReplay;
-        self.config.store_responses = false;
-        self.config.websocket_warmup = false;
+        set_stateless_https(&mut self.config);
         self
     }
 
@@ -326,10 +317,7 @@ impl<F> OpenAiBuilder<F> {
             .model_id_prefix_for(self.config.model)
             .map(Arc::from);
         self.config.responses_gateway = Some(Arc::new(gateway));
-        self.config.responses_transport = ResponsesTransport::Https;
-        self.config.responses_history = ResponsesHistory::FullReplay;
-        self.config.store_responses = false;
-        self.config.websocket_warmup = false;
+        set_stateless_https(&mut self.config);
         self
     }
 
@@ -383,18 +371,12 @@ impl OpenAiBuilder<StandardServiceFactory> {
     }
 }
 
-impl<F> OpenAiBuilder<F>
-where
-    F: ResponsesServiceFactory,
-{
+impl<F: ResponsesServiceFactory> OpenAiBuilder<F> {
     pub fn build(mut self) -> Result<OpenAi<F>, OpenAiError> {
         #[cfg(not(target_family = "wasm"))]
         crate::client::transport::install_default_rustls_crypto_provider();
         if crate::client::transport::anthropic::is_anthropic_model(self.config.model.as_str()) {
-            self.config.responses_transport = ResponsesTransport::Https;
-            self.config.responses_history = ResponsesHistory::FullReplay;
-            self.config.store_responses = false;
-            self.config.websocket_warmup = false;
+            set_stateless_https(&mut self.config);
         }
         validate(&self.config)?;
         self.factory.validate_config(&self.config)?;

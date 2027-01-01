@@ -24,9 +24,7 @@ const RUN_LOOP_FINISHED: i32 = 1;
 
 #[derive(Clone, Copy)]
 struct Constant(Reference);
-
 unsafe impl Send for Constant {}
-
 unsafe impl Sync for Constant {}
 
 #[repr(C)]
@@ -49,17 +47,17 @@ macro_rules! library {
         impl Library {
             fn load() -> Result<Self, String> {
                 let handle = open(CORE_FOUNDATION_PATH)?;
-                let null_allocator = resolve(handle, c"kCFAllocatorNull")?;
-                let boolean_true = resolve(handle, c"kCFBooleanTrue")?;
+                let deref = |sym| -> Result<Constant, String> {
+                    Ok(Constant(unsafe { *resolve(handle, sym)?.cast::<Reference>() }))
+                };
                 Ok(Self {
-                    $($name: {
-                        let address = resolve(handle, $symbol)?;
-                        unsafe {
-                            mem::transmute::<*mut c_void, unsafe extern "C" fn($($argument),*) $(-> $result)?>(address)
-                        }
+                    $($name: unsafe {
+                        mem::transmute::<*mut c_void, unsafe extern "C" fn($($argument),*) $(-> $result)?>(
+                            resolve(handle, $symbol)?,
+                        )
                     },)*
-                    null_allocator: Constant(unsafe { *null_allocator.cast::<Reference>() }),
-                    boolean_true: Constant(unsafe { *boolean_true.cast::<Reference>() }),
+                    null_allocator: deref(c"kCFAllocatorNull")?,
+                    boolean_true: deref(c"kCFBooleanTrue")?,
                     array_callbacks: Constant(resolve(handle, c"kCFTypeArrayCallBacks")?.cast_const()),
                     key_callbacks: Constant(resolve(handle, c"kCFTypeDictionaryKeyCallBacks")?.cast_const()),
                     value_callbacks: Constant(resolve(handle, c"kCFTypeDictionaryValueCallBacks")?.cast_const()),
@@ -108,8 +106,10 @@ library! {
 static LIBRARY: OnceLock<Result<Library, String>> = OnceLock::new();
 
 fn library() -> &'static Library {
-    let library = LIBRARY.get_or_init(Library::load).as_ref();
-    library.unwrap_or_else(|error| panic!("CoreFoundation is part of every macOS: {error}"))
+    LIBRARY
+        .get_or_init(Library::load)
+        .as_ref()
+        .unwrap_or_else(|error| panic!("CoreFoundation is part of every macOS: {error}"))
 }
 
 fn dynamic_error() -> String {
@@ -117,8 +117,9 @@ fn dynamic_error() -> String {
     if message.is_null() {
         return "no dlerror message".to_owned();
     }
-    let message = unsafe { CStr::from_ptr(message) };
-    message.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(message) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn open(path: &CStr) -> Result<NonNull<c_void>, String> {
@@ -159,8 +160,7 @@ impl Object {
     }
 
     fn created(reference: Reference, what: &str) -> Self {
-        let object = NonNull::new(reference.cast_mut());
-        Self(object.unwrap_or_else(|| panic!("{what} returned NULL")))
+        Self(NonNull::new(reference.cast_mut()).unwrap_or_else(|| panic!("{what} returned NULL")))
     }
 
     pub const fn as_ptr(&self) -> Reference {
@@ -185,15 +185,15 @@ impl Object {
     }
 
     fn borrowed_string(text: &str) -> Self {
-        let library = library();
+        let lib = library();
         let string = unsafe {
-            (library.string_create_no_copy)(
+            (lib.string_create_no_copy)(
                 ptr::null(),
                 text.as_ptr(),
                 index(text.len()),
                 ENCODING_UTF8,
                 FALSE,
-                library.null_allocator.0,
+                lib.null_allocator.0,
             )
         };
         Self::created(string, "CFStringCreateWithBytesNoCopy")
@@ -207,8 +207,8 @@ impl Object {
     }
 
     pub fn true_value() -> Self {
-        let value = unsafe { Self::from_get_rule(library().boolean_true.0) };
-        value.expect("kCFBooleanTrue is a constant object")
+        unsafe { Self::from_get_rule(library().boolean_true.0) }
+            .expect("kCFBooleanTrue is a constant object")
     }
 
     pub fn mutable_data() -> Option<Self> {
@@ -216,36 +216,34 @@ impl Object {
     }
 
     pub fn array(items: &[&Self]) -> Self {
-        let library = library();
+        let lib = library();
         let values: Vec<Reference> = items.iter().map(|item| item.as_ptr()).collect();
         let array = unsafe {
-            (library.array_create)(
+            (lib.array_create)(
                 ptr::null(),
                 values.as_ptr(),
                 index(values.len()),
-                library.array_callbacks.0,
+                lib.array_callbacks.0,
             )
         };
         Self::created(array, "CFArrayCreate")
     }
 
     pub fn dictionary(pairs: &[(&Self, &Self)]) -> Self {
-        let library = library();
-        let (keys, values): (Vec<Reference>, Vec<Reference>) = pairs
-            .iter()
-            .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
-            .unzip();
-        let dictionary = unsafe {
-            (library.dictionary_create)(
+        let lib = library();
+        let (keys, values): (Vec<Reference>, Vec<Reference>) =
+            pairs.iter().map(|(k, v)| (k.as_ptr(), v.as_ptr())).unzip();
+        let dict = unsafe {
+            (lib.dictionary_create)(
                 ptr::null(),
                 keys.as_ptr(),
                 values.as_ptr(),
                 index(keys.len()),
-                library.key_callbacks.0,
-                library.value_callbacks.0,
+                lib.key_callbacks.0,
+                lib.value_callbacks.0,
             )
         };
-        Self::created(dictionary, "CFDictionaryCreate")
+        Self::created(dict, "CFDictionaryCreate")
     }
 
     pub fn type_id(&self) -> TypeId {
@@ -281,21 +279,21 @@ impl Object {
     }
 
     fn string_text(&self) -> String {
-        let library = library();
-        let pointer = unsafe { (library.string_pointer)(self.as_ptr(), ENCODING_UTF8) };
+        let lib = library();
+        let pointer = unsafe { (lib.string_pointer)(self.as_ptr(), ENCODING_UTF8) };
         if !pointer.is_null() {
             let text = unsafe { CStr::from_ptr(pointer) };
             return String::from_utf8(text.to_bytes().to_vec())
                 .expect("CFStringGetCStringPtr with kCFStringEncodingUTF8 points at UTF-8");
         }
-        let length = unsafe { (library.string_length)(self.as_ptr()) };
+        let length = unsafe { (lib.string_length)(self.as_ptr()) };
         let range = || Range {
             location: 0,
             length,
         };
         let mut required: Index = 0;
         unsafe {
-            (library.string_bytes)(
+            (lib.string_bytes)(
                 self.as_ptr(),
                 range(),
                 ENCODING_UTF8,
@@ -304,14 +302,16 @@ impl Object {
                 ptr::null_mut(),
                 0,
                 &mut required,
-            )
-        };
-        let capacity =
-            usize::try_from(required).expect("CFStringGetBytes never needs a negative length");
-        let mut buffer = vec![0_u8; capacity];
+            );
+        }
+        let mut buffer = vec![
+            0_u8;
+            usize::try_from(required)
+                .expect("CFStringGetBytes never needs a negative length")
+        ];
         let mut used: Index = 0;
         let written = unsafe {
-            (library.string_bytes)(
+            (lib.string_bytes)(
                 self.as_ptr(),
                 range(),
                 ENCODING_UTF8,
@@ -336,8 +336,8 @@ impl Object {
 
     pub fn utf16_length(&self) -> usize {
         assert!(self.is_string(), "a UTF-16 length is a CFString's");
-        let length = unsafe { (library().string_length)(self.as_ptr()) };
-        usize::try_from(length).expect("CFStringGetLength is never negative")
+        usize::try_from(unsafe { (library().string_length)(self.as_ptr()) })
+            .expect("CFStringGetLength is never negative")
     }
 
     pub fn utf16_unit(&self, position: usize) -> u16 {
@@ -366,26 +366,21 @@ impl Object {
         }
     }
 
-    pub fn float(&self) -> Option<f64> {
+    fn read_number<T: Default>(&self, kind: NumberType) -> Option<T> {
         if !self.is_number() {
             return None;
         }
-        let mut value: f64 = 0.0;
-        let converted = unsafe {
-            (library().number_value)(self.as_ptr(), NUMBER_FLOAT_64, (&raw mut value).cast())
-        };
-        (converted != FALSE).then_some(value)
+        let mut value = T::default();
+        let ok = unsafe { (library().number_value)(self.as_ptr(), kind, (&raw mut value).cast()) };
+        (ok != FALSE).then_some(value)
+    }
+
+    pub fn float(&self) -> Option<f64> {
+        self.read_number(NUMBER_FLOAT_64)
     }
 
     pub fn integer(&self) -> Option<i64> {
-        if !self.is_number() {
-            return None;
-        }
-        let mut value: i64 = 0;
-        let converted = unsafe {
-            (library().number_value)(self.as_ptr(), NUMBER_SIGNED_64, (&raw mut value).cast())
-        };
-        (converted != FALSE).then_some(value)
+        self.read_number(NUMBER_SIGNED_64)
     }
 
     pub fn boolean(&self) -> Option<bool> {
@@ -397,12 +392,12 @@ impl Object {
         if !self.is_array() {
             return Vec::new();
         }
-        let library = library();
-        let count = unsafe { (library.array_count)(self.as_ptr()) };
-        let count = usize::try_from(count).expect("CFArrayGetCount is never negative");
+        let lib = library();
+        let count = usize::try_from(unsafe { (lib.array_count)(self.as_ptr()) })
+            .expect("CFArrayGetCount is never negative");
         (0..count.min(limit))
-            .filter_map(|position| unsafe {
-                Self::from_get_rule((library.array_value)(self.as_ptr(), index(position)))
+            .filter_map(|i| unsafe {
+                Self::from_get_rule((lib.array_value)(self.as_ptr(), index(i)))
             })
             .collect()
     }
@@ -410,13 +405,14 @@ impl Object {
     pub fn dictionary_find(&self, key: &Self) -> Option<Self> {
         assert!(self.is_dictionary(), "a lookup is in a CFDictionary");
         let mut value: Reference = ptr::null();
-        let present =
-            unsafe { (library().dictionary_find)(self.as_ptr(), key.as_ptr(), &mut value) };
-        if present == FALSE {
+        if unsafe { (library().dictionary_find)(self.as_ptr(), key.as_ptr(), &mut value) } == FALSE
+        {
             return None;
         }
-        let value = unsafe { Self::from_get_rule(value) };
-        Some(value.expect("a CFDictionary of CFTypes holds no NULL values"))
+        Some(
+            unsafe { Self::from_get_rule(value) }
+                .expect("a CFDictionary of CFTypes holds no NULL values"),
+        )
     }
 
     pub fn dictionary_value(&self, key: &Self) -> Option<Self> {
@@ -425,10 +421,10 @@ impl Object {
     }
 
     pub fn data_bytes(&self) -> Vec<u8> {
-        let library = library();
-        let length = unsafe { (library.data_length)(self.as_ptr()) };
-        let length = usize::try_from(length).expect("CFDataGetLength is never negative");
-        let bytes = unsafe { (library.data_bytes)(self.as_ptr()) };
+        let lib = library();
+        let length = usize::try_from(unsafe { (lib.data_length)(self.as_ptr()) })
+            .expect("CFDataGetLength is never negative");
+        let bytes = unsafe { (lib.data_bytes)(self.as_ptr()) };
         if bytes.is_null() {
             return Vec::new();
         }
@@ -438,8 +434,7 @@ impl Object {
 
 impl Clone for Object {
     fn clone(&self) -> Self {
-        let object = unsafe { Self::from_get_rule(self.as_ptr()) };
-        object.expect("a retained object is not NULL")
+        unsafe { Self::from_get_rule(self.as_ptr()) }.expect("a retained object is not NULL")
     }
 }
 
@@ -473,8 +468,10 @@ pub struct RunLoop(Object);
 
 impl RunLoop {
     pub fn current() -> Self {
-        let run_loop = unsafe { Object::from_get_rule((library().run_loop_current)()) };
-        Self(run_loop.expect("CFRunLoopGetCurrent always returns the thread's run loop"))
+        Self(
+            unsafe { Object::from_get_rule((library().run_loop_current)()) }
+                .expect("CFRunLoopGetCurrent always returns the thread's run loop"),
+        )
     }
 
     pub fn add_source(&self, source: &Object, mode: &Object) {
@@ -486,8 +483,7 @@ impl RunLoop {
     }
 
     pub fn run_in_mode(mode: &Object, seconds: f64) -> RunOutcome {
-        let result = unsafe { (library().run_loop_run)(mode.as_ptr(), seconds, TRUE) };
-        if result == RUN_LOOP_FINISHED {
+        if unsafe { (library().run_loop_run)(mode.as_ptr(), seconds, TRUE) } == RUN_LOOP_FINISHED {
             RunOutcome::Finished
         } else {
             RunOutcome::Returned

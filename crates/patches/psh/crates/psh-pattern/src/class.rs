@@ -222,8 +222,8 @@ impl ClassUnicode {
         }
     }
 
-    pub fn from_table(table: &[(u32, u32)]) -> ClassUnicode {
-        ClassUnicode::new(table.iter().map(|&(start, end)| Range { start, end }))
+    pub fn from_table(table: impl IntoIterator<Item = (u32, u32)>) -> ClassUnicode {
+        ClassUnicode::new(table.into_iter().map(|(start, end)| Range { start, end }))
     }
 
     pub fn empty() -> ClassUnicode {

@@ -1,5 +1,9 @@
 pub mod host;
 
+#[cfg(not(target_family = "wasm"))]
+use nanocode_http::types::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
+use nanocode_http::types::{HeaderMap, HeaderValue, Method, header::CONTENT_TYPE};
+
 pub use host::{
     HttpBody, HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport, SenderTransport,
 };
@@ -18,6 +22,17 @@ pub(crate) const fn is_transient(error: &HttpError) -> bool {
             ..
         } | HttpError::Transport { timeout: true, .. }
     )
+}
+
+fn default_headers(headers: &mut HeaderMap, anthropic_version: bool) {
+    if anthropic_version {
+        headers
+            .entry("anthropic-version")
+            .or_insert(HeaderValue::from_static(crate::ANTHROPIC_VERSION));
+    }
+    headers
+        .entry(CONTENT_TYPE)
+        .or_insert(HeaderValue::from_static("application/json"));
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -61,7 +76,7 @@ const GZIP_PADDING_LENGTHS: usize = 257;
 pub(crate) async fn post(
     client: &HttpClient,
     endpoint: &str,
-    mut headers: nanocode_http::types::HeaderMap,
+    mut headers: HeaderMap,
     body: layer::RequestBody,
     gzip: bool,
     anthropic_version: bool,
@@ -69,10 +84,8 @@ pub(crate) async fn post(
 ) -> Result<HttpResponse, HttpError> {
     assert!(!gzip || body.as_bytes().is_some());
     headers
-        .entry(nanocode_http::types::header::ACCEPT_ENCODING)
-        .or_insert(nanocode_http::types::HeaderValue::from_static(
-            "gzip, deflate, br, zstd",
-        ));
+        .entry(ACCEPT_ENCODING)
+        .or_insert(HeaderValue::from_static("gzip, deflate, br, zstd"));
     let span = nanocode_trace::Span::current();
     span.record("request.bytes", body.length());
     let body = if let Some(bytes) = body.as_bytes().filter(|_| gzip) {
@@ -80,50 +93,38 @@ pub(crate) async fn post(
         let encoded =
             nanocode_platform::spawn_blocking(move || nanocode_http::gzip(&padded, GZIP_LEVEL))
                 .await
-                .map_err(|error| encode_error(&error))?
-                .map_err(|error| encode_error(&error))?;
+                .map_err(|e| encode_error(&e))?
+                .map_err(|e| encode_error(&e))?;
         span.record("request.gzip_bytes", encoded.len());
-        headers.insert(
-            nanocode_http::types::header::CONTENT_ENCODING,
-            nanocode_http::types::HeaderValue::from_static("gzip"),
-        );
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         nanocode_http::Body::from(encoded)
     } else {
         nanocode_http::Body::from(body)
     };
-    if anthropic_version {
-        headers.entry("anthropic-version").or_insert(
-            nanocode_http::types::HeaderValue::from_static(crate::ANTHROPIC_VERSION),
-        );
-    }
-    headers
-        .entry(nanocode_http::types::header::CONTENT_TYPE)
-        .or_insert(nanocode_http::types::HeaderValue::from_static(
-            "application/json",
-        ));
-    let request = client
+    default_headers(&mut headers, anthropic_version);
+    let req = client
         .post(endpoint)
         .headers(headers)
         .body(body)
         .build()
         .map_err(client_error)?;
     let Some(layer) = layer else {
-        return send_client(client, request)
+        return send_client(client, req)
             .await
             .map(HttpResponse::from_layer)
             .map_err(HttpError::from);
     };
-    let request = layer::Request {
-        method: request.method().clone(),
-        url: request.url().to_string(),
-        headers: request.headers().clone(),
-        body: request
+    let req = layer::Request {
+        method: req.method().clone(),
+        url: req.url().to_string(),
+        headers: req.headers().clone(),
+        body: req
             .body()
             .and_then(nanocode_http::Body::request_body)
             .unwrap_or_default(),
     };
     layer
-        .send(request, layer::Next::new(&ClientSender { client }))
+        .send(req, layer::Next::new(&ClientSender { client }))
         .await
         .map(HttpResponse::from_layer)
         .map_err(HttpError::from)
@@ -135,7 +136,6 @@ async fn send_client(
     request: nanocode_http::Request,
 ) -> Result<layer::Response, layer::Error> {
     use nanocode_sync::TryStreamExt;
-
     let again = request.try_clone();
     let mut response = match (client.execute(request).await, again) {
         (Err(error), Some(again)) if nanocode_tls::peer_discarded_record(&error) => {
@@ -150,7 +150,7 @@ async fn send_client(
         (sent, _) => sent,
     }
     .map(nanocode_http::decode_response)
-    .map_err(|error| layer::Error::from(client_error(error)))?;
+    .map_err(|e| layer::Error::from(client_error(e)))?;
     let status = response.status();
     let headers = std::mem::take(response.headers_mut());
     Ok(layer::Response::new(
@@ -160,7 +160,7 @@ async fn send_client(
             response
                 .bytes_stream()
                 .map_ok(Vec::from)
-                .map_err(|error| layer::Error::from(client_error(error))),
+                .map_err(|e| layer::Error::from(client_error(e))),
         ),
     ))
 }
@@ -174,61 +174,60 @@ struct ClientSender<'a> {
 impl layer::Sender for ClientSender<'_> {
     fn send(
         &self,
-        request: layer::Request,
+        req: layer::Request,
     ) -> layer::BoxFuture<'_, Result<layer::Response, layer::Error>> {
         Box::pin(async move {
-            let request = self
+            let req = self
                 .client
-                .request(request.method, request.url)
-                .headers(request.headers)
-                .body(request.body)
+                .request(req.method, req.url)
+                .headers(req.headers)
+                .body(req.body)
                 .build()
-                .map_err(|error| layer::Error::from(client_error(error)))?;
-            send_client(self.client, request).await
+                .map_err(|e| layer::Error::from(client_error(e)))?;
+            send_client(self.client, req).await
         })
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn gzip_padded(body: &[u8]) -> Result<Vec<u8>, HttpError> {
-    let mut random = [0_u8; 2 + GZIP_PADDING_LENGTHS];
-    nanocode_platform::fill_random(&mut random).map_err(|error| encode_error(&error))?;
-    let length = usize::from(u16::from_le_bytes([random[0], random[1]])) % GZIP_PADDING_LENGTHS;
-    let mut padded = body.to_vec();
-    padded.push(b' ');
-    padded.extend(
-        random[2..2 + length]
+    let mut rnd = [0_u8; 2 + GZIP_PADDING_LENGTHS];
+    nanocode_platform::fill_random(&mut rnd).map_err(|e| encode_error(&e))?;
+    let len = usize::from(u16::from_le_bytes([rnd[0], rnd[1]])) % GZIP_PADDING_LENGTHS;
+    let mut out = Vec::with_capacity(body.len() + 1 + len);
+    out.extend_from_slice(body);
+    out.push(b' ');
+    out.extend(
+        rnd[2..2 + len]
             .iter()
-            .map(|byte| if byte & 1 == 0 { b' ' } else { b'\t' }),
+            .map(|b| if b & 1 == 0 { b' ' } else { b'\t' }),
     );
-    Ok(padded)
+    Ok(out)
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn encode_error(error: &dyn std::error::Error) -> HttpError {
+fn encode_error(e: &dyn std::error::Error) -> HttpError {
     HttpError::Transport {
         retryable: false,
         timeout: false,
         unsent: true,
-        detail: format!("gzip request body: {error}"),
+        detail: format!("gzip request body: {e}"),
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn client_error(error: nanocode_http::Error) -> HttpError {
-    let mut detail = error.to_string();
-    let mut source = std::error::Error::source(&error);
-    while let Some(cause) = source {
+fn client_error(e: nanocode_http::Error) -> HttpError {
+    let mut detail = e.to_string();
+    let mut src = std::error::Error::source(&e);
+    while let Some(cause) = src {
         detail.push_str(": ");
         detail.push_str(&cause.to_string());
-        source = cause.source();
+        src = cause.source();
     }
     HttpError::Transport {
-        retryable: nanocode_http::retryable(&error),
-        timeout: error.is_timeout(),
-        unsent: error.is_connect()
-            || error.is_builder()
-            || nanocode_tls::peer_discarded_record(&error),
+        retryable: nanocode_http::retryable(&e),
+        timeout: e.is_timeout(),
+        unsent: e.is_connect() || e.is_builder() || nanocode_tls::peer_discarded_record(&e),
         detail,
     }
 }
@@ -251,7 +250,7 @@ pub(crate) async fn preconnect(_client: &HttpClient, _endpoint: &str) -> Result<
 pub(crate) async fn post(
     client: &HttpClient,
     endpoint: &str,
-    headers: nanocode_http::types::HeaderMap,
+    headers: HeaderMap,
     body: layer::RequestBody,
     gzip: bool,
     anthropic_version: bool,
@@ -272,32 +271,23 @@ pub(crate) async fn post(
 pub(crate) async fn post_with(
     transport: &dyn HttpTransport,
     endpoint: &str,
-    mut headers: nanocode_http::types::HeaderMap,
+    mut headers: HeaderMap,
     body: layer::RequestBody,
     anthropic_version: bool,
     layer: Option<&dyn Layer>,
 ) -> Result<HttpResponse, HttpError> {
-    if anthropic_version {
-        headers.entry("anthropic-version").or_insert(
-            nanocode_http::types::HeaderValue::from_static(crate::ANTHROPIC_VERSION),
-        );
-    }
-    headers
-        .entry(nanocode_http::types::header::CONTENT_TYPE)
-        .or_insert(nanocode_http::types::HeaderValue::from_static(
-            "application/json",
-        ));
-    let request = layer::Request {
-        method: nanocode_http::types::Method::POST,
+    default_headers(&mut headers, anthropic_version);
+    let req = layer::Request {
+        method: Method::POST,
         url: endpoint.to_owned(),
         headers,
         body,
     };
     let Some(layer) = layer else {
-        return post_idle(transport, request).await;
+        return post_idle(transport, req).await;
     };
     layer
-        .send(request, layer::Next::new(&TransportSender { transport }))
+        .send(req, layer::Next::new(&TransportSender { transport }))
         .await
         .map(HttpResponse::from_layer)
         .map_err(HttpError::from)
@@ -310,7 +300,7 @@ async fn post_idle(
     nanocode_platform::timeout(crate::MESSAGES_HEAD_TIMEOUT, transport.send(request))
         .await
         .map_err(|_| host::stalled(crate::MESSAGES_HEAD_TIMEOUT))?
-        .map(|response| response.idle(crate::MESSAGES_STREAM_IDLE_TIMEOUT))
+        .map(|r| r.idle(crate::MESSAGES_STREAM_IDLE_TIMEOUT))
 }
 
 struct TransportSender<'a> {
@@ -320,10 +310,10 @@ struct TransportSender<'a> {
 impl layer::Sender for TransportSender<'_> {
     fn send(
         &self,
-        request: layer::Request,
+        req: layer::Request,
     ) -> layer::BoxFuture<'_, Result<layer::Response, layer::Error>> {
         Box::pin(async move {
-            post_idle(self.transport, request)
+            post_idle(self.transport, req)
                 .await
                 .map(HttpResponse::into_layer)
                 .map_err(layer::Error::from)

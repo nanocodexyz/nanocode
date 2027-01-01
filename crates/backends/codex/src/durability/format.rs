@@ -2,35 +2,76 @@ use std::{borrow::Cow, collections::HashSet};
 
 use nanocode_agent_core::{
     HarnessFamily, ServiceTier, SessionCheckpoint, Thinking,
+    input::Prompt,
     session::{ToolOutcome, TranscriptItem},
 };
-use nanocode_durability::facts::DurableFold as _;
+use nanocode_code_mode::contract::{ToolOutputBody, ToolOutputWire};
 use nanocode_durability::{
     AdmittedTurn, Advanced, Checkpoint, CheckpointFormat, EncodedPayload, Error, FormatFuture,
     Hydrated, PayloadReader, Previous, RenderCheckpoint, Result, SeedFact, SessionRecord,
-    UnfinishedFacts, UnfinishedTurn,
+    UnfinishedFacts, UnfinishedSteer, UnfinishedTurn,
+    facts::{
+        BlockRef, DurableFold as _, EffectResult, Fact, Input, InputKind, Intent, IntentTarget,
+        ModelOut, PENDING_AFTER,
+    },
 };
-use serde::Deserialize as _;
-use serde_json::Value;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, value::RawValue};
 
 use crate::{
     CodexCheckpointExt as _,
     client::{
-        ContentItem, FunctionOutputBody, MessageRole, ResponseItem, responses::ReasoningSummary,
+        ContentItem, FunctionOutputBody, MessageRole, ResponseItem, ResponseItemId,
+        responses::ReasoningSummary,
     },
-    durability::context,
+    durability::{CodexDecision, CodexFold, context, fold},
     session::SessionSnapshot,
 };
 
 pub struct CodexCheckpointFormat;
 
-fn seed(turn: &str, decision: crate::durability::CodexDecision) -> Result<SeedFact> {
+type FmtFut<'a, T> = FormatFuture<'a, Result<T>>;
+
+fn raw_val<T: serde::Serialize + ?Sized>(v: &T) -> Result<Box<RawValue>> {
+    serde_json::value::to_raw_value(v).map_err(Error::InvalidPayload)
+}
+
+fn from_json<T: DeserializeOwned>(v: Value) -> Result<T> {
+    serde_json::from_value(v).map_err(Error::InvalidPayload)
+}
+
+fn to_json<T: serde::Serialize>(v: T) -> Result<Value> {
+    serde_json::to_value(v).map_err(Error::InvalidPayload)
+}
+
+fn seed(turn: &str, decision: CodexDecision) -> Result<SeedFact> {
     let fact = crate::model::run::facts::decided_by(true, turn, decision)
-        .map_err(|error| Error::InvalidState(format!("a Codex seed fact: {error}")))?;
-    fact.try_map(
-        |value| Ok(value.clone()),
-        |decision| serde_json::value::to_raw_value(decision).map_err(Error::InvalidPayload),
-    )
+        .map_err(|e| Error::InvalidState(format!("a Codex seed fact: {e}")))?;
+    fact.try_map(|v| Ok(v.clone()), raw_val)
+}
+
+fn wire_raw(
+    output: ToolOutputBody,
+    success: bool,
+    metadata: Option<Box<RawValue>>,
+) -> Result<Box<RawValue>> {
+    raw_val(&ToolOutputWire {
+        output,
+        success,
+        structured_result: None,
+        metadata,
+        process_trace: None,
+    })
+}
+
+async fn load_typed(
+    r: PayloadReader<'_>,
+    stored: Value,
+    read: &mut HashSet<String>,
+) -> Result<(Checkpoint, Hydrated)> {
+    let (h, keys) = context::load_hydrated_with_keys(r, from_json(stored)?).await?;
+    read.extend(keys);
+    typed(h)
 }
 
 impl CheckpointFormat for CodexCheckpointFormat {
@@ -38,102 +79,81 @@ impl CheckpointFormat for CodexCheckpointFormat {
         HarnessFamily::Codex
     }
 
-    fn owns(&self, checkpoint: &Value) -> bool {
-        checkpoint.get("provider").is_none() && checkpoint.get("format").is_none()
+    fn owns(&self, cp: &Value) -> bool {
+        cp.get("provider").is_none() && cp.get("format").is_none()
     }
 
-    fn hydrate<'a>(
-        &'a self,
-        reader: PayloadReader<'a>,
-        stored: Value,
-    ) -> FormatFuture<'a, Result<Value>> {
-        Box::pin(async move { hydrate(reader, stored, &mut HashSet::new()).await })
+    fn hydrate<'a>(&'a self, r: PayloadReader<'a>, stored: Value) -> FmtFut<'a, Value> {
+        Box::pin(async move { hydrate(r, stored, &mut HashSet::new()).await })
     }
 
     fn hydrate_noting<'a>(
         &'a self,
-        reader: PayloadReader<'a>,
+        r: PayloadReader<'a>,
         stored: Value,
         read: &'a mut HashSet<String>,
-    ) -> FormatFuture<'a, Result<Value>> {
-        Box::pin(hydrate(reader, stored, read))
+    ) -> FmtFut<'a, Value> {
+        Box::pin(hydrate(r, stored, read))
     }
 
     fn hydrate_typed<'a>(
         &'a self,
-        reader: PayloadReader<'a>,
+        r: PayloadReader<'a>,
         stored: Value,
         read: &'a mut HashSet<String>,
-    ) -> FormatFuture<'a, Result<(Checkpoint, Option<Hydrated>)>> {
+    ) -> FmtFut<'a, (Checkpoint, Option<Hydrated>)> {
         Box::pin(async move {
-            let saved: context::Snapshot =
-                serde_json::from_value(stored).map_err(Error::InvalidPayload)?;
-            let (hydrated, keys) = context::load_hydrated_with_keys(reader, saved).await?;
-            read.extend(keys);
-            let (checkpoint, hydrated) = typed(hydrated)?;
-            Ok((checkpoint, Some(hydrated)))
+            let (cp, h) = load_typed(r, stored, read).await?;
+            Ok((cp, Some(h)))
         })
     }
 
     fn advance_typed<'a>(
         &'a self,
-        reader: PayloadReader<'a>,
+        r: PayloadReader<'a>,
         stored: Value,
         read: &'a mut HashSet<String>,
-        previous: Previous,
-    ) -> FormatFuture<'a, Result<Advanced>> {
-        Box::pin(advance(reader, stored, read, previous))
+        prev: Previous,
+    ) -> FmtFut<'a, Advanced> {
+        Box::pin(advance(r, stored, read, prev))
     }
 
     fn hydrate_continuation<'a>(
         &'a self,
-        reader: PayloadReader<'a>,
-        continuation: Value,
-    ) -> FormatFuture<'a, Result<Option<Value>>> {
+        r: PayloadReader<'a>,
+        cont: Value,
+    ) -> FmtFut<'a, Option<Value>> {
         Box::pin(async move {
-            let history = context::continuation_history(reader, continuation).await?;
-            Ok(Some(serde_json::json!({ "history": history })))
+            Ok(Some(
+                serde_json::json!({ "history": context::continuation_history(r, cont).await? }),
+            ))
         })
     }
 
-    fn encode(&self, checkpoint: Value) -> Result<EncodedPayload> {
-        let snapshot: SessionSnapshot =
-            serde_json::from_value(checkpoint).map_err(Error::InvalidPayload)?;
-        Ok(context::prepare_snapshot(snapshot, &HashSet::new())?.payload)
+    fn encode(&self, cp: Value) -> Result<EncodedPayload> {
+        Ok(context::prepare_snapshot(from_json(cp)?, &HashSet::new())?.payload)
     }
 
-    fn session_checkpoint(
-        &self,
-        record: &SessionRecord,
-        checkpoint: Value,
-    ) -> Result<SessionCheckpoint> {
-        let snapshot: SessionSnapshot =
-            serde_json::from_value(checkpoint).map_err(Error::InvalidPayload)?;
+    fn session_checkpoint(&self, rec: &SessionRecord, cp: Value) -> Result<SessionCheckpoint> {
         SessionCheckpoint::codex(
-            record.session_id.clone(),
-            record.lineage.clone(),
-            record.model.default_thinking(),
-            snapshot,
+            rec.session_id.clone(),
+            rec.lineage.clone(),
+            rec.model.default_thinking(),
+            from_json(cp)?,
         )
-        .map_err(|error| Error::InvalidState(error.to_string()))
+        .map_err(|e| Error::InvalidState(e.to_string()))
     }
 
-    fn thinking(&self, record: &SessionRecord, checkpoint: &Value) -> Result<Thinking> {
-        match checkpoint
-            .get("thinking")
-            .filter(|thinking| !thinking.is_null())
-        {
-            Some(thinking) => Thinking::deserialize(thinking).map_err(Error::InvalidPayload),
-            None => Ok(record.model.default_thinking()),
+    fn thinking(&self, rec: &SessionRecord, cp: &Value) -> Result<Thinking> {
+        match cp.get("thinking").filter(|v| !v.is_null()) {
+            Some(t) => Thinking::deserialize(t).map_err(Error::InvalidPayload),
+            None => Ok(rec.model.default_thinking()),
         }
     }
 
-    fn service_tier(&self, checkpoint: &Value) -> Result<Option<ServiceTier>> {
-        match checkpoint
-            .get("service_tier")
-            .filter(|tier| !tier.is_null())
-        {
-            Some(tier) => ServiceTier::deserialize(tier)
+    fn service_tier(&self, cp: &Value) -> Result<Option<ServiceTier>> {
+        match cp.get("service_tier").filter(|v| !v.is_null()) {
+            Some(t) => ServiceTier::deserialize(t)
                 .map(Some)
                 .map_err(Error::InvalidPayload),
             None => Ok(Some(ServiceTier::Standard)),
@@ -143,24 +163,22 @@ impl CheckpointFormat for CodexCheckpointFormat {
     fn seed_facts(
         &self,
         turn: &str,
-        checkpoint: &Value,
+        cp: &Value,
         prompted: &[SeedFact],
     ) -> Result<Option<Vec<SeedFact>>> {
-        let snapshot: SessionSnapshot =
-            serde_json::from_value(checkpoint.clone()).map_err(Error::InvalidPayload)?;
-        let mut fold = crate::durability::CodexFold::default();
+        let snapshot: SessionSnapshot = from_json(cp.clone())?;
+        let mut fold = CodexFold::default();
         for (seq, fact) in (1..).zip(prompted) {
             let fact = fact.try_map(
-                |value| Ok(value.clone()),
-                |decision| serde_json::from_str(decision.get()).map_err(Error::InvalidPayload),
+                |v| Ok(v.clone()),
+                |d| serde_json::from_str(d.get()).map_err(Error::InvalidPayload),
             )?;
-            fold.apply(seq, fact.seen()).map_err(|error| {
-                Error::InvalidState(format!("a Codex session's carried turn: {error}"))
-            })?;
+            fold.apply(seq, fact.seen())
+                .map_err(|e| Error::InvalidState(format!("a Codex session's carried turn: {e}")))?;
         }
         let prompts = u32::try_from(fold.history().len())
-            .map_err(|error| Error::InvalidState(format!("a Codex history index: {error}")))?;
-        let cleared = (prompts > 0).then_some(crate::durability::CodexDecision::Splice {
+            .map_err(|e| Error::InvalidState(format!("a Codex history index: {e}")))?;
+        let cleared = (prompts > 0).then_some(CodexDecision::Splice {
             from: 0,
             to: prompts,
             items: Vec::new(),
@@ -168,40 +186,37 @@ impl CheckpointFormat for CodexCheckpointFormat {
         cleared
             .into_iter()
             .chain(snapshot.seeded())
-            .map(|decision| seed(turn, decision))
+            .map(|d| seed(turn, d))
             .collect::<Result<Vec<_>>>()
             .map(Some)
     }
 
     fn unfinished_facts<'a>(
         &'a self,
-        reader: PayloadReader<'a>,
-        checkpoint: Option<&'a Value>,
+        r: PayloadReader<'a>,
+        cp: Option<&'a Value>,
         unfinished: &'a UnfinishedTurn,
-    ) -> FormatFuture<'a, Result<Option<UnfinishedFacts>>> {
+    ) -> FmtFut<'a, Option<UnfinishedFacts>> {
         Box::pin(async move {
-            let compacted = checkpoint
-                .and_then(|checkpoint| checkpoint["history"].as_array())
-                .and_then(|history| history.last())
-                .is_some_and(|item| item["type"] == COMPACTION);
+            let held = cp
+                .and_then(|c| c["history"].as_array())
+                .map_or(&[][..], Vec::as_slice);
             let mut turn = Vec::new();
-            if unfinished.continuation.is_none() && compacted {
-                let from = checkpoint
-                    .and_then(|checkpoint| checkpoint["history"].as_array())
-                    .map_or(0, Vec::len);
-                let from = u32::try_from(from).map_err(|error| {
-                    Error::InvalidState(format!("a Codex unfinished turn: {error}"))
-                })?;
+            if unfinished.continuation.is_none()
+                && held.last().is_some_and(|i| i["type"] == "compaction")
+            {
+                let from = u32::try_from(held.len())
+                    .map_err(|e| Error::InvalidState(format!("a Codex unfinished turn: {e}")))?;
                 turn.push(seed(
                     &unfinished.turn,
-                    crate::durability::CodexDecision::Splice {
+                    CodexDecision::Splice {
                         from,
                         to: from + 1,
                         items: Vec::new(),
                     },
                 )?);
             }
-            turn.extend(unfinished_facts(reader, checkpoint, unfinished).await?);
+            turn.extend(unfinished_facts(r, held, unfinished).await?);
             Ok(Some(UnfinishedFacts {
                 settled: Vec::new(),
                 turn,
@@ -209,9 +224,9 @@ impl CheckpointFormat for CodexCheckpointFormat {
         })
     }
 
-    fn transcript(&self, checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
+    fn transcript(&self, cp: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
         let mut items = Vec::new();
-        for item in checkpoint["history"].as_array().into_iter().flatten() {
+        for item in cp["history"].as_array().into_iter().flatten() {
             transcript_item(item, &mut items);
         }
         items
@@ -219,17 +234,17 @@ impl CheckpointFormat for CodexCheckpointFormat {
 
     fn thinking_typed(
         &self,
-        record: &SessionRecord,
+        rec: &SessionRecord,
         head: &Value,
-        _hydrated: &Hydrated,
+        _: &Hydrated,
     ) -> Option<Result<Thinking>> {
-        Some(self.thinking(record, head))
+        Some(self.thinking(rec, head))
     }
 
     fn service_tier_typed(
         &self,
         head: &Value,
-        _hydrated: &Hydrated,
+        _: &Hydrated,
     ) -> Option<Result<Option<ServiceTier>>> {
         Some(self.service_tier(head))
     }
@@ -237,16 +252,36 @@ impl CheckpointFormat for CodexCheckpointFormat {
     fn transcript_typed(
         &self,
         hydrated: &Hydrated,
-        _turns: &[AdmittedTurn<'_>],
+        _: &[AdmittedTurn<'_>],
     ) -> Option<Vec<TranscriptItem>> {
-        let hydrated = hydrated.get::<context::HydratedSnapshot>()?;
-        let history = hydrated.snapshot.history_from(0);
+        let history = hydrated
+            .get::<context::HydratedSnapshot>()?
+            .snapshot
+            .history_from(0);
         let mut items = Vec::with_capacity(history.size_hint().0);
         for item in history {
             transcript_response_item(item, &mut items);
         }
         Some(items)
     }
+}
+
+fn push_tool(items: &mut Vec<TranscriptItem>, call_id: &str, name: &str, arguments: &str) {
+    items.push(TranscriptItem::Tool {
+        call_id: call_id.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+        parent_call_id: None,
+    });
+}
+
+fn push_tool_result(items: &mut Vec<TranscriptItem>, call_id: &str, output: &str) {
+    let outcome = if output.contains("outcome unknown") {
+        ToolOutcome::Unknown
+    } else {
+        ToolOutcome::Completed
+    };
+    items.push(TranscriptItem::tool_result(call_id, output, outcome));
 }
 
 fn transcript_response_item(item: &ResponseItem, items: &mut Vec<TranscriptItem>) {
@@ -279,47 +314,28 @@ fn transcript_response_item(item: &ResponseItem, items: &mut Vec<TranscriptItem>
         ResponseItem::FunctionCall {
             call_id,
             name,
-            arguments,
+            arguments: arg,
             ..
-        } => items.push(TranscriptItem::Tool {
-            call_id: call_id.as_ref().into(),
-            name: name.as_ref().into(),
-            arguments: arguments.as_ref().into(),
-            parent_call_id: None,
-        }),
-        ResponseItem::CustomToolCall {
+        }
+        | ResponseItem::CustomToolCall {
             call_id,
             name,
-            input,
+            input: arg,
             ..
-        } => items.push(TranscriptItem::Tool {
-            call_id: call_id.as_ref().into(),
-            name: name.as_ref().into(),
-            arguments: input.as_ref().into(),
-            parent_call_id: None,
-        }),
+        } => push_tool(items, call_id, name, arg),
         ResponseItem::FunctionCallOutput {
             call_id, output, ..
         }
         | ResponseItem::CustomToolCallOutput {
             call_id, output, ..
         } => {
-            let output_text = match output {
-                FunctionOutputBody::Text(text) => Cow::Borrowed(text.as_ref()),
-                FunctionOutputBody::Content(parts) => {
-                    Cow::Owned(serde_json::to_string(parts).unwrap_or_default())
+            let text = match output {
+                FunctionOutputBody::Text(t) => Cow::Borrowed(t.as_ref()),
+                FunctionOutputBody::Content(p) => {
+                    Cow::Owned(serde_json::to_string(p).unwrap_or_default())
                 }
             };
-            let outcome = if output_text.contains("outcome unknown") {
-                ToolOutcome::Unknown
-            } else {
-                ToolOutcome::Completed
-            };
-            items.push(TranscriptItem::tool_result(
-                call_id.as_ref(),
-                &output_text,
-                outcome,
-            ));
+            push_tool_result(items, call_id, &text);
         }
         _ => {}
     }
@@ -329,86 +345,58 @@ fn transcript_item(item: &Value, items: &mut Vec<TranscriptItem>) {
     match item["type"].as_str() {
         Some("message") => {
             let role = item["role"].as_str();
-            for content in item["content"].as_array().into_iter().flatten() {
-                let Some(text) = content["text"].as_str().filter(|text| !text.is_empty()) else {
+            for c in item["content"].as_array().into_iter().flatten() {
+                let Some(text) = c["text"].as_str().filter(|t| !t.is_empty()) else {
                     continue;
                 };
-                match (role, content["type"].as_str()) {
+                match (role, c["type"].as_str()) {
                     (Some("user"), Some("input_text")) if !is_injected_context(text) => {
                         items.push(TranscriptItem::User(text.into()));
                     }
-                    (Some("assistant"), _) => {
-                        items.push(TranscriptItem::Assistant(text.into()));
-                    }
+                    (Some("assistant"), _) => items.push(TranscriptItem::Assistant(text.into())),
                     _ => {}
                 }
             }
         }
         Some("reasoning") => {
-            for summary in item["summary"].as_array().into_iter().flatten() {
-                if let Some(text) = summary["text"].as_str().filter(|text| !text.is_empty()) {
-                    items.push(TranscriptItem::Reasoning(text.into()));
+            for s in item["summary"].as_array().into_iter().flatten() {
+                if let Some(t) = s["text"].as_str().filter(|t| !t.is_empty()) {
+                    items.push(TranscriptItem::Reasoning(t.into()));
                 }
             }
         }
-        Some("function_call") => items.push(TranscriptItem::Tool {
-            call_id: item["call_id"].as_str().unwrap_or_default().into(),
-            name: item["name"].as_str().unwrap_or_default().into(),
-            arguments: item["arguments"].as_str().unwrap_or_default().into(),
-            parent_call_id: None,
-        }),
-        Some("custom_tool_call") => items.push(TranscriptItem::Tool {
-            call_id: item["call_id"].as_str().unwrap_or_default().into(),
-            name: item["name"].as_str().unwrap_or_default().into(),
-            arguments: item["input"].as_str().unwrap_or_default().into(),
-            parent_call_id: None,
-        }),
+        Some(kind @ ("function_call" | "custom_tool_call")) => {
+            let key = if kind == "function_call" {
+                "arguments"
+            } else {
+                "input"
+            };
+            push_tool(
+                items,
+                item["call_id"].as_str().unwrap_or_default(),
+                item["name"].as_str().unwrap_or_default(),
+                item[key].as_str().unwrap_or_default(),
+            );
+        }
         Some("function_call_output" | "custom_tool_call_output") => {
-            let output = item["output"]
+            let out = item["output"]
                 .as_str()
                 .map_or_else(|| item["output"].to_string(), str::to_owned);
-            let outcome = if output.contains("outcome unknown") {
-                ToolOutcome::Unknown
-            } else {
-                ToolOutcome::Completed
-            };
-            items.push(TranscriptItem::tool_result(
-                item["call_id"].as_str().unwrap_or_default(),
-                &output,
-                outcome,
-            ));
+            push_tool_result(items, item["call_id"].as_str().unwrap_or_default(), &out);
         }
         _ => {}
     }
 }
 
-const MODEL_CALL: &str = "model_call";
-const COMPACTION: &str = "compaction";
-const TOOL_CALL: &str = "tool_call";
-
-fn step_index(key: &str) -> Option<u32> {
-    key.strip_prefix("model-")?.parse().ok()
-}
-
-fn items<T: serde::de::DeserializeOwned>(values: &[Value]) -> Result<Vec<T>> {
-    values
-        .iter()
-        .cloned()
-        .map(serde_json::from_value)
-        .collect::<std::result::Result<_, _>>()
-        .map_err(Error::InvalidPayload)
-}
-
-fn steer_input(turn: &str, steer: &nanocode_durability::UnfinishedSteer) -> Result<SeedFact> {
-    use nanocode_durability::facts::{Fact, Input, InputKind};
-    let raw = |value: &Value| serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload);
+fn steer_fact(turn: &str, steer: &UnfinishedSteer, after: Option<u32>) -> Result<SeedFact> {
+    let meta = after.map_or(Value::Null, |a| serde_json::json!({ PENDING_AFTER: a }));
     Ok(Fact::Input(Input {
         turn: turn.to_owned(),
         kind: InputKind::Steer {
             message_id: steer.message_id.clone(),
         },
-        value: raw(&steer.input)?,
-        metadata: raw(&Value::Null)?,
+        value: raw_val(&steer.input)?,
+        metadata: raw_val(&meta)?,
         hand: None,
         first: None,
         session_id: None,
@@ -416,13 +404,9 @@ fn steer_input(turn: &str, steer: &nanocode_durability::UnfinishedSteer) -> Resu
     }))
 }
 
-fn steer_items(
-    turn: &str,
-    steer: &nanocode_durability::UnfinishedSteer,
-) -> Result<Vec<crate::client::ResponseItem>> {
-    let prompt: nanocode_agent_core::input::Prompt =
-        serde_json::from_value(steer.input.clone()).map_err(Error::InvalidPayload)?;
-    let content = crate::durability::fold::text_content(&prompt.instruction).ok_or_else(|| {
+fn steer_items(turn: &str, steer: &UnfinishedSteer) -> Result<Vec<ResponseItem>> {
+    let prompt: Prompt = from_json(steer.input.clone())?;
+    let content = fold::text_content(&prompt.instruction).ok_or_else(|| {
         Error::InvalidState("a Codex unfinished turn holds a steer with media".to_owned())
     })?;
     Ok(crate::model::prompt_messages(&prompt, content)
@@ -437,7 +421,7 @@ fn steer_items(
                 )
                 .as_bytes();
                 bytes[6] = (bytes[6] & 0x0f) | 0x70;
-                item.set_id(Some(crate::client::ResponseItemId::with_suffix(
+                item.set_id(Some(ResponseItemId::with_suffix(
                     prefix,
                     nanocode_platform::Uuid::from_bytes(bytes),
                 )));
@@ -447,110 +431,94 @@ fn steer_items(
         .collect())
 }
 
-fn steered(turn: &str, steer: &nanocode_durability::UnfinishedSteer) -> Result<[SeedFact; 2]> {
+fn steered(turn: &str, steer: &UnfinishedSteer) -> Result<[SeedFact; 2]> {
     Ok([
-        steer_input(turn, steer)?,
-        seed(
-            turn,
-            crate::durability::CodexDecision::Items(steer_items(turn, steer)?),
-        )?,
+        steer_fact(turn, steer, None)?,
+        seed(turn, CodexDecision::Items(steer_items(turn, steer)?))?,
     ])
 }
 
-fn pending(
-    turn: &str,
-    steer: &nanocode_durability::UnfinishedSteer,
-    after: u32,
-) -> Result<SeedFact> {
-    use nanocode_durability::facts::{Fact, Input, InputKind};
-    let raw = |value: &Value| serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload);
-    Ok(Fact::Input(Input {
-        turn: turn.to_owned(),
-        kind: InputKind::Steer {
-            message_id: steer.message_id.clone(),
-        },
-        value: raw(&steer.input)?,
-        metadata: raw(&serde_json::json!({ nanocode_durability::facts::PENDING_AFTER: after }))?,
-        hand: None,
-        first: None,
-        session_id: None,
-        item_id: None,
-    }))
+fn effect_result_fact(call_id: String, output: Box<RawValue>) -> SeedFact {
+    Fact::EffectResult(EffectResult {
+        call_id,
+        output,
+        duration_ns: None,
+        status: None,
+        tool: None,
+        structured_result: None,
+    })
 }
 
 async fn unfinished_facts(
     reader: PayloadReader<'_>,
-    checkpoint: Option<&Value>,
+    held: &[Value],
     unfinished: &UnfinishedTurn,
 ) -> Result<Vec<SeedFact>> {
-    use nanocode_durability::facts::{
-        BlockRef, EffectResult, Fact, Intent, IntentTarget, ModelOut,
-    };
     let invalid = |what: &str| Error::InvalidState(format!("a Codex unfinished turn: {what}"));
-    let raw = |value: &Value| serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload);
     let turn = &unfinished.turn;
-    let held = checkpoint
-        .and_then(|checkpoint| checkpoint["history"].as_array())
-        .map_or(&[][..], Vec::as_slice);
-    let from = u32::try_from(held.len()).map_err(|error| invalid(&error.to_string()))?;
-    let mut models = Vec::new();
-    let mut calls = Vec::new();
+    let from = u32::try_from(held.len()).map_err(|e| invalid(&e.to_string()))?;
+    let (mut models, mut calls) = (Vec::new(), Vec::new());
     for step in &unfinished.steps {
         match step.kind.as_str() {
-            MODEL_CALL => models.push((
-                step_index(&step.key).ok_or_else(|| invalid("a model step has no index"))?,
-                step,
-            )),
-            TOOL_CALL => calls.push(step),
+            "model_call" => {
+                let idx = step
+                    .key
+                    .strip_prefix("model-")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .ok_or_else(|| invalid("a model step has no index"))?;
+                models.push((idx, step));
+            }
+            "tool_call" => calls.push(step),
             other => return Err(invalid(&format!("a step of kind {other}"))),
         }
     }
-    models.sort_by_key(|(index, _)| *index);
-    let mut pre = Vec::new();
-    let mut facts = Vec::new();
-    let mut sent: Vec<Vec<String>> = Vec::new();
-    let mut history = Vec::new();
+    models.sort_by_key(|(idx, _)| *idx);
+    let find_call = |id: &str| {
+        calls
+            .iter()
+            .find(|c| c.input["call_id"].as_str() == Some(id))
+    };
+    let (mut pre, mut facts, mut sent, mut history) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut splicing = unfinished.continuation.is_some();
-    if let Some(continuation) = unfinished.continuation.clone() {
-        history = context::continuation_history(reader, continuation).await?;
+    if let Some(cont) = unfinished.continuation.clone() {
+        history = context::continuation_history(reader, cont).await?;
         sent = history
             .iter()
             .skip(held.len() + 1)
-            .filter(|item| item["type"] == "message" && item["role"] == "user")
-            .map(|item| {
-                item["content"]
+            .filter(|i| i["type"] == "message" && i["role"] == "user")
+            .map(|i| {
+                i["content"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|part| part["type"] == "input_text")
-                    .filter_map(|part| part["text"].as_str().map(str::to_owned))
-                    .collect()
+                    .filter(|p| p["type"] == "input_text")
+                    .filter_map(|p| p["text"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
             })
             .collect();
     }
     let mut steers = Vec::new();
     for steer in &unfinished.steers {
-        let prompt: nanocode_agent_core::input::Prompt =
-            serde_json::from_value(steer.input.clone()).map_err(Error::InvalidPayload)?;
-        let text = crate::durability::fold::instruction_text(&prompt.instruction);
-        match sent.iter().position(|held| *held == text) {
+        let prompt: Prompt = from_json(steer.input.clone())?;
+        let text = fold::instruction_text(&prompt.instruction);
+        match sent.iter().position(|h| *h == text) {
             Some(at) => drop(sent.remove(at)),
             None => steers.push(steer),
         }
     }
-    let mut open = false;
-    let mut unresolved = Vec::new();
-    let mut inflight = unfinished.retired_model_calls + 1;
+    let (mut open, mut unresolved, mut inflight) =
+        (false, Vec::new(), unfinished.retired_model_calls + 1);
     for (index, model) in &models {
         let (bound, rest): (Vec<_>, Vec<_>) = steers
             .into_iter()
-            .partition(|steer| steer.model_call.is_some_and(|call| call <= *index));
+            .partition(|s| s.model_call.is_some_and(|c| c <= *index));
         steers = rest;
         for steer in bound {
             if splicing {
-                pre.push(steer_input(turn, steer)?);
+                pre.push(steer_fact(turn, steer, None)?);
                 for item in steer_items(turn, steer)? {
-                    history.push(serde_json::to_value(item).map_err(Error::InvalidPayload)?);
+                    history.push(to_json(item)?);
                 }
             } else {
                 facts.extend(steered(turn, steer)?);
@@ -566,46 +534,34 @@ async fn unfinished_facts(
             return Err(invalid("a model call follows an unsettled tool round"));
         }
         inflight = index + 1;
-        let receipt: Value = serde_json::from_str(
-            &context::restore_receipt(
-                reader,
-                serde_json::to_string(output).map_err(Error::InvalidPayload)?,
-            )
-            .await?,
-        )
-        .map_err(Error::InvalidPayload)?;
+        let json = serde_json::to_string(output).map_err(Error::InvalidPayload)?;
+        let receipt: Value = serde_json::from_str(&context::restore_receipt(reader, json).await?)
+            .map_err(Error::InvalidPayload)?;
         let response = &receipt["response"];
         let output = response["output_items"]
             .as_array()
             .ok_or_else(|| invalid("its model call holds no output"))?;
         let settled: Option<Vec<&Value>> = output
             .iter()
-            .filter_map(|item| item["call_id"].as_str())
-            .map(|call_id| {
-                calls
-                    .iter()
-                    .find(|call| call.input["call_id"].as_str() == Some(call_id))
-                    .and_then(|call| call.output.as_ref())
-            })
+            .filter_map(|i| i["call_id"].as_str())
+            .map(|id| find_call(id).and_then(|c| c.output.as_ref()))
             .collect();
         if splicing && let Some(settled) = settled {
             history.extend(output.iter().cloned());
-            for (receipt, item) in settled
+            for (receipt, id) in settled
                 .into_iter()
-                .zip(output.iter().filter_map(|item| item["call_id"].as_str()))
+                .zip(output.iter().filter_map(|i| i["call_id"].as_str()))
             {
                 let outputs = receipt["response_items"]
                     .as_array()
                     .ok_or_else(|| invalid("a settled call holds no response items"))?;
-                for (at, output) in outputs.iter().enumerate() {
-                    let output: crate::client::ResponseItem =
-                        serde_json::from_value(output.clone()).map_err(Error::InvalidPayload)?;
-                    if let Some(output) = crate::client::session::folded_item(
-                        output,
+                for (at, out) in outputs.iter().enumerate() {
+                    if let Some(folded) = crate::client::session::folded_item(
+                        from_json(out.clone())?,
                         crate::client::session::TOOL_OUTPUT_TOKEN_LIMIT,
-                        &format!("{item}:{at}"),
+                        &format!("{id}:{at}"),
                     ) {
-                        history.push(serde_json::to_value(output).map_err(Error::InvalidPayload)?);
+                        history.push(to_json(folded)?);
                     }
                 }
             }
@@ -616,7 +572,7 @@ async fn unfinished_facts(
             + (pre.len() + usize::from(unfinished.continuation.is_some()) + facts.len()) as u64;
         facts.push(Fact::ModelOut(ModelOut {
             turn: turn.clone(),
-            response: raw(&serde_json::json!({"id": response["id"], "output": output}))?,
+            response: raw_val(&serde_json::json!({"id": response["id"], "output": output}))?,
             content: None,
             duration_ns: None,
             attempt: None,
@@ -629,10 +585,7 @@ async fn unfinished_facts(
             let Some(call_id) = item["call_id"].as_str() else {
                 continue;
             };
-            let Some(step) = calls
-                .iter()
-                .find(|call| call.input["call_id"].as_str() == Some(call_id))
-            else {
+            let Some(step) = find_call(call_id) else {
                 continue;
             };
             let name = step.input["name"]
@@ -647,7 +600,7 @@ async fn unfinished_facts(
                 ),
                 target: IntentTarget::ToolUse(BlockRef {
                     model_out,
-                    block: u32::try_from(block).map_err(|error| invalid(&error.to_string()))?,
+                    block: u32::try_from(block).map_err(|e| invalid(&e.to_string()))?,
                 }),
                 cell: false,
             }));
@@ -661,69 +614,48 @@ async fn unfinished_facts(
                 .and_then(|items| items.first())
                 .map(|item| item["output"].clone())
                 .ok_or_else(|| invalid("a settled call holds no output"))?;
-            let wire = nanocode_code_mode::contract::ToolOutputWire {
-                output: serde_json::from_value(body).map_err(Error::InvalidPayload)?,
-                success: receipt["success"]
-                    .as_bool()
-                    .ok_or_else(|| invalid("a settled call holds no success"))?,
-                structured_result: None,
-                metadata: serde_json::from_value(receipt["metadata"].clone())
-                    .map_err(Error::InvalidPayload)?,
-                process_trace: None,
-            };
-            results.push(Fact::EffectResult(EffectResult {
-                call_id: call_id.to_owned(),
-                output: serde_json::value::to_raw_value(&wire).map_err(Error::InvalidPayload)?,
-                duration_ns: None,
-                status: None,
-                tool: None,
-                structured_result: None,
-            }));
+            let success = receipt["success"]
+                .as_bool()
+                .ok_or_else(|| invalid("a settled call holds no success"))?;
+            results.push(effect_result_fact(
+                call_id.to_owned(),
+                wire_raw(
+                    from_json(body)?,
+                    success,
+                    from_json(receipt["metadata"].clone())?,
+                )?,
+            ));
         }
         facts.extend(results);
     }
-    let reissued = models
-        .last()
-        .is_none_or(|(_, model)| model.output.is_none());
+    let reissued = models.last().is_none_or(|(_, m)| m.output.is_none());
     let (later, placed): (Vec<_>, Vec<_>) = steers
         .into_iter()
-        .partition(|steer| reissued && steer.accepted_after >= inflight);
+        .partition(|s| reissued && s.accepted_after >= inflight);
     if !placed.is_empty() {
-        let unknown =
-            serde_json::value::to_raw_value(&nanocode_code_mode::contract::ToolOutputWire {
-                output: nanocode_code_mode::contract::ToolOutputBody::Text(
-                    crate::model::UNKNOWN_OUTCOME.into(),
-                ),
-                success: false,
-                structured_result: None,
-                metadata: None,
-                process_trace: None,
-            })
-            .map_err(Error::InvalidPayload)?;
+        let unknown = wire_raw(
+            ToolOutputBody::Text(crate::model::UNKNOWN_OUTCOME.into()),
+            false,
+            None,
+        )?;
         for call_id in unresolved {
-            facts.push(Fact::EffectResult(EffectResult {
-                call_id,
-                output: unknown.clone(),
-                duration_ns: None,
-                status: None,
-                tool: None,
-                structured_result: None,
-            }));
+            facts.push(effect_result_fact(call_id, unknown.clone()));
         }
     }
     for steer in placed {
         facts.extend(steered(turn, steer)?);
     }
     for steer in later {
-        facts.push(pending(turn, steer, 1)?);
+        facts.push(steer_fact(turn, steer, Some(1))?);
     }
     if unfinished.continuation.is_some() {
+        let items: Vec<ResponseItem> = history.into_iter().map(from_json).collect::<Result<_>>()?;
         pre.push(seed(
             turn,
-            crate::durability::CodexDecision::Splice {
+            CodexDecision::Splice {
                 from: 0,
                 to: from + 1,
-                items: items(&history)?,
+                items,
             },
         )?);
     }
@@ -736,18 +668,9 @@ async fn hydrate(
     stored: Value,
     read: &mut HashSet<String>,
 ) -> Result<Value> {
-    serde_json::to_value(load(reader, stored, read).await?).map_err(Error::InvalidPayload)
-}
-
-async fn load(
-    reader: PayloadReader<'_>,
-    stored: Value,
-    read: &mut HashSet<String>,
-) -> Result<SessionSnapshot> {
-    let saved: context::Snapshot = serde_json::from_value(stored).map_err(Error::InvalidPayload)?;
-    let (snapshot, keys) = context::load_snapshot_with_keys(reader, saved).await?;
+    let (h, keys) = context::load_hydrated_with_keys(reader, from_json(stored)?).await?;
     read.extend(keys);
-    Ok(snapshot)
+    to_json(h.snapshot)
 }
 
 async fn advance(
@@ -756,50 +679,41 @@ async fn advance(
     read: &mut HashSet<String>,
     previous: Previous,
 ) -> Result<Advanced> {
-    let Previous {
-        checkpoint,
-        hydrated,
-    } = previous;
-    let hydrated = hydrated.or_else(|| checkpoint.hydrated().cloned());
-    drop(checkpoint);
-    let earlier = hydrated.and_then(Hydrated::take::<context::HydratedSnapshot>);
-    let saved: context::Snapshot = serde_json::from_value(stored).map_err(Error::InvalidPayload)?;
+    let earlier = previous
+        .hydrated
+        .or_else(|| previous.checkpoint.hydrated().cloned())
+        .and_then(Hydrated::take::<context::HydratedSnapshot>);
     let Some(earlier) = earlier else {
-        let (hydrated, keys) = context::load_hydrated_with_keys(reader, saved).await?;
-        read.extend(keys);
-        let (checkpoint, hydrated) = typed(hydrated)?;
-        return Ok(Advanced::whole(checkpoint, Some(hydrated)));
+        let (cp, h) = load_typed(reader, stored, read).await?;
+        return Ok(Advanced::whole(cp, Some(h)));
     };
-    let advanced = context::advance_snapshot(reader, saved, earlier).await?;
-    read.extend(advanced.keys);
-    let (checkpoint, hydrated) = typed(advanced.hydrated)?;
+    let adv = context::advance_snapshot(reader, from_json(stored)?, earlier).await?;
+    read.extend(adv.keys);
+    let (checkpoint, hydrated) = typed(adv.hydrated)?;
     Ok(Advanced {
         checkpoint,
         hydrated: Some(hydrated),
         whole: false,
-        reused: advanced.reused,
-        decoded: advanced.decoded,
+        reused: adv.reused,
+        decoded: adv.decoded,
     })
 }
 
-/// The typed checkpoint of a hydrated snapshot: its JSON head and the
-/// snapshot itself, whose whole JSON form is rendered only on demand.
 fn typed(hydrated: context::HydratedSnapshot) -> Result<(Checkpoint, Hydrated)> {
-    let head =
-        serde_json::to_value(hydrated.snapshot.without_context()).map_err(Error::InvalidPayload)?;
+    let head = to_json(hydrated.snapshot.without_context())?;
     let hydrated = Hydrated::rendering(hydrated);
     Ok((Checkpoint::typed(head, hydrated.clone()), hydrated))
 }
 
 impl RenderCheckpoint for context::HydratedSnapshot {
     fn render(&self) -> Result<Value> {
-        serde_json::to_value(&self.snapshot).map_err(Error::InvalidPayload)
+        to_json(&self.snapshot)
     }
 }
 
 fn is_injected_context(text: &str) -> bool {
-    let text = text.trim_start();
-    text.starts_with("<environment_context")
-        || text.starts_with("<user_instructions")
-        || text.starts_with("# AGENTS.md")
+    let t = text.trim_start();
+    t.starts_with("<environment_context")
+        || t.starts_with("<user_instructions")
+        || t.starts_with("# AGENTS.md")
 }

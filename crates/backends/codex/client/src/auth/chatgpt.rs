@@ -1,17 +1,12 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     fs::{File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::UNIX_EPOCH,
 };
 
-use super::{
-    OpenAiAuth, OpenAiAuthError, OpenAiAuthFuture, OpenAiAuthMode, OpenAiAuthSnapshot,
-    OpenAiAuthSource,
-};
 use nanocode_digest::Sha256;
 use nanocode_executor::TcpListener;
 use nanocode_home::claim::Claimed;
@@ -21,16 +16,22 @@ use nanocode_sync::{SingleFlight, Swap};
 use nanocode_sys::base64::URL_SAFE_NO_PAD;
 use nanocode_trace::Instrument;
 use nanocode_url::Url;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
-mod login;
+use super::{
+    OpenAiAuth, OpenAiAuthError, OpenAiAuthFuture, OpenAiAuthMode, OpenAiAuthSnapshot,
+    OpenAiAuthSource, login_required,
+    oauth::{
+        AUTH_ISSUER, OAUTH_CLIENT_ID, OAuthTokens, chatgpt_snapshot, decode_id_claims, form_encode,
+        is_permanent_refresh_error, jwt_expiration, refresh_error_code, refresh_request,
+        token_endpoint, unix_now,
+    },
+    refresh_err, unavailable,
+};
 
-const AUTH_ISSUER: &str = "https://auth.openai.com";
 const AUTH_API_BASE_URL: &str = "https://auth.openai.com/api/accounts";
 const AUTH_API_BASE_URL_ENV: &str = "CODEX_AUTHAPI_BASE_URL";
-const PERSONAL_ACCESS_TOKEN_PREFIX: &str = "at-";
 const WHOAMI_PATH: &str = "/v1/user-auth-credential/whoami";
-const OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const OAUTH_SCOPE: &str =
     "openid profile email offline_access api.connectors.read api.connectors.invoke";
 const CALLBACK_PATH: &str = "/auth/callback";
@@ -43,76 +44,58 @@ const COMMIT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMIT_LOCK_RETRY: Duration = Duration::from_millis(10);
 const REFRESH_CLAIM_LIFETIME: Duration = AUTH_REQUEST_TIMEOUT.saturating_add(COMMIT_LOCK_TIMEOUT);
 const REFRESH_CLAIM_POLL: Duration = Duration::from_millis(100);
+const EXTERNAL_LOGIN_REQUIRED: &str =
+    "the ChatGPT access token expired or was rejected; update the externally managed login";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChatGptAuthStatus {
     pub account_id: String,
-
     pub email: Option<String>,
-
     pub plan: Option<String>,
-
     pub fedramp: bool,
 }
 
 #[derive(Debug)]
 pub enum ChatGptAuthError {
     Storage { path: PathBuf, source: io::Error },
-
     InvalidStore { path: PathBuf, detail: String },
-
     InvalidToken(String),
-
     CallbackUnavailable,
-
     CallbackTimeout,
-
     StateMismatch,
-
     LoginRejected(String),
-
     TokenExchange(String),
-
     AccessTokenMetadata(String),
 }
 
-impl std::fmt::Display for ChatGptAuthError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ChatGptAuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Storage { path, source } => {
-                let displayed_path = path.display();
-                write!(
-                    formatter,
-                    "failed to access ChatGPT authorization file {displayed_path}: {source}"
-                )
-            }
-            Self::InvalidStore { path, detail } => {
-                let displayed_path = path.display();
-                write!(
-                    formatter,
-                    "ChatGPT authorization file {displayed_path} is invalid: {detail}"
-                )
-            }
-            Self::InvalidToken(value) => {
-                write!(formatter, "ChatGPT OAuth response was invalid: {value}")
-            }
-            Self::CallbackUnavailable => formatter.write_str(
+            Self::Storage { path, source } => write!(
+                f,
+                "failed to access ChatGPT authorization file {}: {source}",
+                path.display()
+            ),
+            Self::InvalidStore { path, detail } => write!(
+                f,
+                "ChatGPT authorization file {} is invalid: {detail}",
+                path.display()
+            ),
+            Self::InvalidToken(v) => write!(f, "ChatGPT OAuth response was invalid: {v}"),
+            Self::CallbackUnavailable => f.write_str(
                 "could not listen for the OAuth callback on localhost ports 1455 or 1457",
             ),
             Self::CallbackTimeout => {
-                formatter.write_str("timed out waiting for the ChatGPT OAuth callback")
+                f.write_str("timed out waiting for the ChatGPT OAuth callback")
             }
             Self::StateMismatch => {
-                formatter.write_str("the OAuth callback did not match this login attempt")
+                f.write_str("the OAuth callback did not match this login attempt")
             }
-            Self::LoginRejected(value) => write!(formatter, "ChatGPT login was rejected: {value}"),
-            Self::TokenExchange(value) => {
-                write!(formatter, "ChatGPT token exchange failed: {value}")
+            Self::LoginRejected(v) => write!(f, "ChatGPT login was rejected: {v}"),
+            Self::TokenExchange(v) => write!(f, "ChatGPT token exchange failed: {v}"),
+            Self::AccessTokenMetadata(v) => {
+                write!(f, "ChatGPT access-token metadata request failed: {v}")
             }
-            Self::AccessTokenMetadata(value) => write!(
-                formatter,
-                "ChatGPT access-token metadata request failed: {value}"
-            ),
         }
     }
 }
@@ -124,6 +107,32 @@ impl std::error::Error for ChatGptAuthError {
             _ => None,
         }
     }
+}
+
+fn storage_err(path: &Path, source: io::Error) -> ChatGptAuthError {
+    ChatGptAuthError::Storage {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn invalid_store(path: &Path, detail: impl fmt::Display) -> ChatGptAuthError {
+    ChatGptAuthError::InvalidStore {
+        path: path.to_path_buf(),
+        detail: detail.to_string(),
+    }
+}
+
+fn rejected(e: impl fmt::Display) -> ChatGptAuthError {
+    ChatGptAuthError::LoginRejected(e.to_string())
+}
+
+fn exchange_err(e: impl fmt::Display) -> ChatGptAuthError {
+    ChatGptAuthError::TokenExchange(e.to_string())
+}
+
+fn metadata_err(e: impl fmt::Display) -> ChatGptAuthError {
+    ChatGptAuthError::AccessTokenMetadata(e.to_string())
 }
 
 pub struct ChatGptLogin {
@@ -138,9 +147,8 @@ pub struct ChatGptLogin {
 }
 
 impl fmt::Debug for ChatGptLogin {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ChatGptLogin")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatGptLogin")
             .field("issuer", &"[redacted]")
             .field("authorization_url", &"[redacted]")
             .field("redirect_uri", &self.redirect_uri)
@@ -153,17 +161,13 @@ impl fmt::Debug for ChatGptLogin {
 
 impl ChatGptLogin {
     pub async fn start(auth_file: impl Into<PathBuf>) -> Result<Self, ChatGptAuthError> {
-        Self::start_with_issuer(auth_file.into(), AUTH_ISSUER).await
-    }
-
-    async fn start_with_issuer(auth_file: PathBuf, issuer: &str) -> Result<Self, ChatGptAuthError> {
-        login::start_with_issuer(auth_file, issuer, false).await
+        start_login(auth_file.into(), AUTH_ISSUER, false).await
     }
 
     pub async fn start_with_paste_fallback(
         auth_file: impl Into<PathBuf>,
     ) -> Result<Self, ChatGptAuthError> {
-        login::start_with_issuer(auth_file.into(), AUTH_ISSUER, true).await
+        start_login(auth_file.into(), AUTH_ISSUER, true).await
     }
 
     pub const fn requires_paste(&self) -> bool {
@@ -186,35 +190,30 @@ impl ChatGptLogin {
         self,
         pasted: impl std::future::Future<Output = Option<String>> + Send,
     ) -> Result<ChatGptAuthStatus, ChatGptAuthError> {
-        login::complete(self, Box::pin(pasted)).await
+        complete_login(self, Box::pin(pasted)).await
     }
 
-    async fn complete_callback(
-        &self,
-        callback: &Url,
-    ) -> Result<ChatGptAuthStatus, ChatGptAuthError> {
-        if callback.path() != CALLBACK_PATH {
-            return Err(ChatGptAuthError::LoginRejected(
-                "invalid callback path".into(),
-            ));
+    async fn complete_callback(&self, cb: &Url) -> Result<ChatGptAuthStatus, ChatGptAuthError> {
+        if cb.path() != CALLBACK_PATH {
+            return Err(rejected("invalid callback path"));
         }
-        let query = callback
+        let q: HashMap<_, _> = cb
             .query_pairs()
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect::<std::collections::HashMap<_, _>>();
-        if query.get("state") != Some(&self.state) {
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if q.get("state") != Some(&self.state) {
             return Err(ChatGptAuthError::StateMismatch);
         }
-        if let Some(error) = query.get("error") {
-            let detail = query
+        if let Some(err) = q.get("error") {
+            let detail = q
                 .get("error_description")
-                .map_or(error.as_str(), String::as_str);
-            return Err(ChatGptAuthError::LoginRejected(detail.to_owned()));
+                .map_or(err.as_str(), String::as_str);
+            return Err(rejected(detail));
         }
-        let code = query
+        let code = q
             .get("code")
-            .ok_or_else(|| ChatGptAuthError::LoginRejected("missing authorization code".into()))?;
-        let credentials = exchange_code(
+            .ok_or_else(|| rejected("missing authorization code"))?;
+        let creds = exchange_code(
             &self.client,
             &self.issuer,
             code,
@@ -222,47 +221,138 @@ impl ChatGptLogin {
             &self.code_verifier,
         )
         .await?;
-        let status = credentials.status();
+        let status = creds.status();
         run_blocking(self.auth_file.clone(), move |path| {
             let _lock = lock_auth_file(path)?;
-            write_store(path, &credentials)
+            write_store(path, &creds)
         })
         .await?;
         Ok(status)
     }
 }
 
-struct OAuthCallback {
-    target: String,
-    stream: nanocode_executor::TcpStream,
+#[inline(never)]
+fn start_login<'a>(
+    auth_file: PathBuf,
+    issuer: &'a str,
+    paste_fallback: bool,
+) -> OpenAiAuthFuture<'a, Result<ChatGptLogin, ChatGptAuthError>> {
+    Box::pin(async move {
+        let mut bound = None;
+        for port in CALLBACK_PORTS {
+            if let Ok(listener) = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+                bound = Some(listener);
+                break;
+            }
+        }
+        let (listener, port) = match bound {
+            Some(l) => {
+                let port = l
+                    .local_addr()
+                    .map_err(|_| ChatGptAuthError::CallbackUnavailable)?
+                    .port();
+                (Some(l), port)
+            }
+            None if paste_fallback => (None, DEFAULT_CALLBACK_PORT),
+            None => return Err(ChatGptAuthError::CallbackUnavailable),
+        };
+        let redirect_uri = format!("http://localhost:{port}{CALLBACK_PATH}");
+        let state = random_urlsafe()?;
+        let code_verifier = random_urlsafe()?;
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+        let mut url = Url::parse(&format!("{}/oauth/authorize", issuer.trim_end_matches('/')))
+            .map_err(rejected)?;
+        url.query_pairs_mut().extend_pairs([
+            ("response_type", "code"),
+            ("client_id", OAUTH_CLIENT_ID),
+            ("redirect_uri", &redirect_uri),
+            ("scope", OAUTH_SCOPE),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("id_token_add_organizations", "true"),
+            ("codex_cli_simplified_flow", "true"),
+            ("state", &state),
+            ("originator", "nanocode"),
+        ]);
+        Ok(ChatGptLogin {
+            issuer: issuer.to_owned(),
+            authorization_url: url.into(),
+            redirect_uri,
+            state,
+            code_verifier,
+            auth_file,
+            listener,
+            client: auth_client()?,
+        })
+    })
 }
 
-impl OAuthCallback {
-    async fn reply(mut self, success: bool) -> Result<(), ChatGptAuthError> {
-        let (status, body): (&str, &[u8]) = if success {
-            (
-                "200 OK",
-                b"ChatGPT login completed. You can close this window.",
-            )
-        } else {
-            (
-                "400 Bad Request",
-                b"ChatGPT login failed. Return to the terminal for details.",
-            )
+enum Callback {
+    Browser(String, nanocode_executor::TcpStream),
+    Pasted(String),
+}
+
+#[inline(never)]
+fn complete_login<'a>(
+    this: ChatGptLogin,
+    pasted: OpenAiAuthFuture<'a, Option<String>>,
+) -> OpenAiAuthFuture<'a, Result<ChatGptAuthStatus, ChatGptAuthError>> {
+    Box::pin(async move {
+        let browser = async {
+            match this.listener.as_ref() {
+                Some(listener) => receive_callback(listener).await,
+                None => std::future::pending().await,
+            }
         };
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        self.stream
-            .write_all(response.as_bytes())
-            .await
-            .map_err(|error| ChatGptAuthError::LoginRejected(error.to_string()))?;
-        self.stream
-            .write_all(body)
-            .await
-            .map_err(|error| ChatGptAuthError::LoginRejected(error.to_string()))
-    }
+        let callback = timeout(LOGIN_TIMEOUT, async {
+            nanocode_sync::select! {
+                cb = browser => cb.map(|(t, s)| Callback::Browser(t, s)),
+                Some(url) = pasted => Ok(Callback::Pasted(url)),
+            }
+        })
+        .await
+        .map_err(|_| ChatGptAuthError::CallbackTimeout)??;
+        match callback {
+            Callback::Browser(target, mut stream) => {
+                let res = match Url::parse(&format!("http://localhost{target}")) {
+                    Ok(url) => this.complete_callback(&url).await,
+                    Err(err) => Err(rejected(err)),
+                };
+                let (status, body): (&str, &[u8]) = if res.is_ok() {
+                    (
+                        "200 OK",
+                        b"ChatGPT login completed. You can close this window.",
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        b"ChatGPT login failed. Return to the terminal for details.",
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let reply = match stream.write_all(head.as_bytes()).await {
+                    Ok(()) => stream.write_all(body).await.map_err(rejected),
+                    Err(err) => Err(rejected(err)),
+                };
+                res.and_then(|s| reply.map(|()| s))
+            }
+            Callback::Pasted(url) => {
+                let cb =
+                    Url::parse(&url).map_err(|e| rejected(format!("invalid callback URL: {e}")))?;
+                let mut redirect = cb.clone();
+                redirect.set_query(None);
+                if redirect.as_str() != this.redirect_uri {
+                    return Err(rejected(
+                        "the callback URL does not match this ChatGPT sign-in",
+                    ));
+                }
+                this.complete_callback(&cb).await
+            }
+        }
+    })
 }
 
 pub fn load_chatgpt_auth(auth_file: impl Into<PathBuf>) -> Result<OpenAiAuth, ChatGptAuthError> {
@@ -273,81 +363,73 @@ pub(super) fn load_file(
     auth_file: PathBuf,
     explicit: bool,
 ) -> Result<OpenAiAuth, ChatGptAuthError> {
-    let document = read_document(&auth_file)?;
-    if let Some(access_token) = personal_access_token_from_document(&document, &auth_file)? {
-        return chatgpt_access_token(access_token);
+    let doc = read_document(&auth_file)?;
+    if let Some(tok) = pat_from_document(&doc, &auth_file)? {
+        return chatgpt_access_token(tok);
     }
-    let credentials = StoredCredentials::from_document(&document, &auth_file)?;
-    let manager = ManagedAuthInner {
+    let creds = StoredCredentials::from_document(&doc, &auth_file)?;
+    let inner = Arc::new(ManagedAuthInner {
         auth_file,
         explicit,
         issuer: Arc::from(AUTH_ISSUER),
         client: auth_client()?,
-        state: Swap::from_pointee(ManagedState::new(credentials, document, 0)),
+        state: Swap::from_pointee(ManagedState::new(creds, doc, 0)),
         refreshing: SingleFlight::default(),
-    };
-    Ok(OpenAiAuth::managed_chatgpt(Arc::new(ManagedChatGptAuth {
-        inner: Arc::new(manager),
-    })))
+    });
+    Ok(OpenAiAuth::managed_chatgpt(Arc::new(ManagedChatGptAuth(
+        inner,
+    ))))
 }
 
 pub fn chatgpt_access_token(
     access_token: impl Into<Arc<str>>,
 ) -> Result<OpenAiAuth, ChatGptAuthError> {
-    personal_access_token_auth(access_token.into(), &auth_api_base_url())
+    let access_token = access_token.into();
+    validate_pat(&access_token)?;
+    Ok(OpenAiAuth::managed_chatgpt(Arc::new(
+        PersonalAccessTokenAuth {
+            access_token,
+            client: auth_client()?,
+            whoami_endpoint: Arc::from(whoami_endpoint()),
+            status: nanocode_sync::OnceCell::new(),
+        },
+    )))
 }
 
 pub async fn resolve_chatgpt_auth_status(
     auth_file: impl AsRef<Path>,
 ) -> Result<ChatGptAuthStatus, ChatGptAuthError> {
-    let auth_file = auth_file.as_ref();
-    let document = run_blocking(auth_file.to_path_buf(), read_document).await?;
-    if let Some(access_token) = personal_access_token_from_document(&document, auth_file)? {
-        return hydrate_personal_access_token(
-            &auth_client()?,
-            &whoami_endpoint(&auth_api_base_url()),
-            &access_token,
-        )
-        .await;
+    let path = auth_file.as_ref();
+    let doc = run_blocking(path.to_path_buf(), read_document).await?;
+    if let Some(tok) = pat_from_document(&doc, path)? {
+        return hydrate_pat(&auth_client()?, &whoami_endpoint(), &tok).await;
     }
-    let credentials = StoredCredentials::from_document(&document, auth_file)?;
-    credentials.validate(auth_file)?;
-    Ok(credentials.status())
+    let creds = StoredCredentials::from_document(&doc, path)?;
+    creds.validate(path)?;
+    Ok(creds.status())
 }
 
 pub fn chatgpt_auth_status(
     auth_file: impl AsRef<Path>,
 ) -> Result<ChatGptAuthStatus, ChatGptAuthError> {
-    let auth_file = auth_file.as_ref();
-    let credentials = read_store(auth_file)?;
-    credentials.validate(auth_file)?;
-    Ok(credentials.status())
+    let path = auth_file.as_ref();
+    let (creds, _) = read_stored_auth(path, false)?;
+    creds.validate(path)?;
+    Ok(creds.status())
 }
 
 pub fn logout_chatgpt(auth_file: impl AsRef<Path>) -> Result<bool, ChatGptAuthError> {
-    let auth_file = auth_file.as_ref();
-    if !auth_file
-        .try_exists()
-        .map_err(|source| ChatGptAuthError::Storage {
-            path: auth_file.to_path_buf(),
-            source,
-        })?
-    {
+    let path = auth_file.as_ref();
+    if !path.try_exists().map_err(|e| storage_err(path, e))? {
         return Ok(false);
     }
-    let lock = open_auth_lock_file(auth_file)?;
-    lock.try_lock()
-        .map_err(|source| ChatGptAuthError::Storage {
-            path: auth_file.to_path_buf(),
-            source: source.into(),
-        })?;
-    match std::fs::remove_file(auth_file) {
+    open_auth_lock_file(path)?
+        .try_lock()
+        .map_err(|e| storage_err(path, e.into()))?;
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(ChatGptAuthError::Storage {
-            path: auth_file.to_path_buf(),
-            source,
-        }),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(storage_err(path, err)),
     }
 }
 
@@ -363,38 +445,38 @@ struct StoredCredentials {
 }
 
 impl StoredCredentials {
-    fn from_tokens(tokens: TokenResponse) -> Result<Self, ChatGptAuthError> {
-        let claims: IdClaims = decode_jwt(&tokens.id)?;
-        let auth = claims.auth.unwrap_or_default();
-        let account_id = auth.account_id.ok_or_else(|| {
+    fn from_tokens(tokens: OAuthTokens) -> Result<Self, ChatGptAuthError> {
+        let id_token = tokens
+            .id_token
+            .ok_or_else(|| exchange_err("missing field 'id_token'"))?;
+        let access_token = tokens
+            .access_token
+            .ok_or_else(|| exchange_err("missing field 'access_token'"))?;
+        let refresh_token = tokens
+            .refresh_token
+            .ok_or_else(|| exchange_err("missing field 'refresh_token'"))?;
+        let claims = decode_id_claims(&id_token).map_err(ChatGptAuthError::InvalidToken)?;
+        let account_id = claims.account_id.ok_or_else(|| {
             ChatGptAuthError::InvalidToken("ID token has no ChatGPT account ID".into())
         })?;
         Ok(Self {
-            id_token: tokens.id,
-            access_token: tokens.access,
-            refresh_token: Some(tokens.refresh),
+            id_token,
+            access_token,
+            refresh_token: Some(refresh_token),
             account_id,
-            email: claims
-                .email
-                .or_else(|| claims.profile.and_then(|profile| profile.email)),
-            plan: auth.plan,
-            fedramp: auth.fedramp,
+            email: claims.email,
+            plan: claims.plan,
+            fedramp: claims.fedramp.unwrap_or(false),
         })
     }
 
-    fn from_document(document: &CodexAuthDocument, path: &Path) -> Result<Self, ChatGptAuthError> {
-        let tokens = document
+    fn from_document(doc: &CodexAuthDocument, path: &Path) -> Result<Self, ChatGptAuthError> {
+        let tokens = doc
             .tokens
             .as_ref()
-            .ok_or_else(|| ChatGptAuthError::InvalidStore {
-                path: path.to_path_buf(),
-                detail: "auth.json has no ChatGPT tokens".into(),
-            })?;
-        let refresh_token = match (
-            document.auth_mode.as_deref(),
-            tokens.refresh_token.as_deref(),
-        ) {
-            (None | Some("chatgpt"), Some(token)) => Some(token.to_owned()),
+            .ok_or_else(|| invalid_store(path, "auth.json has no ChatGPT tokens"))?;
+        let refresh_token = match (doc.auth_mode.as_deref(), tokens.refresh_token.as_deref()) {
+            (None | Some("chatgpt"), Some(t)) => Some(t.to_owned()),
             (Some("chatgptAuthTokens"), None) => None,
             (Some("chatgptAuthTokens"), Some(""))
                 if !crate::sim::mutated(crate::sim::Mutation::HostTokensEmptyRefreshRejected) =>
@@ -407,45 +489,39 @@ impl StoredCredentials {
                 None
             }
             _ => {
-                return Err(ChatGptAuthError::InvalidStore {
-                    path: path.to_path_buf(),
-                    detail: "ChatGPT login mode and credentials do not match".into(),
-                });
+                return Err(invalid_store(
+                    path,
+                    "ChatGPT login mode and credentials do not match",
+                ));
             }
         };
-        let claims: IdClaims = decode_jwt(&tokens.id_token)?;
-        let auth = claims.auth.unwrap_or_default();
+        let claims = decode_id_claims(&tokens.id_token).map_err(ChatGptAuthError::InvalidToken)?;
         if refresh_token.is_none()
-            && let (Some(selected), Some(claimed)) = (&tokens.account_id, &auth.account_id)
-            && selected != claimed
+            && let (Some(sel), Some(claimed)) = (&tokens.account_id, &claims.account_id)
+            && sel != claimed
             && !crate::sim::mutated(crate::sim::Mutation::HostTokenAccountIgnored)
         {
-            return Err(ChatGptAuthError::InvalidStore {
-                path: path.to_path_buf(),
-                detail: "host account ID disagrees with the ChatGPT ID token".into(),
-            });
+            return Err(invalid_store(
+                path,
+                "host account ID disagrees with the ChatGPT ID token",
+            ));
         }
         let account_id = tokens
             .account_id
             .clone()
-            .or(auth.account_id)
-            .ok_or_else(|| ChatGptAuthError::InvalidStore {
-                path: path.to_path_buf(),
-                detail: "auth.json has no ChatGPT account ID".into(),
-            })?;
-        let credentials = Self {
+            .or(claims.account_id)
+            .ok_or_else(|| invalid_store(path, "auth.json has no ChatGPT account ID"))?;
+        let creds = Self {
             id_token: tokens.id_token.clone(),
             access_token: tokens.access_token.clone(),
             refresh_token,
             account_id,
-            email: claims
-                .email
-                .or_else(|| claims.profile.and_then(|profile| profile.email)),
-            plan: auth.plan,
-            fedramp: auth.fedramp,
+            email: claims.email,
+            plan: claims.plan,
+            fedramp: claims.fedramp.unwrap_or(false),
         };
-        credentials.validate(path)?;
-        Ok(credentials)
+        creds.validate(path)?;
+        Ok(creds)
     }
 
     fn validate(&self, path: &Path) -> Result<(), ChatGptAuthError> {
@@ -453,13 +529,10 @@ impl StoredCredentials {
             || self
                 .refresh_token
                 .as_deref()
-                .is_some_and(|token| token.trim().is_empty())
+                .is_some_and(|t| t.trim().is_empty())
             || self.account_id.trim().is_empty()
         {
-            return Err(ChatGptAuthError::InvalidStore {
-                path: path.to_path_buf(),
-                detail: "required credential field is empty".into(),
-            });
+            return Err(invalid_store(path, "required credential field is empty"));
         }
         Ok(())
     }
@@ -502,9 +575,7 @@ struct CodexTokenData {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
-struct ManagedChatGptAuth {
-    inner: Arc<ManagedAuthInner>,
-}
+struct ManagedChatGptAuth(Arc<ManagedAuthInner>);
 
 struct ManagedAuthInner {
     auth_file: PathBuf,
@@ -513,11 +584,6 @@ struct ManagedAuthInner {
     client: nanocode_http::Client,
     state: Swap<ManagedState>,
     refreshing: SingleFlight<Result<(), OpenAiAuthError>>,
-}
-
-enum CurrentSnapshot {
-    Fresh(OpenAiAuthSnapshot),
-    Stale(u64),
 }
 
 #[derive(Clone)]
@@ -531,10 +597,9 @@ struct ManagedState {
 
 impl ManagedState {
     fn new(credentials: StoredCredentials, auth_record: CodexAuthDocument, revision: u64) -> Self {
-        let snapshot = OpenAiAuthSnapshot::new(
-            OpenAiAuthMode::ChatGpt,
-            Arc::<str>::from(credentials.access_token.as_str()),
-            Some(Arc::<str>::from(credentials.account_id.as_str())),
+        let snapshot = chatgpt_snapshot(
+            &credentials.access_token,
+            &credentials.account_id,
             credentials.fedramp,
             revision,
         );
@@ -564,15 +629,15 @@ impl ManagedState {
         self.permanent_failure.is_some()
             || self
                 .expires_at
-                .is_some_and(|expiry| expiry <= unix_now() + margin)
+                .is_some_and(|exp| exp <= unix_now() + margin)
     }
 
     fn checked_snapshot(&self) -> Result<OpenAiAuthSnapshot, OpenAiAuthError> {
         if self.credentials.refresh_token.is_none() && self.needs_refresh() {
-            return Err(external_login_required());
+            return Err(login_required(EXTERNAL_LOGIN_REQUIRED));
         }
         match &self.permanent_failure {
-            Some(detail) => Err(OpenAiAuthError::LoginRequired(Arc::clone(detail))),
+            Some(detail) => Err(login_required(Arc::clone(detail))),
             None => Ok(self.snapshot.clone()),
         }
     }
@@ -596,31 +661,21 @@ struct PersonalAccessTokenAuth {
     status: nanocode_sync::OnceCell<ChatGptAuthStatus>,
 }
 
-impl PersonalAccessTokenAuth {
-    async fn status(&self) -> Result<&ChatGptAuthStatus, OpenAiAuthError> {
-        self.status
-            .get_or_try_init(|| async {
-                hydrate_personal_access_token(
-                    &self.client,
-                    &self.whoami_endpoint,
-                    &self.access_token,
-                )
-                .await
-                .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))
-            })
-            .await
-    }
-}
-
 impl OpenAiAuthSource for PersonalAccessTokenAuth {
     fn validate(&self) -> Result<(), OpenAiAuthError> {
-        validate_personal_access_token(&self.access_token)
-            .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))
+        validate_pat(&self.access_token).map_err(unavailable)
     }
 
     fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>> {
         Box::pin(async move {
-            let status = self.status().await?;
+            let status = self
+                .status
+                .get_or_try_init(|| async {
+                    hydrate_pat(&self.client, &self.whoami_endpoint, &self.access_token)
+                        .await
+                        .map_err(unavailable)
+                })
+                .await?;
             Ok(OpenAiAuthSnapshot::new(
                 OpenAiAuthMode::ChatGpt,
                 Arc::clone(&self.access_token),
@@ -635,126 +690,94 @@ impl OpenAiAuthSource for PersonalAccessTokenAuth {
         &self,
         _rejected: &OpenAiAuthSnapshot,
     ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
-        Box::pin(async {
-            Err(OpenAiAuthError::LoginRequired(Arc::from(
-                "persistent access token was rejected and cannot be refreshed",
-            )))
-        })
+        Box::pin(std::future::ready(Err(login_required(
+            "persistent access token was rejected and cannot be refreshed",
+        ))))
     }
 }
 
-fn personal_access_token_auth(
-    access_token: Arc<str>,
-    auth_api_base_url: &str,
-) -> Result<OpenAiAuth, ChatGptAuthError> {
-    validate_personal_access_token(&access_token)?;
-    let source = PersonalAccessTokenAuth {
-        access_token,
-        client: auth_client()?,
-        whoami_endpoint: Arc::from(whoami_endpoint(auth_api_base_url)),
-        status: nanocode_sync::OnceCell::new(),
-    };
-    Ok(OpenAiAuth::managed_chatgpt(Arc::new(source)))
-}
-
-fn validate_personal_access_token(access_token: &str) -> Result<(), ChatGptAuthError> {
-    if access_token.trim().is_empty() {
-        return Err(ChatGptAuthError::InvalidToken(
+fn validate_pat(tok: &str) -> Result<(), ChatGptAuthError> {
+    if tok.trim().is_empty() {
+        Err(ChatGptAuthError::InvalidToken(
             "persistent access token is empty".into(),
-        ));
-    }
-    if !access_token.starts_with(PERSONAL_ACCESS_TOKEN_PREFIX) {
-        return Err(ChatGptAuthError::InvalidToken(
+        ))
+    } else if !tok.starts_with("at-") {
+        Err(ChatGptAuthError::InvalidToken(
             "persistent access token must start with `at-`".into(),
-        ));
+        ))
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
-fn personal_access_token_from_document(
-    document: &CodexAuthDocument,
+fn pat_from_document(
+    doc: &CodexAuthDocument,
     path: &Path,
 ) -> Result<Option<Arc<str>>, ChatGptAuthError> {
-    let selected = match document.auth_mode.as_deref() {
+    let selected = match doc.auth_mode.as_deref() {
         Some("personalAccessToken") => true,
         Some(_) => false,
-        None => document.personal_access_token.is_some(),
+        None => doc.personal_access_token.is_some(),
     };
     if !selected {
         return Ok(None);
     }
-    let access_token = document.personal_access_token.as_deref().ok_or_else(|| {
-        ChatGptAuthError::InvalidStore {
-            path: path.to_path_buf(),
-            detail: "auth.json has no personal access token".into(),
-        }
-    })?;
-    validate_personal_access_token(access_token).map_err(|error| {
-        ChatGptAuthError::InvalidStore {
-            path: path.to_path_buf(),
-            detail: error.to_string(),
-        }
-    })?;
-    Ok(Some(Arc::from(access_token)))
+    let tok = doc
+        .personal_access_token
+        .as_deref()
+        .ok_or_else(|| invalid_store(path, "auth.json has no personal access token"))?;
+    validate_pat(tok).map_err(|e| invalid_store(path, e))?;
+    Ok(Some(Arc::from(tok)))
 }
 
-async fn hydrate_personal_access_token(
+async fn hydrate_pat(
     client: &nanocode_http::Client,
     endpoint: &str,
     access_token: &str,
 ) -> Result<ChatGptAuthStatus, ChatGptAuthError> {
-    let response = client
+    let res = client
         .get(endpoint)
         .bearer_auth(access_token)
         .send()
         .await
         .map(nanocode_http::decode_flate_response)
-        .map_err(|error| ChatGptAuthError::AccessTokenMetadata(error.to_string()))?;
-    let status = response.status();
+        .map_err(metadata_err)?;
+    let status = res.status();
     if !status.is_success() {
-        return Err(ChatGptAuthError::AccessTokenMetadata(format!(
+        return Err(metadata_err(format!(
             "authorization service returned HTTP {status}"
         )));
     }
-    let metadata = response
-        .json::<PersonalAccessTokenMetadata>()
-        .await
-        .map_err(|error| ChatGptAuthError::AccessTokenMetadata(error.to_string()))?;
-    if metadata.chatgpt_account_id.trim().is_empty() {
-        return Err(ChatGptAuthError::AccessTokenMetadata(
-            "authorization service returned an empty ChatGPT account ID".into(),
+    let meta: PersonalAccessTokenMetadata = res.json().await.map_err(metadata_err)?;
+    if meta.chatgpt_account_id.trim().is_empty() {
+        return Err(metadata_err(
+            "authorization service returned an empty ChatGPT account ID",
         ));
     }
     Ok(ChatGptAuthStatus {
-        account_id: metadata.chatgpt_account_id,
-        email: metadata.email,
-        plan: Some(metadata.chatgpt_plan_type),
-        fedramp: metadata.chatgpt_account_is_fedramp,
+        account_id: meta.chatgpt_account_id,
+        email: meta.email,
+        plan: Some(meta.chatgpt_plan_type),
+        fedramp: meta.chatgpt_account_is_fedramp,
     })
 }
 
-fn whoami_endpoint(auth_api_base_url: &str) -> String {
-    format!(
-        "{}{WHOAMI_PATH}",
-        auth_api_base_url.trim().trim_end_matches('/')
-    )
-}
-
-fn auth_api_base_url() -> String {
-    std::env::var(AUTH_API_BASE_URL_ENV)
+fn whoami_endpoint() -> String {
+    let base = std::env::var(AUTH_API_BASE_URL_ENV)
         .ok()
-        .map(|value| value.trim().trim_end_matches('/').to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| AUTH_API_BASE_URL.to_owned())
+        .map(|v| v.trim().trim_end_matches('/').to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| AUTH_API_BASE_URL.to_owned());
+    format!("{base}{WHOAMI_PATH}")
 }
 
 impl ManagedChatGptAuth {
     async fn refresh_if_current(&self, rejected_revision: u64) -> Result<(), OpenAiAuthError> {
-        if self.inner.state().snapshot.revision() != rejected_revision {
+        if self.0.state.load().snapshot.revision() != rejected_revision {
             return Ok(());
         }
-        let inner = Arc::clone(&self.inner);
-        self.inner
+        let inner = Arc::clone(&self.0);
+        self.0
             .refreshing
             .run(|| async move {
                 nanocode_platform::spawn_task(
@@ -763,84 +786,56 @@ impl ManagedChatGptAuth {
                         .in_current_span(),
                 )
                 .await
-                .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?
+                .map_err(unavailable)?
             })
             .await
     }
 }
 
-const EXTERNAL_LOGIN_REQUIRED: &str =
-    "the ChatGPT access token expired or was rejected; update the externally managed login";
-
-fn external_login_required() -> OpenAiAuthError {
-    OpenAiAuthError::LoginRequired(Arc::from(EXTERNAL_LOGIN_REQUIRED))
-}
-
 impl ManagedAuthInner {
-    fn state(&self) -> Arc<ManagedState> {
-        self.state.load_full()
-    }
-
-    fn current(&self) -> CurrentSnapshot {
-        let state = self.state.load();
-        if state.needs_refresh() {
-            CurrentSnapshot::Stale(state.snapshot.revision())
-        } else {
-            CurrentSnapshot::Fresh(state.snapshot.clone())
-        }
-    }
-
-    fn replace_state(&self, next: ManagedState) {
-        self.state.store(Arc::new(next));
-    }
-
     async fn refresh_if_current(
         self: Arc<Self>,
         rejected_revision: u64,
     ) -> Result<(), OpenAiAuthError> {
-        let state = self.state();
+        let state = self.state.load_full();
         if state.snapshot.revision() != rejected_revision {
             return Ok(());
         }
         if state.credentials.refresh_token.is_none() {
-            self.record_permanent_failure_if_unchanged(&state, Arc::from(EXTERNAL_LOGIN_REQUIRED))?;
+            self.record_permanent_failure(&state, Arc::from(EXTERNAL_LOGIN_REQUIRED));
             if self.reload_if_changed(self.read_stored().await?)? {
                 return Ok(());
             }
-            return Err(external_login_required());
+            return Err(login_required(EXTERNAL_LOGIN_REQUIRED));
         }
-        let claim = nanocode_home::claim::Claim::new(
-            refresh_claim_path(&self.auth_file),
-            REFRESH_CLAIM_LIFETIME,
-        );
+        let claim_path = suffixed_path(&self.auth_file, ".nanocode-refresh");
+        let claim = nanocode_home::claim::Claim::new(claim_path.clone(), REFRESH_CLAIM_LIFETIME);
         let started = nanocode_platform::now();
         loop {
-            let taken = claim.take().await.map_err(|source| {
-                auth_store_error(&ChatGptAuthError::Storage {
-                    path: refresh_claim_path(&self.auth_file),
-                    source,
-                })
-            })?;
-            match taken {
-                Claimed::Won(revision) => {
-                    let refreshed = self.refresh_claimed().await;
-                    if let Err(error) = claim.release(revision).await {
+            match claim
+                .take()
+                .await
+                .map_err(|e| unavailable(storage_err(&claim_path, e)))?
+            {
+                Claimed::Won(rev) => {
+                    let res = self.refresh_claimed().await;
+                    if let Err(error) = claim.release(rev).await {
                         nanocode_trace::warn!(
                             target: "nanocode_codex",
                             %error,
                             "ChatGPT refresh claim release failed; it lapses at its expiry"
                         );
                     }
-                    return refreshed;
+                    return res;
                 }
                 Claimed::Busy => {
                     if self.reload_if_changed(self.read_stored().await?)? {
                         return Ok(());
                     }
                     if nanocode_platform::elapsed(started) >= REFRESH_CLAIM_LIFETIME {
-                        return Err(OpenAiAuthError::Refresh(Arc::from(
+                        return Err(refresh_err(
                             "another process held the ChatGPT refresh claim past its lifetime",
-                        )));
+                        ));
                     }
                     nanocode_platform::sleep(REFRESH_CLAIM_POLL).await;
                 }
@@ -850,96 +845,92 @@ impl ManagedAuthInner {
 
     async fn read_stored(&self) -> Result<(StoredCredentials, CodexAuthDocument), OpenAiAuthError> {
         let explicit = self.explicit;
-        run_blocking(self.auth_file.clone(), move |path| {
-            read_stored_auth(path, explicit)
+        run_blocking(self.auth_file.clone(), move |p| {
+            read_stored_auth(p, explicit)
         })
         .await
-        .map_err(|error| auth_store_error(&error))
+        .map_err(unavailable)
     }
 
     async fn refresh_claimed(&self) -> Result<(), OpenAiAuthError> {
         if self.reload_if_changed(self.read_stored().await?)? {
             return Ok(());
         }
-        let attempted = self.state();
+        let attempted = self.state.load_full();
         attempted.checked_snapshot()?;
-        let refresh_token = attempted
+        let refresh_tok = attempted
             .credentials
             .refresh_token
-            .clone()
-            .ok_or_else(external_login_required)?;
-        let response = self
+            .as_deref()
+            .ok_or_else(|| login_required(EXTERNAL_LOGIN_REQUIRED))?;
+        let res = self
             .client
-            .post(format!("{}/oauth/token", self.issuer.trim_end_matches('/')))
-            .json(&RefreshRequest {
-                client_id: OAUTH_CLIENT_ID,
-                grant_type: "refresh_token",
-                refresh_token,
-            })
+            .post(token_endpoint(&self.issuer))
+            .json(&refresh_request(refresh_tok))
             .send()
             .await
             .map(nanocode_http::decode_flate_response)
-            .map_err(|error| OpenAiAuthError::Refresh(Arc::from(error.to_string())))?;
-        let status = response.status();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| OpenAiAuthError::Refresh(Arc::from(error.to_string())))?;
+            .map_err(refresh_err)?;
+        let status = res.status();
+        let body = res.bytes().await.map_err(refresh_err)?;
         if !status.is_success() {
-            let code = refresh_error_code(&body);
-            let permanent = status == nanocode_http::StatusCode::UNAUTHORIZED
-                || matches!(
-                    code.as_deref(),
-                    Some(
-                        "refresh_token_expired"
-                            | "refresh_token_reused"
-                            | "refresh_token_invalidated"
-                    )
-                );
+            let code = refresh_error_code(&body, true);
+            let permanent = is_permanent_refresh_error(status.as_u16(), code.as_deref());
             let detail: Arc<str> =
                 Arc::from(code.unwrap_or_else(|| format!("token endpoint returned HTTP {status}")));
             if permanent {
                 if self.reload_if_changed(self.read_stored().await?)? {
                     return Ok(());
                 }
-                if self.record_permanent_failure_if_unchanged(&attempted, Arc::clone(&detail))? {
-                    return Err(OpenAiAuthError::LoginRequired(detail));
+                if self.record_permanent_failure(&attempted, Arc::clone(&detail)) {
+                    return Err(login_required(detail));
                 }
                 return Ok(());
             }
             return Err(OpenAiAuthError::Refresh(detail));
         }
-        let refreshed: RefreshResponse = serde_json::from_slice(&body)
-            .map_err(|error| OpenAiAuthError::Refresh(Arc::from(error.to_string())))?;
+        let refreshed: OAuthTokens = serde_json::from_slice(&body).map_err(refresh_err)?;
         if self.reload_if_changed(self.read_stored().await?)? {
             return Ok(());
         }
-        let current = self.state();
-        let next = refreshed_credentials(&current.credentials, refreshed)?;
-        self.commit_refreshed(&current, next).await
-    }
-
-    async fn commit_refreshed(
-        &self,
-        current: &ManagedState,
-        next: StoredCredentials,
-    ) -> Result<(), OpenAiAuthError> {
-        let (saved, expected) = (next.clone(), current.auth_record.clone());
-        let explicit = self.explicit;
+        let current = self.state.load_full();
+        let mut next = current.credentials.clone();
+        if let Some(tok) = refreshed.access_token {
+            next.access_token = tok;
+        }
+        if let Some(tok) = refreshed.refresh_token {
+            next.refresh_token = Some(tok);
+        }
+        if let Some(id_tok) = refreshed.id_token {
+            let claims = decode_id_claims(&id_tok).map_err(refresh_err)?;
+            if claims
+                .account_id
+                .as_deref()
+                .is_some_and(|id| id != next.account_id)
+            {
+                return Err(OpenAiAuthError::AccountChanged);
+            }
+            next.id_token = id_tok;
+            next.email = claims.email;
+            next.plan = claims.plan;
+            next.fedramp = claims.fedramp.unwrap_or(false);
+        }
+        let (saved, expected, explicit) =
+            (next.clone(), current.auth_record.clone(), self.explicit);
         let committed = run_blocking(self.auth_file.clone(), move |path| {
             let _lock = lock_auth_file(path)?;
             let stored = read_stored_auth(path, explicit)?;
             if stored.1 != expected {
-                return Ok(Commit::Changed(stored));
+                return Ok(Err(stored));
             }
-            write_store(path, &saved).map(Commit::Written)
+            write_store(path, &saved).map(Ok)
         })
         .await
-        .map_err(|error| auth_store_error(&error))?;
+        .map_err(unavailable)?;
         match committed {
-            Commit::Changed(stored) => self.reload_if_changed(stored).map(drop),
-            Commit::Written(auth_record) => {
-                self.replace_state(current.next(next, auth_record));
+            Err(stored) => self.reload_if_changed(stored).map(drop),
+            Ok(record) => {
+                self.state.store(Arc::new(current.next(next, record)));
                 Ok(())
             }
         }
@@ -947,75 +938,39 @@ impl ManagedAuthInner {
 
     fn reload_if_changed(
         &self,
-        (stored, auth_record): (StoredCredentials, CodexAuthDocument),
+        (stored, record): (StoredCredentials, CodexAuthDocument),
     ) -> Result<bool, OpenAiAuthError> {
-        let state = self.state();
+        let state = self.state.load_full();
         if stored.account_id != state.credentials.account_id {
             return Err(OpenAiAuthError::AccountChanged);
         }
         if stored.refresh_token.is_some() != state.credentials.refresh_token.is_some() {
-            return Err(OpenAiAuthError::LoginRequired(Arc::from(
-                "ChatGPT login mode changed",
-            )));
+            return Err(login_required("ChatGPT login mode changed"));
         }
         if stored.refresh_token.is_none() {
             if (stored.access_token == state.credentials.access_token
-                || jwt_expiration(&stored.access_token).is_some_and(|expiry| expiry <= unix_now()))
+                || jwt_expiration(&stored.access_token).is_some_and(|exp| exp <= unix_now()))
                 && !crate::sim::mutated(crate::sim::Mutation::HostTokenReloadUnchecked)
             {
                 return Ok(false);
             }
-        } else if auth_record == state.auth_record {
+        } else if record == state.auth_record {
             return Ok(false);
         }
-        self.replace_state(state.next(stored, auth_record));
+        self.state.store(Arc::new(state.next(stored, record)));
         Ok(true)
     }
 
-    fn record_permanent_failure_if_unchanged(
-        &self,
-        attempted: &ManagedState,
-        detail: Arc<str>,
-    ) -> Result<bool, OpenAiAuthError> {
-        let state = self.state();
+    fn record_permanent_failure(&self, attempted: &ManagedState, detail: Arc<str>) -> bool {
+        let state = self.state.load_full();
         if state.auth_record != attempted.auth_record {
-            return Ok(false);
+            return false;
         }
         let mut failed = ManagedState::clone(&state);
         failed.permanent_failure = Some(detail);
-        self.replace_state(failed);
-        Ok(true)
+        self.state.store(Arc::new(failed));
+        true
     }
-}
-
-fn refreshed_credentials(
-    current: &StoredCredentials,
-    refreshed: RefreshResponse,
-) -> Result<StoredCredentials, OpenAiAuthError> {
-    let mut next = current.clone();
-    if let Some(access_token) = refreshed.access {
-        next.access_token = access_token;
-    }
-    if let Some(refresh_token) = refreshed.refresh {
-        next.refresh_token = Some(refresh_token);
-    }
-    if let Some(id_token) = refreshed.id {
-        let claims: IdClaims = decode_jwt(&id_token)
-            .map_err(|error| OpenAiAuthError::Refresh(Arc::from(error.to_string())))?;
-        let auth = claims.auth.unwrap_or_default();
-        if let Some(account_id) = auth.account_id
-            && account_id != next.account_id
-        {
-            return Err(OpenAiAuthError::AccountChanged);
-        }
-        next.id_token = id_token;
-        next.email = claims
-            .email
-            .or_else(|| claims.profile.and_then(|profile| profile.email));
-        next.plan = auth.plan;
-        next.fedramp = auth.fedramp;
-    }
-    Ok(next)
 }
 
 impl OpenAiAuthSource for ManagedChatGptAuth {
@@ -1023,19 +978,20 @@ impl OpenAiAuthSource for ManagedChatGptAuth {
         if crate::sim::mutated(crate::sim::Mutation::ExpiredHostTokenSelected) {
             return Ok(());
         }
-        self.inner.state().checked_snapshot().map(|_| ())
+        self.0.state.load().checked_snapshot().map(drop)
     }
 
     fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>> {
         Box::pin(async move {
-            let revision = match self.inner.current() {
-                CurrentSnapshot::Fresh(snapshot) => return Ok(snapshot),
-                CurrentSnapshot::Stale(revision) => revision,
-            };
-            if let Err(error) = self.refresh_if_current(revision).await {
+            let state = self.0.state.load();
+            if !state.needs_refresh() {
+                return Ok(state.snapshot.clone());
+            }
+            let rev = state.snapshot.revision();
+            if let Err(error) = self.refresh_if_current(rev).await {
                 nanocode_trace::warn!(error = %error, "proactive ChatGPT token refresh failed");
             }
-            self.inner.state().checked_snapshot()
+            self.0.state.load().checked_snapshot()
         })
     }
 
@@ -1043,133 +999,33 @@ impl OpenAiAuthSource for ManagedChatGptAuth {
         &self,
         rejected: &OpenAiAuthSnapshot,
     ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
-        let mode = rejected.mode();
-        let revision = rejected.revision();
+        let (mode, rev) = (rejected.mode(), rejected.revision());
         Box::pin(async move {
             if mode != OpenAiAuthMode::ChatGpt {
-                return Err(OpenAiAuthError::LoginRequired(Arc::from(
-                    "authorization mode changed",
-                )));
+                return Err(login_required("authorization mode changed"));
             }
-            self.refresh_if_current(revision).await
+            self.refresh_if_current(rev).await
         })
     }
 }
 
-#[derive(Default, Deserialize)]
-struct IdClaims {
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(rename = "https://api.openai.com/profile", default)]
-    profile: Option<ProfileClaims>,
-    #[serde(rename = "https://api.openai.com/auth", default)]
-    auth: Option<AuthClaims>,
-}
-
-#[derive(Deserialize)]
-struct ProfileClaims {
-    #[serde(default)]
-    email: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-struct AuthClaims {
-    #[serde(rename = "chatgpt_plan_type", default)]
-    plan: Option<String>,
-    #[serde(rename = "chatgpt_account_id", default)]
-    account_id: Option<String>,
-    #[serde(rename = "chatgpt_account_is_fedramp", default)]
-    fedramp: bool,
-}
-
-#[derive(Deserialize)]
-struct ExpClaims {
-    #[serde(default)]
-    exp: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    #[serde(rename = "id_token")]
-    id: String,
-    #[serde(rename = "access_token")]
-    access: String,
-    #[serde(rename = "refresh_token")]
-    refresh: String,
-}
-
-#[derive(Deserialize)]
-struct RefreshResponse {
-    #[serde(rename = "id_token")]
-    id: Option<String>,
-    #[serde(rename = "access_token")]
-    access: Option<String>,
-    #[serde(rename = "refresh_token")]
-    refresh: Option<String>,
-}
-
-#[derive(Serialize)]
-struct RefreshRequest<'a> {
-    client_id: &'a str,
-    grant_type: &'a str,
-    refresh_token: String,
-}
-
-fn decode_jwt<T: DeserializeOwned>(jwt: &str) -> Result<T, ChatGptAuthError> {
-    let payload = jwt
-        .split('.')
-        .nth(1)
-        .filter(|payload| !payload.is_empty())
-        .ok_or_else(|| ChatGptAuthError::InvalidToken("invalid JWT format".into()))?;
-    let decoded = URL_SAFE_NO_PAD
-        .decode(payload)
-        .map_err(|error| ChatGptAuthError::InvalidToken(error.to_string()))?;
-    serde_json::from_slice(&decoded)
-        .map_err(|error| ChatGptAuthError::InvalidToken(error.to_string()))
-}
-
-fn jwt_expiration(jwt: &str) -> Option<i64> {
-    decode_jwt::<ExpClaims>(jwt).ok()?.exp
-}
-
-fn unix_now() -> i64 {
-    nanocode_platform::system_time()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
-}
-
-fn rfc3339_utc(timestamp: i64) -> String {
-    const SECONDS_PER_DAY: i64 = 86_400;
-
-    let days = timestamp.div_euclid(SECONDS_PER_DAY);
-    let seconds = timestamp.rem_euclid(SECONDS_PER_DAY);
-    let hour = seconds / 3_600;
-    let minute = (seconds % 3_600) / 60;
-    let second = seconds % 60;
-
-    let shifted_days = days + 719_468;
-    let era = if shifted_days >= 0 {
-        shifted_days
-    } else {
-        shifted_days - 146_096
-    } / 146_097;
-    let day_of_era = shifted_days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = if month_prime < 10 {
-        month_prime + 3
-    } else {
-        month_prime - 9
-    };
-    year += i64::from(month <= 2);
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+fn rfc3339_utc(ts: i64) -> String {
+    let (days, secs) = (ts.div_euclid(86_400), ts.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3_600,
+        (secs % 3_600) / 60,
+        secs % 60
+    )
 }
 
 fn read_stored_auth(
@@ -1180,29 +1036,18 @@ fn read_stored_auth(
         && !crate::sim::mutated(crate::sim::Mutation::LoginReloadSymlinkFollowed)
         && (path.is_symlink() || path.parent().is_some_and(Path::is_symlink))
     {
-        return Err(ChatGptAuthError::InvalidStore {
-            path: path.to_path_buf(),
-            detail: "use the directory containing the original ChatGPT login files".into(),
-        });
+        return Err(invalid_store(
+            path,
+            "use the directory containing the original ChatGPT login files",
+        ));
     }
-    let document = read_document(path)?;
-    let credentials = StoredCredentials::from_document(&document, path)?;
-    Ok((credentials, document))
-}
-
-fn read_store(path: &Path) -> Result<StoredCredentials, ChatGptAuthError> {
-    read_stored_auth(path, false).map(|(credentials, _)| credentials)
+    let doc = read_document(path)?;
+    Ok((StoredCredentials::from_document(&doc, path)?, doc))
 }
 
 fn read_document(path: &Path) -> Result<CodexAuthDocument, ChatGptAuthError> {
-    let bytes = std::fs::read(path).map_err(|source| ChatGptAuthError::Storage {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    serde_json::from_slice(&bytes).map_err(|error| ChatGptAuthError::InvalidStore {
-        path: path.to_path_buf(),
-        detail: error.to_string(),
-    })
+    let bytes = std::fs::read(path).map_err(|e| storage_err(path, e))?;
+    serde_json::from_slice(&bytes).map_err(|e| invalid_store(path, e))
 }
 
 async fn run_blocking<T: Send + 'static>(
@@ -1212,21 +1057,43 @@ async fn run_blocking<T: Send + 'static>(
     let task_path = path.clone();
     nanocode_platform::spawn_blocking(move || task(&task_path))
         .await
-        .map_err(|source| ChatGptAuthError::Storage {
+        .map_err(|e| storage_err(&path, io::Error::other(e)))?
+}
+
+fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut out = path.as_os_str().to_os_string();
+    out.push(suffix);
+    PathBuf::from(out)
+}
+
+fn ensure_parent(path: &Path) -> Result<(), ChatGptAuthError> {
+    let parent = path.parent().ok_or_else(|| {
+        storage_err(
             path,
-            source: io::Error::other(source),
-        })?
+            io::Error::new(ErrorKind::InvalidInput, "auth file has no parent directory"),
+        )
+    })?;
+    std::fs::create_dir_all(parent).map_err(|e| storage_err(parent, e))
 }
 
-enum Commit {
-    Changed((StoredCredentials, CodexAuthDocument)),
-    Written(CodexAuthDocument),
+fn open_private(path: &Path, create_new: bool) -> Result<File, ChatGptAuthError> {
+    let mut opts = OpenOptions::new();
+    if create_new {
+        opts.create_new(true).write(true);
+    } else {
+        opts.create(true).truncate(false).read(true).write(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(|e| storage_err(path, e))
 }
 
-fn refresh_claim_path(path: &Path) -> PathBuf {
-    let mut claim = path.as_os_str().to_os_string();
-    claim.push(".nanocode-refresh");
-    PathBuf::from(claim)
+fn open_auth_lock_file(path: &Path) -> Result<File, ChatGptAuthError> {
+    ensure_parent(path)?;
+    open_private(&suffixed_path(path, ".lock"), false)
 }
 
 fn lock_auth_file(path: &Path) -> Result<File, ChatGptAuthError> {
@@ -1241,125 +1108,56 @@ fn lock_auth_file(path: &Path) -> Result<File, ChatGptAuthError> {
                 std::thread::sleep(COMMIT_LOCK_RETRY);
             }
             Err(TryLockError::WouldBlock) => {
-                return Err(ChatGptAuthError::Storage {
-                    path: path.to_path_buf(),
-                    source: io::Error::new(
+                return Err(storage_err(
+                    path,
+                    io::Error::new(
                         ErrorKind::TimedOut,
                         "the Codex credential commit lock stayed held past its deadline",
                     ),
-                });
+                ));
             }
-            Err(TryLockError::Error(source)) => {
-                return Err(ChatGptAuthError::Storage {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+            Err(TryLockError::Error(e)) => return Err(storage_err(path, e)),
         }
     }
-}
-
-fn open_auth_lock_file(path: &Path) -> Result<File, ChatGptAuthError> {
-    let parent = path.parent().ok_or_else(|| ChatGptAuthError::Storage {
-        path: path.to_path_buf(),
-        source: io::Error::new(ErrorKind::InvalidInput, "auth file has no parent directory"),
-    })?;
-    std::fs::create_dir_all(parent).map_err(|source| ChatGptAuthError::Storage {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    let mut lock_path = path.as_os_str().to_os_string();
-    lock_path.push(".lock");
-    let lock_path = PathBuf::from(lock_path);
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(&lock_path)
-        .map_err(|source| ChatGptAuthError::Storage {
-            path: lock_path.clone(),
-            source,
-        })?;
-    Ok(file)
 }
 
 fn write_store(
     path: &Path,
-    credentials: &StoredCredentials,
+    creds: &StoredCredentials,
 ) -> Result<CodexAuthDocument, ChatGptAuthError> {
-    let parent = path.parent().ok_or_else(|| ChatGptAuthError::Storage {
-        path: path.to_path_buf(),
-        source: io::Error::new(ErrorKind::InvalidInput, "auth file has no parent directory"),
-    })?;
-    std::fs::create_dir_all(parent).map_err(|source| ChatGptAuthError::Storage {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    let mut document = match read_document(path) {
-        Ok(document) => document,
+    ensure_parent(path)?;
+    let mut doc = match read_document(path) {
+        Ok(doc) => doc,
         Err(ChatGptAuthError::Storage { source, .. }) if source.kind() == ErrorKind::NotFound => {
             CodexAuthDocument::default()
         }
-        Err(error) => return Err(error),
+        Err(err) => return Err(err),
     };
-    let token_extra = document
-        .tokens
-        .take()
-        .map_or_else(BTreeMap::new, |tokens| tokens.extra);
-    document.auth_mode = Some("chatgpt".into());
-    document.tokens = Some(CodexTokenData {
-        id_token: credentials.id_token.clone(),
-        access_token: credentials.access_token.clone(),
-        refresh_token: credentials.refresh_token.clone(),
-        account_id: Some(credentials.account_id.clone()),
-        extra: token_extra,
+    let extra = doc.tokens.take().map_or_else(BTreeMap::new, |t| t.extra);
+    doc.auth_mode = Some("chatgpt".into());
+    doc.tokens = Some(CodexTokenData {
+        id_token: creds.id_token.clone(),
+        access_token: creds.access_token.clone(),
+        refresh_token: creds.refresh_token.clone(),
+        account_id: Some(creds.account_id.clone()),
+        extra,
     });
-    document.last_refresh = Some(rfc3339_utc(unix_now()));
+    doc.last_refresh = Some(rfc3339_utc(unix_now()));
 
-    let temporary = path.with_extension(format!("json.{}.tmp", random_urlsafe()?));
-    let bytes =
-        serde_json::to_vec_pretty(&document).map_err(|error| ChatGptAuthError::InvalidStore {
-            path: path.to_path_buf(),
-            detail: error.to_string(),
-        })?;
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|source| ChatGptAuthError::Storage {
-            path: temporary.clone(),
-            source,
-        })?;
-    if let Err(source) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+    let tmp = path.with_extension(format!("json.{}.tmp", random_urlsafe()?));
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| invalid_store(path, e))?;
+    let mut file = open_private(&tmp, true)?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
         drop(file);
-        let _ = std::fs::remove_file(&temporary);
-        return Err(ChatGptAuthError::Storage {
-            path: temporary,
-            source,
-        });
+        let _ = std::fs::remove_file(&tmp);
+        return Err(storage_err(&tmp, err));
     }
     drop(file);
-    if let Err(source) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(ChatGptAuthError::Storage {
-            path: path.to_path_buf(),
-            source,
-        });
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(storage_err(path, err));
     }
-    Ok(document)
-}
-
-fn auth_store_error(error: &ChatGptAuthError) -> OpenAiAuthError {
-    OpenAiAuthError::Unavailable(Arc::from(error.to_string()))
+    Ok(doc)
 }
 
 fn auth_client() -> Result<nanocode_http::Client, ChatGptAuthError> {
@@ -1370,85 +1168,31 @@ fn auth_client() -> Result<nanocode_http::Client, ChatGptAuthError> {
             nanocode_http::header::HeaderMap::new(),
         ))
         .build()
-        .map_err(|error| ChatGptAuthError::TokenExchange(error.to_string()))
+        .map_err(exchange_err)
 }
 
-fn refresh_error_code(body: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    value
-        .get("error")
-        .and_then(|error| match error {
-            serde_json::Value::String(code) => Some(code.as_str()),
-            serde_json::Value::Object(error) => error.get("code")?.as_str(),
-            _ => None,
-        })
-        .or_else(|| value.get("code")?.as_str())
-        .map(str::to_owned)
-}
-
-async fn bind_callback() -> Result<TcpListener, ChatGptAuthError> {
-    for port in CALLBACK_PORTS {
-        if let Ok(listener) = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
-            return Ok(listener);
-        }
-    }
-    Err(ChatGptAuthError::CallbackUnavailable)
-}
-
-async fn receive_callback(listener: &TcpListener) -> Result<OAuthCallback, ChatGptAuthError> {
-    let (mut stream, _) = listener
-        .accept()
-        .await
-        .map_err(|error| ChatGptAuthError::LoginRejected(error.to_string()))?;
+async fn receive_callback(
+    listener: &TcpListener,
+) -> Result<(String, nanocode_executor::TcpStream), ChatGptAuthError> {
+    let (mut stream, _) = listener.accept().await.map_err(rejected)?;
     let mut bytes = Vec::with_capacity(2048);
     loop {
-        let read = stream
-            .read_buf(&mut bytes)
-            .await
-            .map_err(|error| ChatGptAuthError::LoginRejected(error.to_string()))?;
-        if read == 0 || bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = stream.read_buf(&mut bytes).await.map_err(rejected)?;
+        if read == 0 || bytes.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
         if bytes.len() > 16 * 1024 {
-            return Err(ChatGptAuthError::LoginRejected(
-                "OAuth callback request was too large".into(),
-            ));
+            return Err(rejected("OAuth callback request was too large"));
         }
     }
-    let request = std::str::from_utf8(&bytes)
-        .map_err(|error| ChatGptAuthError::LoginRejected(error.to_string()))?;
-    let target = request
+    let req = std::str::from_utf8(&bytes).map_err(rejected)?;
+    let target = req
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
-        .filter(|target| target.starts_with(CALLBACK_PATH))
-        .ok_or_else(|| ChatGptAuthError::LoginRejected("invalid callback request".into()))?;
-    Ok(OAuthCallback {
-        target: target.to_owned(),
-        stream,
-    })
-}
-
-fn authorize_url(
-    issuer: &str,
-    redirect_uri: &str,
-    state: &str,
-    challenge: &str,
-) -> Result<String, ChatGptAuthError> {
-    let mut url = Url::parse(&format!("{}/oauth/authorize", issuer.trim_end_matches('/')))
-        .map_err(|error| ChatGptAuthError::LoginRejected(error.to_string()))?;
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", OAUTH_CLIENT_ID)
-        .append_pair("redirect_uri", redirect_uri)
-        .append_pair("scope", OAUTH_SCOPE)
-        .append_pair("code_challenge", challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("id_token_add_organizations", "true")
-        .append_pair("codex_cli_simplified_flow", "true")
-        .append_pair("state", state)
-        .append_pair("originator", "nanocode");
-    Ok(url.into())
+        .filter(|t| t.starts_with(CALLBACK_PATH))
+        .ok_or_else(|| rejected("invalid callback request"))?;
+    Ok((target.to_owned(), stream))
 }
 
 async fn exchange_code(
@@ -1458,39 +1202,34 @@ async fn exchange_code(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<StoredCredentials, ChatGptAuthError> {
-    let body = nanocode_url::form::Serializer::new(String::new())
-        .append_pair("grant_type", "authorization_code")
-        .append_pair("code", code)
-        .append_pair("redirect_uri", redirect_uri)
-        .append_pair("client_id", OAUTH_CLIENT_ID)
-        .append_pair("code_verifier", code_verifier)
-        .finish();
-    let response = client
-        .post(format!("{}/oauth/token", issuer.trim_end_matches('/')))
+    let body = form_encode(&[
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("client_id", OAUTH_CLIENT_ID),
+        ("code_verifier", code_verifier),
+    ]);
+    let res = client
+        .post(token_endpoint(issuer))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
         .await
         .map(nanocode_http::decode_flate_response)
-        .map_err(|error| ChatGptAuthError::TokenExchange(error.to_string()))?;
-    let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| ChatGptAuthError::TokenExchange(error.to_string()))?;
+        .map_err(exchange_err)?;
+    let status = res.status();
+    let bytes = res.bytes().await.map_err(exchange_err)?;
     if !status.is_success() {
-        let code = refresh_error_code(&bytes)
+        let code = refresh_error_code(&bytes, true)
             .unwrap_or_else(|| format!("token endpoint returned HTTP {status}"));
         return Err(ChatGptAuthError::TokenExchange(code));
     }
-    let tokens: TokenResponse = serde_json::from_slice(&bytes)
-        .map_err(|error| ChatGptAuthError::TokenExchange(error.to_string()))?;
+    let tokens: OAuthTokens = serde_json::from_slice(&bytes).map_err(exchange_err)?;
     StoredCredentials::from_tokens(tokens)
 }
 
 fn random_urlsafe() -> Result<String, ChatGptAuthError> {
     let mut bytes = [0_u8; 32];
-    nanocode_platform::fill_random(&mut bytes)
-        .map_err(|error| ChatGptAuthError::LoginRejected(error.to_string()))?;
+    nanocode_platform::fill_random(&mut bytes).map_err(rejected)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }

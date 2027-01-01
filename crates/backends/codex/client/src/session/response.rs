@@ -8,17 +8,17 @@ use std::{
     task::{Context, Poll},
 };
 
-use crate::client::call::Service;
 use nanocode_platform::Instant;
-use nanocode_sync::mpsc;
-use nanocode_sync::{Stream, future::poll_fn};
+use nanocode_sync::{Stream, future::poll_fn, mpsc};
 use nanocode_trace::{Instrument, info_span};
 use nanocode_types::events::{RunFailure, RunFailureKind};
 
 use crate::client::{
-    ContentItem, EventSink, MessageRole, ResponseEvent, ResponseItem, ResponsesAttempt,
-    ResponsesAttemptFactory, ResponsesOutput, ResponsesServiceError, ResponsesServiceResponse,
-    Usage, pricing::ServiceTier,
+    ContentItem, CostStatus, EstimatedUsdCost, EventSink, MessageRole, Model, ResponseEvent,
+    ResponseItem, ResponsesAttempt, ResponsesAttemptFactory, ResponsesError, ResponsesOutput,
+    ResponsesServiceError, ResponsesServiceResponse, Usage,
+    call::{BoxError, Service},
+    pricing::ServiceTier,
 };
 
 use super::{
@@ -77,8 +77,8 @@ pub struct CompletedResponse {
     output_text: Arc<str>,
     reported_model: Option<String>,
     usage: Option<Usage>,
-    estimated_cost: Option<crate::client::EstimatedUsdCost>,
-    cost_status: crate::client::CostStatus,
+    estimated_cost: Option<EstimatedUsdCost>,
+    cost_status: CostStatus,
     end_turn: Option<bool>,
 }
 
@@ -116,12 +116,12 @@ impl CompletedResponse {
     }
 
     #[must_use]
-    pub const fn estimated_cost(&self) -> Option<&crate::client::EstimatedUsdCost> {
+    pub const fn estimated_cost(&self) -> Option<&EstimatedUsdCost> {
         self.estimated_cost.as_ref()
     }
 
     #[must_use]
-    pub const fn cost_status(&self) -> crate::client::CostStatus {
+    pub const fn cost_status(&self) -> CostStatus {
         self.cost_status
     }
 
@@ -132,9 +132,8 @@ impl CompletedResponse {
 }
 
 impl fmt::Debug for CompletedResponse {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("CompletedResponse")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletedResponse")
             .field("output_items", &self.output.len())
             .field("output_text", &self.output_text)
             .field("end_turn", &self.end_turn)
@@ -145,8 +144,8 @@ impl fmt::Debug for CompletedResponse {
 #[derive(Clone)]
 pub struct CompletedCompaction {
     usage: Option<Usage>,
-    estimated_cost: Option<crate::client::EstimatedUsdCost>,
-    cost_status: crate::client::CostStatus,
+    estimated_cost: Option<EstimatedUsdCost>,
+    cost_status: CostStatus,
 }
 
 impl CompletedCompaction {
@@ -156,26 +155,27 @@ impl CompletedCompaction {
     }
 
     #[must_use]
-    pub const fn estimated_cost(&self) -> Option<&crate::client::EstimatedUsdCost> {
+    pub const fn estimated_cost(&self) -> Option<&EstimatedUsdCost> {
         self.estimated_cost.as_ref()
     }
 
     #[must_use]
-    pub const fn cost_status(&self) -> crate::client::CostStatus {
+    pub const fn cost_status(&self) -> CostStatus {
         self.cost_status
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
-type ResponseRun<'a> =
+type ResponseFuture<'a> =
     Pin<Box<dyn Future<Output = Result<CompletedResponse, ResponseError>> + Send + 'a>>;
 #[cfg(target_family = "wasm")]
-type ResponseRun<'a> = Pin<Box<dyn Future<Output = Result<CompletedResponse, ResponseError>> + 'a>>;
+type ResponseFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<CompletedResponse, ResponseError>> + 'a>>;
 
 #[must_use = "a response does no work unless it is streamed or awaited"]
 pub struct Response<'a> {
     events: mpsc::Receiver<ResponseEvent>,
-    run: ResponseRun<'a>,
+    run: ResponseFuture<'a>,
     progress: Progress,
 }
 
@@ -194,7 +194,7 @@ enum Progress {
 }
 
 impl<'a> Response<'a> {
-    pub(super) fn new(events: mpsc::Receiver<ResponseEvent>, run: ResponseRun<'a>) -> Self {
+    pub(super) fn new(events: mpsc::Receiver<ResponseEvent>, run: ResponseFuture<'a>) -> Self {
         Self {
             events,
             run,
@@ -206,10 +206,10 @@ impl<'a> Response<'a> {
 impl Stream for Response<'_> {
     type Item = Result<ResponseEvent, ResponseError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         loop {
-            if let Poll::Ready(Some(event)) = this.events.poll_recv(context) {
+            if let Poll::Ready(Some(event)) = this.events.poll_recv(cx) {
                 if matches!(event, ResponseEvent::Completed { .. })
                     && let Progress::Running { completed } | Progress::Succeeded { completed, .. } =
                         &mut this.progress
@@ -219,7 +219,7 @@ impl Stream for Response<'_> {
                 return Poll::Ready(Some(Ok(event)));
             }
             return match &mut this.progress {
-                Progress::Running { completed } => match this.run.as_mut().poll(context) {
+                Progress::Running { completed } => match this.run.as_mut().poll(cx) {
                     Poll::Ready(Ok(result)) => {
                         this.progress = Progress::Succeeded {
                             result,
@@ -253,26 +253,19 @@ impl Stream for Response<'_> {
                     *reported = true;
                     Poll::Ready(Some(Err(error.clone())))
                 }
-                Progress::Succeeded { .. } | Progress::Failed { .. } => Poll::Ready(None),
+                _ => Poll::Ready(None),
             };
         }
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-type ResponseIntoFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<CompletedResponse, ResponseError>> + Send + 'a>>;
-#[cfg(target_family = "wasm")]
-type ResponseIntoFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<CompletedResponse, ResponseError>> + 'a>>;
-
 impl<'a> IntoFuture for Response<'a> {
     type Output = Result<CompletedResponse, ResponseError>;
-    type IntoFuture = ResponseIntoFuture<'a>;
+    type IntoFuture = ResponseFuture<'a>;
 
     fn into_future(mut self) -> Self::IntoFuture {
         Box::pin(async move {
-            while poll_fn(|context| Pin::new(&mut self).poll_next(context))
+            while poll_fn(|cx| Pin::new(&mut self).poll_next(cx))
                 .await
                 .is_some()
             {}
@@ -296,9 +289,7 @@ pub struct ResponseError {
 #[non_exhaustive]
 pub enum ResponseErrorKind {
     ContextWindowExceeded,
-
     Service,
-
     Protocol,
 }
 
@@ -311,19 +302,22 @@ enum ResponseErrorInner {
 }
 
 impl ResponseError {
-    #[must_use]
-    pub fn service(error: impl Error + Send + Sync + 'static) -> Self {
-        let kind = if error_chain_responses_error(&error)
-            .is_some_and(crate::client::ResponsesError::is_context_window_exceeded)
+    fn from_arc(error: Arc<dyn Error + Send + Sync>) -> Self {
+        let kind = if error_chain_responses_error(error.as_ref())
+            .is_some_and(ResponsesError::is_context_window_exceeded)
         {
             ResponseErrorKind::ContextWindowExceeded
         } else {
             ResponseErrorKind::Service
         };
-        let error: Arc<dyn Error + Send + Sync> = Arc::new(error);
         Self {
             inner: Arc::new(ResponseErrorInner::Source { kind, error }),
         }
+    }
+
+    #[must_use]
+    pub fn service(error: impl Error + Send + Sync + 'static) -> Self {
+        Self::from_arc(Arc::new(error))
     }
 
     fn protocol(detail: impl Into<Arc<str>>) -> Self {
@@ -341,7 +335,7 @@ impl ResponseError {
     }
 
     #[must_use]
-    pub fn responses_error(&self) -> Option<&crate::client::ResponsesError> {
+    pub fn responses_error(&self) -> Option<&ResponsesError> {
         self.source().and_then(error_chain_responses_error)
     }
 
@@ -357,13 +351,37 @@ impl From<ResponsesServiceError> for ResponseError {
     }
 }
 
+impl From<ResponsesError> for ResponseError {
+    fn from(error: ResponsesError) -> Self {
+        Self::service(error)
+    }
+}
+
+impl From<BoxError> for ResponseError {
+    fn from(error: BoxError) -> Self {
+        Self::from_arc(Arc::from(error))
+    }
+}
+
+impl From<Infallible> for ResponseError {
+    fn from(error: Infallible) -> Self {
+        match error {}
+    }
+}
+
+impl From<ResponseError> for nanocode_agent_types::NanocodeError {
+    fn from(error: ResponseError) -> Self {
+        Self::Response(nanocode_agent_types::BackendError(Box::new(error)))
+    }
+}
+
 impl nanocode_agent_types::BackendFailure for ResponseError {
     fn run_failure(&self) -> RunFailure {
-        let Some(source) = self.responses_error() else {
+        let Some(src) = self.responses_error() else {
             return RunFailure::new(RunFailureKind::Provider);
         };
-        let advice = source.retry_advice();
-        let (kind, reset) = source.failure();
+        let advice = src.retry_advice();
+        let (kind, reset) = src.failure();
         RunFailure::provider(
             kind,
             advice.is_some(),
@@ -377,76 +395,41 @@ impl nanocode_agent_types::BackendFailure for ResponseError {
     fn requires_image_repair(&self) -> bool {
         matches!(
             self.responses_error(),
-            Some(crate::client::ResponsesError::InvalidImageRequest { .. })
+            Some(ResponsesError::InvalidImageRequest { .. })
         )
     }
+
     fn retryable(&self) -> bool {
         self.responses_error()
-            .is_some_and(|source| source.retry_advice().is_some())
+            .is_some_and(|s| s.retry_advice().is_some())
     }
+
     fn rejected(&self) -> bool {
-        self.responses_error()
-            .is_some_and(crate::client::ResponsesError::rejected)
+        self.responses_error().is_some_and(ResponsesError::rejected)
             && !crate::sim::mutated(crate::sim::Mutation::RejectedRetried)
     }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
 }
 
-impl From<ResponseError> for nanocode_agent_types::NanocodeError {
-    fn from(error: ResponseError) -> Self {
-        Self::Response(nanocode_agent_types::BackendError(Box::new(error)))
-    }
-}
-
-impl From<crate::client::ResponsesError> for ResponseError {
-    fn from(error: crate::client::ResponsesError) -> Self {
-        Self::service(error)
-    }
-}
-
-impl From<crate::client::call::BoxError> for ResponseError {
-    fn from(error: crate::client::call::BoxError) -> Self {
-        let kind = if error_chain_responses_error(error.as_ref())
-            .is_some_and(crate::client::ResponsesError::is_context_window_exceeded)
-        {
-            ResponseErrorKind::ContextWindowExceeded
-        } else {
-            ResponseErrorKind::Service
-        };
-        let error: Arc<dyn Error + Send + Sync> = Arc::from(error);
-        Self {
-            inner: Arc::new(ResponseErrorInner::Source { kind, error }),
-        }
-    }
-}
-
-impl From<Infallible> for ResponseError {
-    fn from(error: Infallible) -> Self {
-        match error {}
-    }
-}
-
 impl fmt::Display for ResponseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.inner.as_ref() {
             ResponseErrorInner::Source {
                 kind: ResponseErrorKind::ContextWindowExceeded,
                 ..
-            } => formatter.write_str("Responses input exceeded the model context window"),
-            ResponseErrorInner::Source { error, .. } => error.fmt(formatter),
-            ResponseErrorInner::Protocol(detail) => {
-                write!(formatter, "invalid Responses state: {detail}")
-            }
+            } => f.write_str("Responses input exceeded the model context window"),
+            ResponseErrorInner::Source { error, .. } => error.fmt(f),
+            ResponseErrorInner::Protocol(detail) => write!(f, "invalid Responses state: {detail}"),
         }
     }
 }
 
 impl fmt::Debug for ResponseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ResponseError")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponseError")
             .field("message", &self.to_string())
             .finish_non_exhaustive()
     }
@@ -463,186 +446,27 @@ impl Error for ResponseError {
 
 fn error_chain_responses_error<'a>(
     mut error: &'a (dyn Error + 'static),
-) -> Option<&'a crate::client::ResponsesError> {
+) -> Option<&'a ResponsesError> {
     loop {
-        if let Some(service) = error.downcast_ref::<ResponsesServiceError>()
-            && let Some(error) = service.responses_error()
+        if let Some(svc) = error.downcast_ref::<ResponsesServiceError>()
+            && let Some(err) = svc.responses_error()
         {
-            return Some(error);
+            return Some(err);
         }
-        if let Some(error) = error.downcast_ref::<crate::client::ResponsesError>() {
-            return Some(error);
+        if let Some(err) = error.downcast_ref::<ResponsesError>() {
+            return Some(err);
         }
-        let source = error.source()?;
-        error = source;
+        error = error.source()?;
     }
 }
 
-pub(super) async fn run_create<S>(
-    turn: &mut ResponseTurn<'_, S>,
-    input: ResponseInput,
-    sink: EventSink,
-    response_events: mpsc::Sender<ResponseEvent>,
-) -> Result<CompletedResponse, ResponseError>
-where
-    S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
-    S::Error: Into<ResponseError>,
-{
-    let span = response_call_span(
-        turn.session,
-        turn.logical_turn,
-        "response.create",
-        input.items.len(),
-    );
-    let started_at = Instant::now();
-    let mut cancellation = ResponseCallCancellation::new(span.clone(), started_at);
-    let result = run_create_inner(turn, input, sink, response_events)
-        .instrument(span.clone())
-        .await;
-    cancellation.complete();
-    finish_create_span(&span, started_at, &result);
-    result
-}
-
-async fn run_create_inner<S>(
-    turn: &mut ResponseTurn<'_, S>,
-    mut input: ResponseInput,
-    sink: EventSink,
-    response_events: mpsc::Sender<ResponseEvent>,
-) -> Result<CompletedResponse, ResponseError>
-where
-    S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
-    S::Error: Into<ResponseError>,
-{
-    if input.items.is_empty() {
-        return Err(ResponseError::protocol(
-            "response.create input must contain at least one item",
-        ));
-    }
-
-    let session = &mut *turn.session;
-    let call_index = session.next_call_index;
-    session.next_call_index = session.next_call_index.saturating_add(1);
-    assign_missing_response_item_ids(&mut input.items);
-    let observed_canonical_context = input
-        .items
-        .iter()
-        .filter(|item| is_canonical_context_item(item))
-        .cloned()
-        .collect::<Vec<_>>();
-    let reinject_canonical_context =
-        session.canonical_context_reinjection_pending && observed_canonical_context.is_empty();
-    let mut candidate = session.state.clone();
-    if reinject_canonical_context {
-        candidate.append(session.canonical_context.iter().cloned());
-    }
-    candidate.append_client(input.items);
-    let request_history = candidate.generation_request();
-
-    let factory = ResponsesAttemptFactory::new(
-        session.profile.clone(),
-        sink,
-        Arc::clone(&session.transport_stats),
-    )
-    .with_response_events(response_events)
-    .for_logical_turn(turn.logical_turn);
-    let request = factory.generation(
-        call_index,
-        &request_history,
-        session.model,
-        session.thinking,
-        session.service_tier,
-    );
-    let success = execute(session, request).await?;
-    let server_reasoning_included = success.server_reasoning_included();
-    let ResponsesOutput::Generation(response) = success.into_output() else {
-        return Err(ResponseError::protocol(
-            "response.create returned a non-generation output",
-        ));
-    };
-
-    candidate
-        .complete_generation(
-            request_history,
-            Some(response.id),
-            response.output_items.iter().cloned(),
-            response.usage.as_ref(),
-            server_reasoning_included,
-        )
-        .and_then(|()| candidate.commit())
-        .map_err(|error| ResponseError::protocol(error.to_string()))?;
-    session.state = candidate;
-    if !observed_canonical_context.is_empty() {
-        session.canonical_context = observed_canonical_context;
-    }
-    session.canonical_context_reinjection_pending = false;
-
-    let output: Arc<[ResponseItem]> = response.output_items.into();
-    let output_text = response
-        .final_message
-        .unwrap_or_else(|| output_text(&output))
-        .into();
-    let (estimated_cost, cost_status) =
-        estimate_cost(
-            response.usage.as_ref(),
-            session.model,
-            session.service_tier.served(response.service_tier),
-        );
-    let completed = CompletedResponse {
-        output,
-        output_text,
-        reported_model: response.reported_model,
-        usage: response.usage,
-        estimated_cost,
-        cost_status,
-        end_turn: response.end_turn,
-    };
-    turn.completed_generation = true;
-    Ok(completed)
-}
-
-pub(super) async fn run_compact<S>(
-    turn: &mut ResponseTurn<'_, S>,
-) -> Result<CompletedCompaction, ResponseError>
-where
-    S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
-    S::Error: Into<ResponseError>,
-{
-    let span = response_call_span(
-        turn.session,
-        turn.logical_turn,
-        "response.compact",
-        turn.session.history_len(),
-    );
-    let started_at = Instant::now();
-    let mut cancellation = ResponseCallCancellation::new(span.clone(), started_at);
-    let result = run_compact_inner(turn).instrument(span.clone()).await;
-    cancellation.complete();
-    finish_compaction_span(&span, started_at, &result);
-    result
-}
-
-struct ResponseCallCancellation {
+struct SpanCancel {
     span: nanocode_trace::Span,
-    started_at: Instant,
+    started: Instant,
     completed: bool,
 }
 
-impl ResponseCallCancellation {
-    const fn new(span: nanocode_trace::Span, started_at: Instant) -> Self {
-        Self {
-            span,
-            started_at,
-            completed: false,
-        }
-    }
-
-    const fn complete(&mut self) {
-        self.completed = true;
-    }
-}
-
-impl Drop for ResponseCallCancellation {
+impl Drop for SpanCancel {
     fn drop(&mut self) {
         if self.completed {
             return;
@@ -652,7 +476,7 @@ impl Drop for ResponseCallCancellation {
         self.span.record("otel.status_code", "ERROR");
         self.span.record(
             "duration_ns",
-            u64::try_from(self.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         );
         nanocode_trace::warn!(
             target: "nanocode_codex",
@@ -662,92 +486,11 @@ impl Drop for ResponseCallCancellation {
     }
 }
 
-async fn run_compact_inner<S>(
-    turn: &mut ResponseTurn<'_, S>,
-) -> Result<CompletedCompaction, ResponseError>
-where
-    S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
-    S::Error: Into<ResponseError>,
-{
-    let session = &mut *turn.session;
-    let call_index = session.next_call_index;
-    session.next_call_index = session.next_call_index.saturating_add(1);
-    let (sink, events) = EventSink::channel(session.profile.session_id().to_owned());
-    drop(events);
-    let factory = ResponsesAttemptFactory::new(
-        session.profile.clone(),
-        sink,
-        Arc::clone(&session.transport_stats),
-    )
-    .for_logical_turn(turn.logical_turn);
-    let mut request_history = session.state.compaction_request();
-    request_history.fit_context_window(session.profile.prefix(), session.context_window_tokens);
-    let request = factory.compaction(
-        call_index,
-        &request_history,
-        compaction::trigger_for(session.model.as_str()),
-        session.model,
-        session.thinking,
-        session.service_tier,
-    );
-    let success = execute(session, request).await?;
-    let server_reasoning_included = success.server_reasoning_included();
-    let ResponsesOutput::Compaction(response) = success.into_output() else {
-        return Err(ResponseError::protocol(
-            "response.compact returned a non-compaction output",
-        ));
-    };
-
-    let mut candidate = session.state.clone();
-    candidate.observe_server_reasoning(server_reasoning_included);
-    let mid_turn = turn.completed_generation;
-    let canonical_context = if mid_turn {
-        session.canonical_context.clone()
-    } else {
-        Vec::new()
-    };
-    candidate.install_compaction(response.item, canonical_context, session.profile.prefix());
-    session.state = candidate;
-    session.canonical_context_reinjection_pending = !mid_turn;
-
-    let (estimated_cost, cost_status) =
-        estimate_cost(
-            response.usage.as_ref(),
-            session.model,
-            session.service_tier.served(response.service_tier),
-        );
-    Ok(CompletedCompaction {
-        usage: response.usage,
-        estimated_cost,
-        cost_status,
-    })
-}
-
-async fn execute<S>(
-    session: &mut Session<S>,
-    request: ResponsesAttempt,
-) -> Result<ResponsesServiceResponse, ResponseError>
-where
-    S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
-    S::Error: Into<ResponseError>,
-{
-    let error: ResponseError = match session.client.execute(request).await {
-        Ok(success) => return Ok(success),
-        Err(error) => error.into(),
-    };
-    if let Some(source) = error.responses_error() {
-        session
-            .state
-            .repair_rejected_request(RejectedRequestRepair::for_error(source));
-    }
-    Err(error)
-}
-
-fn response_call_span<S>(
+fn call_span<S>(
     session: &Session<S>,
     logical_turn: u64,
     method: &'static str,
-    input_item_count: usize,
+    input_items: usize,
 ) -> nanocode_trace::Span {
     info_span!(
         target: "nanocode_codex",
@@ -758,7 +501,7 @@ fn response_call_span<S>(
         response.method = method,
         turn.index = logical_turn,
         model.call_index = session.next_call_index,
-        model.input.item_count = input_item_count,
+        model.input.item_count = input_items,
         model.output.item_count = nanocode_trace::field::Empty,
         response.end_turn = nanocode_trace::field::Empty,
         usage.input_tokens = nanocode_trace::field::Empty,
@@ -776,98 +519,57 @@ fn response_call_span<S>(
     )
 }
 
-fn finish_create_span(
+fn finish_span(
     span: &nanocode_trace::Span,
-    started_at: Instant,
-    result: &Result<CompletedResponse, ResponseError>,
-) {
-    match result {
-        Ok(response) => {
-            span.record("model.output.item_count", response.output.len());
-            if let Some(end_turn) = response.end_turn {
-                span.record("response.end_turn", end_turn);
-            }
-            record_response_usage_and_cost(
-                span,
-                response.usage.as_ref(),
-                response.cost_status,
-                response.estimated_cost.as_ref(),
-            );
-            finish_response_span(span, started_at, None);
-        }
-        Err(error) => finish_response_span(span, started_at, Some(error)),
-    }
-}
-
-fn finish_compaction_span(
-    span: &nanocode_trace::Span,
-    started_at: Instant,
-    result: &Result<CompletedCompaction, ResponseError>,
-) {
-    match result {
-        Ok(response) => {
-            record_response_usage_and_cost(
-                span,
-                response.usage.as_ref(),
-                response.cost_status,
-                response.estimated_cost.as_ref(),
-            );
-            finish_response_span(span, started_at, None);
-        }
-        Err(error) => finish_response_span(span, started_at, Some(error)),
-    }
-}
-
-fn record_response_usage_and_cost(
-    span: &nanocode_trace::Span,
-    usage: Option<&Usage>,
-    cost_status: crate::client::CostStatus,
-    estimated_cost: Option<&crate::client::EstimatedUsdCost>,
-) {
-    if let Some(usage) = usage {
-        span.record("usage.input_tokens", usage.input_tokens);
-        span.record(
-            "usage.cached_input_tokens",
-            usage
-                .input_tokens_details
-                .as_ref()
-                .map_or(0, |details| details.cached_tokens),
-        );
-        span.record(
-            "usage.cache_write_input_tokens",
-            usage
-                .input_tokens_details
-                .as_ref()
-                .map_or(0, |details| details.cache_write_tokens),
-        );
-        span.record("usage.output_tokens", usage.output_tokens);
-        span.record(
-            "usage.reasoning_output_tokens",
-            usage
-                .output_tokens_details
-                .as_ref()
-                .map_or(0, |details| details.reasoning_tokens),
-        );
-        span.record("usage.total_tokens", usage.total_tokens);
-    }
-    span.record("cost.status", cost_status.as_str());
-    if let Some(estimated_cost) = estimated_cost {
-        span.record(
-            "cost.usd",
-            nanocode_trace::field::display(estimated_cost.amount()),
-        );
-        span.record("cost.service_tier", estimated_cost.service_tier().as_str());
-    }
-}
-
-fn finish_response_span(
-    span: &nanocode_trace::Span,
-    started_at: Instant,
+    started: Instant,
+    meta: Option<(
+        Option<usize>,
+        Option<bool>,
+        Option<&Usage>,
+        CostStatus,
+        Option<&EstimatedUsdCost>,
+    )>,
     error: Option<&ResponseError>,
 ) {
+    if let Some((output_count, end_turn, usage, cost_status, cost)) = meta {
+        if let Some(n) = output_count {
+            span.record("model.output.item_count", n);
+        }
+        if let Some(end) = end_turn {
+            span.record("response.end_turn", end);
+        }
+        if let Some(u) = usage {
+            span.record("usage.input_tokens", u.input_tokens);
+            span.record(
+                "usage.cached_input_tokens",
+                u.input_tokens_details
+                    .as_ref()
+                    .map_or(0, |d| d.cached_tokens),
+            );
+            span.record(
+                "usage.cache_write_input_tokens",
+                u.input_tokens_details
+                    .as_ref()
+                    .map_or(0, |d| d.cache_write_tokens),
+            );
+            span.record("usage.output_tokens", u.output_tokens);
+            span.record(
+                "usage.reasoning_output_tokens",
+                u.output_tokens_details
+                    .as_ref()
+                    .map_or(0, |d| d.reasoning_tokens),
+            );
+            span.record("usage.total_tokens", u.total_tokens);
+        }
+        span.record("cost.status", cost_status.as_str());
+        if let Some(c) = cost {
+            span.record("cost.usd", nanocode_trace::field::display(c.amount()));
+            span.record("cost.service_tier", c.service_tier().as_str());
+        }
+    }
     span.record(
         "duration_ns",
-        u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
     );
     if let Some(error) = error {
         let error_class = match error.kind() {
@@ -891,16 +593,244 @@ fn finish_response_span(
     }
 }
 
+pub(super) async fn run_create<S>(
+    turn: &mut ResponseTurn<'_, S>,
+    mut input: ResponseInput,
+    sink: EventSink,
+    response_events: mpsc::Sender<ResponseEvent>,
+) -> Result<CompletedResponse, ResponseError>
+where
+    S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
+    S::Error: Into<ResponseError>,
+{
+    let span = call_span(
+        turn.session,
+        turn.logical_turn,
+        "response.create",
+        input.items.len(),
+    );
+    let started = Instant::now();
+    let mut cancel = SpanCancel {
+        span: span.clone(),
+        started,
+        completed: false,
+    };
+    let res = async {
+        if input.items.is_empty() {
+            return Err(ResponseError::protocol(
+                "response.create input must contain at least one item",
+            ));
+        }
+        let session = &mut *turn.session;
+        let call_index = session.next_call_index;
+        session.next_call_index = session.next_call_index.saturating_add(1);
+        assign_missing_response_item_ids(&mut input.items);
+        let observed: Vec<_> = input
+            .items
+            .iter()
+            .filter(|i| is_canonical_context_item(i))
+            .cloned()
+            .collect();
+        let mut candidate = session.state.clone();
+        if session.canonical_context_reinjection_pending && observed.is_empty() {
+            candidate.append(session.canonical_context.iter().cloned());
+        }
+        candidate.append_client(input.items);
+        let req_history = candidate.generation_request();
+        let req = ResponsesAttemptFactory::new(
+            session.profile.clone(),
+            sink,
+            Arc::clone(&session.transport_stats),
+        )
+        .with_response_events(response_events)
+        .for_logical_turn(turn.logical_turn)
+        .generation(
+            call_index,
+            &req_history,
+            session.model,
+            session.thinking,
+            session.service_tier,
+        );
+        let success = execute(session, req).await?;
+        let server_reasoning = success.server_reasoning_included();
+        let ResponsesOutput::Generation(resp) = success.into_output() else {
+            return Err(ResponseError::protocol(
+                "response.create returned a non-generation output",
+            ));
+        };
+        candidate
+            .complete_generation(
+                req_history,
+                Some(resp.id),
+                resp.output_items.iter().cloned(),
+                resp.usage.as_ref(),
+                server_reasoning,
+            )
+            .and_then(|()| candidate.commit())
+            .map_err(|e| ResponseError::protocol(e.to_string()))?;
+        session.state = candidate;
+        if !observed.is_empty() {
+            session.canonical_context = observed;
+        }
+        session.canonical_context_reinjection_pending = false;
+        let output: Arc<[ResponseItem]> = resp.output_items.into();
+        let output_text = resp
+            .final_message
+            .unwrap_or_else(|| output_text(&output))
+            .into();
+        let (estimated_cost, cost_status) = estimate_cost(
+            resp.usage.as_ref(),
+            session.model,
+            session.service_tier.served(resp.service_tier),
+        );
+        turn.completed_generation = true;
+        Ok(CompletedResponse {
+            output,
+            output_text,
+            reported_model: resp.reported_model,
+            usage: resp.usage,
+            estimated_cost,
+            cost_status,
+            end_turn: resp.end_turn,
+        })
+    }
+    .instrument(span.clone())
+    .await;
+    cancel.completed = true;
+    match &res {
+        Ok(r) => finish_span(
+            &span,
+            started,
+            Some((
+                Some(r.output.len()),
+                r.end_turn,
+                r.usage.as_ref(),
+                r.cost_status,
+                r.estimated_cost.as_ref(),
+            )),
+            None,
+        ),
+        Err(e) => finish_span(&span, started, None, Some(e)),
+    }
+    res
+}
+
+pub(super) async fn run_compact<S>(
+    turn: &mut ResponseTurn<'_, S>,
+) -> Result<CompletedCompaction, ResponseError>
+where
+    S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
+    S::Error: Into<ResponseError>,
+{
+    let span = call_span(
+        turn.session,
+        turn.logical_turn,
+        "response.compact",
+        turn.session.history_len(),
+    );
+    let started = Instant::now();
+    let mut cancel = SpanCancel {
+        span: span.clone(),
+        started,
+        completed: false,
+    };
+    let res = async {
+        let session = &mut *turn.session;
+        let call_index = session.next_call_index;
+        session.next_call_index = session.next_call_index.saturating_add(1);
+        let (sink, events) = EventSink::channel(session.profile.session_id().to_owned());
+        drop(events);
+        let mut req_history = session.state.compaction_request();
+        req_history.fit_context_window(session.profile.prefix(), session.context_window_tokens);
+        let req = ResponsesAttemptFactory::new(
+            session.profile.clone(),
+            sink,
+            Arc::clone(&session.transport_stats),
+        )
+        .for_logical_turn(turn.logical_turn)
+        .compaction(
+            call_index,
+            &req_history,
+            compaction::trigger_for(session.model.as_str()),
+            session.model,
+            session.thinking,
+            session.service_tier,
+        );
+        let success = execute(session, req).await?;
+        let server_reasoning = success.server_reasoning_included();
+        let ResponsesOutput::Compaction(resp) = success.into_output() else {
+            return Err(ResponseError::protocol(
+                "response.compact returned a non-compaction output",
+            ));
+        };
+        let mut candidate = session.state.clone();
+        candidate.observe_server_reasoning(server_reasoning);
+        let mid_turn = turn.completed_generation;
+        let ctx = if mid_turn {
+            session.canonical_context.clone()
+        } else {
+            Vec::new()
+        };
+        candidate.install_compaction(resp.item, ctx, session.profile.prefix());
+        session.state = candidate;
+        session.canonical_context_reinjection_pending = !mid_turn;
+        let (estimated_cost, cost_status) = estimate_cost(
+            resp.usage.as_ref(),
+            session.model,
+            session.service_tier.served(resp.service_tier),
+        );
+        Ok(CompletedCompaction {
+            usage: resp.usage,
+            estimated_cost,
+            cost_status,
+        })
+    }
+    .instrument(span.clone())
+    .await;
+    cancel.completed = true;
+    match &res {
+        Ok(r) => finish_span(
+            &span,
+            started,
+            Some((
+                None,
+                None,
+                r.usage.as_ref(),
+                r.cost_status,
+                r.estimated_cost.as_ref(),
+            )),
+            None,
+        ),
+        Err(e) => finish_span(&span, started, None, Some(e)),
+    }
+    res
+}
+
+async fn execute<S>(
+    session: &mut Session<S>,
+    request: ResponsesAttempt,
+) -> Result<ResponsesServiceResponse, ResponseError>
+where
+    S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
+    S::Error: Into<ResponseError>,
+{
+    let error: ResponseError = match session.client.execute(request).await {
+        Ok(ok) => return Ok(ok),
+        Err(err) => err.into(),
+    };
+    if let Some(src) = error.responses_error() {
+        session
+            .state
+            .repair_rejected_request(RejectedRequestRepair::for_error(src));
+    }
+    Err(error)
+}
+
 pub(super) fn estimate_cost(
     usage: Option<&Usage>,
-    model: crate::client::Model,
+    model: Model,
     service_tier: ServiceTier,
-) -> (
-    Option<crate::client::EstimatedUsdCost>,
-    crate::client::CostStatus,
-) {
-    use crate::client::CostStatus;
-
+) -> (Option<EstimatedUsdCost>, CostStatus) {
     let Some(usage) = usage else {
         return (None, CostStatus::UsageNotReported);
     };
@@ -919,20 +849,14 @@ pub(super) fn estimate_cost(
 pub(super) fn output_text(items: &[ResponseItem]) -> String {
     items
         .iter()
-        .filter_map(|item| {
-            let ResponseItem::Message { content, .. } = item else {
-                return None;
-            };
-            Some(content.iter().filter_map(|content| match content {
+        .filter_map(|item| match item {
+            ResponseItem::Message { content, .. } => Some(content.iter().filter_map(|p| match p {
                 ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
                     Some(text.as_ref())
                 }
-                ContentItem::InputText { .. }
-                | ContentItem::InputImage { .. }
-                | ContentItem::InputImageFile { .. }
-                | ContentItem::InputAudio { .. }
-                | ContentItem::InputFile { .. } => None,
-            }))
+                _ => None,
+            })),
+            _ => None,
         })
         .flatten()
         .collect()

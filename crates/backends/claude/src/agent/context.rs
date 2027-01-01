@@ -1,11 +1,5 @@
 use super::*;
-use serde_json::json;
-
-enum Noticed {
-    Appended(Option<Snapshot>),
-    #[allow(dead_code)]
-    Retry,
-}
+use crate::session::Session;
 
 pub(super) fn append_developer_notice<'a>(
     state: &'a State,
@@ -15,121 +9,89 @@ pub(super) fn append_developer_notice<'a>(
     let prefix = prefix.map(str::to_owned);
     Box::pin(async move {
         loop {
-            let notified = state.persistence_ready.notified();
-            let mut notified = std::pin::pin!(notified);
+            let mut notified = std::pin::pin!(state.persistence_ready.notified());
             notified.as_mut().enable();
-            let shared = state.shared();
-            let (text, prefix) = (text.clone(), prefix.clone());
-            let noticed = state
-                .session()
-                .admit(move || Box::pin(async move { append_admitted(shared, text, prefix).await }))
-                .await??;
-            match noticed {
-                Noticed::Appended(snapshot) => return Ok(snapshot),
-                Noticed::Retry => notified.await,
+            let (shared, text, prefix) = (state.shared(), text.clone(), prefix.clone());
+            let s = state.session();
+            let fut = s.admit(move || Box::pin(admit(shared, text, prefix)));
+            if let Some(snapshot) = fut.await?? {
+                return Ok(snapshot);
             }
+            notified.await;
         }
     })
 }
-
-async fn append_admitted(
+async fn admit(
     state: Arc<State>,
     text: String,
     prefix: Option<String>,
-) -> Result<Noticed> {
+) -> Result<Option<Option<Snapshot>>> {
     loop {
-        let seen = state
-            .session
-            .get()
-            .map_or(0, crate::session::Session::revision);
+        let seen = state.session.get().map_or(0, Session::revision);
         if state.life.stopped() {
             return Err(NanocodeError::AgentStopped);
         }
         let mut snapshot = state.latest_boundary().await?;
-        if prefix
-            .as_deref()
-            .and_then(|prefix| latest_developer_notice(&snapshot, prefix))
-            .is_some_and(|latest| latest.ends_with(&text))
-        {
-            return Ok(Noticed::Appended(None));
+        if let Some(p) = prefix.as_deref() {
+            if latest_developer_notice(&snapshot, p).is_some_and(|l| l.ends_with(&text)) {
+                return Ok(Some(None));
+            }
+            let ns = &mut snapshot.developer_notices;
+            ns.retain(|(_, q)| !q.starts_with(p));
         }
-        if let Some(prefix) = prefix.as_deref() {
-            snapshot
-                .developer_notices
-                .retain(|(_, queued)| !queued.starts_with(prefix));
-        }
-        snapshot
-            .developer_notices
-            .push((nanocode_platform::uuid_v7().to_string(), text.clone()));
-        let owner = Arc::clone(&state);
-        let superseded = prefix.clone();
-        if let Some(noticed) = state
-            .session()
-            .persist_at(seen, move || {
-                Box::pin(persist_notice(owner, snapshot, superseded))
-            })
-            .await?
-        {
+        let notice = (nanocode_platform::uuid_v7().to_string(), text.clone());
+        snapshot.developer_notices.push(notice.clone());
+        let (owner, sup) = (Arc::clone(&state), prefix.clone());
+        let job =
+            move || Box::pin(persist(owner, snapshot, notice, sup)) as crate::session::Work<_>;
+        if let Some(noticed) = state.session().persist_at(seen, job).await? {
             return noticed;
         }
     }
 }
-
-async fn persist_notice(
+async fn persist(
     state: Arc<State>,
     snapshot: Snapshot,
-    superseded: Option<String>,
-) -> Result<Noticed> {
-    let notice = snapshot
-        .developer_notices
-        .last()
-        .cloned()
-        .ok_or_else(|| unsupported("Claude developer notice is missing"))?;
+    notice: (String, String),
+    sup: Option<String>,
+) -> Result<Option<Option<Snapshot>>> {
     if let Some(policy) = &state.policy {
-        let operation = state
+        let op = state
             .steering()
-            .call(|turns| {
-                turns
-                    .iter()
-                    .filter_map(|(key, turn)| turn.operation.as_ref().map(|id| (key.0, id.clone())))
-                    .min_by_key(|(key, _)| *key)
-                    .map(|(_, id)| id)
+            .call(|ts| {
+                ts.iter()
+                    .filter_map(|(k, t)| Some((k.0, t.operation.as_ref()?)))
+                    .min_by_key(|x| x.0)
+                    .map(|x| x.1.clone())
             })
             .await?;
-        if let Some(operation) = operation {
+        if let Some(op) = op {
             let step = format!("developer-notice-{}", notice.0);
-            policy
-                .begin_step(
-                    operation.clone(),
-                    step.clone(),
-                    "developer_notice".into(),
-                    json!(notice),
-                )
-                .await?;
-            policy.complete_step(operation, step, Value::Null).await?;
+            let (kind, val) = ("developer_notice".into(), json!(notice));
+            let fut = policy.begin_step(op.clone(), step.clone(), kind, val);
+            fut.await?;
+            policy.complete_step(op, step, Value::Null).await?;
         } else {
             #[cfg(not(nanocode_gates_only))]
-            if policy.journals_continuation()
-                && let Err(error) = policy
-                    .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
-                    .await
-            {
-                if error.execution_policy_disposition()
-                    == Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry)
-                {
-                    return Ok(Noticed::Retry);
+            if policy.journals_continuation() {
+                use nanocode_agent_core::ExecutionPolicyDisposition::Retry;
+                let val = serde_json::to_value(&snapshot).map_err(provider_error)?;
+                if let Err(e) = policy.checkpoint(val).await {
+                    if e.execution_policy_disposition() == Some(Retry) {
+                        return Ok(None);
+                    }
+                    return Err(e);
                 }
-                return Err(error);
             }
         }
     }
-    state.developer_notices.update(|queued| {
-        if let Some(prefix) = superseded.as_deref() {
-            queued.retain(|(id, text)| id == &notice.0 || !text.starts_with(prefix));
+    state.developer_notices.update(|q| {
+        if let Some(p) = sup.as_deref() {
+            q.retain(|(id, t)| id == &notice.0 || !t.starts_with(p));
         }
-        if !queued.iter().any(|(id, _)| id == &notice.0) {
-            queued.push(notice.clone());
+        if !q.iter().any(|(id, _)| id == &notice.0) {
+            q.push(notice.clone());
         }
     });
-    Ok(Noticed::Appended(Some(snapshot)))
+    Ok(Some(Some(snapshot)))
 }

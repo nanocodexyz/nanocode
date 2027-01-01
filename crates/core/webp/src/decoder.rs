@@ -11,9 +11,6 @@ use crate::lossy::{self, Expected};
 use crate::stream::Cursor;
 use crate::yuv;
 
-const RGB_BYTES_PER_PIXEL: usize = 3;
-const RGBA_BYTES_PER_PIXEL: usize = 4;
-
 pub struct Decoder<'a> {
     container: Container<'a>,
 }
@@ -50,25 +47,18 @@ impl<'a> Decoder<'a> {
             height,
             alpha,
         } = self.container.header;
-        let bytes_per_pixel = if alpha {
-            RGBA_BYTES_PER_PIXEL
-        } else {
-            RGB_BYTES_PER_PIXEL
-        };
-        let pixel_bytes = u64::from(width) * u64::from(height) * bytes_per_pixel as u64;
-        if pixel_bytes > pixel_bytes_max {
+        let bpp = if alpha { 4u64 } else { 3u64 };
+        let bytes = u64::from(width) * u64::from(height) * bpp;
+        if bytes > pixel_bytes_max {
             return Err(WebpError::PixelBytes {
-                bytes: pixel_bytes,
+                bytes,
                 max: pixel_bytes_max,
             });
         }
-        let length = usize::try_from(pixel_bytes).map_err(|_| WebpError::ImageTooLarge)?;
-        let mut pixels = vec![0; length];
+        let mut pixels = vec![0; usize::try_from(bytes).map_err(|_| WebpError::ImageTooLarge)?];
         let chunks = &self.container.chunks;
         if self.container.animated {
-            let Some(frame) = chunks.frame.clone() else {
-                return Err(WebpError::ChunkMissing);
-            };
+            let frame = chunks.frame.clone().ok_or(WebpError::ChunkMissing)?;
             animation::first_frame(
                 self.container.data,
                 frame,
@@ -76,60 +66,40 @@ impl<'a> Decoder<'a> {
                 &mut pixels,
             )?;
         } else if let Some(range) = chunks.lossless.clone() {
-            self.decode_lossless(range, &mut pixels)?;
+            let stream = Cursor::new(self.container.data).range(range.start, range.end);
+            if alpha {
+                lossless::decode_explicit(stream, width, height, &mut pixels)?;
+            } else {
+                let mut rgba = vec![0; pixels.len() / 3 * 4];
+                lossless::decode_explicit(stream, width, height, &mut rgba)?;
+                alpha::strip_alpha(&rgba, &mut pixels);
+            }
         } else {
-            self.decode_lossy(&mut pixels)?;
+            let mut cursor = Cursor::new(self.container.data);
+            let range = chunks.lossy.clone().ok_or(WebpError::ChunkMissing)?;
+            let frame = lossy::decode(
+                cursor.range(range.start, range.end),
+                Expected::Size { width, height },
+            )?;
+            if !alpha {
+                yuv::fill_fancy::<3>(&mut pixels, &frame)?;
+            } else {
+                yuv::fill_fancy::<4>(&mut pixels, &frame)?;
+                let range = chunks.alpha.clone().ok_or(WebpError::ChunkMissing)?;
+                let plane = alpha::read(
+                    cursor.range(range.start, range.end),
+                    frame.width,
+                    frame.height,
+                )?;
+                alpha::apply(
+                    &plane,
+                    usize::from(frame.width),
+                    usize::from(frame.height),
+                    &mut pixels,
+                )?;
+            }
         }
         Ok(pixels)
-    }
-
-    fn decode_lossless(&self, range: Range<u64>, pixels: &mut [u8]) -> Result<(), WebpError> {
-        let Header {
-            width,
-            height,
-            alpha,
-        } = self.container.header;
-        let stream = Cursor::new(self.container.data).range(range.start, range.end);
-        if alpha {
-            return lossless::decode_explicit(stream, width, height, pixels);
-        }
-        let mut rgba = vec![0; pixels.len() / RGB_BYTES_PER_PIXEL * RGBA_BYTES_PER_PIXEL];
-        lossless::decode_explicit(stream, width, height, &mut rgba)?;
-        for (rgb, source) in pixels
-            .as_chunks_mut::<RGB_BYTES_PER_PIXEL>()
-            .0
-            .iter_mut()
-            .zip(rgba.as_chunks::<RGBA_BYTES_PER_PIXEL>().0.iter())
-        {
-            rgb.copy_from_slice(&source[..RGB_BYTES_PER_PIXEL]);
-        }
-        Ok(())
-    }
-
-    fn decode_lossy(&self, pixels: &mut [u8]) -> Result<(), WebpError> {
-        let Header {
-            width,
-            height,
-            alpha,
-        } = self.container.header;
-        let chunks = &self.container.chunks;
-        let mut cursor = Cursor::new(self.container.data);
-        let range = chunks.lossy.clone().ok_or(WebpError::ChunkMissing)?;
-        let stream = cursor.range(range.start, range.end);
-        let frame = lossy::decode(stream, Expected::Size { width, height })?;
-        if !alpha {
-            return yuv::fill_fancy::<RGB_BYTES_PER_PIXEL>(pixels, &frame);
-        }
-        yuv::fill_fancy::<RGBA_BYTES_PER_PIXEL>(pixels, &frame)?;
-        let range = chunks.alpha.clone().ok_or(WebpError::ChunkMissing)?;
-        let stream = cursor.range(range.start, range.end);
-        let plane = alpha::read(stream, frame.width, frame.height)?;
-        alpha::apply(
-            &plane,
-            usize::from(frame.width),
-            usize::from(frame.height),
-            pixels,
-        )
     }
 }
 
@@ -145,8 +115,5 @@ fn chunk_bytes<'a>(
     }
     let start = usize::try_from(range.start).map_err(|_| WebpError::Truncated)?;
     let end = usize::try_from(range.end).map_err(|_| WebpError::Truncated)?;
-    if end > data.len() {
-        return Err(WebpError::Truncated);
-    }
-    Ok(Some(&data[start..end]))
+    data.get(start..end).map(Some).ok_or(WebpError::Truncated)
 }

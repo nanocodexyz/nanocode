@@ -1,10 +1,3 @@
-//! Rust ports of PyPy's `pypy/module/_multibytecodec/src/cjkcodecs` units.
-//!
-//! This module contains only the VM-independent codec engines and mapping
-//! tables. Interpreter-specific objects, buffers, and error handlers belong in
-//! the VM adapter that calls this API.
-
-// Keep the control flow and arithmetic visibly aligned with PyPy's C engines.
 #![allow(
     clippy::bool_to_int_with_if,
     clippy::collapsible_if,
@@ -23,9 +16,9 @@ mod mappings_jisx0213_pair;
 mod mappings_jp;
 mod mappings_kr;
 mod mappings_tw;
+mod table;
 mod tw;
 
-/// A VM-independent CJK codec implemented by this module.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Codec {
     EucKr,
@@ -55,7 +48,6 @@ pub enum Codec {
 }
 
 impl Codec {
-    /// Look up the canonical codec name used by Python's CJK codec modules.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
@@ -101,7 +93,6 @@ fn is_iso2022(codec: Codec) -> bool {
     )
 }
 
-/// Construct the initial opaque state for an encoder or decoder.
 #[must_use]
 pub fn initial_state(codec: Codec, decoder: bool) -> [u8; 8] {
     let mut state = [0; 8];
@@ -115,7 +106,6 @@ pub fn initial_state(codec: Codec, decoder: bool) -> [u8; 8] {
     state
 }
 
-/// The result of decoding one engine step.
 pub enum DecodeOne {
     Char(u32, usize),
     Pair(u32, u32, usize),
@@ -124,14 +114,12 @@ pub enum DecodeOne {
     Illegal(usize),
 }
 
-/// The result of encoding one engine step.
 pub enum EncodeOne {
     Bytes([u8; 8], usize, usize),
     Incomplete,
     Illegal(usize),
 }
 
-/// Decode one engine step from `input`, updating the opaque codec `state`.
 pub fn decode_one(codec: Codec, input: &[u8], state: &mut [u8; 8]) -> DecodeOne {
     if input.is_empty() {
         return DecodeOne::Incomplete;
@@ -167,7 +155,6 @@ pub fn decode_one(codec: Codec, input: &[u8], state: &mut [u8; 8]) -> DecodeOne 
     }
 }
 
-/// Encode one engine step from Unicode scalar values.
 pub fn encode_one(
     codec: Codec,
     input: &[u32],
@@ -208,7 +195,6 @@ pub fn encode_one(
     }
 }
 
-/// Flush an encoder's shift state, if the selected codec has one.
 pub fn encode_reset(codec: Codec, state: &mut [u8; 8]) -> Option<([u8; 8], usize)> {
     match codec {
         Codec::Hz => cn::reset_hz(state),
@@ -223,10 +209,6 @@ pub fn encode_reset(codec: Codec, state: &mut [u8; 8]) -> Option<([u8; 8], usize
     }
 }
 
-/// Reset a decoder's shift state, if the selected codec has one.
-///
-/// ISO 2022 keeps the G1..G3 designations and the escape-throughout flag; only
-/// G0 and the shifted flag go back to their defaults.
 pub fn decode_reset(codec: Codec, state: &mut [u8; 8]) {
     match codec {
         Codec::Hz => cn::reset_decode_hz(state),

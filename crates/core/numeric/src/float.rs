@@ -23,70 +23,32 @@ const F64_STORED_MANTISSA_BITS: u32 = f64::MANTISSA_DIGITS - 1;
 const F64_SUBNORMAL_EXPONENT: i64 = f64::MIN_EXP as i64 - f64::MANTISSA_DIGITS as i64;
 const F64_EXPONENT_MASK: u64 = (1 << (u64::BITS - 1 - F64_STORED_MANTISSA_BITS)) - 1;
 
-enum Rounded {
-    Finite {
-        mantissa: Limb,
-        exponent: i64,
-        lost_below: bool,
-    },
-    Overflow,
-}
-
-fn round_natural(value: &[Limb], format: &Format) -> Rounded {
+fn natural_to_float(value: &[Limb], negative: bool, format: &Format) -> Option<f64> {
     let bits = limbs::bits(value);
     let mantissa_bits = u64::from(format.mantissa_bits);
-    if bits <= mantissa_bits {
-        return Rounded::Finite {
-            mantissa: value.first().copied().unwrap_or(0),
-            exponent: 0,
-            lost_below: false,
-        };
-    }
-    let shift = bits - mantissa_bits;
-    let top = limbs::shr(value, shift);
-    let mut mantissa = top[0];
-    let round_bit = bit(value, shift - 1);
-    let sticky = limbs::trailing_zeros(value).is_some_and(|zeros| zeros < shift - 1);
-    let round_up = round_bit && (sticky || mantissa & 1 == 1);
-    let mut exponent = i64::try_from(shift).expect("the exponent fits");
-    if round_up {
-        mantissa += 1;
-        if mantissa == 1 << format.mantissa_bits {
-            mantissa >>= 1;
-            exponent += 1;
+    let max_exponent = format.exponent_max + 1 - i64::from(format.mantissa_bits);
+    let magnitude = if bits <= mantissa_bits {
+        value.first().copied().unwrap_or(0) as f64
+    } else {
+        let shift = bits - mantissa_bits;
+        let mut mantissa = limbs::shr(value, shift)[0];
+        let round_bit = limbs::bit(value, shift - 1);
+        let sticky = limbs::trailing_zeros(value).is_some_and(|zeros| zeros < shift - 1);
+        let round_up = round_bit && (sticky || mantissa & 1 == 1);
+        let mut exponent = i64::try_from(shift).expect("the exponent fits");
+        if round_up {
+            mantissa += 1;
+            if mantissa == 1 << format.mantissa_bits {
+                mantissa >>= 1;
+                exponent += 1;
+            }
         }
-    }
-    if exponent > format.exponent_max + 1 - i64::from(format.mantissa_bits) {
-        return Rounded::Overflow;
-    }
-    Rounded::Finite {
-        mantissa,
-        exponent,
-        lost_below: (round_bit || sticky) && !round_up,
-    }
-}
-
-fn bit(value: &[Limb], index: u64) -> bool {
-    let limb = (index / u64::from(Limb::BITS)) as usize;
-    value
-        .get(limb)
-        .is_some_and(|&word| (word >> (index % u64::from(Limb::BITS))) & 1 == 1)
-}
-
-fn is_largest_finite(mantissa: Limb, exponent: i64, format: &Format) -> bool {
-    mantissa == (1 << format.mantissa_bits) - 1
-        && exponent == format.exponent_max + 1 - i64::from(format.mantissa_bits)
-}
-
-pub(crate) fn natural_to_f64(value: &[Limb], negative: bool) -> Option<f64> {
-    let magnitude = match round_natural(value, &F64_FORMAT) {
-        Rounded::Overflow => f64::INFINITY,
-        Rounded::Finite {
-            mantissa,
-            exponent,
-            lost_below,
-        } => {
-            if lost_below && is_largest_finite(mantissa, exponent, &F64_FORMAT) {
+        if exponent > max_exponent {
+            f64::INFINITY
+        } else {
+            let lost_below = (round_bit || sticky) && !round_up;
+            if lost_below && mantissa == (1 << format.mantissa_bits) - 1 && exponent == max_exponent
+            {
                 return None;
             }
             mantissa as f64 * power_of_two_f64(exponent)
@@ -95,22 +57,12 @@ pub(crate) fn natural_to_f64(value: &[Limb], negative: bool) -> Option<f64> {
     Some(if negative { -magnitude } else { magnitude })
 }
 
+pub(crate) fn natural_to_f64(value: &[Limb], negative: bool) -> Option<f64> {
+    natural_to_float(value, negative, &F64_FORMAT)
+}
+
 pub(crate) fn natural_to_f32(value: &[Limb], negative: bool) -> Option<f32> {
-    let magnitude = match round_natural(value, &F32_FORMAT) {
-        Rounded::Overflow => f32::INFINITY,
-        Rounded::Finite {
-            mantissa,
-            exponent,
-            lost_below,
-        } => {
-            if lost_below && is_largest_finite(mantissa, exponent, &F32_FORMAT) {
-                return None;
-            }
-            let power = power_of_two_f64(exponent) as f32;
-            mantissa as f32 * power
-        }
-    };
-    Some(if negative { -magnitude } else { magnitude })
+    natural_to_float(value, negative, &F32_FORMAT).map(|v| v as f32)
 }
 
 fn power_of_two_f64(exponent: i64) -> f64 {
@@ -148,14 +100,8 @@ pub(crate) fn f64_to_natural(value: f64) -> Option<(bool, BigUint)> {
         return None;
     }
     let (negative, mantissa, exponent) = decompose_f64(value);
-    let magnitude = BigUint::from(mantissa);
-    let magnitude = if exponent >= 0 {
-        magnitude.shl_bits(exponent as u64)
-    } else {
-        magnitude.shr_bits(exponent.unsigned_abs())
-    };
-    let negative = negative && !magnitude.is_zero();
-    Some((negative, magnitude))
+    let magnitude = BigUint::from(mantissa).shl_signed(i128::from(exponent));
+    Some((negative && !magnitude.is_zero(), magnitude))
 }
 
 pub fn f64_to_ratio(value: f64) -> Option<(BigUint, BigUint)> {
@@ -167,18 +113,12 @@ pub fn f64_to_ratio(value: f64) -> Option<(BigUint, BigUint)> {
         return Some((BigUint::ZERO, BigUint::ONE));
     }
     let zeros = mantissa.trailing_zeros();
-    let mantissa = mantissa >> zeros;
+    let mantissa = BigUint::from(mantissa >> zeros);
     let exponent = exponent + i64::from(zeros);
     if exponent >= 0 {
-        Some((
-            BigUint::from(mantissa).shl_bits(exponent as u64),
-            BigUint::ONE,
-        ))
+        Some((mantissa.shl_bits(exponent as u64), BigUint::ONE))
     } else {
-        Some((
-            BigUint::from(mantissa),
-            BigUint::ONE.shl_bits(exponent.unsigned_abs()),
-        ))
+        Some((mantissa, BigUint::ONE.shl_bits(exponent.unsigned_abs())))
     }
 }
 
@@ -219,12 +159,10 @@ fn ratio_magnitude_to_f64(numerator: &BigUint, denominator: &BigUint) -> (f64, O
     if remainder.is_zero() {
         return (mantissa as f64 * power_of_two_f64(unit), Ordering::Equal);
     }
-    let largest_mantissa: Limb = (1 << f64::MANTISSA_DIGITS) - 1;
-    if exponent == F64_EXPONENT_BIAS && mantissa == largest_mantissa {
+    if exponent == F64_EXPONENT_BIAS && mantissa == (1 << f64::MANTISSA_DIGITS) - 1 {
         return (f64::MAX, Ordering::Less);
     }
-    let twice_remainder = remainder.shl_bits(1);
-    let round_up = match twice_remainder.cmp(&scaled_denominator) {
+    let round_up = match remainder.shl_bits(1).cmp(&scaled_denominator) {
         Ordering::Greater => true,
         Ordering::Equal => mantissa & 1 == 1,
         Ordering::Less => false,

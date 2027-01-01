@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::*;
 unsafe extern "C" {
     #[link_name = "close$NOCANCEL"]

@@ -17,8 +17,7 @@ use nanocode::{
     backend::Prompt,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     codex::transport::host::{
-        ConnectedHost, HostConnectRequest, HostError, HostHttpResponse, HostTransport,
-        send_http,
+        ConnectedHost, HostConnectRequest, HostError, HostHttpResponse, HostTransport, send_http,
     },
     durability::SessionRecord,
     session_host::{
@@ -27,8 +26,8 @@ use nanocode::{
     },
 };
 use nanocode_agent::GateLog;
-use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_agent::TurnLog as _;
+use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates};
 use nanocode_sync::Atom;
 use serde_json::{Map, Value, json};
@@ -304,9 +303,9 @@ fn codex_rejection(error: Value) -> nanocode::http::Response {
     nanocode::http::Response::new(
         nanocode_http::types::StatusCode::BAD_REQUEST,
         headers,
-        Box::pin(nanocode_sync::stream::once(async move {
-            Ok(body.into_bytes())
-        })),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(body.into_bytes()) },
+        )),
     )
 }
 
@@ -314,13 +313,16 @@ impl nanocode::http::Sender for CodexWire {
     fn send(
         &self,
         request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>> {
+    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
         Box::pin(async move {
             nanocode_platform::sleep(Duration::from_millis(20)).await;
             self.0.calls.update(|calls| *calls += 1);
             if self.1 != Case::CodexFirstCallRejected {
                 let body = request.body.collect().await?;
-                return Ok(self.0.context_pressure(&String::from_utf8_lossy(&body), self.1));
+                return Ok(self
+                    .0
+                    .context_pressure(&String::from_utf8_lossy(&body), self.1));
             }
             Ok(codex_rejection(json!({
                 "message": "Unsupported parameter: 'reasoning.summary' is not supported \
@@ -583,7 +585,12 @@ struct Process {
     session: &'static str,
 }
 
-async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Host>, case: Case) -> Result<Process, String> {
+async fn open_gatelog(
+    gates: &Arc<MemoryGates>,
+    wire: &Arc<Wire>,
+    host: &Arc<Host>,
+    case: Case,
+) -> Result<Process, String> {
     let codex = matches!(
         case,
         Case::CodexFirstCallRejected
@@ -595,24 +602,49 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Hos
     let session = if codex { CODEX_SESSION } else { SESSION };
     let tools = vec!["exec".to_owned(), "wait".to_owned()];
     let extract: Arc<dyn nanocode_gates::Extract> = if codex {
-        Arc::new(nanocode_backend_codex::durability::CodexExtract::new(false, tools))
+        Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+            false, tools,
+        ))
     } else {
         Arc::new(nanocode::claude::durability::ClaudeExtract::new(tools))
     };
     let facts = GateFacts::new(GateConfig {
         store: Arc::clone(gates) as SharedGates,
-        policy: nanocode_gates::Policy { codec: Codec::Plain, at_risk: Default::default(), seen: nanocode_gates::Window::Turns(8), thinking: nanocode_gatelog::ThinkingRetention::Session },
+        policy: nanocode_gates::Policy {
+            codec: Codec::Plain,
+            at_risk: Default::default(),
+            seen: nanocode_gates::Window::Turns(8),
+            thinking: nanocode_gatelog::ThinkingRetention::Session,
+        },
         extract,
         tools: Arc::new(NoEffects),
         workspace: None,
     });
-    let facts = Arc::new(if pins { facts.pin_model_boundaries() } else { facts });
+    let facts = Arc::new(if pins {
+        facts.pin_model_boundaries()
+    } else {
+        facts
+    });
     let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
         .map_err(|error| format!("session store: {error}"))?;
-    let gate_log = GateLog::open(facts.log(session), session).await.map_err(|error| format!("gate log: {error}"))?.acknowledging(pins);
-    let tools = Tools::builder().without_defaults().build().map_err(|error| format!("tools: {error}"))?;
-    let builder = Nanocode::builder().tools(tools).runner_management(false)
-        .thinking(Thinking::Low).workspace(if codex { std::env::temp_dir() } else { std::path::PathBuf::from("/nonexistent/nanocode-sim") }).durability(store.clone());
+    let gate_log = GateLog::open(facts.log(session), session)
+        .await
+        .map_err(|error| format!("gate log: {error}"))?
+        .acknowledging(pins);
+    let tools = Tools::builder()
+        .without_defaults()
+        .build()
+        .map_err(|error| format!("tools: {error}"))?;
+    let builder = Nanocode::builder()
+        .tools(tools)
+        .runner_management(false)
+        .thinking(Thinking::Low)
+        .workspace(if codex {
+            std::env::temp_dir()
+        } else {
+            std::path::PathBuf::from("/nonexistent/nanocode-sim")
+        })
+        .durability(store.clone());
     let (builder, selection) = if codex {
         let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
             .api_base_url("http://model.sim/v1")
@@ -623,20 +655,50 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Hos
             .model(nanocode::codex::Model::Luna)
             .build()
             .map_err(|error| format!("openai client: {error}"))?;
-        (builder.openai(nanocode::CodexHarness::new(openai)), ModelSelection::new(HarnessFamily::Codex, CODEX_MODEL))
+        (
+            builder.openai(nanocode::CodexHarness::new(openai)),
+            ModelSelection::new(HarnessFamily::Codex, CODEX_MODEL),
+        )
     } else {
-        let claude = ClaudeClient::messages_api("http://model.sim/v1", "sk-sim", Duration::from_secs(10), Duration::from_secs(120))
-            .map_err(|error| format!("claude client: {error}"))?.with_transport(WireTransport(Arc::clone(wire)));
-        (builder.claude(nanocode::ClaudeHarness::new(claude)), ModelSelection::new(HarnessFamily::Claude, MODEL))
+        let claude = ClaudeClient::messages_api(
+            "http://model.sim/v1",
+            "sk-sim",
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+        )
+        .map_err(|error| format!("claude client: {error}"))?
+        .with_transport(WireTransport(Arc::clone(wire)));
+        (
+            builder.claude(nanocode::ClaudeHarness::new(claude)),
+            ModelSelection::new(HarnessFamily::Claude, MODEL),
+        )
     };
-    let runtime = if pins { builder.gate_turns(facts) } else { builder }
-        .build().map_err(|error| format!("runtime build: {error}"))?;
+    let runtime = if pins {
+        builder.gate_turns(facts)
+    } else {
+        builder
+    }
+    .build()
+    .map_err(|error| format!("runtime build: {error}"))?;
     let record = SessionRecord::root(session, selection, None);
     let inbox_host: Arc<dyn InboxHost> = Arc::clone(host) as Arc<dyn InboxHost>;
     let gate_log = Arc::new(gate_log);
-    let (inbox, pump) = TurnInbox::open((*runtime).clone(), &store, record, gate_log, inbox_host, Duration::from_millis(5))
-        .await.map_err(|error| format!("open inbox: {error}"))?;
-    Ok(Process { inbox, pump, runtime, session })
+    let (inbox, pump) = TurnInbox::open(
+        (*runtime).clone(),
+        &store,
+        record,
+        gate_log,
+        inbox_host,
+        Duration::from_millis(5),
+    )
+    .await
+    .map_err(|error| format!("open inbox: {error}"))?;
+    Ok(Process {
+        inbox,
+        pump,
+        runtime,
+        session,
+    })
 }
 
 fn submission(request_id: &str, prompt: &str) -> Submission {
@@ -1093,8 +1155,15 @@ fn pushed_results(world: &World, id: &str) -> Vec<Value> {
 fn logged_answer(seen: &Seen, id: &str) -> Option<String> {
     seen.events
         .iter()
-        .filter(|event| event.request_id.as_deref() == Some(id) && kind(event) == "assistant.message")
-        .filter_map(|event| body(event).pointer("/event/payload/text").and_then(Value::as_str).map(str::to_owned))
+        .filter(|event| {
+            event.request_id.as_deref() == Some(id) && kind(event) == "assistant.message"
+        })
+        .filter_map(|event| {
+            body(event)
+                .pointer("/event/payload/text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .last()
 }
 
@@ -1124,7 +1193,11 @@ fn ended(world: &World, seen: &Seen, id: &str) -> Closed {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         });
-    Closed { state, steered, answer }
+    Closed {
+        state,
+        steered,
+        answer,
+    }
 }
 
 fn answer(record: &TurnRecord) -> Option<String> {
@@ -1213,7 +1286,8 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
             &clock,
             &format!("inbox_stress {case:?} {number}"),
             async {
-                let mut process = open_gatelog(&world.gates, &world.wire, &world.host, world.case).await?;
+                let mut process =
+                    open_gatelog(&world.gates, &world.wire, &world.host, world.case).await?;
                 let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
                 pumped(&mut pump, serve(&process, &world)).await
             },
@@ -1277,7 +1351,8 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         &clock,
         &format!("inbox_stress verify {case:?}"),
         async {
-            let mut process = open_gatelog(&world.gates, &world.wire, &world.host, world.case).await?;
+            let mut process =
+                open_gatelog(&world.gates, &world.wire, &world.host, world.case).await?;
             let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
             pumped(&mut pump, inspect(&process, &ids)).await
         },
@@ -1348,7 +1423,9 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
         let pushed = world.host.received.read(|received| {
             received
                 .iter()
-                .filter(|event| event.kind == "result" && event.request_id.as_deref() == Some(id.as_str()))
+                .filter(|event| {
+                    event.kind == "result" && event.request_id.as_deref() == Some(id.as_str())
+                })
                 .map(|event| event.seq)
                 .collect::<BTreeSet<_>>()
                 .len()
@@ -1415,7 +1492,11 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
                 ),
             );
             run.check(
-                pushed_error(world, R1, "Responses input exceeded the model context window"),
+                pushed_error(
+                    world,
+                    R1,
+                    "Responses input exceeded the model context window",
+                ),
                 "the published result did not include the original context-window error",
             );
         }
@@ -1446,7 +1527,10 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
                     .any(|message| content(message).contains(FOLLOW))
             });
             let answered = r1_answer.contains(FOLLOW)
-                || f1.answer.as_deref().is_some_and(|text| text.contains(FOLLOW));
+                || f1
+                    .answer
+                    .as_deref()
+                    .is_some_and(|text| text.contains(FOLLOW));
             run.check(
                 read && answered || (f1.state.is_some() && !f1.steered && f1.state != Some(TurnState::Cancelled)),
                 format!(
@@ -1589,7 +1673,10 @@ fn judge_touched(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
     } else {
         run.check(
             f1.state == Some(TurnState::Cancelled) && !by_steer,
-            format!("the cancelled follow-up ended {:?} steered={by_steer}", f1.state),
+            format!(
+                "the cancelled follow-up ended {:?} steered={by_steer}",
+                f1.state
+            ),
         );
     }
 }
@@ -1607,16 +1694,20 @@ fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation) -> Out
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
-    nanocode::session_host::inbox_sim::mutate(if mutation == InboxStressMutation::RejectedTurnRetries {
-        nanocode::session_host::inbox_sim::Mutation::RejectedTurnRetries
-    } else {
-        nanocode::session_host::inbox_sim::Mutation::None
-    });
-    nanocode_backend_codex::client::sim::mutate(if mutation == InboxStressMutation::CodexRejectedRetried {
-        nanocode_backend_codex::client::sim::Mutation::RejectedRetried
-    } else {
-        nanocode_backend_codex::client::sim::Mutation::None
-    });
+    nanocode::session_host::inbox_sim::mutate(
+        if mutation == InboxStressMutation::RejectedTurnRetries {
+            nanocode::session_host::inbox_sim::Mutation::RejectedTurnRetries
+        } else {
+            nanocode::session_host::inbox_sim::Mutation::None
+        },
+    );
+    nanocode_backend_codex::client::sim::mutate(
+        if mutation == InboxStressMutation::CodexRejectedRetried {
+            nanocode_backend_codex::client::sim::Mutation::RejectedRetried
+        } else {
+            nanocode_backend_codex::client::sim::Mutation::None
+        },
+    );
     nanocode_backend_codex::sim::mutate(
         if mutation == InboxStressMutation::CodexCompactionUnbounded {
             nanocode_backend_codex::sim::Mutation::CompactionUnbounded
@@ -1655,6 +1746,9 @@ fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation) -> Out
         );
         if !run.wrong.is_empty() {
             wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
+            if mutation != InboxStressMutation::None {
+                break;
+            }
         }
     }
     Outcome {

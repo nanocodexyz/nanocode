@@ -1,96 +1,35 @@
 use super::html::{self, Data, Tree};
 
-const BLOCK: &[&str] = &[
-    "address",
-    "article",
-    "aside",
-    "audio",
-    "blockquote",
-    "body",
-    "canvas",
-    "center",
-    "dd",
-    "dir",
-    "div",
-    "dl",
-    "dt",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "frameset",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "hgroup",
-    "hr",
-    "html",
-    "isindex",
-    "li",
-    "main",
-    "menu",
-    "nav",
-    "noframes",
-    "noscript",
-    "ol",
-    "output",
-    "p",
-    "pre",
-    "section",
-    "table",
-    "tbody",
-    "td",
-    "tfoot",
-    "th",
-    "thead",
-    "tr",
-    "ul",
-];
-const VOID: &[&str] = &[
-    "area", "base", "br", "col", "command", "embed", "hr", "img", "input", "keygen", "link",
-    "meta", "param", "source", "track", "wbr",
-];
-const MEANINGFUL: &[&str] = &[
-    "a", "table", "thead", "tbody", "tfoot", "th", "td", "iframe", "script", "audio", "video",
-];
-const REMOVED: &[&str] = &["style", "script", "noscript", "iframe"];
+const BLOCK: &str = "address article aside audio blockquote body canvas center dd dir div dl dt fieldset figcaption figure footer form frameset h1 h2 h3 h4 h5 h6 header hgroup hr html isindex li main menu nav noframes noscript ol output p pre section table tbody td tfoot th thead tr ul";
+const VOID: &str =
+    "area base br col command embed hr img input keygen link meta param source track wbr";
+const MEANINGFUL: &str = "a table thead tbody tfoot th td iframe script audio video";
+const REMOVED: &str = "style script noscript iframe";
 const TRUNCATED: &str = "\n\n[Content truncated due to length...]";
 const TICK: char = '\x60';
 
-pub fn markdown(page: &str, limit: usize) -> String {
-    let cut = utf16_prefix(page, limit);
-    let (mut tree, root) = html::parse(&page[..cut]);
-    collapse(&mut tree, root);
-    let converter = Converter { tree: &tree };
-    let mut out = trim_output(&converter.children(root, false));
-    if cut < page.len() {
-        out.push_str(TRUNCATED);
-    }
-    out
+fn has(list: &str, name: &str) -> bool {
+    list.split(' ').any(|t| t == name)
 }
 
-pub fn bound(text: String, limit: usize) -> String {
-    let cut = utf16_prefix(&text, limit);
-    if cut == text.len() {
-        return text;
-    }
-    format!("{}{TRUNCATED}", &text[..cut])
+fn is_block(tree: &Tree, node: usize) -> bool {
+    tree.html(node).is_some_and(|n| has(BLOCK, n))
 }
 
-fn utf16_prefix(text: &str, limit: usize) -> usize {
-    let mut units = 0;
-    for (at, ch) in text.char_indices() {
-        units += ch.len_utf16();
-        if units > limit {
-            return at;
-        }
-    }
-    text.len()
+fn is_void(tree: &Tree, node: usize) -> bool {
+    tree.html(node).is_some_and(|n| has(VOID, n))
+}
+
+fn is_pre(tree: &Tree, node: usize) -> bool {
+    tree.html(node) == Some("pre")
+}
+
+const fn ascii_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n')
+}
+
+const fn terminator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
 const fn js_space(ch: char) -> bool {
@@ -107,143 +46,127 @@ const fn js_space(ch: char) -> bool {
     )
 }
 
-const fn ascii_space(ch: char) -> bool {
-    matches!(ch, ' ' | '\t' | '\r' | '\n')
-}
-
-const fn terminator(ch: char) -> bool {
-    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-fn trim_output(text: &str) -> String {
-    text.trim_start_matches(['\t', '\r', '\n'])
+pub fn markdown(page: &str, limit: usize) -> String {
+    let cut = utf16_prefix(page, limit);
+    let (mut tree, root) = html::parse(&page[..cut]);
+    collapse(&mut tree, root);
+    let mut out = Converter { tree: &tree }
+        .children(root, false)
+        .trim_start_matches(['\t', '\r', '\n'])
         .trim_end_matches(js_space)
-        .to_owned()
+        .to_owned();
+    if cut < page.len() {
+        out.push_str(TRUNCATED);
+    }
+    out
+}
+
+pub fn bound(text: String, limit: usize) -> String {
+    let cut = utf16_prefix(&text, limit);
+    if cut == text.len() {
+        text
+    } else {
+        format!("{}{TRUNCATED}", &text[..cut])
+    }
+}
+
+fn utf16_prefix(text: &str, limit: usize) -> usize {
+    let mut units = 0;
+    for (at, ch) in text.char_indices() {
+        units += ch.len_utf16();
+        if units > limit {
+            return at;
+        }
+    }
+    text.len()
 }
 
 fn join(output: String, addition: &str) -> String {
-    let kept = output.trim_end_matches('\n');
-    let rest = addition.trim_start_matches('\n');
-    let newlines = (output.len() - kept.len())
+    let (kept, rest) = (
+        output.trim_end_matches('\n'),
+        addition.trim_start_matches('\n'),
+    );
+    let nl = (output.len() - kept.len())
         .max(addition.len() - rest.len())
         .min(2);
-    let mut joined = String::with_capacity(kept.len() + newlines + rest.len());
-    joined.push_str(kept);
-    joined.push_str(&"\n\n"[..newlines]);
-    joined.push_str(rest);
-    joined
+    format!("{kept}{}{rest}", &"\n\n"[..nl])
 }
 
-fn is_block(tree: &Tree, node: usize) -> bool {
-    tree.html(node).is_some_and(|name| BLOCK.contains(&name))
-}
-
-fn is_void(tree: &Tree, node: usize) -> bool {
-    tree.html(node).is_some_and(|name| VOID.contains(&name))
-}
-
-fn is_pre(tree: &Tree, node: usize) -> bool {
-    tree.html(node) == Some("pre")
-}
-
-fn collapse(tree: &mut Tree, root: usize) {
-    if tree.nodes[root].first.is_none() || is_pre(tree, root) {
-        return;
+fn trim_end_space(tree: &mut Tree, node: usize) {
+    if let Data::Text(v) = &mut tree.nodes[node].data
+        && v.ends_with(' ')
+    {
+        v.pop();
     }
-    let mut previous_text: Option<usize> = None;
-    let mut keep_leading = false;
-    let mut previous: Option<usize> = None;
-    let mut node = step(tree, previous, root);
-    while node != root {
+}
+
+fn collapse_children(tree: &mut Tree, parent: usize, prev: &mut Option<usize>, keep: &mut bool) {
+    let mut i = 0;
+    while i < tree.nodes[parent].children.len() {
+        let node = tree.nodes[parent].children[i];
         match &tree.nodes[node].data {
             Data::Text(text) => {
-                let mut collapsed = String::with_capacity(text.len());
-                let mut in_space = false;
+                let (mut out, mut ws) = (String::with_capacity(text.len()), false);
                 for ch in text.chars() {
                     if ascii_space(ch) {
-                        if !in_space {
-                            collapsed.push(' ');
+                        if !ws {
+                            out.push(' ');
                         }
-                        in_space = true;
+                        ws = true;
                     } else {
-                        collapsed.push(ch);
-                        in_space = false;
+                        out.push(ch);
+                        ws = false;
                     }
                 }
-                let strip = previous_text.is_none_or(|text| match &tree.nodes[text].data {
-                    Data::Text(value) => value.ends_with(' '),
-                    _ => false,
-                });
-                if strip && !keep_leading && collapsed.starts_with(' ') {
-                    collapsed.remove(0);
+                let strip = prev.is_none_or(
+                    |t| matches!(&tree.nodes[t].data, Data::Text(v) if v.ends_with(' ')),
+                );
+                if strip && !*keep && out.starts_with(' ') {
+                    out.remove(0);
                 }
-                if collapsed.is_empty() {
-                    node = remove(tree, node);
+                if out.is_empty() {
+                    tree.detach(node);
                     continue;
                 }
-                tree.nodes[node].data = Data::Text(collapsed);
-                previous_text = Some(node);
+                tree.nodes[node].data = Data::Text(out);
+                *prev = Some(node);
             }
             Data::Element { .. } => {
                 if is_block(tree, node) || tree.html(node) == Some("br") {
-                    if let Some(text) = previous_text {
-                        trim_space(tree, text);
+                    if let Some(t) = *prev {
+                        trim_end_space(tree, t);
                     }
-                    previous_text = None;
-                    keep_leading = false;
+                    (*prev, *keep) = (None, false);
                 } else if is_void(tree, node) || is_pre(tree, node) {
-                    previous_text = None;
-                    keep_leading = true;
-                } else if previous_text.is_some() {
-                    keep_leading = false;
+                    (*prev, *keep) = (None, true);
+                } else if prev.is_some() {
+                    *keep = false;
+                }
+                if !is_pre(tree, node) {
+                    collapse_children(tree, node, prev, keep);
                 }
             }
             Data::Comment => {
-                node = remove(tree, node);
+                tree.detach(node);
                 continue;
             }
         }
-        let next = step(tree, previous, node);
-        previous = Some(node);
-        node = next;
+        i += 1;
     }
-    if let Some(text) = previous_text {
-        trim_space(tree, text);
-        if matches!(&tree.nodes[text].data, Data::Text(value) if value.is_empty()) {
-            remove(tree, text);
+}
+
+fn collapse(tree: &mut Tree, root: usize) {
+    if tree.nodes[root].children.is_empty() || is_pre(tree, root) {
+        return;
+    }
+    let (mut prev, mut keep) = (None, false);
+    collapse_children(tree, root, &mut prev, &mut keep);
+    if let Some(t) = prev {
+        trim_end_space(tree, t);
+        if matches!(&tree.nodes[t].data, Data::Text(v) if v.is_empty()) {
+            tree.detach(t);
         }
     }
-}
-
-fn trim_space(tree: &mut Tree, node: usize) {
-    if let Data::Text(value) = &mut tree.nodes[node].data
-        && value.ends_with(' ')
-    {
-        value.pop();
-    }
-}
-
-fn remove(tree: &mut Tree, node: usize) -> usize {
-    let next = tree.nodes[node]
-        .next
-        .or(tree.nodes[node].parent)
-        .unwrap_or(node);
-    tree.detach(node);
-    next
-}
-
-fn step(tree: &Tree, previous: Option<usize>, node: usize) -> usize {
-    let current = &tree.nodes[node];
-    if previous.is_some_and(|previous| tree.nodes[previous].parent == Some(node))
-        || is_pre(tree, node)
-    {
-        return current.next.or(current.parent).unwrap_or(node);
-    }
-    current
-        .first
-        .or(current.next)
-        .or(current.parent)
-        .unwrap_or(node)
 }
 
 fn escape(text: &str) -> String {
@@ -257,17 +180,17 @@ fn escape(text: &str) -> String {
     if out.starts_with('-') || out.starts_with("+ ") || out.starts_with('=') {
         out.insert(0, '\\');
     } else if out.starts_with('#') {
-        let hashes = out.bytes().take_while(|byte| *byte == b'#').count();
-        if hashes <= 6 && out[hashes..].starts_with(' ') {
+        let h = out.bytes().take_while(|&b| b == b'#').count();
+        if h <= 6 && out[h..].starts_with(' ') {
             out.insert(0, '\\');
         }
     }
     if out.starts_with("~~~") || out.starts_with('>') {
         out.insert(0, '\\');
     }
-    let digits = out.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0 && out[digits..].starts_with(". ") {
-        out.insert(digits, '\\');
+    let d = out.bytes().take_while(u8::is_ascii_digit).count();
+    if d > 0 && out[d..].starts_with(". ") {
+        out.insert(d, '\\');
     }
     out
 }
@@ -276,19 +199,27 @@ fn clean_attribute(value: Option<&str>) -> String {
     let Some(value) = value else {
         return String::new();
     };
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars().peekable();
+    let (mut out, mut chars) = (String::with_capacity(value.len()), value.chars().peekable());
     while let Some(ch) = chars.next() {
-        if ch != '\n' {
-            out.push(ch);
-            continue;
+        if ch == '\n' {
+            while chars.peek().is_some_and(|&n| js_space(n)) {
+                chars.next();
+            }
         }
-        while chars.peek().is_some_and(|next| js_space(*next)) {
-            chars.next();
-        }
-        out.push('\n');
+        out.push(ch);
     }
     out
+}
+
+fn fmt_title(value: Option<&str>, escape_quotes: bool) -> String {
+    let t = clean_attribute(value);
+    if t.is_empty() {
+        t
+    } else if escape_quotes {
+        format!(" \"{}\"", t.replace('"', "\\\""))
+    } else {
+        format!(" \"{t}\"")
+    }
 }
 
 fn js_number(text: &str) -> f64 {
@@ -298,84 +229,66 @@ fn js_number(text: &str) -> f64 {
     }
     let lower = text.to_ascii_lowercase();
     for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
-        if let Some(digits) = lower.strip_prefix(prefix) {
-            if digits.is_empty() || !digits.chars().all(|ch| ch.is_digit(radix)) {
+        if let Some(d) = lower.strip_prefix(prefix) {
+            if d.is_empty() || !d.chars().all(|c| c.is_digit(radix)) {
                 return f64::NAN;
             }
-            return digits.chars().fold(0.0, |value, ch| {
-                value * f64::from(radix) + f64::from(ch.to_digit(radix).unwrap_or(0))
+            return d.chars().fold(0.0, |v, c| {
+                v * f64::from(radix) + f64::from(c.to_digit(radix).unwrap_or(0))
             });
         }
     }
-    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    if unsigned == "Infinity" {
+    let u = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if u == "Infinity" {
         return if text.starts_with('-') {
             f64::NEG_INFINITY
         } else {
             f64::INFINITY
         };
     }
-    let valid = unsigned
+    let valid = u
         .chars()
-        .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | 'e' | 'E' | '+' | '-'))
-        && unsigned
-            .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+        && u.chars()
             .next()
-            .is_some_and(|ch| ch.is_ascii_digit() || ch == '.');
-    if !valid {
-        return f64::NAN;
+            .is_some_and(|c| c.is_ascii_digit() || c == '.');
+    if valid {
+        text.parse().unwrap_or(f64::NAN)
+    } else {
+        f64::NAN
     }
-    text.parse().unwrap_or(f64::NAN)
 }
 
 fn js_number_text(value: f64) -> String {
     if value.is_nan() {
-        return "NaN".into();
+        "NaN".into()
+    } else if value.is_infinite() {
+        if value > 0.0 { "Infinity" } else { "-Infinity" }.into()
+    } else if value.fract() == 0.0 && value.abs() < 1e21 {
+        format!("{value:.0}")
+    } else {
+        format!("{value}")
     }
-    if value.is_infinite() {
-        return if value > 0.0 {
-            "Infinity".into()
-        } else {
-            "-Infinity".into()
-        };
-    }
-    if value.fract() == 0.0 && value.abs() < 1e21 {
-        return format!("{value:.0}");
-    }
-    format!("{value}")
 }
 
-fn has_descendant(tree: &Tree, node: usize, names: &[&str]) -> bool {
-    tree.children(node).into_iter().any(|child| {
-        tree.html(child).is_some_and(|name| names.contains(&name))
-            || has_descendant(tree, child, names)
-    })
+fn has_descendant(tree: &Tree, node: usize, names: &str) -> bool {
+    tree.nodes[node]
+        .children
+        .iter()
+        .any(|&c| tree.html(c).is_some_and(|n| has(names, n)) || has_descendant(tree, c, names))
 }
 
 fn inline_code(content: &str) -> String {
     if content.is_empty() {
         return String::new();
     }
-    let mut code = String::with_capacity(content.len());
-    let mut chars = content.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                code.push(' ');
-            }
-            '\n' => code.push(' '),
-            _ => code.push(ch),
-        }
-    }
+    let code = content.replace("\r\n", " ").replace(['\r', '\n'], " ");
     let padded = code.starts_with(TICK) || code.ends_with(TICK) || {
         let chars: Vec<char> = code.chars().collect();
         chars.len() >= 3 && chars[0] == ' ' && chars[chars.len() - 1] == ' ' && {
-            let middle = &chars[1..chars.len() - 1];
-            match middle.iter().filter(|ch| terminator(**ch)).count() {
-                0 => middle.iter().any(|ch| *ch != ' '),
+            let mid = &chars[1..chars.len() - 1];
+            match mid.iter().filter(|&&c| terminator(c)).count() {
+                0 => mid.iter().any(|&c| c != ' '),
                 1 => true,
                 _ => false,
             }
@@ -383,15 +296,13 @@ fn inline_code(content: &str) -> String {
     };
     let pad = if padded { " " } else { "" };
     let runs: Vec<usize> = code
-        .split(|ch| ch != TICK)
-        .filter(|run| !run.is_empty())
+        .split(|c| c != TICK)
+        .filter(|r| !r.is_empty())
         .map(str::len)
         .collect();
-    let mut width = 1;
-    while runs.contains(&width) {
-        width += 1;
-    }
-    let fence = TICK.to_string().repeat(width);
+    let fence = TICK
+        .to_string()
+        .repeat((1..).find(|w| !runs.contains(w)).unwrap_or(1));
     format!("{fence}{pad}{code}{pad}{fence}")
 }
 
@@ -402,243 +313,225 @@ struct Converter<'a> {
 impl Converter<'_> {
     fn children(&self, parent: usize, code: bool) -> String {
         let mut out = String::new();
-        for child in self.tree.children(parent) {
-            let addition = match &self.tree.nodes[child].data {
-                Data::Text(text) if code => text.clone(),
-                Data::Text(text) => escape(text),
-                Data::Element { .. } => self.element(child, code),
+        let siblings = &self.tree.nodes[parent].children;
+        for (i, &child) in siblings.iter().enumerate() {
+            let add = match &self.tree.nodes[child].data {
+                Data::Text(t) if code => t.clone(),
+                Data::Text(t) => escape(t),
+                Data::Element { .. } => self.element(child, siblings, i, code),
                 Data::Comment => String::new(),
             };
-            out = join(out, &addition);
+            out = join(out, &add);
         }
         out
     }
 
-    fn blank(&self, node: usize) -> bool {
-        let tree = self.tree;
-        !is_void(tree, node)
-            && !tree
-                .html(node)
-                .is_some_and(|name| MEANINGFUL.contains(&name))
-            && tree.text_content(node).chars().all(js_space)
-            && !has_descendant(tree, node, VOID)
-            && !has_descendant(tree, node, MEANINGFUL)
-    }
-
     fn spaced(&self, sibling: Option<usize>, left: bool) -> bool {
-        let Some(sibling) = sibling else {
-            return false;
-        };
-        let check = |text: &str| {
+        let Some(s) = sibling else { return false };
+        let check = |t: &str| {
             if left {
-                text.ends_with(' ')
+                t.ends_with(' ')
             } else {
-                text.starts_with(' ')
+                t.starts_with(' ')
             }
         };
-        match &self.tree.nodes[sibling].data {
-            Data::Text(text) => check(text),
-            Data::Element { .. } if !is_block(self.tree, sibling) => {
-                check(&self.tree.text_content(sibling))
-            }
+        match &self.tree.nodes[s].data {
+            Data::Text(t) => check(t),
+            Data::Element { .. } if !is_block(self.tree, s) => check(&self.tree.text_content(s)),
             _ => false,
         }
     }
 
-    fn flanking(&self, node: usize) -> (String, String) {
-        let text = self.tree.text_content(node);
-        let leading_end = text.len() - text.trim_start_matches(js_space).len();
-        let (leading, trailing) = if leading_end == text.len() {
-            (text.as_str(), "")
-        } else {
-            (
-                &text[..leading_end],
-                &text[text.trim_end_matches(js_space).len()..],
-            )
-        };
-        let leading_ascii = leading.len() - leading.trim_start_matches(ascii_space).len();
-        let trailing_ascii = trailing.len() - trailing.trim_end_matches(ascii_space).len();
-        let node_data = &self.tree.nodes[node];
-        let lead = if leading_ascii > 0 && self.spaced(node_data.previous, true) {
-            &leading[leading_ascii..]
-        } else {
-            leading
-        };
-        let trail = if trailing_ascii > 0 && self.spaced(node_data.next, false) {
-            &trailing[..trailing.len() - trailing_ascii]
-        } else {
-            trailing
-        };
-        (lead.to_owned(), trail.to_owned())
-    }
-
-    fn element(&self, node: usize, parent_code: bool) -> String {
+    fn element(&self, node: usize, siblings: &[usize], pos: usize, parent_code: bool) -> String {
         let tree = self.tree;
         let code = tree.html(node) == Some("code") || parent_code;
         let block = is_block(tree, node);
+        let prev = pos.checked_sub(1).map(|i| siblings[i]);
+        let next = siblings.get(pos + 1).copied();
         let (lead, trail) = if block {
             (String::new(), String::new())
         } else {
-            self.flanking(node)
+            let text = tree.text_content(node);
+            let le = text.len() - text.trim_start_matches(js_space).len();
+            let (l, t) = if le == text.len() {
+                (text.as_str(), "")
+            } else {
+                (&text[..le], &text[text.trim_end_matches(js_space).len()..])
+            };
+            let (la, ta) = (
+                l.len() - l.trim_start_matches(ascii_space).len(),
+                t.len() - t.trim_end_matches(ascii_space).len(),
+            );
+            let lead = if la > 0 && self.spaced(prev, true) {
+                &l[la..]
+            } else {
+                l
+            };
+            let trail = if ta > 0 && self.spaced(next, false) {
+                &t[..t.len() - ta]
+            } else {
+                t
+            };
+            (lead.to_owned(), trail.to_owned())
         };
         let mut content = self.children(node, code);
         if !lead.is_empty() || !trail.is_empty() {
             content = content.trim_matches(js_space).to_owned();
         }
-        let replaced = if self.blank(node) {
+        let blank = !is_void(tree, node)
+            && !tree.html(node).is_some_and(|n| has(MEANINGFUL, n))
+            && tree.text_content(node).chars().all(js_space)
+            && !has_descendant(tree, node, VOID)
+            && !has_descendant(tree, node, MEANINGFUL);
+        let replaced = if blank {
             if block {
                 "\n\n".to_owned()
             } else {
                 String::new()
             }
         } else {
-            self.replace(node, content, block)
+            self.replace(node, next.is_some(), siblings.len() == 1, content, block)
         };
         format!("{lead}{replaced}{trail}")
     }
 
-    fn replace(&self, node: usize, content: String, block: bool) -> String {
+    fn replace(
+        &self,
+        node: usize,
+        has_next: bool,
+        only_child: bool,
+        content: String,
+        block: bool,
+    ) -> String {
         let tree = self.tree;
-        let name = tree.element(node).map(|(name, _)| name).unwrap_or_default();
-        let html = tree.html(node);
-        let parent = tree.nodes[node].parent;
-        let first = tree.nodes[node].first;
+        let name = tree.element(node).map(|(n, _)| n).unwrap_or_default();
+        let (html, parent) = (tree.html(node), tree.nodes[node].parent);
+        let first = tree.nodes[node].children.first().copied();
         match name {
-            "p" => return format!("\n\n{content}\n\n"),
-            "br" => return "  \n".into(),
+            "p" => format!("\n\n{content}\n\n"),
+            "br" => "  \n".into(),
+            "hr" => "\n\n* * *\n\n".into(),
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let level = usize::from(name.as_bytes()[1] - b'0');
                 if level < 3 {
-                    let mark = if level == 1 { "=" } else { "-" };
-                    let width = content.encode_utf16().count();
-                    return format!("\n\n{content}\n{}\n\n", mark.repeat(width));
+                    format!(
+                        "\n\n{content}\n{}\n\n",
+                        if level == 1 { "=" } else { "-" }.repeat(content.encode_utf16().count())
+                    )
+                } else {
+                    format!("\n\n{} {content}\n\n", "#".repeat(level))
                 }
-                return format!("\n\n{} {content}\n\n", "#".repeat(level));
             }
             "blockquote" => {
-                let inner = content.trim_matches('\n');
                 let mut quoted = String::from("> ");
-                for ch in inner.chars() {
+                for ch in content.trim_matches('\n').chars() {
                     quoted.push(ch);
                     if terminator(ch) {
                         quoted.push_str("> ");
                     }
                 }
-                return format!("\n\n{quoted}\n\n");
+                format!("\n\n{quoted}\n\n")
             }
             "ul" | "ol" => {
-                let last_element = parent.and_then(|parent| {
-                    tree.children(parent)
-                        .into_iter()
+                let last_el = parent.and_then(|p| {
+                    tree.nodes[p]
+                        .children
+                        .iter()
                         .rev()
-                        .find(|&child| tree.element(child).is_some())
+                        .copied()
+                        .find(|&c| tree.element(c).is_some())
                 });
-                if parent.is_some_and(|parent| tree.html(parent) == Some("li"))
-                    && last_element == Some(node)
-                {
-                    return format!("\n{content}");
+                if parent.is_some_and(|p| tree.html(p) == Some("li")) && last_el == Some(node) {
+                    format!("\n{content}")
+                } else {
+                    format!("\n\n{content}\n\n")
                 }
-                return format!("\n\n{content}\n\n");
             }
             "li" => {
                 let body = content.trim_start_matches('\n');
                 let kept = body.trim_end_matches('\n');
-                let body = if kept.len() < body.len() {
-                    format!("{kept}\n")
-                } else {
-                    kept.to_owned()
-                };
-                let body = body.replace('\n', "\n    ");
-                let mut prefix = "*   ".to_owned();
-                if let Some(parent) = parent
-                    && tree.html(parent) == Some("ol")
+                let body = format!("{kept}{}", if kept.len() < body.len() { "\n" } else { "" })
+                    .replace('\n', "\n    ");
+                let prefix = if let Some(p) = parent
+                    && tree.html(p) == Some("ol")
                 {
-                    let index = tree
-                        .children(parent)
-                        .into_iter()
-                        .filter(|&child| tree.element(child).is_some())
-                        .position(|child| child == node)
+                    let idx = tree.nodes[p]
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|&c| tree.element(c).is_some())
+                        .position(|c| c == node)
                         .unwrap_or(0);
-                    let number = match tree
-                        .attribute(parent, "start")
-                        .filter(|start| !start.is_empty())
-                    {
-                        Some(start) => js_number_text(js_number(start) + index as f64),
-                        None => (index + 1).to_string(),
+                    let num = match tree.attribute(p, "start").filter(|s| !s.is_empty()) {
+                        Some(start) => js_number_text(js_number(start) + idx as f64),
+                        None => (idx + 1).to_string(),
                     };
-                    prefix = format!("{number}.  ");
-                }
-                let tail = if tree.nodes[node].next.is_some() && !body.ends_with('\n') {
-                    "\n"
+                    format!("{num}.  ")
                 } else {
-                    ""
+                    "*   ".to_owned()
                 };
-                return format!("{prefix}{body}{tail}");
+                format!(
+                    "{prefix}{body}{}",
+                    if has_next && !body.ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    }
+                )
             }
-            _ => {}
-        }
-        if html == Some("pre")
-            && let Some(first) = first.filter(|&first| tree.html(first) == Some("code"))
-        {
-            let code = tree.text_content(first);
-            return format!("\n\n    {}\n\n", code.replace('\n', "\n    "));
-        }
-        if name == "hr" {
-            return "\n\n* * *\n\n".into();
-        }
-        if html == Some("a")
-            && let Some(href) = tree.attribute(node, "href").filter(|href| !href.is_empty())
-        {
-            let href = href.replace('(', "\\(").replace(')', "\\)");
-            let title = clean_attribute(tree.attribute(node, "title"));
-            let title = if title.is_empty() {
-                title
-            } else {
-                format!(" \"{}\"", title.replace('"', "\\\""))
-            };
-            return format!("[{content}]({href}{title})");
-        }
-        if matches!(name, "em" | "i" | "strong" | "b") {
-            if content.trim_matches(js_space).is_empty() {
-                return String::new();
+            "pre" if html == Some("pre") && first.is_some_and(|f| tree.html(f) == Some("code")) => {
+                format!(
+                    "\n\n    {}\n\n",
+                    tree.text_content(first.expect("checked"))
+                        .replace('\n', "\n    ")
+                )
             }
-            let mark = if matches!(name, "em" | "i") {
-                "_"
-            } else {
-                "**"
-            };
-            return format!("{mark}{content}{mark}");
-        }
-        if html == Some("code") {
-            let alone = parent.is_some_and(|parent| tree.html(parent) == Some("pre"))
-                && tree.nodes[node].previous.is_none()
-                && tree.nodes[node].next.is_none();
-            if !alone {
-                return inline_code(&content);
+            "a" if html == Some("a")
+                && tree.attribute(node, "href").is_some_and(|h| !h.is_empty()) =>
+            {
+                let href = tree
+                    .attribute(node, "href")
+                    .unwrap_or_default()
+                    .replace('(', "\\(")
+                    .replace(')', "\\)");
+                format!(
+                    "[{content}]({href}{})",
+                    fmt_title(tree.attribute(node, "title"), true)
+                )
             }
-        }
-        if name == "img" {
-            let alt = clean_attribute(tree.attribute(node, "alt"));
-            let src = tree.attribute(node, "src").unwrap_or_default();
-            let title = clean_attribute(tree.attribute(node, "title"));
-            let title = if title.is_empty() {
-                title
-            } else {
-                format!(" \"{title}\"")
-            };
-            return if src.is_empty() {
-                String::new()
-            } else {
-                format!("![{alt}]({src}{title})")
-            };
-        }
-        if REMOVED.contains(&name) {
-            return String::new();
-        }
-        if block {
-            format!("\n\n{content}\n\n")
-        } else {
-            content
+            "em" | "i" | "strong" | "b" => {
+                if content.trim_matches(js_space).is_empty() {
+                    String::new()
+                } else {
+                    let m = if matches!(name, "em" | "i") {
+                        "_"
+                    } else {
+                        "**"
+                    };
+                    format!("{m}{content}{m}")
+                }
+            }
+            "code"
+                if html == Some("code")
+                    && !(only_child && parent.is_some_and(|p| tree.html(p) == Some("pre"))) =>
+            {
+                inline_code(&content)
+            }
+            "img" => {
+                let src = tree.attribute(node, "src").unwrap_or_default();
+                if src.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "![{}]({src}{})",
+                        clean_attribute(tree.attribute(node, "alt")),
+                        fmt_title(tree.attribute(node, "title"), false)
+                    )
+                }
+            }
+            _ if has(REMOVED, name) => String::new(),
+            _ if block => format!("\n\n{content}\n\n"),
+            _ => content,
         }
     }
 }

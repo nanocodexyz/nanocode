@@ -1,9 +1,9 @@
-use nanocode_sync::Atom;
-use nanocode_tool_contracts::{ToolContext, ToolOutput, ToolOutputContent, ToolProcessTraceWire};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, LazyLock, Weak};
 
+use nanocode_sync::Atom;
+use nanocode_tool_contracts::{ToolContext, ToolOutput, ToolOutputContent, ToolProcessTraceWire};
 use serde_json::Value;
 
 use crate::embedded::{HostFuture, NestedToolCall};
@@ -80,6 +80,9 @@ type Entries = HashMap<u64, Vec<Weak<Value>>>;
 static ENTRIES: LazyLock<(RandomState, Atom<Entries>)> = LazyLock::new(Default::default);
 
 fn live_entry(entries: &Entries, digest: u64, tool: &Value) -> Option<Arc<Value>> {
+    if crate::sim::mutated(crate::sim::Mutation::UnsharedToolMetadata) {
+        return None;
+    }
     entries
         .get(&digest)?
         .iter()
@@ -89,19 +92,11 @@ fn live_entry(entries: &Entries, digest: u64, tool: &Value) -> Option<Arc<Value>
 
 pub fn shared_tool_metadata(tools: impl IntoIterator<Item = Value>) -> Arc<[Arc<Value>]> {
     let (state, entries) = &*ENTRIES;
-    let tools = tools
-        .into_iter()
-        .map(|tool| (state.hash_one(&tool), tool))
-        .collect::<Vec<_>>();
+    let tools: Vec<_> = tools.into_iter().map(|t| (state.hash_one(&t), t)).collect();
     let found = entries.read(|entries| {
         tools
             .iter()
-            .map(|(digest, tool)| {
-                if crate::sim::mutated(crate::sim::Mutation::UnsharedToolMetadata) {
-                    return None;
-                }
-                live_entry(entries, *digest, tool)
-            })
+            .map(|(digest, tool)| live_entry(entries, *digest, tool))
             .collect::<Vec<_>>()
     });
     let mut built = Vec::new();
@@ -114,33 +109,31 @@ pub fn shared_tool_metadata(tools: impl IntoIterator<Item = Value>) -> Arc<[Arc<
             shared.push(Arc::new(tool));
         }
     }
-    if built.is_empty() {
-        return shared.into();
-    }
-    let earlier = entries.update(|entries| {
-        entries.retain(|_, live| {
-            live.retain(|entry| entry.strong_count() > 0);
-            !live.is_empty()
+    if !built.is_empty() {
+        let earlier = entries.update(|entries| {
+            entries.retain(|_, live| {
+                live.retain(|e| e.strong_count() > 0);
+                !live.is_empty()
+            });
+            built
+                .iter()
+                .map(|&(index, digest)| {
+                    let entry = &shared[index];
+                    let earlier = live_entry(entries, digest, entry);
+                    if earlier.is_none() {
+                        entries
+                            .entry(digest)
+                            .or_default()
+                            .push(Arc::downgrade(entry));
+                    }
+                    earlier
+                })
+                .collect::<Vec<_>>()
         });
-        built
-            .iter()
-            .map(|&(index, digest)| {
-                let entry = &shared[index];
-                let earlier = live_entry(entries, digest, entry)
-                    .filter(|_| !crate::sim::mutated(crate::sim::Mutation::UnsharedToolMetadata));
-                if earlier.is_none() {
-                    entries
-                        .entry(digest)
-                        .or_default()
-                        .push(Arc::downgrade(entry));
-                }
-                earlier
-            })
-            .collect::<Vec<_>>()
-    });
-    for ((index, _), earlier) in built.into_iter().zip(earlier) {
-        if let Some(earlier) = earlier {
-            shared[index] = earlier;
+        for ((index, _), earlier) in built.into_iter().zip(earlier) {
+            if let Some(earlier) = earlier {
+                shared[index] = earlier;
+            }
         }
     }
     shared.into()

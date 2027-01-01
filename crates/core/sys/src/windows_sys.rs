@@ -1,5 +1,18 @@
+macro_rules! zeroed_default {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl Default for $ty {
+                fn default() -> Self {
+                    unsafe { ::core::mem::zeroed() }
+                }
+            }
+        )+
+    };
+}
+
 pub mod Win32 {
     pub mod Foundation {
+        use crate::windows_sys::core::*;
         pub type DUPLICATE_HANDLE_OPTIONS = u32;
         pub type FARPROC = Option<unsafe extern "system" fn() -> isize>;
         #[derive(Clone, Copy, Default)]
@@ -35,27 +48,23 @@ pub mod Win32 {
             pub wSecond: u16,
             pub wMilliseconds: u16,
         }
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, Default)]
         #[repr(C)]
         pub struct UNICODE_STRING {
             pub Length: u16,
             pub MaximumLength: u16,
-            pub Buffer: crate::windows_sys::core::PWSTR,
+            pub Buffer: PWSTR,
         }
-        impl Default for UNICODE_STRING {
-            fn default() -> Self {
-                unsafe { core::mem::zeroed() }
-            }
-        }
+
         pub type WAIT_EVENT = u32;
         pub type WIN32_ERROR = u32;
-        pub const CERT_E_CN_NO_MATCH: crate::windows_sys::core::HRESULT = 0x800B010F_u32 as _;
-        pub const CERT_E_EXPIRED: crate::windows_sys::core::HRESULT = 0x800B0101_u32 as _;
-        pub const CERT_E_INVALID_NAME: crate::windows_sys::core::HRESULT = 0x800B0114_u32 as _;
-        pub const CERT_E_UNTRUSTEDROOT: crate::windows_sys::core::HRESULT = 0x800B0109_u32 as _;
-        pub const CERT_E_WRONG_USAGE: crate::windows_sys::core::HRESULT = 0x800B0110_u32 as _;
-        pub const CRYPT_E_NOT_FOUND: crate::windows_sys::core::HRESULT = 0x80092004_u32 as _;
-        pub const CRYPT_E_REVOKED: crate::windows_sys::core::HRESULT = 0x80092010_u32 as _;
+        pub const CERT_E_CN_NO_MATCH: HRESULT = 0x800B010F_u32 as _;
+        pub const CERT_E_EXPIRED: HRESULT = 0x800B0101_u32 as _;
+        pub const CERT_E_INVALID_NAME: HRESULT = 0x800B0114_u32 as _;
+        pub const CERT_E_UNTRUSTEDROOT: HRESULT = 0x800B0109_u32 as _;
+        pub const CERT_E_WRONG_USAGE: HRESULT = 0x800B0110_u32 as _;
+        pub const CRYPT_E_NOT_FOUND: HRESULT = 0x80092004_u32 as _;
+        pub const CRYPT_E_REVOKED: HRESULT = 0x80092010_u32 as _;
         pub const DUPLICATE_CLOSE_SOURCE: DUPLICATE_HANDLE_OPTIONS = 1u32;
         pub const DUPLICATE_SAME_ACCESS: DUPLICATE_HANDLE_OPTIONS = 2u32;
         pub const ERROR_ABANDONED_WAIT_0: WIN32_ERROR = 735u32;
@@ -161,8 +170,8 @@ pub mod Win32 {
         pub const ERROR_WRITE_FAULT: WIN32_ERROR = 29u32;
         pub const ERROR_WRITE_PROTECT: WIN32_ERROR = 19u32;
         pub const ERROR_WRONG_DISK: WIN32_ERROR = 34u32;
-        pub const E_POINTER: crate::windows_sys::core::HRESULT = 0x80004003_u32 as _;
-        pub const FALSE: crate::windows_sys::core::BOOL = 0i32;
+        pub const E_POINTER: HRESULT = 0x80004003_u32 as _;
+        pub const FALSE: BOOL = 0i32;
         pub const GENERIC_READ: GENERIC_ACCESS_RIGHTS = 2147483648u32;
         pub const GENERIC_WRITE: GENERIC_ACCESS_RIGHTS = 1073741824u32;
         pub const HANDLE_FLAG_INHERIT: HANDLE_FLAGS = 1u32;
@@ -170,49 +179,45 @@ pub mod Win32 {
         pub const MAX_PATH: u32 = 260u32;
         pub const STATUS_PENDING: NTSTATUS = 0x103_u32 as _;
         pub const STILL_ACTIVE: NTSTATUS = 0x103_u32 as _;
-        pub const S_OK: crate::windows_sys::core::HRESULT = 0x0_u32 as _;
-        pub const TRUE: crate::windows_sys::core::BOOL = 1i32;
+        pub const S_OK: HRESULT = 0x0_u32 as _;
+        pub const TRUE: BOOL = 1i32;
         pub const WAIT_ABANDONED_0: WAIT_EVENT = 128u32;
         pub const WAIT_FAILED: WAIT_EVENT = 4294967295u32;
         pub const WAIT_OBJECT_0: WAIT_EVENT = 0u32;
         pub const WAIT_TIMEOUT: WAIT_EVENT = 258u32;
         #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
         unsafe extern "system" {
-            pub fn CloseHandle(hobject: HANDLE) -> crate::windows_sys::core::BOOL;
+            pub fn CloseHandle(hobject: HANDLE) -> BOOL;
             pub fn DuplicateHandle(
                 hsourceprocesshandle: HANDLE,
                 hsourcehandle: HANDLE,
                 htargetprocesshandle: HANDLE,
                 lptargethandle: *mut HANDLE,
                 dwdesiredaccess: u32,
-                binherithandle: crate::windows_sys::core::BOOL,
+                binherithandle: BOOL,
                 dwoptions: DUPLICATE_HANDLE_OPTIONS,
-            ) -> crate::windows_sys::core::BOOL;
-            pub fn FreeLibrary(hlibmodule: HMODULE) -> crate::windows_sys::core::BOOL;
-            pub fn GetHandleInformation(
-                hobject: HANDLE,
-                lpdwflags: *mut u32,
-            ) -> crate::windows_sys::core::BOOL;
+            ) -> BOOL;
+            pub fn FreeLibrary(hlibmodule: HMODULE) -> BOOL;
+            pub fn GetHandleInformation(hobject: HANDLE, lpdwflags: *mut u32) -> BOOL;
             pub fn GetLastError() -> WIN32_ERROR;
             pub fn LocalFree(hmem: HLOCAL) -> HLOCAL;
             pub fn SetHandleInformation(
                 hobject: HANDLE,
                 dwmask: u32,
                 dwflags: HANDLE_FLAGS,
-            ) -> crate::windows_sys::core::BOOL;
+            ) -> BOOL;
             pub fn SetLastError(dwerrcode: WIN32_ERROR);
         }
         #[link(name = "oleaut32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
         unsafe extern "system" {
-            pub fn SysAllocStringLen(
-                strin: crate::windows_sys::core::PCWSTR,
-                ui: u32,
-            ) -> crate::windows_sys::core::BSTR;
-            pub fn SysFreeString(bstrstring: crate::windows_sys::core::BSTR);
-            pub fn SysStringLen(pbstr: crate::windows_sys::core::BSTR) -> u32;
+            pub fn SysAllocStringLen(strin: PCWSTR, ui: u32) -> BSTR;
+            pub fn SysFreeString(bstrstring: BSTR);
+            pub fn SysStringLen(pbstr: BSTR) -> u32;
         }
     }
     pub mod Globalization {
+        use crate::windows_sys::Win32::Foundation as F;
+        use crate::windows_sys::core::*;
         pub type COMPARESTRING_RESULT = i32;
         pub type MULTI_BYTE_TO_WIDE_CHAR_FLAGS = u32;
         #[derive(Clone, Copy, Default)]
@@ -222,7 +227,7 @@ pub mod Win32 {
             pub dwNLSVersion: u32,
             pub dwDefinedVersion: u32,
             pub dwEffectiveId: u32,
-            pub guidCustomVersion: crate::windows_sys::core::GUID,
+            pub guidCustomVersion: GUID,
         }
         pub const CP_ACP: u32 = 0u32;
         pub const CP_OEMCP: u32 = 1u32;
@@ -249,48 +254,43 @@ pub mod Win32 {
         #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
         unsafe extern "system" {
             pub fn CompareStringOrdinal(
-                lpstring1: crate::windows_sys::core::PCWSTR,
+                lpstring1: PCWSTR,
                 cchcount1: i32,
-                lpstring2: crate::windows_sys::core::PCWSTR,
+                lpstring2: PCWSTR,
                 cchcount2: i32,
-                bignorecase: crate::windows_sys::core::BOOL,
+                bignorecase: BOOL,
             ) -> COMPARESTRING_RESULT;
             pub fn GetACP() -> u32;
-            pub fn GetLocaleInfoW(
-                locale: u32,
-                lctype: u32,
-                lplcdata: crate::windows_sys::core::PWSTR,
-                cchdata: i32,
-            ) -> i32;
+            pub fn GetLocaleInfoW(locale: u32, lctype: u32, lplcdata: PWSTR, cchdata: i32) -> i32;
             pub fn GetUserDefaultLCID() -> u32;
             pub fn LCMapStringEx(
-                lplocalename: crate::windows_sys::core::PCWSTR,
+                lplocalename: PCWSTR,
                 dwmapflags: u32,
-                lpsrcstr: crate::windows_sys::core::PCWSTR,
+                lpsrcstr: PCWSTR,
                 cchsrc: i32,
-                lpdeststr: crate::windows_sys::core::PWSTR,
+                lpdeststr: PWSTR,
                 cchdest: i32,
                 lpversioninformation: *const NLSVERSIONINFO,
                 lpreserved: *const core::ffi::c_void,
-                sorthandle: super::Foundation::LPARAM,
+                sorthandle: F::LPARAM,
             ) -> i32;
             pub fn MultiByteToWideChar(
                 codepage: u32,
                 dwflags: MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
-                lpmultibytestr: crate::windows_sys::core::PCSTR,
+                lpmultibytestr: PCSTR,
                 cbmultibyte: i32,
-                lpwidecharstr: crate::windows_sys::core::PWSTR,
+                lpwidecharstr: PWSTR,
                 cchwidechar: i32,
             ) -> i32;
             pub fn WideCharToMultiByte(
                 codepage: u32,
                 dwflags: u32,
-                lpwidecharstr: crate::windows_sys::core::PCWSTR,
+                lpwidecharstr: PCWSTR,
                 cchwidechar: i32,
-                lpmultibytestr: crate::windows_sys::core::PSTR,
+                lpmultibytestr: PSTR,
                 cbmultibyte: i32,
-                lpdefaultchar: crate::windows_sys::core::PCSTR,
-                lpuseddefaultchar: *mut crate::windows_sys::core::BOOL,
+                lpdefaultchar: PCSTR,
+                lpuseddefaultchar: *mut BOOL,
             ) -> i32;
         }
     }
@@ -314,6 +314,7 @@ pub mod Win32 {
     }
     pub mod Networking {
         pub mod WinSock {
+            use crate::windows_sys::core::*;
             pub type ADDRESS_FAMILY = u16;
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
@@ -327,48 +328,30 @@ pub mod Win32 {
                 pub MaxSduSize: u32,
                 pub MinimumPolicedSize: u32,
             }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct IN6_ADDR {
                 pub u: IN6_ADDR_0,
             }
-            impl Default for IN6_ADDR {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union IN6_ADDR_0 {
                 pub Byte: [u8; 16],
                 pub Word: [u16; 8],
             }
-            impl Default for IN6_ADDR_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct IN_ADDR {
                 pub S_un: IN_ADDR_0,
             }
-            impl Default for IN_ADDR {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union IN_ADDR_0 {
                 pub S_un_b: IN_ADDR_0_0,
                 pub S_un_w: IN_ADDR_0_1,
                 pub S_addr: u32,
-            }
-            impl Default for IN_ADDR_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
@@ -400,26 +383,17 @@ pub mod Win32 {
                 pub ReceivingFlowspec: FLOWSPEC,
                 pub ProviderSpecific: WSABUF,
             }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct SCOPE_ID {
                 pub Anonymous: SCOPE_ID_0,
             }
-            impl Default for SCOPE_ID {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union SCOPE_ID_0 {
                 pub Anonymous: SCOPE_ID_0_0,
                 pub Value: u32,
-            }
-            impl Default for SCOPE_ID_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
@@ -427,18 +401,14 @@ pub mod Win32 {
                 pub _bitfield: u32,
             }
             pub type SEND_RECV_FLAGS = i32;
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct SOCKADDR {
                 pub sa_family: ADDRESS_FAMILY,
                 pub sa_data: [i8; 14],
             }
-            impl Default for SOCKADDR {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct SOCKADDR_IN {
                 pub sin_family: ADDRESS_FAMILY,
@@ -446,12 +416,8 @@ pub mod Win32 {
                 pub sin_addr: IN_ADDR,
                 pub sin_zero: [i8; 8],
             }
-            impl Default for SOCKADDR_IN {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct SOCKADDR_IN6 {
                 pub sin6_family: ADDRESS_FAMILY,
@@ -460,35 +426,22 @@ pub mod Win32 {
                 pub sin6_addr: IN6_ADDR,
                 pub Anonymous: SOCKADDR_IN6_0,
             }
-            impl Default for SOCKADDR_IN6 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union SOCKADDR_IN6_0 {
                 pub sin6_scope_id: u32,
                 pub sin6_scope_struct: SCOPE_ID,
             }
-            impl Default for SOCKADDR_IN6_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             pub type SOCKET = usize;
             pub type WINSOCK_SOCKET_TYPE = i32;
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct WSABUF {
                 pub len: u32,
-                pub buf: crate::windows_sys::core::PSTR,
+                pub buf: PSTR,
             }
-            impl Default for WSABUF {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct WSADATA {
@@ -496,26 +449,17 @@ pub mod Win32 {
                 pub wHighVersion: u16,
                 pub iMaxSockets: u16,
                 pub iMaxUdpDg: u16,
-                pub lpVendorInfo: crate::windows_sys::core::PSTR,
+                pub lpVendorInfo: PSTR,
                 pub szDescription: [i8; 257],
                 pub szSystemStatus: [i8; 129],
             }
-            impl Default for WSADATA {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct WSAPROTOCOLCHAIN {
                 pub ChainLen: i32,
                 pub ChainEntries: [u32; 7],
             }
-            impl Default for WSAPROTOCOLCHAIN {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct WSAPROTOCOL_INFOW {
@@ -524,7 +468,7 @@ pub mod Win32 {
                 pub dwServiceFlags3: u32,
                 pub dwServiceFlags4: u32,
                 pub dwProviderFlags: u32,
-                pub ProviderId: crate::windows_sys::core::GUID,
+                pub ProviderId: GUID,
                 pub dwCatalogEntryId: u32,
                 pub ProtocolChain: WSAPROTOCOLCHAIN,
                 pub iVersion: i32,
@@ -539,11 +483,6 @@ pub mod Win32 {
                 pub dwMessageSize: u32,
                 pub dwProviderReserved: u32,
                 pub szProtocol: [u16; 256],
-            }
-            impl Default for WSAPROTOCOL_INFOW {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             pub type WSA_ERROR = i32;
             pub const AF_INET: ADDRESS_FAMILY = 2u16;
@@ -611,22 +550,21 @@ pub mod Win32 {
             pub const WSAETOOMANYREFS: WSA_ERROR = 10059i32;
             pub const WSAEUSERS: WSA_ERROR = 10068i32;
             pub const WSAEWOULDBLOCK: WSA_ERROR = 10035i32;
-            pub const WSAID_ACCEPTEX: crate::windows_sys::core::GUID =
-                crate::windows_sys::core::GUID::from_u128(0xb5367df1_cbac_11cf_95ca_00805f48a192);
-            pub const WSAID_CONNECTEX: crate::windows_sys::core::GUID =
-                crate::windows_sys::core::GUID::from_u128(0x25a207b9_ddf3_4660_8ee9_76e58c74063e);
-            pub const WSAID_DISCONNECTEX: crate::windows_sys::core::GUID =
-                crate::windows_sys::core::GUID::from_u128(0x7fda2e11_8630_436f_a031_f536a6eec157);
-            pub const WSAID_GETACCEPTEXSOCKADDRS: crate::windows_sys::core::GUID =
-                crate::windows_sys::core::GUID::from_u128(0xb5367df2_cbac_11cf_95ca_00805f48a192);
-            pub const WSAID_TRANSMITFILE: crate::windows_sys::core::GUID =
-                crate::windows_sys::core::GUID::from_u128(0xb5367df0_cbac_11cf_95ca_00805f48a192);
-            pub const WSAID_TRANSMITPACKETS: crate::windows_sys::core::GUID =
-                crate::windows_sys::core::GUID::from_u128(0xd9689da0_1f90_11d3_9971_00c04f68c876);
-            pub const WSAID_WSAPOLL: crate::windows_sys::core::GUID =
-                crate::windows_sys::core::GUID::from_u128(0x18c76f85_dc66_4964_972e_23c27238312b);
-            pub const WSAID_WSARECVMSG: crate::windows_sys::core::GUID =
-                crate::windows_sys::core::GUID::from_u128(0xf689d7c8_6f1f_436b_8a53_e54fe351c322);
+            pub const WSAID_ACCEPTEX: GUID =
+                GUID::from_u128(0xb5367df1_cbac_11cf_95ca_00805f48a192);
+            pub const WSAID_CONNECTEX: GUID =
+                GUID::from_u128(0x25a207b9_ddf3_4660_8ee9_76e58c74063e);
+            pub const WSAID_DISCONNECTEX: GUID =
+                GUID::from_u128(0x7fda2e11_8630_436f_a031_f536a6eec157);
+            pub const WSAID_GETACCEPTEXSOCKADDRS: GUID =
+                GUID::from_u128(0xb5367df2_cbac_11cf_95ca_00805f48a192);
+            pub const WSAID_TRANSMITFILE: GUID =
+                GUID::from_u128(0xb5367df0_cbac_11cf_95ca_00805f48a192);
+            pub const WSAID_TRANSMITPACKETS: GUID =
+                GUID::from_u128(0xd9689da0_1f90_11d3_9971_00c04f68c876);
+            pub const WSAID_WSAPOLL: GUID = GUID::from_u128(0x18c76f85_dc66_4964_972e_23c27238312b);
+            pub const WSAID_WSARECVMSG: GUID =
+                GUID::from_u128(0xf689d7c8_6f1f_436b_8a53_e54fe351c322);
             pub const WSANOTINITIALISED: WSA_ERROR = 10093i32;
             pub const WSANO_DATA: WSA_ERROR = 11004i32;
             pub const WSANO_RECOVERY: WSA_ERROR = 11003i32;
@@ -703,7 +641,7 @@ pub mod Win32 {
                 ) -> i32;
                 pub fn WSAStartup(wversionrequested: u16, lpwsadata: *mut WSADATA) -> i32;
                 pub fn WSAStringToAddressW(
-                    addressstring: crate::windows_sys::core::PCWSTR,
+                    addressstring: PCWSTR,
                     addressfamily: i32,
                     lpprotocolinfo: *const WSAPROTOCOL_INFOW,
                     lpaddress: *mut SOCKADDR,
@@ -715,24 +653,29 @@ pub mod Win32 {
                     s: SOCKET,
                     level: i32,
                     optname: i32,
-                    optval: crate::windows_sys::core::PSTR,
+                    optval: PSTR,
                     optlen: *mut i32,
                 ) -> i32;
-                pub fn send(
-                    s: SOCKET,
-                    buf: crate::windows_sys::core::PCSTR,
-                    len: i32,
-                    flags: SEND_RECV_FLAGS,
-                ) -> i32;
+                pub fn send(s: SOCKET, buf: PCSTR, len: i32, flags: SEND_RECV_FLAGS) -> i32;
                 pub fn socket(af: i32, r#type: WINSOCK_SOCKET_TYPE, protocol: i32) -> SOCKET;
             }
+            zeroed_default!(
+                IN6_ADDR_0,
+                IN_ADDR_0,
+                SCOPE_ID_0,
+                SOCKADDR_IN6_0,
+                WSADATA,
+                WSAPROTOCOL_INFOW
+            );
         }
     }
     pub mod Security {
+        use crate::windows_sys::Win32::Foundation as F;
+        use crate::windows_sys::core::*;
         #[derive(Clone, Copy, Default)]
         #[repr(C)]
         pub struct LUID_AND_ATTRIBUTES {
-            pub Luid: super::Foundation::LUID,
+            pub Luid: F::LUID,
             pub Attributes: TOKEN_PRIVILEGES_ATTRIBUTES,
         }
         pub type PSECURITY_DESCRIPTOR = *mut core::ffi::c_void;
@@ -741,36 +684,25 @@ pub mod Win32 {
         pub struct SECURITY_ATTRIBUTES {
             pub nLength: u32,
             pub lpSecurityDescriptor: *mut core::ffi::c_void,
-            pub bInheritHandle: crate::windows_sys::core::BOOL,
-        }
-        impl Default for SECURITY_ATTRIBUTES {
-            fn default() -> Self {
-                unsafe { core::mem::zeroed() }
-            }
+            pub bInheritHandle: BOOL,
         }
         pub type TOKEN_ACCESS_MASK = u32;
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, Default)]
         #[repr(C)]
         pub struct TOKEN_PRIVILEGES {
             pub PrivilegeCount: u32,
             pub Privileges: [LUID_AND_ATTRIBUTES; 1],
         }
-        impl Default for TOKEN_PRIVILEGES {
-            fn default() -> Self {
-                unsafe { core::mem::zeroed() }
-            }
-        }
+
         pub type TOKEN_PRIVILEGES_ATTRIBUTES = u32;
-        pub const SE_CREATE_SYMBOLIC_LINK_NAME: crate::windows_sys::core::PCWSTR = {
+        pub const SE_CREATE_SYMBOLIC_LINK_NAME: PCWSTR = {
             const INPUT: &[u8] = "SeCreateSymbolicLinkPrivilege".as_bytes();
-            const OUTPUT_LEN: usize = crate::windows_sys::core::utf16_len(INPUT) + 1;
+            const OUTPUT_LEN: usize = utf16_len(INPUT) + 1;
             const OUTPUT: &[u16; OUTPUT_LEN] = {
                 let mut buffer = [0; OUTPUT_LEN];
                 let mut input_pos = 0;
                 let mut output_pos = 0;
-                while let Some((mut code_point, new_pos)) =
-                    crate::windows_sys::core::decode_utf8_char(INPUT, input_pos)
-                {
+                while let Some((mut code_point, new_pos)) = decode_utf8_char(INPUT, input_pos) {
                     input_pos = new_pos;
                     if code_point <= 0xffff {
                         buffer[output_pos] = code_point as u16;
@@ -792,32 +724,35 @@ pub mod Win32 {
         #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
         unsafe extern "system" {
             pub fn AdjustTokenPrivileges(
-                tokenhandle: super::Foundation::HANDLE,
-                disableallprivileges: crate::windows_sys::core::BOOL,
+                tokenhandle: F::HANDLE,
+                disableallprivileges: BOOL,
                 newstate: *const TOKEN_PRIVILEGES,
                 bufferlength: u32,
                 previousstate: *mut TOKEN_PRIVILEGES,
                 returnlength: *mut u32,
-            ) -> crate::windows_sys::core::BOOL;
+            ) -> BOOL;
             pub fn LookupPrivilegeValueW(
-                lpsystemname: crate::windows_sys::core::PCWSTR,
-                lpname: crate::windows_sys::core::PCWSTR,
-                lpluid: *mut super::Foundation::LUID,
-            ) -> crate::windows_sys::core::BOOL;
+                lpsystemname: PCWSTR,
+                lpname: PCWSTR,
+                lpluid: *mut F::LUID,
+            ) -> BOOL;
         }
         pub mod Authorization {
+            use crate::windows_sys::core::*;
             pub const SDDL_REVISION_1: u32 = 1u32;
             #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    stringsecuritydescriptor: crate::windows_sys::core::PCWSTR,
+                    stringsecuritydescriptor: PCWSTR,
                     stringsdrevision: u32,
                     securitydescriptor: *mut super::PSECURITY_DESCRIPTOR,
                     securitydescriptorsize: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
             }
         }
         pub mod Cryptography {
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
             pub type BCRYPTGENRANDOM_FLAGS = u32;
             pub type BCRYPT_ALG_HANDLE = *mut core::ffi::c_void;
             #[derive(Clone, Copy)]
@@ -829,15 +764,10 @@ pub mod Win32 {
                 pub rgpChain: *mut *mut CERT_SIMPLE_CHAIN,
                 pub cLowerQualityChainContext: u32,
                 pub rgpLowerQualityChainContext: *mut *mut CERT_CHAIN_CONTEXT,
-                pub fHasRevocationFreshnessTime: crate::windows_sys::core::BOOL,
+                pub fHasRevocationFreshnessTime: BOOL,
                 pub dwRevocationFreshnessTime: u32,
                 pub dwCreateFlags: u32,
-                pub ChainId: crate::windows_sys::core::GUID,
-            }
-            impl Default for CERT_CHAIN_CONTEXT {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
+                pub ChainId: GUID,
             }
             #[derive(Clone, Copy)]
             #[repr(C)]
@@ -848,12 +778,7 @@ pub mod Win32 {
                 pub pRevocationInfo: *mut CERT_REVOCATION_INFO,
                 pub pIssuanceUsage: *mut CTL_USAGE,
                 pub pApplicationUsage: *mut CTL_USAGE,
-                pub pwszExtendedErrorInfo: crate::windows_sys::core::PCWSTR,
-            }
-            impl Default for CERT_CHAIN_ELEMENT {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
+                pub pwszExtendedErrorInfo: PCWSTR,
             }
             #[derive(Clone, Copy)]
             #[repr(C)]
@@ -872,11 +797,6 @@ pub mod Win32 {
                 pub hExclusiveTrustedPeople: HCERTSTORE,
                 pub dwExclusiveFlags: u32,
             }
-            impl Default for CERT_CHAIN_ENGINE_CONFIG {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct CERT_CHAIN_PARA {
@@ -884,16 +804,11 @@ pub mod Win32 {
                 pub RequestedUsage: CERT_USAGE_MATCH,
                 pub RequestedIssuancePolicy: CERT_USAGE_MATCH,
                 pub dwUrlRetrievalTimeout: u32,
-                pub fCheckRevocationFreshnessTime: crate::windows_sys::core::BOOL,
+                pub fCheckRevocationFreshnessTime: BOOL,
                 pub dwRevocationFreshnessTime: u32,
-                pub pftCacheResync: *mut super::super::Foundation::FILETIME,
+                pub pftCacheResync: *mut F::FILETIME,
                 pub pStrongSignPara: *mut CERT_STRONG_SIGN_PARA,
                 pub dwStrongSignFlags: u32,
-            }
-            impl Default for CERT_CHAIN_PARA {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             pub type CERT_CHAIN_POLICY_FLAGS = u32;
             #[derive(Clone, Copy)]
@@ -902,11 +817,6 @@ pub mod Win32 {
                 pub cbSize: u32,
                 pub dwFlags: CERT_CHAIN_POLICY_FLAGS,
                 pub pvExtraPolicyPara: *mut core::ffi::c_void,
-            }
-            impl Default for CERT_CHAIN_POLICY_PARA {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy)]
             #[repr(C)]
@@ -917,11 +827,6 @@ pub mod Win32 {
                 pub lElementIndex: i32,
                 pub pvExtraPolicyStatus: *mut core::ffi::c_void,
             }
-            impl Default for CERT_CHAIN_POLICY_STATUS {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct CERT_CONTEXT {
@@ -931,23 +836,14 @@ pub mod Win32 {
                 pub pCertInfo: *mut CERT_INFO,
                 pub hCertStore: HCERTSTORE,
             }
-            impl Default for CERT_CONTEXT {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct CERT_EXTENSION {
-                pub pszObjId: crate::windows_sys::core::PSTR,
-                pub fCritical: crate::windows_sys::core::BOOL,
+                pub pszObjId: PSTR,
+                pub fCritical: BOOL,
                 pub Value: CRYPT_INTEGER_BLOB,
             }
-            impl Default for CERT_EXTENSION {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct CERT_INFO {
@@ -955,19 +851,14 @@ pub mod Win32 {
                 pub SerialNumber: CRYPT_INTEGER_BLOB,
                 pub SignatureAlgorithm: CRYPT_ALGORITHM_IDENTIFIER,
                 pub Issuer: CRYPT_INTEGER_BLOB,
-                pub NotBefore: super::super::Foundation::FILETIME,
-                pub NotAfter: super::super::Foundation::FILETIME,
+                pub NotBefore: F::FILETIME,
+                pub NotAfter: F::FILETIME,
                 pub Subject: CRYPT_INTEGER_BLOB,
                 pub SubjectPublicKeyInfo: CERT_PUBLIC_KEY_INFO,
                 pub IssuerUniqueId: CRYPT_BIT_BLOB,
                 pub SubjectUniqueId: CRYPT_BIT_BLOB,
                 pub cExtension: u32,
                 pub rgExtension: *mut CERT_EXTENSION,
-            }
-            impl Default for CERT_INFO {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             pub type CERT_OPEN_STORE_FLAGS = u32;
             #[derive(Clone, Copy, Default)]
@@ -984,28 +875,18 @@ pub mod Win32 {
                 pub pBaseCrlContext: *mut CRL_CONTEXT,
                 pub pDeltaCrlContext: *mut CRL_CONTEXT,
                 pub pCrlEntry: *mut CRL_ENTRY,
-                pub fDeltaCrlEntry: crate::windows_sys::core::BOOL,
-            }
-            impl Default for CERT_REVOCATION_CRL_INFO {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
+                pub fDeltaCrlEntry: BOOL,
             }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct CERT_REVOCATION_INFO {
                 pub cbSize: u32,
                 pub dwRevocationResult: u32,
-                pub pszRevocationOid: crate::windows_sys::core::PCSTR,
+                pub pszRevocationOid: PCSTR,
                 pub pvOidSpecificInfo: *mut core::ffi::c_void,
-                pub fHasFreshnessTime: crate::windows_sys::core::BOOL,
+                pub fHasFreshnessTime: BOOL,
                 pub dwFreshnessTime: u32,
                 pub pCrlInfo: *mut CERT_REVOCATION_CRL_INFO,
-            }
-            impl Default for CERT_REVOCATION_INFO {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy)]
             #[repr(C)]
@@ -1015,62 +896,39 @@ pub mod Win32 {
                 pub cElement: u32,
                 pub rgpElement: *mut *mut CERT_CHAIN_ELEMENT,
                 pub pTrustListInfo: *mut CERT_TRUST_LIST_INFO,
-                pub fHasRevocationFreshnessTime: crate::windows_sys::core::BOOL,
+                pub fHasRevocationFreshnessTime: BOOL,
                 pub dwRevocationFreshnessTime: u32,
             }
-            impl Default for CERT_SIMPLE_CHAIN {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             pub type CERT_STRONG_SIGN_FLAGS = u32;
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct CERT_STRONG_SIGN_PARA {
                 pub cbSize: u32,
                 pub dwInfoChoice: u32,
                 pub Anonymous: CERT_STRONG_SIGN_PARA_0,
             }
-            impl Default for CERT_STRONG_SIGN_PARA {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union CERT_STRONG_SIGN_PARA_0 {
                 pub pvInfo: *mut core::ffi::c_void,
                 pub pSerializedInfo: *mut CERT_STRONG_SIGN_SERIALIZED_INFO,
-                pub pszOID: crate::windows_sys::core::PSTR,
+                pub pszOID: PSTR,
             }
-            impl Default for CERT_STRONG_SIGN_PARA_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct CERT_STRONG_SIGN_SERIALIZED_INFO {
                 pub dwFlags: CERT_STRONG_SIGN_FLAGS,
-                pub pwszCNGSignHashAlgids: crate::windows_sys::core::PWSTR,
-                pub pwszCNGPubKeyMinBitLengths: crate::windows_sys::core::PWSTR,
+                pub pwszCNGSignHashAlgids: PWSTR,
+                pub pwszCNGPubKeyMinBitLengths: PWSTR,
             }
-            impl Default for CERT_STRONG_SIGN_SERIALIZED_INFO {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct CERT_TRUST_LIST_INFO {
                 pub cbSize: u32,
                 pub pCtlEntry: *mut CTL_ENTRY,
                 pub pCtlContext: *mut CTL_CONTEXT,
-            }
-            impl Default for CERT_TRUST_LIST_INFO {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
@@ -1093,23 +951,13 @@ pub mod Win32 {
                 pub pCrlInfo: *mut CRL_INFO,
                 pub hCertStore: HCERTSTORE,
             }
-            impl Default for CRL_CONTEXT {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct CRL_ENTRY {
                 pub SerialNumber: CRYPT_INTEGER_BLOB,
-                pub RevocationDate: super::super::Foundation::FILETIME,
+                pub RevocationDate: F::FILETIME,
                 pub cExtension: u32,
                 pub rgExtension: *mut CERT_EXTENSION,
-            }
-            impl Default for CRL_ENTRY {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy)]
             #[repr(C)]
@@ -1117,40 +965,26 @@ pub mod Win32 {
                 pub dwVersion: u32,
                 pub SignatureAlgorithm: CRYPT_ALGORITHM_IDENTIFIER,
                 pub Issuer: CRYPT_INTEGER_BLOB,
-                pub ThisUpdate: super::super::Foundation::FILETIME,
-                pub NextUpdate: super::super::Foundation::FILETIME,
+                pub ThisUpdate: F::FILETIME,
+                pub NextUpdate: F::FILETIME,
                 pub cCRLEntry: u32,
                 pub rgCRLEntry: *mut CRL_ENTRY,
                 pub cExtension: u32,
                 pub rgExtension: *mut CERT_EXTENSION,
             }
-            impl Default for CRL_INFO {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct CRYPT_ALGORITHM_IDENTIFIER {
-                pub pszObjId: crate::windows_sys::core::PSTR,
+                pub pszObjId: PSTR,
                 pub Parameters: CRYPT_INTEGER_BLOB,
             }
-            impl Default for CRYPT_ALGORITHM_IDENTIFIER {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct CRYPT_ATTRIBUTE {
-                pub pszObjId: crate::windows_sys::core::PSTR,
+                pub pszObjId: PSTR,
                 pub cValue: u32,
                 pub rgValue: *mut CRYPT_INTEGER_BLOB,
-            }
-            impl Default for CRYPT_ATTRIBUTE {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy)]
             #[repr(C)]
@@ -1159,21 +993,11 @@ pub mod Win32 {
                 pub pbData: *mut u8,
                 pub cUnusedBits: u32,
             }
-            impl Default for CRYPT_BIT_BLOB {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct CRYPT_INTEGER_BLOB {
                 pub cbData: u32,
                 pub pbData: *mut u8,
-            }
-            impl Default for CRYPT_INTEGER_BLOB {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy)]
             #[repr(C)]
@@ -1187,22 +1011,12 @@ pub mod Win32 {
                 pub pbCtlContent: *mut u8,
                 pub cbCtlContent: u32,
             }
-            impl Default for CTL_CONTEXT {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct CTL_ENTRY {
                 pub SubjectIdentifier: CRYPT_INTEGER_BLOB,
                 pub cAttribute: u32,
                 pub rgAttribute: *mut CRYPT_ATTRIBUTE,
-            }
-            impl Default for CTL_ENTRY {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy)]
             #[repr(C)]
@@ -1211,72 +1025,53 @@ pub mod Win32 {
                 pub SubjectUsage: CTL_USAGE,
                 pub ListIdentifier: CRYPT_INTEGER_BLOB,
                 pub SequenceNumber: CRYPT_INTEGER_BLOB,
-                pub ThisUpdate: super::super::Foundation::FILETIME,
-                pub NextUpdate: super::super::Foundation::FILETIME,
+                pub ThisUpdate: F::FILETIME,
+                pub NextUpdate: F::FILETIME,
                 pub SubjectAlgorithm: CRYPT_ALGORITHM_IDENTIFIER,
                 pub cCTLEntry: u32,
                 pub rgCTLEntry: *mut CTL_ENTRY,
                 pub cExtension: u32,
                 pub rgExtension: *mut CERT_EXTENSION,
             }
-            impl Default for CTL_INFO {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct CTL_USAGE {
                 pub cUsageIdentifier: u32,
-                pub rgpszUsageIdentifier: *mut crate::windows_sys::core::PSTR,
-            }
-            impl Default for CTL_USAGE {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
+                pub rgpszUsageIdentifier: *mut PSTR,
             }
             pub type HCERTCHAINENGINE = *mut core::ffi::c_void;
             pub type HCERTSTORE = *mut core::ffi::c_void;
             pub type HCRYPTPROV_LEGACY = usize;
             pub type HTTPSPOLICY_CALLBACK_DATA_AUTH_TYPE = u32;
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct HTTPSPolicyCallbackData {
                 pub Anonymous: HTTPSPolicyCallbackData_0,
                 pub dwAuthType: HTTPSPOLICY_CALLBACK_DATA_AUTH_TYPE,
                 pub fdwChecks: u32,
-                pub pwszServerName: crate::windows_sys::core::PWSTR,
+                pub pwszServerName: PWSTR,
             }
-            impl Default for HTTPSPolicyCallbackData {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union HTTPSPolicyCallbackData_0 {
                 pub cbStruct: u32,
                 pub cbSize: u32,
             }
-            impl Default for HTTPSPolicyCallbackData_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             pub const AUTHTYPE_SERVER: HTTPSPOLICY_CALLBACK_DATA_AUTH_TYPE = 2u32;
             pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: BCRYPTGENRANDOM_FLAGS = 2u32;
             pub const CERT_CHAIN_CACHE_END_CERT: u32 = 1u32;
             pub const CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS: CERT_CHAIN_POLICY_FLAGS =
                 3840u32;
-            pub const CERT_CHAIN_POLICY_SSL: crate::windows_sys::core::PCSTR = 4i32 as _;
+            pub const CERT_CHAIN_POLICY_SSL: PCSTR = 4i32 as _;
             pub const CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT: u32 = 134217728u32;
             pub const CERT_CHAIN_REVOCATION_CHECK_END_CERT: u32 = 268435456u32;
             pub const CERT_OCSP_RESPONSE_PROP_ID: u32 = 70u32;
             pub const CERT_SET_PROPERTY_IGNORE_PERSIST_ERROR_FLAG: u32 = 2147483648u32;
             pub const CERT_STORE_ADD_ALWAYS: u32 = 4u32;
             pub const CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG: CERT_OPEN_STORE_FLAGS = 4u32;
-            pub const CERT_STORE_PROV_MEMORY: crate::windows_sys::core::PCSTR = 2i32 as _;
-            pub const CERT_STORE_PROV_SYSTEM_W: crate::windows_sys::core::PCSTR = 10i32 as _;
+            pub const CERT_STORE_PROV_MEMORY: PCSTR = 2i32 as _;
+            pub const CERT_STORE_PROV_SYSTEM_W: PCSTR = 10i32 as _;
             pub const CERT_SYSTEM_STORE_CURRENT_USER_ID: u32 = 1u32;
             pub const CERT_SYSTEM_STORE_LOCAL_MACHINE_ID: u32 = 2u32;
             pub const CERT_SYSTEM_STORE_LOCATION_SHIFT: u32 = 16u32;
@@ -1285,8 +1080,7 @@ pub mod Win32 {
             pub const PKCS_7_ASN_ENCODING: CERT_QUERY_ENCODING_TYPE = 65536u32;
             pub const USAGE_MATCH_TYPE_AND: u32 = 0u32;
             pub const X509_ASN_ENCODING: CERT_QUERY_ENCODING_TYPE = 1u32;
-            pub const szOID_PKIX_KP_SERVER_AUTH: crate::windows_sys::core::PCSTR =
-                "1.3.6.1.5.5.7.3.1\u{0}".as_ptr();
+            pub const szOID_PKIX_KP_SERVER_AUTH: PCSTR = "1.3.6.1.5.5.7.3.1\u{0}".as_ptr();
             #[link(name = "bcrypt.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn BCryptGenRandom(
@@ -1294,7 +1088,7 @@ pub mod Win32 {
                     pbbuffer: *mut u8,
                     cbbuffer: u32,
                     dwflags: BCRYPTGENRANDOM_FLAGS,
-                ) -> super::super::Foundation::NTSTATUS;
+                ) -> F::NTSTATUS;
             }
             #[link(name = "crypt32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
@@ -1305,15 +1099,12 @@ pub mod Win32 {
                     cbcertencoded: u32,
                     dwadddisposition: u32,
                     ppcertcontext: *mut *mut CERT_CONTEXT,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn CertCloseStore(
-                    hcertstore: HCERTSTORE,
-                    dwflags: u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
+                pub fn CertCloseStore(hcertstore: HCERTSTORE, dwflags: u32) -> BOOL;
                 pub fn CertCreateCertificateChainEngine(
                     pconfig: *const CERT_CHAIN_ENGINE_CONFIG,
                     phchainengine: *mut HCERTCHAINENGINE,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn CertEnumCRLsInStore(
                     hcertstore: HCERTSTORE,
                     pprevcrlcontext: *const CRL_CONTEXT,
@@ -1324,27 +1115,25 @@ pub mod Win32 {
                 ) -> *mut CERT_CONTEXT;
                 pub fn CertFreeCertificateChain(pchaincontext: *const CERT_CHAIN_CONTEXT);
                 pub fn CertFreeCertificateChainEngine(hchainengine: HCERTCHAINENGINE);
-                pub fn CertFreeCertificateContext(
-                    pcertcontext: *const CERT_CONTEXT,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn CertFreeCertificateContext(pcertcontext: *const CERT_CONTEXT) -> BOOL;
                 pub fn CertGetCertificateChain(
                     hchainengine: HCERTCHAINENGINE,
                     pcertcontext: *const CERT_CONTEXT,
-                    ptime: *const super::super::Foundation::FILETIME,
+                    ptime: *const F::FILETIME,
                     hadditionalstore: HCERTSTORE,
                     pchainpara: *const CERT_CHAIN_PARA,
                     dwflags: u32,
                     pvreserved: *const core::ffi::c_void,
                     ppchaincontext: *mut *mut CERT_CHAIN_CONTEXT,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn CertGetEnhancedKeyUsage(
                     pcertcontext: *const CERT_CONTEXT,
                     dwflags: u32,
                     pusage: *mut CTL_USAGE,
                     pcbusage: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn CertOpenStore(
-                    lpszstoreprovider: crate::windows_sys::core::PCSTR,
+                    lpszstoreprovider: PCSTR,
                     dwencodingtype: CERT_QUERY_ENCODING_TYPE,
                     hcryptprov: HCRYPTPROV_LEGACY,
                     dwflags: CERT_OPEN_STORE_FLAGS,
@@ -1352,36 +1141,65 @@ pub mod Win32 {
                 ) -> HCERTSTORE;
                 pub fn CertOpenSystemStoreW(
                     hprov: HCRYPTPROV_LEGACY,
-                    szsubsystemprotocol: crate::windows_sys::core::PCWSTR,
+                    szsubsystemprotocol: PCWSTR,
                 ) -> HCERTSTORE;
                 pub fn CertSetCertificateContextProperty(
                     pcertcontext: *const CERT_CONTEXT,
                     dwpropid: u32,
                     dwflags: u32,
                     pvdata: *const core::ffi::c_void,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn CertVerifyCertificateChainPolicy(
-                    pszpolicyoid: crate::windows_sys::core::PCSTR,
+                    pszpolicyoid: PCSTR,
                     pchaincontext: *const CERT_CHAIN_CONTEXT,
                     ppolicypara: *const CERT_CHAIN_POLICY_PARA,
                     ppolicystatus: *mut CERT_CHAIN_POLICY_STATUS,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn CertVerifyTimeValidity(
-                    ptimetoverify: *const super::super::Foundation::FILETIME,
+                    ptimetoverify: *const F::FILETIME,
                     pcertinfo: *const CERT_INFO,
                 ) -> i32;
             }
+            zeroed_default!(
+                CERT_CHAIN_CONTEXT,
+                CERT_CHAIN_ELEMENT,
+                CERT_CHAIN_ENGINE_CONFIG,
+                CERT_CHAIN_PARA,
+                CERT_CHAIN_POLICY_PARA,
+                CERT_CHAIN_POLICY_STATUS,
+                CERT_CONTEXT,
+                CERT_INFO,
+                CERT_REVOCATION_CRL_INFO,
+                CERT_REVOCATION_INFO,
+                CERT_SIMPLE_CHAIN,
+                CERT_STRONG_SIGN_PARA_0,
+                CERT_TRUST_LIST_INFO,
+                CRL_CONTEXT,
+                CRL_ENTRY,
+                CRL_INFO,
+                CRYPT_ATTRIBUTE,
+                CRYPT_BIT_BLOB,
+                CRYPT_INTEGER_BLOB,
+                CTL_CONTEXT,
+                CTL_ENTRY,
+                CTL_INFO,
+                CTL_USAGE,
+                HTTPSPolicyCallbackData_0
+            );
         }
+        zeroed_default!(SECURITY_ATTRIBUTES);
     }
     pub mod Storage {
         pub mod FileSystem {
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct BY_HANDLE_FILE_INFORMATION {
                 pub dwFileAttributes: u32,
-                pub ftCreationTime: super::super::Foundation::FILETIME,
-                pub ftLastAccessTime: super::super::Foundation::FILETIME,
-                pub ftLastWriteTime: super::super::Foundation::FILETIME,
+                pub ftCreationTime: F::FILETIME,
+                pub ftLastAccessTime: F::FILETIME,
+                pub ftLastWriteTime: F::FILETIME,
                 pub dwVolumeSerialNumber: u32,
                 pub nFileSizeHigh: u32,
                 pub nFileSizeLow: u32,
@@ -1395,27 +1213,18 @@ pub mod Win32 {
             pub struct COPYFILE2_EXTENDED_PARAMETERS {
                 pub dwSize: u32,
                 pub dwCopyFlags: COPYFILE_FLAGS,
-                pub pfCancel: *mut crate::windows_sys::core::BOOL,
+                pub pfCancel: *mut BOOL,
                 pub pProgressRoutine: PCOPYFILE2_PROGRESS_ROUTINE,
                 pub pvCallbackContext: *mut core::ffi::c_void,
             }
-            impl Default for COPYFILE2_EXTENDED_PARAMETERS {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct COPYFILE2_MESSAGE {
                 pub Type: COPYFILE2_MESSAGE_TYPE,
                 pub dwPadding: u32,
                 pub Info: COPYFILE2_MESSAGE_0,
             }
-            impl Default for COPYFILE2_MESSAGE {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union COPYFILE2_MESSAGE_0 {
@@ -1426,35 +1235,26 @@ pub mod Win32 {
                 pub PollContinue: COPYFILE2_MESSAGE_0_4,
                 pub Error: COPYFILE2_MESSAGE_0_5,
             }
-            impl Default for COPYFILE2_MESSAGE_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct COPYFILE2_MESSAGE_0_0 {
                 pub dwStreamNumber: u32,
                 pub dwReserved: u32,
-                pub hSourceFile: super::super::Foundation::HANDLE,
-                pub hDestinationFile: super::super::Foundation::HANDLE,
+                pub hSourceFile: F::HANDLE,
+                pub hDestinationFile: F::HANDLE,
                 pub uliChunkNumber: u64,
                 pub uliChunkSize: u64,
                 pub uliStreamSize: u64,
                 pub uliTotalFileSize: u64,
             }
-            impl Default for COPYFILE2_MESSAGE_0_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct COPYFILE2_MESSAGE_0_1 {
                 pub dwStreamNumber: u32,
                 pub dwFlags: u32,
-                pub hSourceFile: super::super::Foundation::HANDLE,
-                pub hDestinationFile: super::super::Foundation::HANDLE,
+                pub hSourceFile: F::HANDLE,
+                pub hDestinationFile: F::HANDLE,
                 pub uliChunkNumber: u64,
                 pub uliChunkSize: u64,
                 pub uliStreamSize: u64,
@@ -1462,43 +1262,31 @@ pub mod Win32 {
                 pub uliTotalFileSize: u64,
                 pub uliTotalBytesTransferred: u64,
             }
-            impl Default for COPYFILE2_MESSAGE_0_1 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct COPYFILE2_MESSAGE_0_2 {
                 pub dwStreamNumber: u32,
                 pub dwReserved: u32,
-                pub hSourceFile: super::super::Foundation::HANDLE,
-                pub hDestinationFile: super::super::Foundation::HANDLE,
+                pub hSourceFile: F::HANDLE,
+                pub hDestinationFile: F::HANDLE,
                 pub uliStreamSize: u64,
                 pub uliTotalFileSize: u64,
             }
-            impl Default for COPYFILE2_MESSAGE_0_2 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct COPYFILE2_MESSAGE_0_3 {
                 pub dwStreamNumber: u32,
                 pub dwReserved: u32,
-                pub hSourceFile: super::super::Foundation::HANDLE,
-                pub hDestinationFile: super::super::Foundation::HANDLE,
+                pub hSourceFile: F::HANDLE,
+                pub hDestinationFile: F::HANDLE,
                 pub uliStreamSize: u64,
                 pub uliStreamBytesTransferred: u64,
                 pub uliTotalFileSize: u64,
                 pub uliTotalBytesTransferred: u64,
             }
-            impl Default for COPYFILE2_MESSAGE_0_3 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct COPYFILE2_MESSAGE_0_4 {
@@ -1509,7 +1297,7 @@ pub mod Win32 {
             pub struct COPYFILE2_MESSAGE_0_5 {
                 pub CopyPhase: COPYFILE2_COPY_PHASE,
                 pub dwStreamNumber: u32,
-                pub hrFailure: crate::windows_sys::core::HRESULT,
+                pub hrFailure: HRESULT,
                 pub dwReserved: u32,
                 pub uliChunkNumber: u64,
                 pub uliStreamSize: u64,
@@ -1539,16 +1327,12 @@ pub mod Win32 {
             pub type FILE_CREATION_DISPOSITION = u32;
             pub type FILE_DEVICE_TYPE = u32;
             pub type FILE_FLAGS_AND_ATTRIBUTES = u32;
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct FILE_ID_128 {
                 pub Identifier: [u8; 16],
             }
-            impl Default for FILE_ID_128 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct FILE_ID_INFO {
@@ -1592,9 +1376,9 @@ pub mod Win32 {
             #[repr(C)]
             pub struct WIN32_FILE_ATTRIBUTE_DATA {
                 pub dwFileAttributes: u32,
-                pub ftCreationTime: super::super::Foundation::FILETIME,
-                pub ftLastAccessTime: super::super::Foundation::FILETIME,
-                pub ftLastWriteTime: super::super::Foundation::FILETIME,
+                pub ftCreationTime: F::FILETIME,
+                pub ftLastAccessTime: F::FILETIME,
+                pub ftLastWriteTime: F::FILETIME,
                 pub nFileSizeHigh: u32,
                 pub nFileSizeLow: u32,
             }
@@ -1602,20 +1386,15 @@ pub mod Win32 {
             #[repr(C)]
             pub struct WIN32_FIND_DATAW {
                 pub dwFileAttributes: u32,
-                pub ftCreationTime: super::super::Foundation::FILETIME,
-                pub ftLastAccessTime: super::super::Foundation::FILETIME,
-                pub ftLastWriteTime: super::super::Foundation::FILETIME,
+                pub ftCreationTime: F::FILETIME,
+                pub ftLastAccessTime: F::FILETIME,
+                pub ftLastWriteTime: F::FILETIME,
                 pub nFileSizeHigh: u32,
                 pub nFileSizeLow: u32,
                 pub dwReserved0: u32,
                 pub dwReserved1: u32,
                 pub cFileName: [u16; 260],
                 pub cAlternateFileName: [u16; 14],
-            }
-            impl Default for WIN32_FIND_DATAW {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             pub const COPYFILE2_CALLBACK_CHUNK_FINISHED: COPYFILE2_MESSAGE_TYPE = 2i32;
             pub const COPYFILE2_CALLBACK_CHUNK_STARTED: COPYFILE2_MESSAGE_TYPE = 1i32;
@@ -1692,212 +1471,198 @@ pub mod Win32 {
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn CopyFile2(
-                    pwszexistingfilename: crate::windows_sys::core::PCWSTR,
-                    pwsznewfilename: crate::windows_sys::core::PCWSTR,
+                    pwszexistingfilename: PCWSTR,
+                    pwsznewfilename: PCWSTR,
                     pextendedparameters: *const COPYFILE2_EXTENDED_PARAMETERS,
-                ) -> crate::windows_sys::core::HRESULT;
+                ) -> HRESULT;
                 pub fn CreateDirectoryW(
-                    lppathname: crate::windows_sys::core::PCWSTR,
+                    lppathname: PCWSTR,
                     lpsecurityattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn CreateFileW(
-                    lpfilename: crate::windows_sys::core::PCWSTR,
+                    lpfilename: PCWSTR,
                     dwdesiredaccess: u32,
                     dwsharemode: FILE_SHARE_MODE,
                     lpsecurityattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
                     dwcreationdisposition: FILE_CREATION_DISPOSITION,
                     dwflagsandattributes: FILE_FLAGS_AND_ATTRIBUTES,
-                    htemplatefile: super::super::Foundation::HANDLE,
-                ) -> super::super::Foundation::HANDLE;
+                    htemplatefile: F::HANDLE,
+                ) -> F::HANDLE;
                 pub fn CreateHardLinkW(
-                    lpfilename: crate::windows_sys::core::PCWSTR,
-                    lpexistingfilename: crate::windows_sys::core::PCWSTR,
+                    lpfilename: PCWSTR,
+                    lpexistingfilename: PCWSTR,
                     lpsecurityattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn CreateSymbolicLinkW(
-                    lpsymlinkfilename: crate::windows_sys::core::PCWSTR,
-                    lptargetfilename: crate::windows_sys::core::PCWSTR,
+                    lpsymlinkfilename: PCWSTR,
+                    lptargetfilename: PCWSTR,
                     dwflags: SYMBOLIC_LINK_FLAGS,
                 ) -> bool;
-                pub fn DeleteFileW(
-                    lpfilename: crate::windows_sys::core::PCWSTR,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn FindClose(
-                    hfindfile: super::super::Foundation::HANDLE,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn DeleteFileW(lpfilename: PCWSTR) -> BOOL;
+                pub fn FindClose(hfindfile: F::HANDLE) -> BOOL;
                 pub fn FindFirstFileW(
-                    lpfilename: crate::windows_sys::core::PCWSTR,
+                    lpfilename: PCWSTR,
                     lpfindfiledata: *mut WIN32_FIND_DATAW,
-                ) -> super::super::Foundation::HANDLE;
-                pub fn FindFirstVolumeW(
-                    lpszvolumename: crate::windows_sys::core::PWSTR,
-                    cchbufferlength: u32,
-                ) -> super::super::Foundation::HANDLE;
+                ) -> F::HANDLE;
+                pub fn FindFirstVolumeW(lpszvolumename: PWSTR, cchbufferlength: u32) -> F::HANDLE;
                 pub fn FindNextFileW(
-                    hfindfile: super::super::Foundation::HANDLE,
+                    hfindfile: F::HANDLE,
                     lpfindfiledata: *mut WIN32_FIND_DATAW,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn FindNextVolumeW(
-                    hfindvolume: super::super::Foundation::HANDLE,
-                    lpszvolumename: crate::windows_sys::core::PWSTR,
+                    hfindvolume: F::HANDLE,
+                    lpszvolumename: PWSTR,
                     cchbufferlength: u32,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn FindVolumeClose(
-                    hfindvolume: super::super::Foundation::HANDLE,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn GetBinaryTypeW(
-                    lpapplicationname: crate::windows_sys::core::PCWSTR,
-                    lpbinarytype: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
+                pub fn FindVolumeClose(hfindvolume: F::HANDLE) -> BOOL;
+                pub fn GetBinaryTypeW(lpapplicationname: PCWSTR, lpbinarytype: *mut u32) -> BOOL;
                 pub fn GetDiskFreeSpaceExW(
-                    lpdirectoryname: crate::windows_sys::core::PCWSTR,
+                    lpdirectoryname: PCWSTR,
                     lpfreebytesavailabletocaller: *mut u64,
                     lptotalnumberofbytes: *mut u64,
                     lptotalnumberoffreebytes: *mut u64,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn GetDriveTypeW(lprootpathname: crate::windows_sys::core::PCWSTR) -> u32;
+                ) -> BOOL;
+                pub fn GetDriveTypeW(lprootpathname: PCWSTR) -> u32;
                 pub fn GetFileAttributesExW(
-                    lpfilename: crate::windows_sys::core::PCWSTR,
+                    lpfilename: PCWSTR,
                     finfolevelid: GET_FILEEX_INFO_LEVELS,
                     lpfileinformation: *mut core::ffi::c_void,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn GetFileAttributesW(lpfilename: crate::windows_sys::core::PCWSTR) -> u32;
+                ) -> BOOL;
+                pub fn GetFileAttributesW(lpfilename: PCWSTR) -> u32;
                 pub fn GetFileInformationByHandle(
-                    hfile: super::super::Foundation::HANDLE,
+                    hfile: F::HANDLE,
                     lpfileinformation: *mut BY_HANDLE_FILE_INFORMATION,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn GetFileInformationByHandleEx(
-                    hfile: super::super::Foundation::HANDLE,
+                    hfile: F::HANDLE,
                     fileinformationclass: FILE_INFO_BY_HANDLE_CLASS,
                     lpfileinformation: *mut core::ffi::c_void,
                     dwbuffersize: u32,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn GetFileType(hfile: super::super::Foundation::HANDLE) -> FILE_TYPE;
+                ) -> BOOL;
+                pub fn GetFileType(hfile: F::HANDLE) -> FILE_TYPE;
                 pub fn GetFinalPathNameByHandleW(
-                    hfile: super::super::Foundation::HANDLE,
-                    lpszfilepath: crate::windows_sys::core::PWSTR,
+                    hfile: F::HANDLE,
+                    lpszfilepath: PWSTR,
                     cchfilepath: u32,
                     dwflags: GETFINALPATHNAMEBYHANDLE_FLAGS,
                 ) -> u32;
                 pub fn GetFullPathNameW(
-                    lpfilename: crate::windows_sys::core::PCWSTR,
+                    lpfilename: PCWSTR,
                     nbufferlength: u32,
-                    lpbuffer: crate::windows_sys::core::PWSTR,
-                    lpfilepart: *mut crate::windows_sys::core::PWSTR,
+                    lpbuffer: PWSTR,
+                    lpfilepart: *mut PWSTR,
                 ) -> u32;
-                pub fn GetLogicalDriveStringsW(
-                    nbufferlength: u32,
-                    lpbuffer: crate::windows_sys::core::PWSTR,
-                ) -> u32;
+                pub fn GetLogicalDriveStringsW(nbufferlength: u32, lpbuffer: PWSTR) -> u32;
                 pub fn GetLongPathNameW(
-                    lpszshortpath: crate::windows_sys::core::PCWSTR,
-                    lpszlongpath: crate::windows_sys::core::PWSTR,
+                    lpszshortpath: PCWSTR,
+                    lpszlongpath: PWSTR,
                     cchbuffer: u32,
                 ) -> u32;
                 pub fn GetShortPathNameW(
-                    lpszlongpath: crate::windows_sys::core::PCWSTR,
-                    lpszshortpath: crate::windows_sys::core::PWSTR,
+                    lpszlongpath: PCWSTR,
+                    lpszshortpath: PWSTR,
                     cchbuffer: u32,
                 ) -> u32;
                 pub fn GetVolumePathNameW(
-                    lpszfilename: crate::windows_sys::core::PCWSTR,
-                    lpszvolumepathname: crate::windows_sys::core::PWSTR,
+                    lpszfilename: PCWSTR,
+                    lpszvolumepathname: PWSTR,
                     cchbufferlength: u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn GetVolumePathNamesForVolumeNameW(
-                    lpszvolumename: crate::windows_sys::core::PCWSTR,
-                    lpszvolumepathnames: crate::windows_sys::core::PWSTR,
+                    lpszvolumename: PCWSTR,
+                    lpszvolumepathnames: PWSTR,
                     cchbufferlength: u32,
                     lpcchreturnlength: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn MoveFileExW(
-                    lpexistingfilename: crate::windows_sys::core::PCWSTR,
-                    lpnewfilename: crate::windows_sys::core::PCWSTR,
+                    lpexistingfilename: PCWSTR,
+                    lpnewfilename: PCWSTR,
                     dwflags: MOVE_FILE_FLAGS,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn ReadFile(
-                    hfile: super::super::Foundation::HANDLE,
+                    hfile: F::HANDLE,
                     lpbuffer: *mut u8,
                     nnumberofbytestoread: u32,
                     lpnumberofbytesread: *mut u32,
                     lpoverlapped: *mut super::super::System::IO::OVERLAPPED,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn RemoveDirectoryW(
-                    lppathname: crate::windows_sys::core::PCWSTR,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
+                pub fn RemoveDirectoryW(lppathname: PCWSTR) -> BOOL;
                 pub fn SetFileAttributesW(
-                    lpfilename: crate::windows_sys::core::PCWSTR,
+                    lpfilename: PCWSTR,
                     dwfileattributes: FILE_FLAGS_AND_ATTRIBUTES,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn SetFileInformationByHandle(
-                    hfile: super::super::Foundation::HANDLE,
+                    hfile: F::HANDLE,
                     fileinformationclass: FILE_INFO_BY_HANDLE_CLASS,
                     lpfileinformation: *const core::ffi::c_void,
                     dwbuffersize: u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn SetFilePointerEx(
-                    hfile: super::super::Foundation::HANDLE,
+                    hfile: F::HANDLE,
                     lidistancetomove: i64,
                     lpnewfilepointer: *mut i64,
                     dwmovemethod: SET_FILE_POINTER_MOVE_METHOD,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn SetFileTime(
-                    hfile: super::super::Foundation::HANDLE,
-                    lpcreationtime: *const super::super::Foundation::FILETIME,
-                    lplastaccesstime: *const super::super::Foundation::FILETIME,
-                    lplastwritetime: *const super::super::Foundation::FILETIME,
-                ) -> crate::windows_sys::core::BOOL;
+                    hfile: F::HANDLE,
+                    lpcreationtime: *const F::FILETIME,
+                    lplastaccesstime: *const F::FILETIME,
+                    lplastwritetime: *const F::FILETIME,
+                ) -> BOOL;
                 pub fn WriteFile(
-                    hfile: super::super::Foundation::HANDLE,
+                    hfile: F::HANDLE,
                     lpbuffer: *const u8,
                     nnumberofbytestowrite: u32,
                     lpnumberofbyteswritten: *mut u32,
                     lpoverlapped: *mut super::super::System::IO::OVERLAPPED,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
             }
             #[link(name = "version.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn GetFileVersionInfoSizeW(
-                    lptstrfilename: crate::windows_sys::core::PCWSTR,
-                    lpdwhandle: *mut u32,
-                ) -> u32;
+                pub fn GetFileVersionInfoSizeW(lptstrfilename: PCWSTR, lpdwhandle: *mut u32)
+                -> u32;
                 pub fn GetFileVersionInfoW(
-                    lptstrfilename: crate::windows_sys::core::PCWSTR,
+                    lptstrfilename: PCWSTR,
                     dwhandle: u32,
                     dwlen: u32,
                     lpdata: *mut core::ffi::c_void,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn VerQueryValueW(
                     pblock: *const core::ffi::c_void,
-                    lpsubblock: crate::windows_sys::core::PCWSTR,
+                    lpsubblock: PCWSTR,
                     lplpbuffer: *mut *mut core::ffi::c_void,
                     pulen: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
             }
+            zeroed_default!(
+                COPYFILE2_EXTENDED_PARAMETERS,
+                COPYFILE2_MESSAGE_0,
+                WIN32_FIND_DATAW
+            );
         }
     }
     pub mod System {
         pub mod Com {
+            use crate::windows_sys::core::*;
             #[link(name = "combase.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn CoTaskMemFree(pv: *const core::ffi::c_void);
             }
             #[link(name = "ole32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn ProgIDFromCLSID(
-                    clsid: *const crate::windows_sys::core::GUID,
-                    lplpszprogid: *mut crate::windows_sys::core::PWSTR,
-                ) -> crate::windows_sys::core::HRESULT;
+                pub fn ProgIDFromCLSID(clsid: *const GUID, lplpszprogid: *mut PWSTR) -> HRESULT;
             }
             #[link(name = "oleaut32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn GetErrorInfo(
                     dwreserved: u32,
                     pperrinfo: *mut *mut core::ffi::c_void,
-                ) -> crate::windows_sys::core::HRESULT;
+                ) -> HRESULT;
             }
         }
         pub mod Console {
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
             pub type CONSOLE_CHARACTER_ATTRIBUTES = u16;
             pub type CONSOLE_MODE = u32;
             #[derive(Clone, Copy, Default)]
@@ -1926,19 +1691,15 @@ pub mod Win32 {
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct FOCUS_EVENT_RECORD {
-                pub bSetFocus: crate::windows_sys::core::BOOL,
+                pub bSetFocus: BOOL,
             }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct INPUT_RECORD {
                 pub EventType: u16,
                 pub Event: INPUT_RECORD_0,
             }
-            impl Default for INPUT_RECORD {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union INPUT_RECORD_0 {
@@ -1948,36 +1709,22 @@ pub mod Win32 {
                 pub MenuEvent: MENU_EVENT_RECORD,
                 pub FocusEvent: FOCUS_EVENT_RECORD,
             }
-            impl Default for INPUT_RECORD_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct KEY_EVENT_RECORD {
-                pub bKeyDown: crate::windows_sys::core::BOOL,
+                pub bKeyDown: BOOL,
                 pub wRepeatCount: u16,
                 pub wVirtualKeyCode: u16,
                 pub wVirtualScanCode: u16,
                 pub uChar: KEY_EVENT_RECORD_0,
                 pub dwControlKeyState: u32,
             }
-            impl Default for KEY_EVENT_RECORD {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union KEY_EVENT_RECORD_0 {
                 pub UnicodeChar: u16,
                 pub AsciiChar: i8,
-            }
-            impl Default for KEY_EVENT_RECORD_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
@@ -1992,8 +1739,7 @@ pub mod Win32 {
                 pub dwControlKeyState: u32,
                 pub dwEventFlags: u32,
             }
-            pub type PHANDLER_ROUTINE =
-                Option<unsafe extern "system" fn(ctrltype: u32) -> crate::windows_sys::core::BOOL>;
+            pub type PHANDLER_ROUTINE = Option<unsafe extern "system" fn(ctrltype: u32) -> BOOL>;
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct SMALL_RECT {
@@ -2030,64 +1776,55 @@ pub mod Win32 {
             pub const WINDOW_BUFFER_SIZE_EVENT: u32 = 4u32;
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn GenerateConsoleCtrlEvent(
-                    dwctrlevent: u32,
-                    dwprocessgroupid: u32,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn GenerateConsoleCtrlEvent(dwctrlevent: u32, dwprocessgroupid: u32) -> BOOL;
                 pub fn GetConsoleCP() -> u32;
-                pub fn GetConsoleMode(
-                    hconsolehandle: super::super::Foundation::HANDLE,
-                    lpmode: *mut CONSOLE_MODE,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn GetConsoleMode(hconsolehandle: F::HANDLE, lpmode: *mut CONSOLE_MODE)
+                -> BOOL;
                 pub fn GetConsoleOutputCP() -> u32;
                 pub fn GetConsoleScreenBufferInfo(
-                    hconsoleoutput: super::super::Foundation::HANDLE,
+                    hconsoleoutput: F::HANDLE,
                     lpconsolescreenbufferinfo: *mut CONSOLE_SCREEN_BUFFER_INFO,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn GetConsoleWindow() -> super::super::Foundation::HWND;
+                ) -> BOOL;
+                pub fn GetConsoleWindow() -> F::HWND;
                 pub fn GetNumberOfConsoleInputEvents(
-                    hconsoleinput: super::super::Foundation::HANDLE,
+                    hconsoleinput: F::HANDLE,
                     lpnumberofevents: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn GetStdHandle(nstdhandle: STD_HANDLE) -> super::super::Foundation::HANDLE;
+                ) -> BOOL;
+                pub fn GetStdHandle(nstdhandle: STD_HANDLE) -> F::HANDLE;
                 pub fn ReadConsoleInputW(
-                    hconsoleinput: super::super::Foundation::HANDLE,
+                    hconsoleinput: F::HANDLE,
                     lpbuffer: *mut INPUT_RECORD,
                     nlength: u32,
                     lpnumberofeventsread: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn ReadConsoleW(
-                    hconsoleinput: super::super::Foundation::HANDLE,
+                    hconsoleinput: F::HANDLE,
                     lpbuffer: *mut core::ffi::c_void,
                     nnumberofcharstoread: u32,
                     lpnumberofcharsread: *mut u32,
                     pinputcontrol: *const CONSOLE_READCONSOLE_CONTROL,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn SetConsoleCtrlHandler(
-                    handlerroutine: PHANDLER_ROUTINE,
-                    add: crate::windows_sys::core::BOOL,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn SetConsoleMode(
-                    hconsolehandle: super::super::Foundation::HANDLE,
-                    dwmode: CONSOLE_MODE,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
+                pub fn SetConsoleCtrlHandler(handlerroutine: PHANDLER_ROUTINE, add: BOOL) -> BOOL;
+                pub fn SetConsoleMode(hconsolehandle: F::HANDLE, dwmode: CONSOLE_MODE) -> BOOL;
                 pub fn WriteConsoleInputW(
-                    hconsoleinput: super::super::Foundation::HANDLE,
+                    hconsoleinput: F::HANDLE,
                     lpbuffer: *const INPUT_RECORD,
                     nlength: u32,
                     lpnumberofeventswritten: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn WriteConsoleW(
-                    hconsoleoutput: super::super::Foundation::HANDLE,
-                    lpbuffer: crate::windows_sys::core::PCWSTR,
+                    hconsoleoutput: F::HANDLE,
+                    lpbuffer: PCWSTR,
                     nnumberofcharstowrite: u32,
                     lpnumberofcharswritten: *mut u32,
                     lpreserved: *const core::ffi::c_void,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
             }
+            zeroed_default!(INPUT_RECORD_0, KEY_EVENT_RECORD_0);
         }
         pub mod Diagnostics {
             pub mod Debug {
+                use crate::windows_sys::core::*;
                 pub type FORMAT_MESSAGE_OPTIONS = u32;
                 pub type THREAD_ERROR_MODE = u32;
                 pub const FORMAT_MESSAGE_ALLOCATE_BUFFER: FORMAT_MESSAGE_OPTIONS = 256u32;
@@ -2104,7 +1841,7 @@ pub mod Win32 {
                         lpsource: *const core::ffi::c_void,
                         dwmessageid: u32,
                         dwlanguageid: u32,
-                        lpbuffer: crate::windows_sys::core::PWSTR,
+                        lpbuffer: PWSTR,
                         nsize: u32,
                         arguments: *const *const i8,
                     ) -> u32;
@@ -2113,6 +1850,8 @@ pub mod Win32 {
                 }
             }
             pub mod ToolHelp {
+                use crate::windows_sys::Win32::Foundation as F;
+                use crate::windows_sys::core::*;
                 pub type CREATE_TOOLHELP_SNAPSHOT_FLAGS = u32;
                 #[derive(Clone, Copy)]
                 #[repr(C)]
@@ -2128,74 +1867,51 @@ pub mod Win32 {
                     pub dwFlags: u32,
                     pub szExeFile: [u16; 260],
                 }
-                impl Default for PROCESSENTRY32W {
-                    fn default() -> Self {
-                        unsafe { core::mem::zeroed() }
-                    }
-                }
                 pub const TH32CS_SNAPPROCESS: CREATE_TOOLHELP_SNAPSHOT_FLAGS = 2u32;
                 #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
                 unsafe extern "system" {
                     pub fn CreateToolhelp32Snapshot(
                         dwflags: CREATE_TOOLHELP_SNAPSHOT_FLAGS,
                         th32processid: u32,
-                    ) -> super::super::super::Foundation::HANDLE;
+                    ) -> F::HANDLE;
                     pub fn Process32FirstW(
-                        hsnapshot: super::super::super::Foundation::HANDLE,
+                        hsnapshot: F::HANDLE,
                         lppe: *mut PROCESSENTRY32W,
-                    ) -> crate::windows_sys::core::BOOL;
-                    pub fn Process32NextW(
-                        hsnapshot: super::super::super::Foundation::HANDLE,
-                        lppe: *mut PROCESSENTRY32W,
-                    ) -> crate::windows_sys::core::BOOL;
+                    ) -> BOOL;
+                    pub fn Process32NextW(hsnapshot: F::HANDLE, lppe: *mut PROCESSENTRY32W)
+                    -> BOOL;
                 }
+                zeroed_default!(PROCESSENTRY32W);
             }
         }
         pub mod Environment {
+            use crate::windows_sys::core::*;
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn ExpandEnvironmentStringsW(
-                    lpsrc: crate::windows_sys::core::PCWSTR,
-                    lpdst: crate::windows_sys::core::PWSTR,
-                    nsize: u32,
-                ) -> u32;
-                pub fn FreeEnvironmentStringsW(
-                    penv: crate::windows_sys::core::PCWSTR,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn GetEnvironmentStringsW() -> crate::windows_sys::core::PWSTR;
-                pub fn NeedCurrentDirectoryForExePathW(
-                    exename: crate::windows_sys::core::PCWSTR,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn SetEnvironmentVariableW(
-                    lpname: crate::windows_sys::core::PCWSTR,
-                    lpvalue: crate::windows_sys::core::PCWSTR,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn ExpandEnvironmentStringsW(lpsrc: PCWSTR, lpdst: PWSTR, nsize: u32) -> u32;
+                pub fn FreeEnvironmentStringsW(penv: PCWSTR) -> BOOL;
+                pub fn GetEnvironmentStringsW() -> PWSTR;
+                pub fn NeedCurrentDirectoryForExePathW(exename: PCWSTR) -> BOOL;
+                pub fn SetEnvironmentVariableW(lpname: PCWSTR, lpvalue: PCWSTR) -> BOOL;
             }
         }
         pub mod IO {
-            #[derive(Clone, Copy)]
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct OVERLAPPED {
                 pub Internal: usize,
                 pub InternalHigh: usize,
                 pub Anonymous: OVERLAPPED_0,
-                pub hEvent: super::super::Foundation::HANDLE,
+                pub hEvent: F::HANDLE,
             }
-            impl Default for OVERLAPPED {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union OVERLAPPED_0 {
                 pub Anonymous: OVERLAPPED_0_0,
                 pub Pointer: *mut core::ffi::c_void,
-            }
-            impl Default for OVERLAPPED_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
@@ -2205,18 +1921,15 @@ pub mod Win32 {
             }
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn CancelIoEx(
-                    hfile: super::super::Foundation::HANDLE,
-                    lpoverlapped: *const OVERLAPPED,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn CancelIoEx(hfile: F::HANDLE, lpoverlapped: *const OVERLAPPED) -> BOOL;
                 pub fn CreateIoCompletionPort(
-                    filehandle: super::super::Foundation::HANDLE,
-                    existingcompletionport: super::super::Foundation::HANDLE,
+                    filehandle: F::HANDLE,
+                    existingcompletionport: F::HANDLE,
                     completionkey: usize,
                     numberofconcurrentthreads: u32,
-                ) -> super::super::Foundation::HANDLE;
+                ) -> F::HANDLE;
                 pub fn DeviceIoControl(
-                    hdevice: super::super::Foundation::HANDLE,
+                    hdevice: F::HANDLE,
                     dwiocontrolcode: u32,
                     lpinbuffer: *const core::ffi::c_void,
                     ninbuffersize: u32,
@@ -2224,27 +1937,28 @@ pub mod Win32 {
                     noutbuffersize: u32,
                     lpbytesreturned: *mut u32,
                     lpoverlapped: *mut OVERLAPPED,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn GetOverlappedResult(
-                    hfile: super::super::Foundation::HANDLE,
+                    hfile: F::HANDLE,
                     lpoverlapped: *const OVERLAPPED,
                     lpnumberofbytestransferred: *mut u32,
-                    bwait: crate::windows_sys::core::BOOL,
-                ) -> crate::windows_sys::core::BOOL;
+                    bwait: BOOL,
+                ) -> BOOL;
                 pub fn GetQueuedCompletionStatus(
-                    completionport: super::super::Foundation::HANDLE,
+                    completionport: F::HANDLE,
                     lpnumberofbytestransferred: *mut u32,
                     lpcompletionkey: *mut usize,
                     lpoverlapped: *mut *mut OVERLAPPED,
                     dwmilliseconds: u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn PostQueuedCompletionStatus(
-                    completionport: super::super::Foundation::HANDLE,
+                    completionport: F::HANDLE,
                     dwnumberofbytestransferred: u32,
                     dwcompletionkey: usize,
                     lpoverlapped: *const OVERLAPPED,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
             }
+            zeroed_default!(OVERLAPPED_0);
         }
         pub mod Ioctl {
             pub const FILE_DEVICE_CD_ROM_FILE_SYSTEM: u32 = 3u32;
@@ -2269,6 +1983,8 @@ pub mod Win32 {
             pub const FSCTL_QUERY_PERSISTENT_VOLUME_STATE: u32 = 590396u32;
         }
         pub mod JobObjects {
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
             pub type JOBOBJECTINFOCLASS = i32;
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
@@ -2311,31 +2027,25 @@ pub mod Win32 {
             pub const JobObjectExtendedLimitInformation: JOBOBJECTINFOCLASS = 9i32;
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn AssignProcessToJobObject(
-                    hjob: super::super::Foundation::HANDLE,
-                    hprocess: super::super::Foundation::HANDLE,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn AssignProcessToJobObject(hjob: F::HANDLE, hprocess: F::HANDLE) -> BOOL;
                 pub fn CreateJobObjectW(
                     lpjobattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
-                    lpname: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::HANDLE;
+                    lpname: PCWSTR,
+                ) -> F::HANDLE;
                 pub fn QueryInformationJobObject(
-                    hjob: super::super::Foundation::HANDLE,
+                    hjob: F::HANDLE,
                     jobobjectinformationclass: JOBOBJECTINFOCLASS,
                     lpjobobjectinformation: *mut core::ffi::c_void,
                     cbjobobjectinformationlength: u32,
                     lpreturnlength: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn SetInformationJobObject(
-                    hjob: super::super::Foundation::HANDLE,
+                    hjob: F::HANDLE,
                     jobobjectinformationclass: JOBOBJECTINFOCLASS,
                     lpjobobjectinformation: *const core::ffi::c_void,
                     cbjobobjectinformationlength: u32,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn TerminateJobObject(
-                    hjob: super::super::Foundation::HANDLE,
-                    uexitcode: u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
+                pub fn TerminateJobObject(hjob: F::HANDLE, uexitcode: u32) -> BOOL;
             }
         }
         pub mod Kernel {
@@ -2345,13 +2055,11 @@ pub mod Win32 {
                 pub Flink: *mut LIST_ENTRY,
                 pub Blink: *mut LIST_ENTRY,
             }
-            impl Default for LIST_ENTRY {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+            zeroed_default!(LIST_ENTRY);
         }
         pub mod LibraryLoader {
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
             pub type LOAD_LIBRARY_FLAGS = u32;
             pub const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: LOAD_LIBRARY_FLAGS = 512u32;
             pub const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: LOAD_LIBRARY_FLAGS = 4096u32;
@@ -2360,35 +2068,26 @@ pub mod Win32 {
             pub const LOAD_LIBRARY_SEARCH_USER_DIRS: LOAD_LIBRARY_FLAGS = 1024u32;
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn AddDllDirectory(
-                    newdirectory: crate::windows_sys::core::PCWSTR,
-                ) -> *mut core::ffi::c_void;
+                pub fn AddDllDirectory(newdirectory: PCWSTR) -> *mut core::ffi::c_void;
                 pub fn GetModuleFileNameW(
-                    hmodule: super::super::Foundation::HMODULE,
-                    lpfilename: crate::windows_sys::core::PWSTR,
+                    hmodule: F::HMODULE,
+                    lpfilename: PWSTR,
                     nsize: u32,
                 ) -> u32;
-                pub fn GetModuleHandleW(
-                    lpmodulename: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::HMODULE;
-                pub fn GetProcAddress(
-                    hmodule: super::super::Foundation::HMODULE,
-                    lpprocname: crate::windows_sys::core::PCSTR,
-                ) -> super::super::Foundation::FARPROC;
+                pub fn GetModuleHandleW(lpmodulename: PCWSTR) -> F::HMODULE;
+                pub fn GetProcAddress(hmodule: F::HMODULE, lpprocname: PCSTR) -> F::FARPROC;
                 pub fn LoadLibraryExW(
-                    lplibfilename: crate::windows_sys::core::PCWSTR,
-                    hfile: super::super::Foundation::HANDLE,
+                    lplibfilename: PCWSTR,
+                    hfile: F::HANDLE,
                     dwflags: LOAD_LIBRARY_FLAGS,
-                ) -> super::super::Foundation::HMODULE;
-                pub fn LoadLibraryW(
-                    lplibfilename: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::HMODULE;
-                pub fn RemoveDllDirectory(
-                    cookie: *const core::ffi::c_void,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> F::HMODULE;
+                pub fn LoadLibraryW(lplibfilename: PCWSTR) -> F::HMODULE;
+                pub fn RemoveDllDirectory(cookie: *const core::ffi::c_void) -> BOOL;
             }
         }
         pub mod Memory {
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
             pub type FILE_MAP = u32;
             #[derive(Clone, Copy)]
             #[repr(C)]
@@ -2402,20 +2101,10 @@ pub mod Win32 {
                 pub Protect: PAGE_PROTECTION_FLAGS,
                 pub Type: PAGE_TYPE,
             }
-            impl Default for MEMORY_BASIC_INFORMATION {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct MEMORY_MAPPED_VIEW_ADDRESS {
                 pub Value: *mut core::ffi::c_void,
-            }
-            impl Default for MEMORY_MAPPED_VIEW_ADDRESS {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             pub type PAGE_PROTECTION_FLAGS = u32;
             pub type PAGE_TYPE = u32;
@@ -2451,15 +2140,15 @@ pub mod Win32 {
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn CreateFileMappingW(
-                    hfile: super::super::Foundation::HANDLE,
+                    hfile: F::HANDLE,
                     lpfilemappingattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
                     flprotect: PAGE_PROTECTION_FLAGS,
                     dwmaximumsizehigh: u32,
                     dwmaximumsizelow: u32,
-                    lpname: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::HANDLE;
+                    lpname: PCWSTR,
+                ) -> F::HANDLE;
                 pub fn MapViewOfFile(
-                    hfilemappingobject: super::super::Foundation::HANDLE,
+                    hfilemappingobject: F::HANDLE,
                     dwdesiredaccess: FILE_MAP,
                     dwfileoffsethigh: u32,
                     dwfileoffsetlow: u32,
@@ -2467,31 +2156,29 @@ pub mod Win32 {
                 ) -> MEMORY_MAPPED_VIEW_ADDRESS;
                 pub fn OpenFileMappingW(
                     dwdesiredaccess: u32,
-                    binherithandle: crate::windows_sys::core::BOOL,
-                    lpname: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::HANDLE;
-                pub fn UnmapViewOfFile(
-                    lpbaseaddress: MEMORY_MAPPED_VIEW_ADDRESS,
-                ) -> crate::windows_sys::core::BOOL;
+                    binherithandle: BOOL,
+                    lpname: PCWSTR,
+                ) -> F::HANDLE;
+                pub fn UnmapViewOfFile(lpbaseaddress: MEMORY_MAPPED_VIEW_ADDRESS) -> BOOL;
                 pub fn VirtualQuery(
                     lpaddress: *const core::ffi::c_void,
                     lpbuffer: *mut MEMORY_BASIC_INFORMATION,
                     dwlength: usize,
                 ) -> usize;
             }
+            zeroed_default!(MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS);
         }
         pub mod Performance {
+            use crate::windows_sys::core::*;
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn QueryPerformanceCounter(
-                    lpperformancecount: *mut i64,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn QueryPerformanceFrequency(
-                    lpfrequency: *mut i64,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn QueryPerformanceCounter(lpperformancecount: *mut i64) -> BOOL;
+                pub fn QueryPerformanceFrequency(lpfrequency: *mut i64) -> BOOL;
             }
         }
         pub mod Pipes {
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
             pub type NAMED_PIPE_MODE = u32;
             pub const NMPWAIT_WAIT_FOREVER: u32 = 4294967295u32;
             pub const PIPE_READMODE_BYTE: NAMED_PIPE_MODE = 0u32;
@@ -2504,11 +2191,11 @@ pub mod Win32 {
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn ConnectNamedPipe(
-                    hnamedpipe: super::super::Foundation::HANDLE,
+                    hnamedpipe: F::HANDLE,
                     lpoverlapped: *mut super::IO::OVERLAPPED,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn CreateNamedPipeW(
-                    lpname: crate::windows_sys::core::PCWSTR,
+                    lpname: PCWSTR,
                     dwopenmode: super::super::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
                     dwpipemode: NAMED_PIPE_MODE,
                     nmaxinstances: u32,
@@ -2516,43 +2203,42 @@ pub mod Win32 {
                     ninbuffersize: u32,
                     ndefaulttimeout: u32,
                     lpsecurityattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
-                ) -> super::super::Foundation::HANDLE;
+                ) -> F::HANDLE;
                 pub fn CreatePipe(
-                    hreadpipe: *mut super::super::Foundation::HANDLE,
-                    hwritepipe: *mut super::super::Foundation::HANDLE,
+                    hreadpipe: *mut F::HANDLE,
+                    hwritepipe: *mut F::HANDLE,
                     lppipeattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
                     nsize: u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn GetNamedPipeHandleStateW(
-                    hnamedpipe: super::super::Foundation::HANDLE,
+                    hnamedpipe: F::HANDLE,
                     lpstate: *mut NAMED_PIPE_MODE,
                     lpcurinstances: *mut u32,
                     lpmaxcollectioncount: *mut u32,
                     lpcollectdatatimeout: *mut u32,
-                    lpusername: crate::windows_sys::core::PWSTR,
+                    lpusername: PWSTR,
                     nmaxusernamesize: u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn PeekNamedPipe(
-                    hnamedpipe: super::super::Foundation::HANDLE,
+                    hnamedpipe: F::HANDLE,
                     lpbuffer: *mut core::ffi::c_void,
                     nbuffersize: u32,
                     lpbytesread: *mut u32,
                     lptotalbytesavail: *mut u32,
                     lpbytesleftthismessage: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn SetNamedPipeHandleState(
-                    hnamedpipe: super::super::Foundation::HANDLE,
+                    hnamedpipe: F::HANDLE,
                     lpmode: *const NAMED_PIPE_MODE,
                     lpmaxcollectioncount: *const u32,
                     lpcollectdatatimeout: *const u32,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn WaitNamedPipeW(
-                    lpnamedpipename: crate::windows_sys::core::PCWSTR,
-                    ntimeout: u32,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
+                pub fn WaitNamedPipeW(lpnamedpipename: PCWSTR, ntimeout: u32) -> BOOL;
             }
         }
         pub mod Registry {
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
             pub type HKEY = *mut core::ffi::c_void;
             pub type REG_CREATE_KEY_DISPOSITION = u32;
             pub type REG_NOTIFY_FILTER = u32;
@@ -2608,83 +2294,70 @@ pub mod Win32 {
             pub const REG_WHOLE_HIVE_VOLATILE: REG_RESTORE_KEY_FLAGS = 1i32;
             #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn RegCloseKey(hkey: HKEY) -> super::super::Foundation::WIN32_ERROR;
+                pub fn RegCloseKey(hkey: HKEY) -> F::WIN32_ERROR;
                 pub fn RegConnectRegistryW(
-                    lpmachinename: crate::windows_sys::core::PCWSTR,
+                    lpmachinename: PCWSTR,
                     hkey: HKEY,
                     phkresult: *mut HKEY,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                ) -> F::WIN32_ERROR;
                 pub fn RegCreateKeyExW(
                     hkey: HKEY,
-                    lpsubkey: crate::windows_sys::core::PCWSTR,
+                    lpsubkey: PCWSTR,
                     reserved: u32,
-                    lpclass: crate::windows_sys::core::PCWSTR,
+                    lpclass: PCWSTR,
                     dwoptions: REG_OPEN_CREATE_OPTIONS,
                     samdesired: REG_SAM_FLAGS,
                     lpsecurityattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
                     phkresult: *mut HKEY,
                     lpdwdisposition: *mut REG_CREATE_KEY_DISPOSITION,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                ) -> F::WIN32_ERROR;
                 pub fn RegCreateKeyW(
                     hkey: HKEY,
-                    lpsubkey: crate::windows_sys::core::PCWSTR,
+                    lpsubkey: PCWSTR,
                     phkresult: *mut HKEY,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                ) -> F::WIN32_ERROR;
                 pub fn RegDeleteKeyExW(
                     hkey: HKEY,
-                    lpsubkey: crate::windows_sys::core::PCWSTR,
+                    lpsubkey: PCWSTR,
                     samdesired: u32,
                     reserved: u32,
-                ) -> super::super::Foundation::WIN32_ERROR;
-                pub fn RegDeleteKeyW(
-                    hkey: HKEY,
-                    lpsubkey: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::WIN32_ERROR;
-                pub fn RegDeleteValueW(
-                    hkey: HKEY,
-                    lpvaluename: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::WIN32_ERROR;
-                pub fn RegDisableReflectionKey(
-                    hbase: HKEY,
-                ) -> super::super::Foundation::WIN32_ERROR;
-                pub fn RegEnableReflectionKey(hbase: HKEY)
-                -> super::super::Foundation::WIN32_ERROR;
+                ) -> F::WIN32_ERROR;
+                pub fn RegDeleteKeyW(hkey: HKEY, lpsubkey: PCWSTR) -> F::WIN32_ERROR;
+                pub fn RegDeleteValueW(hkey: HKEY, lpvaluename: PCWSTR) -> F::WIN32_ERROR;
+                pub fn RegDisableReflectionKey(hbase: HKEY) -> F::WIN32_ERROR;
+                pub fn RegEnableReflectionKey(hbase: HKEY) -> F::WIN32_ERROR;
                 pub fn RegEnumKeyExW(
                     hkey: HKEY,
                     dwindex: u32,
-                    lpname: crate::windows_sys::core::PWSTR,
+                    lpname: PWSTR,
                     lpcchname: *mut u32,
                     lpreserved: *const u32,
-                    lpclass: crate::windows_sys::core::PWSTR,
+                    lpclass: PWSTR,
                     lpcchclass: *mut u32,
-                    lpftlastwritetime: *mut super::super::Foundation::FILETIME,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                    lpftlastwritetime: *mut F::FILETIME,
+                ) -> F::WIN32_ERROR;
                 pub fn RegEnumValueW(
                     hkey: HKEY,
                     dwindex: u32,
-                    lpvaluename: crate::windows_sys::core::PWSTR,
+                    lpvaluename: PWSTR,
                     lpcchvaluename: *mut u32,
                     lpreserved: *const u32,
                     lptype: *mut u32,
                     lpdata: *mut u8,
                     lpcbdata: *mut u32,
-                ) -> super::super::Foundation::WIN32_ERROR;
-                pub fn RegFlushKey(hkey: HKEY) -> super::super::Foundation::WIN32_ERROR;
-                pub fn RegLoadKeyW(
-                    hkey: HKEY,
-                    lpsubkey: crate::windows_sys::core::PCWSTR,
-                    lpfile: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                ) -> F::WIN32_ERROR;
+                pub fn RegFlushKey(hkey: HKEY) -> F::WIN32_ERROR;
+                pub fn RegLoadKeyW(hkey: HKEY, lpsubkey: PCWSTR, lpfile: PCWSTR) -> F::WIN32_ERROR;
                 pub fn RegOpenKeyExW(
                     hkey: HKEY,
-                    lpsubkey: crate::windows_sys::core::PCWSTR,
+                    lpsubkey: PCWSTR,
                     uloptions: u32,
                     samdesired: REG_SAM_FLAGS,
                     phkresult: *mut HKEY,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                ) -> F::WIN32_ERROR;
                 pub fn RegQueryInfoKeyW(
                     hkey: HKEY,
-                    lpclass: crate::windows_sys::core::PWSTR,
+                    lpclass: PWSTR,
                     lpcchclass: *mut u32,
                     lpreserved: *const u32,
                     lpcsubkeys: *mut u32,
@@ -2694,48 +2367,48 @@ pub mod Win32 {
                     lpcbmaxvaluenamelen: *mut u32,
                     lpcbmaxvaluelen: *mut u32,
                     lpcbsecuritydescriptor: *mut u32,
-                    lpftlastwritetime: *mut super::super::Foundation::FILETIME,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                    lpftlastwritetime: *mut F::FILETIME,
+                ) -> F::WIN32_ERROR;
                 pub fn RegQueryReflectionKey(
                     hbase: HKEY,
-                    bisreflectiondisabled: *mut crate::windows_sys::core::BOOL,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                    bisreflectiondisabled: *mut BOOL,
+                ) -> F::WIN32_ERROR;
                 pub fn RegQueryValueExW(
                     hkey: HKEY,
-                    lpvaluename: crate::windows_sys::core::PCWSTR,
+                    lpvaluename: PCWSTR,
                     lpreserved: *const u32,
                     lptype: *mut REG_VALUE_TYPE,
                     lpdata: *mut u8,
                     lpcbdata: *mut u32,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                ) -> F::WIN32_ERROR;
                 pub fn RegSaveKeyW(
                     hkey: HKEY,
-                    lpfile: crate::windows_sys::core::PCWSTR,
+                    lpfile: PCWSTR,
                     lpsecurityattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                ) -> F::WIN32_ERROR;
                 pub fn RegSetValueExW(
                     hkey: HKEY,
-                    lpvaluename: crate::windows_sys::core::PCWSTR,
+                    lpvaluename: PCWSTR,
                     reserved: u32,
                     dwtype: REG_VALUE_TYPE,
                     lpdata: *const u8,
                     cbdata: u32,
-                ) -> super::super::Foundation::WIN32_ERROR;
+                ) -> F::WIN32_ERROR;
             }
         }
         pub mod Rpc {
+            use crate::windows_sys::core::*;
             pub type RPC_STATUS = i32;
             pub const RPC_S_OK: RPC_STATUS = 0i32;
             pub const RPC_S_UUID_LOCAL_ONLY: RPC_STATUS = 1824i32;
             pub const RPC_S_UUID_NO_ADDRESS: RPC_STATUS = 1739i32;
             #[link(name = "rpcrt4.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn UuidCreateSequential(
-                    uuid: *mut crate::windows_sys::core::GUID,
-                ) -> RPC_STATUS;
+                pub fn UuidCreateSequential(uuid: *mut GUID) -> RPC_STATUS;
             }
         }
         pub mod SystemInformation {
+            use crate::windows_sys::core::*;
             pub type COMPUTER_NAME_FORMAT = i32;
             #[derive(Clone, Copy)]
             #[repr(C)]
@@ -2752,11 +2425,6 @@ pub mod Win32 {
                 pub wProductType: u8,
                 pub wReserved: u8,
             }
-            impl Default for OSVERSIONINFOEXW {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct OSVERSIONINFOW {
@@ -2766,11 +2434,6 @@ pub mod Win32 {
                 pub dwBuildNumber: u32,
                 pub dwPlatformId: u32,
                 pub szCSDVersion: [u16; 128],
-            }
-            impl Default for OSVERSIONINFOW {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             pub type PROCESSOR_ARCHITECTURE = u16;
             #[derive(Clone, Copy)]
@@ -2787,21 +2450,11 @@ pub mod Win32 {
                 pub wProcessorLevel: u16,
                 pub wProcessorRevision: u16,
             }
-            impl Default for SYSTEM_INFO {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub union SYSTEM_INFO_0 {
                 pub dwOemId: u32,
                 pub Anonymous: SYSTEM_INFO_0_0,
-            }
-            impl Default for SYSTEM_INFO_0 {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
             }
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
@@ -2814,25 +2467,21 @@ pub mod Win32 {
             unsafe extern "system" {
                 pub fn GetComputerNameExW(
                     nametype: COMPUTER_NAME_FORMAT,
-                    lpbuffer: crate::windows_sys::core::PWSTR,
+                    lpbuffer: PWSTR,
                     nsize: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn GetSystemDirectoryW(
-                    lpbuffer: crate::windows_sys::core::PWSTR,
-                    usize: u32,
-                ) -> u32;
+                ) -> BOOL;
+                pub fn GetSystemDirectoryW(lpbuffer: PWSTR, usize: u32) -> u32;
                 pub fn GetSystemInfo(lpsysteminfo: *mut SYSTEM_INFO);
                 pub fn GetSystemTimeAdjustment(
                     lptimeadjustment: *mut u32,
                     lptimeincrement: *mut u32,
-                    lptimeadjustmentdisabled: *mut crate::windows_sys::core::BOOL,
-                ) -> crate::windows_sys::core::BOOL;
+                    lptimeadjustmentdisabled: *mut BOOL,
+                ) -> BOOL;
                 pub fn GetTickCount64() -> u64;
                 pub fn GetVersion() -> u32;
-                pub fn GetVersionExW(
-                    lpversioninformation: *mut OSVERSIONINFOW,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn GetVersionExW(lpversioninformation: *mut OSVERSIONINFOW) -> BOOL;
             }
+            zeroed_default!(OSVERSIONINFOEXW, OSVERSIONINFOW, SYSTEM_INFO, SYSTEM_INFO_0);
         }
         pub mod SystemServices {
             pub const IO_REPARSE_TAG_APPEXECLINK: u32 = 2147483675u32;
@@ -2842,6 +2491,8 @@ pub mod Win32 {
             pub const MAXIMUM_WAIT_OBJECTS: u32 = 64u32;
         }
         pub mod Threading {
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
             #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct IO_COUNTERS {
@@ -2878,11 +2529,6 @@ pub mod Win32 {
                 pub Reserved12: [*mut core::ffi::c_void; 1],
                 pub SessionId: u32,
             }
-            impl Default for PEB {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct PEB_LDR_DATA {
@@ -2890,73 +2536,50 @@ pub mod Win32 {
                 pub Reserved2: [*mut core::ffi::c_void; 3],
                 pub InMemoryOrderModuleList: super::Kernel::LIST_ENTRY,
             }
-            impl Default for PEB_LDR_DATA {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             pub type PPS_POST_PROCESS_INIT_ROUTINE = Option<unsafe extern "system" fn()>;
             pub type PROCESS_ACCESS_RIGHTS = u32;
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct PROCESS_BASIC_INFORMATION {
-                pub ExitStatus: super::super::Foundation::NTSTATUS,
+                pub ExitStatus: F::NTSTATUS,
                 pub PebBaseAddress: *mut PEB,
                 pub AffinityMask: usize,
                 pub BasePriority: i32,
                 pub UniqueProcessId: usize,
                 pub InheritedFromUniqueProcessId: usize,
             }
-            impl Default for PROCESS_BASIC_INFORMATION {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
             pub type PROCESS_CREATION_FLAGS = u32;
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct PROCESS_INFORMATION {
-                pub hProcess: super::super::Foundation::HANDLE,
-                pub hThread: super::super::Foundation::HANDLE,
+                pub hProcess: F::HANDLE,
+                pub hThread: F::HANDLE,
                 pub dwProcessId: u32,
                 pub dwThreadId: u32,
             }
-            impl Default for PROCESS_INFORMATION {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct RTL_USER_PROCESS_PARAMETERS {
                 pub Reserved1: [u8; 16],
                 pub Reserved2: [*mut core::ffi::c_void; 10],
-                pub ImagePathName: super::super::Foundation::UNICODE_STRING,
-                pub CommandLine: super::super::Foundation::UNICODE_STRING,
+                pub ImagePathName: F::UNICODE_STRING,
+                pub CommandLine: F::UNICODE_STRING,
             }
-            impl Default for RTL_USER_PROCESS_PARAMETERS {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct STARTUPINFOEXW {
                 pub StartupInfo: STARTUPINFOW,
                 pub lpAttributeList: LPPROC_THREAD_ATTRIBUTE_LIST,
             }
-            impl Default for STARTUPINFOEXW {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[derive(Clone, Copy)]
             #[repr(C)]
             pub struct STARTUPINFOW {
                 pub cb: u32,
-                pub lpReserved: crate::windows_sys::core::PWSTR,
-                pub lpDesktop: crate::windows_sys::core::PWSTR,
-                pub lpTitle: crate::windows_sys::core::PWSTR,
+                pub lpReserved: PWSTR,
+                pub lpDesktop: PWSTR,
+                pub lpTitle: PWSTR,
                 pub dwX: u32,
                 pub dwY: u32,
                 pub dwXSize: u32,
@@ -2968,14 +2591,9 @@ pub mod Win32 {
                 pub wShowWindow: u16,
                 pub cbReserved2: u16,
                 pub lpReserved2: *mut u8,
-                pub hStdInput: super::super::Foundation::HANDLE,
-                pub hStdOutput: super::super::Foundation::HANDLE,
-                pub hStdError: super::super::Foundation::HANDLE,
-            }
-            impl Default for STARTUPINFOW {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
+                pub hStdInput: F::HANDLE,
+                pub hStdOutput: F::HANDLE,
+                pub hStdError: F::HANDLE,
             }
             pub type STARTUPINFOW_FLAGS = u32;
             pub type SYNCHRONIZATION_ACCESS_RIGHTS = u32;
@@ -3023,36 +2641,36 @@ pub mod Win32 {
             #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn OpenProcessToken(
-                    processhandle: super::super::Foundation::HANDLE,
+                    processhandle: F::HANDLE,
                     desiredaccess: super::super::Security::TOKEN_ACCESS_MASK,
-                    tokenhandle: *mut super::super::Foundation::HANDLE,
-                ) -> crate::windows_sys::core::BOOL;
+                    tokenhandle: *mut F::HANDLE,
+                ) -> BOOL;
             }
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn CreateEventW(
                     lpeventattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
-                    bmanualreset: crate::windows_sys::core::BOOL,
-                    binitialstate: crate::windows_sys::core::BOOL,
-                    lpname: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::HANDLE;
+                    bmanualreset: BOOL,
+                    binitialstate: BOOL,
+                    lpname: PCWSTR,
+                ) -> F::HANDLE;
                 pub fn CreateMutexW(
                     lpmutexattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
-                    binitialowner: crate::windows_sys::core::BOOL,
-                    lpname: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::HANDLE;
+                    binitialowner: BOOL,
+                    lpname: PCWSTR,
+                ) -> F::HANDLE;
                 pub fn CreateProcessW(
-                    lpapplicationname: crate::windows_sys::core::PCWSTR,
-                    lpcommandline: crate::windows_sys::core::PWSTR,
+                    lpapplicationname: PCWSTR,
+                    lpcommandline: PWSTR,
                     lpprocessattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
                     lpthreadattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
-                    binherithandles: crate::windows_sys::core::BOOL,
+                    binherithandles: BOOL,
                     dwcreationflags: PROCESS_CREATION_FLAGS,
                     lpenvironment: *const core::ffi::c_void,
-                    lpcurrentdirectory: crate::windows_sys::core::PCWSTR,
+                    lpcurrentdirectory: PCWSTR,
                     lpstartupinfo: *const STARTUPINFOW,
                     lpprocessinformation: *mut PROCESS_INFORMATION,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn CreateThread(
                     lpthreadattributes: *const super::super::Security::SECURITY_ATTRIBUTES,
                     dwstacksize: usize,
@@ -3060,91 +2678,66 @@ pub mod Win32 {
                     lpparameter: *const core::ffi::c_void,
                     dwcreationflags: THREAD_CREATION_FLAGS,
                     lpthreadid: *mut u32,
-                ) -> super::super::Foundation::HANDLE;
+                ) -> F::HANDLE;
                 pub fn DeleteProcThreadAttributeList(lpattributelist: LPPROC_THREAD_ATTRIBUTE_LIST);
                 pub fn ExitProcess(uexitcode: u32) -> !;
-                pub fn GetCurrentProcess() -> super::super::Foundation::HANDLE;
-                pub fn GetCurrentThread() -> super::super::Foundation::HANDLE;
+                pub fn GetCurrentProcess() -> F::HANDLE;
+                pub fn GetCurrentThread() -> F::HANDLE;
                 pub fn GetCurrentThreadStackLimits(lowlimit: *mut usize, highlimit: *mut usize);
-                pub fn GetExitCodeProcess(
-                    hprocess: super::super::Foundation::HANDLE,
-                    lpexitcode: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn GetExitCodeThread(
-                    hthread: super::super::Foundation::HANDLE,
-                    lpexitcode: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn GetExitCodeProcess(hprocess: F::HANDLE, lpexitcode: *mut u32) -> BOOL;
+                pub fn GetExitCodeThread(hthread: F::HANDLE, lpexitcode: *mut u32) -> BOOL;
                 pub fn GetProcessTimes(
-                    hprocess: super::super::Foundation::HANDLE,
-                    lpcreationtime: *mut super::super::Foundation::FILETIME,
-                    lpexittime: *mut super::super::Foundation::FILETIME,
-                    lpkerneltime: *mut super::super::Foundation::FILETIME,
-                    lpusertime: *mut super::super::Foundation::FILETIME,
-                ) -> crate::windows_sys::core::BOOL;
+                    hprocess: F::HANDLE,
+                    lpcreationtime: *mut F::FILETIME,
+                    lpexittime: *mut F::FILETIME,
+                    lpkerneltime: *mut F::FILETIME,
+                    lpusertime: *mut F::FILETIME,
+                ) -> BOOL;
                 pub fn GetThreadTimes(
-                    hthread: super::super::Foundation::HANDLE,
-                    lpcreationtime: *mut super::super::Foundation::FILETIME,
-                    lpexittime: *mut super::super::Foundation::FILETIME,
-                    lpkerneltime: *mut super::super::Foundation::FILETIME,
-                    lpusertime: *mut super::super::Foundation::FILETIME,
-                ) -> crate::windows_sys::core::BOOL;
+                    hthread: F::HANDLE,
+                    lpcreationtime: *mut F::FILETIME,
+                    lpexittime: *mut F::FILETIME,
+                    lpkerneltime: *mut F::FILETIME,
+                    lpusertime: *mut F::FILETIME,
+                ) -> BOOL;
                 pub fn InitializeProcThreadAttributeList(
                     lpattributelist: LPPROC_THREAD_ATTRIBUTE_LIST,
                     dwattributecount: u32,
                     dwflags: u32,
                     lpsize: *mut usize,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn OpenEventW(
                     dwdesiredaccess: SYNCHRONIZATION_ACCESS_RIGHTS,
-                    binherithandle: crate::windows_sys::core::BOOL,
-                    lpname: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::HANDLE;
+                    binherithandle: BOOL,
+                    lpname: PCWSTR,
+                ) -> F::HANDLE;
                 pub fn OpenMutexW(
                     dwdesiredaccess: SYNCHRONIZATION_ACCESS_RIGHTS,
-                    binherithandle: crate::windows_sys::core::BOOL,
-                    lpname: crate::windows_sys::core::PCWSTR,
-                ) -> super::super::Foundation::HANDLE;
+                    binherithandle: BOOL,
+                    lpname: PCWSTR,
+                ) -> F::HANDLE;
                 pub fn OpenProcess(
                     dwdesiredaccess: PROCESS_ACCESS_RIGHTS,
-                    binherithandle: crate::windows_sys::core::BOOL,
+                    binherithandle: BOOL,
                     dwprocessid: u32,
-                ) -> super::super::Foundation::HANDLE;
+                ) -> F::HANDLE;
                 pub fn RegisterWaitForSingleObject(
-                    phnewwaitobject: *mut super::super::Foundation::HANDLE,
-                    hobject: super::super::Foundation::HANDLE,
+                    phnewwaitobject: *mut F::HANDLE,
+                    hobject: F::HANDLE,
                     callback: WAITORTIMERCALLBACK,
                     context: *const core::ffi::c_void,
                     dwmilliseconds: u32,
                     dwflags: WORKER_THREAD_FLAGS,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn ReleaseMutex(
-                    hmutex: super::super::Foundation::HANDLE,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn ResetEvent(
-                    hevent: super::super::Foundation::HANDLE,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn ResumeThread(hthread: super::super::Foundation::HANDLE) -> u32;
-                pub fn SetEvent(
-                    hevent: super::super::Foundation::HANDLE,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn SetThreadStackGuarantee(
-                    stacksizeinbytes: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn TerminateProcess(
-                    hprocess: super::super::Foundation::HANDLE,
-                    uexitcode: u32,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn TerminateThread(
-                    hthread: super::super::Foundation::HANDLE,
-                    dwexitcode: u32,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn UnregisterWait(
-                    waithandle: super::super::Foundation::HANDLE,
-                ) -> crate::windows_sys::core::BOOL;
-                pub fn UnregisterWaitEx(
-                    waithandle: super::super::Foundation::HANDLE,
-                    completionevent: super::super::Foundation::HANDLE,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
+                pub fn ReleaseMutex(hmutex: F::HANDLE) -> BOOL;
+                pub fn ResetEvent(hevent: F::HANDLE) -> BOOL;
+                pub fn ResumeThread(hthread: F::HANDLE) -> u32;
+                pub fn SetEvent(hevent: F::HANDLE) -> BOOL;
+                pub fn SetThreadStackGuarantee(stacksizeinbytes: *mut u32) -> BOOL;
+                pub fn TerminateProcess(hprocess: F::HANDLE, uexitcode: u32) -> BOOL;
+                pub fn TerminateThread(hthread: F::HANDLE, dwexitcode: u32) -> BOOL;
+                pub fn UnregisterWait(waithandle: F::HANDLE) -> BOOL;
+                pub fn UnregisterWaitEx(waithandle: F::HANDLE, completionevent: F::HANDLE) -> BOOL;
                 pub fn UpdateProcThreadAttribute(
                     lpattributelist: LPPROC_THREAD_ATTRIBUTE_LIST,
                     dwflags: u32,
@@ -3153,90 +2746,92 @@ pub mod Win32 {
                     cbsize: usize,
                     lppreviousvalue: *mut core::ffi::c_void,
                     lpreturnsize: *const usize,
-                ) -> crate::windows_sys::core::BOOL;
+                ) -> BOOL;
                 pub fn WaitForMultipleObjects(
                     ncount: u32,
-                    lphandles: *const super::super::Foundation::HANDLE,
-                    bwaitall: crate::windows_sys::core::BOOL,
+                    lphandles: *const F::HANDLE,
+                    bwaitall: BOOL,
                     dwmilliseconds: u32,
-                ) -> super::super::Foundation::WAIT_EVENT;
+                ) -> F::WAIT_EVENT;
                 pub fn WaitForSingleObject(
-                    hhandle: super::super::Foundation::HANDLE,
+                    hhandle: F::HANDLE,
                     dwmilliseconds: u32,
-                ) -> super::super::Foundation::WAIT_EVENT;
+                ) -> F::WAIT_EVENT;
             }
+            zeroed_default!(
+                PEB,
+                PEB_LDR_DATA,
+                PROCESS_BASIC_INFORMATION,
+                RTL_USER_PROCESS_PARAMETERS,
+                STARTUPINFOW
+            );
         }
         pub mod Time {
-            #[derive(Clone, Copy)]
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
+            #[derive(Clone, Copy, Default)]
             #[repr(C)]
             pub struct TIME_ZONE_INFORMATION {
                 pub Bias: i32,
                 pub StandardName: [u16; 32],
-                pub StandardDate: super::super::Foundation::SYSTEMTIME,
+                pub StandardDate: F::SYSTEMTIME,
                 pub StandardBias: i32,
                 pub DaylightName: [u16; 32],
-                pub DaylightDate: super::super::Foundation::SYSTEMTIME,
+                pub DaylightDate: F::SYSTEMTIME,
                 pub DaylightBias: i32,
             }
-            impl Default for TIME_ZONE_INFORMATION {
-                fn default() -> Self {
-                    unsafe { core::mem::zeroed() }
-                }
-            }
+
             #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn FileTimeToSystemTime(
-                    lpfiletime: *const super::super::Foundation::FILETIME,
-                    lpsystemtime: *mut super::super::Foundation::SYSTEMTIME,
-                ) -> crate::windows_sys::core::BOOL;
+                    lpfiletime: *const F::FILETIME,
+                    lpsystemtime: *mut F::SYSTEMTIME,
+                ) -> BOOL;
                 pub fn GetTimeZoneInformation(
                     lptimezoneinformation: *mut TIME_ZONE_INFORMATION,
                 ) -> u32;
                 pub fn SystemTimeToFileTime(
-                    lpsystemtime: *const super::super::Foundation::SYSTEMTIME,
-                    lpfiletime: *mut super::super::Foundation::FILETIME,
-                ) -> crate::windows_sys::core::BOOL;
+                    lpsystemtime: *const F::SYSTEMTIME,
+                    lpfiletime: *mut F::FILETIME,
+                ) -> BOOL;
                 pub fn SystemTimeToTzSpecificLocalTime(
                     lptimezoneinformation: *const TIME_ZONE_INFORMATION,
-                    lpuniversaltime: *const super::super::Foundation::SYSTEMTIME,
-                    lplocaltime: *mut super::super::Foundation::SYSTEMTIME,
-                ) -> crate::windows_sys::core::BOOL;
+                    lpuniversaltime: *const F::SYSTEMTIME,
+                    lplocaltime: *mut F::SYSTEMTIME,
+                ) -> BOOL;
             }
         }
         pub mod WindowsProgramming {
+            use crate::windows_sys::core::*;
             pub const DRIVE_FIXED: u32 = 3u32;
             #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn GetUserNameW(
-                    lpbuffer: crate::windows_sys::core::PWSTR,
-                    pcbbuffer: *mut u32,
-                ) -> crate::windows_sys::core::BOOL;
+                pub fn GetUserNameW(lpbuffer: PWSTR, pcbbuffer: *mut u32) -> BOOL;
             }
         }
     }
     pub mod UI {
         pub mod Shell {
+            use crate::windows_sys::Win32::Foundation as F;
+            use crate::windows_sys::core::*;
             #[link(
                 name = "api-ms-win-core-path-l1-1-0.dll",
                 kind = "raw-dylib",
                 modifiers = "+verbatim"
             )]
             unsafe extern "system" {
-                pub fn PathCchSkipRoot(
-                    pszpath: crate::windows_sys::core::PCWSTR,
-                    ppszrootend: *mut crate::windows_sys::core::PCWSTR,
-                ) -> crate::windows_sys::core::HRESULT;
+                pub fn PathCchSkipRoot(pszpath: PCWSTR, ppszrootend: *mut PCWSTR) -> HRESULT;
             }
             #[link(name = "shell32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
                 pub fn ShellExecuteW(
-                    hwnd: super::super::Foundation::HWND,
-                    lpoperation: crate::windows_sys::core::PCWSTR,
-                    lpfile: crate::windows_sys::core::PCWSTR,
-                    lpparameters: crate::windows_sys::core::PCWSTR,
-                    lpdirectory: crate::windows_sys::core::PCWSTR,
+                    hwnd: F::HWND,
+                    lpoperation: PCWSTR,
+                    lpfile: PCWSTR,
+                    lpparameters: PCWSTR,
+                    lpdirectory: PCWSTR,
                     nshowcmd: super::WindowsAndMessaging::SHOW_WINDOW_CMD,
-                ) -> super::super::Foundation::HINSTANCE;
+                ) -> F::HINSTANCE;
             }
         }
         pub mod WindowsAndMessaging {
@@ -3283,75 +2878,47 @@ pub mod core {
     pub type PSTR = *mut u8;
     pub type PWSTR = *mut u16;
     pub mod literals {
-        pub const fn decode_utf8_char(bytes: &[u8], mut pos: usize) -> Option<(u32, usize)> {
-            if bytes.len() == pos {
+        pub const fn decode_utf8_char(bytes: &[u8], pos: usize) -> Option<(u32, usize)> {
+            if pos >= bytes.len() {
                 return None;
             }
-            let ch = bytes[pos] as u32;
-            pos += 1;
-            if ch <= 0x7f {
-                return Some((ch, pos));
+            let b0 = bytes[pos] as u32;
+            if b0 <= 0x7f {
+                return Some((b0, pos + 1));
             }
-            if (ch & 0xe0) == 0xc0 {
-                if bytes.len() - pos < 1 {
-                    return None;
-                }
-                let ch2 = bytes[pos] as u32;
-                pos += 1;
-                if (ch2 & 0xc0) != 0x80 {
-                    return None;
-                }
-                let result: u32 = ((ch & 0x1f) << 6) | (ch2 & 0x3f);
-                if result <= 0x7f {
-                    return None;
-                }
-                return Some((result, pos));
+            let (len, mask, min) = if b0 & 0xe0 == 0xc0 {
+                (2, 0x1f, 0x80)
+            } else if b0 & 0xf0 == 0xe0 {
+                (3, 0x0f, 0x800)
+            } else if b0 & 0xf8 == 0xf0 {
+                (4, 0x07, 0x10000)
+            } else {
+                return None;
+            };
+            if bytes.len() - pos < len {
+                return None;
             }
-            if (ch & 0xf0) == 0xe0 {
-                if bytes.len() - pos < 2 {
+            let mut cp = b0 & mask;
+            let mut i = 1;
+            while i < len {
+                let b = bytes[pos + i] as u32;
+                if b & 0xc0 != 0x80 {
                     return None;
                 }
-                let ch2 = bytes[pos] as u32;
-                pos += 1;
-                let ch3 = bytes[pos] as u32;
-                pos += 1;
-                if (ch2 & 0xc0) != 0x80 || (ch3 & 0xc0) != 0x80 {
-                    return None;
-                }
-                let result = ((ch & 0x0f) << 12) | ((ch2 & 0x3f) << 6) | (ch3 & 0x3f);
-                if result <= 0x7ff || (0xd800 <= result && result <= 0xdfff) {
-                    return None;
-                }
-                return Some((result, pos));
+                cp = (cp << 6) | (b & 0x3f);
+                i += 1;
             }
-            if (ch & 0xf8) == 0xf0 {
-                if bytes.len() - pos < 3 {
-                    return None;
-                }
-                let ch2 = bytes[pos] as u32;
-                pos += 1;
-                let ch3 = bytes[pos] as u32;
-                pos += 1;
-                let ch4 = bytes[pos] as u32;
-                pos += 1;
-                if (ch2 & 0xc0) != 0x80 || (ch3 & 0xc0) != 0x80 || (ch4 & 0xc0) != 0x80 {
-                    return None;
-                }
-                let result =
-                    ((ch & 0x07) << 18) | ((ch2 & 0x3f) << 12) | ((ch3 & 0x3f) << 6) | (ch4 & 0x3f);
-                if result <= 0xffff || 0x10ffff < result {
-                    return None;
-                }
-                return Some((result, pos));
+            if cp < min || cp > 0x10ffff || (0xd800 <= cp && cp <= 0xdfff) {
+                return None;
             }
-            None
+            Some((cp, pos + len))
         }
         pub const fn utf16_len(bytes: &[u8]) -> usize {
             let mut pos = 0;
             let mut len = 0;
-            while let Some((code_point, new_pos)) = decode_utf8_char(bytes, pos) {
-                pos = new_pos;
-                len += if code_point <= 0xffff { 1 } else { 2 };
+            while let Some((cp, next)) = decode_utf8_char(bytes, pos) {
+                pos = next;
+                len += if cp <= 0xffff { 1 } else { 2 };
             }
             len
         }

@@ -5,41 +5,22 @@ use crate::ui::{
     style::{Color, Modifier},
 };
 
-const RESET: u8 = 0;
-const BOLD: u8 = 1;
-const DIM: u8 = 2;
-const ITALIC: u8 = 3;
-const UNDERLINED: u8 = 4;
-const SLOW_BLINK: u8 = 5;
-const RAPID_BLINK: u8 = 6;
-const REVERSE: u8 = 7;
-const HIDDEN: u8 = 8;
-const CROSSED_OUT: u8 = 9;
-const NORMAL_INTENSITY: u8 = 22;
-const NO_ITALIC: u8 = 23;
-const NO_UNDERLINE: u8 = 24;
-const NO_BLINK: u8 = 25;
-const NO_REVERSE: u8 = 27;
-const NO_HIDDEN: u8 = 28;
-const NOT_CROSSED_OUT: u8 = 29;
-
 pub(crate) fn move_to(bytes: &mut Vec<u8>, x: u16, y: u16) {
-    write!(bytes, "\x1b[{};{}H", u32::from(y) + 1, u32::from(x) + 1)
-        .expect("writing to a Vec cannot fail");
+    let _ = write!(bytes, "\x1b[{};{}H", u32::from(y) + 1, u32::from(x) + 1);
 }
 
 fn attribute(bytes: &mut Vec<u8>, code: u8) {
-    write!(bytes, "\x1b[{code}m").expect("writing to a Vec cannot fail");
+    let _ = write!(bytes, "\x1b[{code}m");
 }
 
 fn color(bytes: &mut Vec<u8>, layer: u8, color: Color) {
     let index = match color {
         Color::Reset => {
-            write!(bytes, "{}9", layer).expect("writing to a Vec cannot fail");
+            let _ = write!(bytes, "{layer}9");
             return;
         }
-        Color::Rgb(red, green, blue) => {
-            write!(bytes, "{layer}8;2;{red};{green};{blue}").expect("writing to a Vec cannot fail");
+        Color::Rgb(r, g, b) => {
+            let _ = write!(bytes, "{layer}8;2;{r};{g};{b}");
             return;
         }
         Color::Indexed(index) => index,
@@ -60,27 +41,19 @@ fn color(bytes: &mut Vec<u8>, layer: u8, color: Color) {
         Color::LightCyan => 14,
         Color::White => 15,
     };
-    write!(bytes, "{layer}8;5;{index}").expect("writing to a Vec cannot fail");
+    let _ = write!(bytes, "{layer}8;5;{index}");
 }
 
-const FOREGROUND: u8 = 3;
-const BACKGROUND: u8 = 4;
-
-fn colors(
-    bytes: &mut Vec<u8>,
-    foreground: Option<Color>,
-    background: Option<Color>,
-    monochrome: bool,
-) {
+fn colors(bytes: &mut Vec<u8>, fg: Option<Color>, bg: Option<Color>, mono: bool) {
     bytes.extend_from_slice(b"\x1b[");
-    if !monochrome && let Some(foreground) = foreground {
-        color(bytes, FOREGROUND, foreground);
+    if !mono && let Some(fg) = fg {
+        color(bytes, 3, fg);
     }
-    if foreground.is_some() && background.is_some() {
+    if fg.is_some() && bg.is_some() {
         bytes.push(b';');
     }
-    if !monochrome && let Some(background) = background {
-        color(bytes, BACKGROUND, background);
+    if !mono && let Some(bg) = bg {
+        color(bytes, 4, bg);
     }
     bytes.push(b'm');
 }
@@ -88,60 +61,48 @@ fn colors(
 fn modifiers(bytes: &mut Vec<u8>, from: Modifier, to: Modifier) {
     let removed = from - to;
     if removed.contains(Modifier::REVERSED) {
-        attribute(bytes, NO_REVERSE);
+        attribute(bytes, 27);
     }
     let reset_intensity = removed.contains(Modifier::BOLD) || removed.contains(Modifier::DIM);
     if reset_intensity {
-        attribute(bytes, NORMAL_INTENSITY);
+        attribute(bytes, 22);
         if to.contains(Modifier::DIM) {
-            attribute(bytes, DIM);
+            attribute(bytes, 2);
         }
         if to.contains(Modifier::BOLD) {
-            attribute(bytes, BOLD);
+            attribute(bytes, 1);
         }
     }
-    if removed.contains(Modifier::ITALIC) {
-        attribute(bytes, NO_ITALIC);
-    }
-    if removed.contains(Modifier::UNDERLINED) {
-        attribute(bytes, NO_UNDERLINE);
-    }
-    if removed.contains(Modifier::CROSSED_OUT) {
-        attribute(bytes, NOT_CROSSED_OUT);
-    }
-    if removed.contains(Modifier::HIDDEN) {
-        attribute(bytes, NO_HIDDEN);
+    for (flag, code) in [
+        (Modifier::ITALIC, 23),
+        (Modifier::UNDERLINED, 24),
+        (Modifier::CROSSED_OUT, 29),
+        (Modifier::HIDDEN, 28),
+    ] {
+        if removed.contains(flag) {
+            attribute(bytes, code);
+        }
     }
     if removed.contains(Modifier::SLOW_BLINK) || removed.contains(Modifier::RAPID_BLINK) {
-        attribute(bytes, NO_BLINK);
+        attribute(bytes, 25);
     }
     let added = to - from;
-    if added.contains(Modifier::REVERSED) {
-        attribute(bytes, REVERSE);
-    }
-    if added.contains(Modifier::BOLD) && !reset_intensity {
-        attribute(bytes, BOLD);
-    }
-    if added.contains(Modifier::ITALIC) {
-        attribute(bytes, ITALIC);
-    }
-    if added.contains(Modifier::UNDERLINED) {
-        attribute(bytes, UNDERLINED);
-    }
-    if added.contains(Modifier::DIM) && !reset_intensity {
-        attribute(bytes, DIM);
-    }
-    if added.contains(Modifier::CROSSED_OUT) {
-        attribute(bytes, CROSSED_OUT);
-    }
-    if added.contains(Modifier::HIDDEN) {
-        attribute(bytes, HIDDEN);
-    }
-    if added.contains(Modifier::SLOW_BLINK) {
-        attribute(bytes, SLOW_BLINK);
-    }
-    if added.contains(Modifier::RAPID_BLINK) {
-        attribute(bytes, RAPID_BLINK);
+    for (flag, code) in [
+        (Modifier::REVERSED, 7),
+        (Modifier::BOLD, 1),
+        (Modifier::ITALIC, 3),
+        (Modifier::UNDERLINED, 4),
+        (Modifier::DIM, 2),
+        (Modifier::CROSSED_OUT, 9),
+        (Modifier::HIDDEN, 8),
+        (Modifier::SLOW_BLINK, 5),
+        (Modifier::RAPID_BLINK, 6),
+    ] {
+        if added.contains(flag)
+            && !(reset_intensity && matches!(flag, Modifier::BOLD | Modifier::DIM))
+        {
+            attribute(bytes, code);
+        }
     }
 }
 
@@ -151,27 +112,16 @@ pub(crate) fn draw<'a>(
     cells: impl Iterator<Item = (u16, u16, &'a Cell)>,
     monochrome: bool,
 ) -> bool {
-    let mut foreground = Color::Reset;
-    let mut background = Color::Reset;
-    let mut modifier = Modifier::empty();
+    let (mut fg, mut bg, mut modifier) = (Color::Reset, Color::Reset, Modifier::empty());
     let mut last: Option<(u16, u16, bool)> = None;
     let mut rows = None;
     for (x, y, cell) in cells {
-        rows = match rows {
-            None => Some((y, false)),
-            Some((row, many)) => Some((row, many || row != y)),
-        };
+        rows = Some(rows.map_or((y, false), |(row, many)| (row, many || row != y)));
         match last {
-            Some((column, row, _)) if row == y && column.checked_add(1) == Some(x) => {}
-            Some((column, row, true)) if row == y && column < x => {
-                let gap = screen.index_of(column + 1, y)..screen.index_of(x, y);
-                advance(
-                    bytes,
-                    &screen.content[gap],
-                    x,
-                    y,
-                    (foreground, background, modifier),
-                );
+            Some((col, row, _)) if row == y && col.checked_add(1) == Some(x) => {}
+            Some((col, row, true)) if row == y && col < x => {
+                let gap = screen.index_of(col + 1, y)..screen.index_of(x, y);
+                advance(bytes, &screen.content[gap], x, y, (fg, bg, modifier));
             }
             _ => move_to(bytes, x, y),
         }
@@ -180,20 +130,19 @@ pub(crate) fn draw<'a>(
             modifiers(bytes, modifier, cell.modifier);
             modifier = cell.modifier;
         }
-        if cell.fg != foreground || cell.bg != background {
+        if cell.fg != fg || cell.bg != bg {
             colors(
                 bytes,
-                (cell.fg != foreground).then_some(cell.fg),
-                (cell.bg != background).then_some(cell.bg),
+                (cell.fg != fg).then_some(cell.fg),
+                (cell.bg != bg).then_some(cell.bg),
                 monochrome,
             );
-            foreground = cell.fg;
-            background = cell.bg;
+            (fg, bg) = (cell.fg, cell.bg);
         }
         bytes.extend_from_slice(cell.symbol_bytes());
     }
-    if foreground != Color::Reset || background != Color::Reset || !modifier.is_empty() {
-        attribute(bytes, RESET);
+    if fg != Color::Reset || bg != Color::Reset || !modifier.is_empty() {
+        attribute(bytes, 0);
     }
     rows.is_some_and(|(_, many)| many)
 }
@@ -202,18 +151,18 @@ fn advance(bytes: &mut Vec<u8>, gap: &[Cell], x: u16, y: u16, style: (Color, Col
     let forward = gap.len();
     let jump = 4 + digits(u32::from(y) + 1) + digits(u32::from(x) + 1);
     let step = 3 + digits(forward as u32);
-    let fill = gap.iter().try_fold(0, |length, cell| {
+    let fill = gap.iter().try_fold(0, |len, cell| {
         (cell.cell_width() == 1 && (cell.fg, cell.bg, cell.modifier) == style)
-            .then(|| length + cell.symbol_bytes().len())
+            .then(|| len + cell.symbol_bytes().len())
     });
     match fill {
-        Some(length) if length <= jump.min(step) => {
+        Some(len) if len <= jump.min(step) => {
             for cell in gap {
                 bytes.extend_from_slice(cell.symbol_bytes());
             }
         }
         _ if step < jump => {
-            write!(bytes, "\x1b[{forward}C").expect("writing to a Vec cannot fail");
+            let _ = write!(bytes, "\x1b[{forward}C");
         }
         _ => move_to(bytes, x, y),
     }
@@ -227,10 +176,10 @@ const fn digits(value: u32) -> usize {
 }
 
 pub(crate) fn scroll(bytes: &mut Vec<u8>, top: u16, bottom: u16, lines: u16, up: bool) {
-    write!(bytes, "\x1b[{};{}r", u32::from(top) + 1, bottom).expect("writing to a Vec cannot fail");
+    let _ = write!(bytes, "\x1b[{};{}r", u32::from(top) + 1, bottom);
     move_to(bytes, 0, top);
-    let operation = if up { 'M' } else { 'L' };
-    write!(bytes, "\x1b[{lines}{operation}\x1b[r").expect("writing to a Vec cannot fail");
+    let op = if up { 'M' } else { 'L' };
+    let _ = write!(bytes, "\x1b[{lines}{op}\x1b[r");
 }
 
 pub const BEGIN_SYNCHRONIZED_UPDATE: &str = "\x1b[?2026h";
@@ -259,6 +208,9 @@ pub const CURSOR_DEFAULT: &str = "\x1b[0 q";
 pub const CURSOR_BLOCK: &str = "\x1b[2 q";
 pub const CURSOR_UNDERLINE: &str = "\x1b[4 q";
 pub const CURSOR_BAR: &str = "\x1b[6 q";
+pub const CLEAR_LINE: &str = "\x1b[2K";
+pub const CLEAR_BELOW: &str = "\x1b[J";
+pub const RESET_ATTRIBUTES: &str = "\x1b[0m";
 
 pub(crate) const fn cursor_style(style: super::CursorStyle) -> &'static str {
     match style {
@@ -268,41 +220,26 @@ pub(crate) const fn cursor_style(style: super::CursorStyle) -> &'static str {
         super::CursorStyle::Bar => CURSOR_BAR,
     }
 }
-pub const CLEAR_LINE: &str = "\x1b[2K";
-pub const CLEAR_BELOW: &str = "\x1b[J";
-pub const RESET_ATTRIBUTES: &str = "\x1b[0m";
 
-const BASE64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const BASE64_PADDING: u8 = b'=';
-const SEXTET_MASK: u32 = 0b11_1111;
-
-const PROGRAM_STATUS_SEGMENT_BYTES: usize = 32;
-const PROGRAM_STATUS_ID_BYTES: usize = 128;
-const PROGRAM_STATUS_ID_DEPTH: usize = 8;
 const PROGRAM_STATUS_TITLE_BYTES: usize = 192;
 const PROGRAM_STATUS_MESSAGE_BYTES: usize = 2048;
 const PROGRAM_STATUS_SEQUENCE_BYTES: usize = 4096;
 pub(crate) const PROGRAM_STATUS_MAX_RECORDS: usize = 256;
 
 fn status_segment(segment: &str) -> bool {
-    (1..=PROGRAM_STATUS_SEGMENT_BYTES).contains(&segment.len())
+    (1..=32).contains(&segment.len())
         && segment
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.+-".contains(&byte))
+            .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
 }
 
 pub(crate) fn reportable_status_child(id: &str, report: &super::ProgramStatusRecord) -> bool {
-    if id.len() > PROGRAM_STATUS_ID_BYTES
-        || id.split('/').count() > PROGRAM_STATUS_ID_DEPTH
-        || !id.split('/').all(status_segment)
-    {
+    if id.len() > 128 || id.split('/').count() > 8 || !id.split('/').all(status_segment) {
         nanocode_trace::warn!(target: "nanocode", %id, "invalid OSC 7501 record ID");
         return false;
     }
-    let title = reportable_status_text("title", &report.title, PROGRAM_STATUS_TITLE_BYTES);
-    let message = reportable_status_text("msg", &report.message, PROGRAM_STATUS_MESSAGE_BYTES);
-    title && message
+    reportable_status_text("title", &report.title, PROGRAM_STATUS_TITLE_BYTES)
+        && reportable_status_text("msg", &report.message, PROGRAM_STATUS_MESSAGE_BYTES)
 }
 
 fn reportable_status_text(key: &str, value: &str, limit: usize) -> bool {
@@ -336,13 +273,15 @@ pub(super) fn program_status(
         ProgramStatus::Error => "error",
     };
     let start = bytes.len();
-    assert!(write!(bytes, "\x1b]7501;state={state}").is_ok());
+    let _ = write!(bytes, "\x1b]7501;state={state}");
     match address {
         StatusAddress::Root(app) => {
             assert!(status_segment(app), "invalid program status app");
-            assert!(write!(bytes, ":app={app}").is_ok());
+            let _ = write!(bytes, ":app={app}");
         }
-        StatusAddress::Child(id) => assert!(write!(bytes, ":id={id}").is_ok()),
+        StatusAddress::Child(id) => {
+            let _ = write!(bytes, ":id={id}");
+        }
     }
     for (key, value, limit) in [
         ("title", &report.title, PROGRAM_STATUS_TITLE_BYTES),
@@ -360,16 +299,13 @@ pub(super) fn program_status(
 
 pub(crate) fn clear_status_child(bytes: &mut Vec<u8>, id: &str) {
     let start = bytes.len();
-    assert!(write!(bytes, "\x1b]7501;state=clear:id={id}").is_ok());
-    bytes.extend_from_slice(b"\x1b\\");
+    let _ = write!(bytes, "\x1b]7501;state=clear:id={id}\x1b\\");
     debug_assert!(bytes.len() - start <= PROGRAM_STATUS_SEQUENCE_BYTES);
 }
 
 pub(super) fn reportable_title(title: Option<&str>) -> Option<&str> {
-    title.filter(|title| {
-        !title.is_empty()
-            && title.len() <= PROGRAM_STATUS_TITLE_BYTES
-            && !title.chars().any(char::is_control)
+    title.filter(|t| {
+        !t.is_empty() && t.len() <= PROGRAM_STATUS_TITLE_BYTES && !t.chars().any(char::is_control)
     })
 }
 
@@ -392,16 +328,12 @@ pub(crate) fn notification(
         Some(title) => format!("{state}: {title}"),
         None => state.to_owned(),
     };
-    match alert {
+    let _ = match alert {
         Alert::Osc9 => write!(bytes, "\x1b]9;{app}: {body}\x07"),
         Alert::Osc777 => write!(bytes, "\x1b]777;notify;{app};{body}\x07"),
         Alert::Bell => write!(bytes, "\x07"),
-    }
-    .expect("writing to a Vec cannot fail");
+    };
 }
-
-const PROGRAM_RESUME_BYTES: usize = 2048;
-const PROGRAM_RESUME_ARGUMENTS: usize = 64;
 
 pub(crate) fn program_resume(
     bytes: &mut Vec<u8>,
@@ -413,20 +345,20 @@ pub(crate) fn program_resume(
     let reportable = |text: &str| !text.chars().any(char::is_control);
     let command = match resume {
         super::ProgramResume::Command { argv, cwd }
-            if argv.len() <= PROGRAM_RESUME_ARGUMENTS
+            if argv.len() <= 64
                 && argv
                     .first()
-                    .is_some_and(|program| !program.is_empty() && !program.starts_with('-'))
-                && argv.iter().all(|argument| reportable(argument))
+                    .is_some_and(|p| !p.is_empty() && !p.starts_with('-'))
+                && argv.iter().all(|a| reportable(a))
                 && cwd.starts_with('/')
                 && reportable(cwd) =>
         {
             let mut command = String::from(":argv=");
-            for (index, argument) in argv.iter().enumerate() {
+            for (index, arg) in argv.iter().enumerate() {
                 if index > 0 {
                     command.push(',');
                 }
-                nanocode_sys::base64::STANDARD.encode_string(argument, &mut command);
+                nanocode_sys::base64::STANDARD.encode_string(arg, &mut command);
             }
             command.push_str(":cwd=");
             nanocode_sys::base64::STANDARD.encode_string(cwd, &mut command);
@@ -437,7 +369,7 @@ pub(crate) fn program_resume(
     let start = bytes.len();
     if let Some(command) = &command {
         resume_report(bytes, token, pid, time, command);
-        if bytes.len() - start <= PROGRAM_RESUME_BYTES {
+        if bytes.len() - start <= 2048 {
             return;
         }
         bytes.truncate(start);
@@ -451,30 +383,16 @@ fn resume_report(bytes: &mut Vec<u8>, token: &str, pid: u32, time: u64, keys: &s
     hash.update(body.as_bytes());
     hash.update(b":");
     hash.update(token.as_bytes());
-    write!(bytes, "\x1b]7577;{body}:mac=").expect("writing to a Vec cannot fail");
+    let _ = write!(bytes, "\x1b]7577;{body}:mac=");
     for byte in hash.finalize() {
-        write!(bytes, "{byte:02x}").expect("writing to a Vec cannot fail");
+        let _ = write!(bytes, "{byte:02x}");
     }
     bytes.extend_from_slice(b"\x1b\\");
 }
 
 pub(crate) fn copy_to_clipboard(bytes: &mut Vec<u8>, text: &str) {
-    bytes.extend_from_slice(b"\x1b]52;c;");
-    for chunk in text.as_bytes().chunks(3) {
-        let group = chunk
-            .iter()
-            .enumerate()
-            .fold(0_u32, |group, (index, byte)| {
-                group | u32::from(*byte) << (16 - 8 * index)
-            });
-        for index in 0..4 {
-            if index <= chunk.len() {
-                let sextet = (group >> (18 - 6 * index)) & SEXTET_MASK;
-                bytes.push(BASE64_ALPHABET[sextet as usize]);
-            } else {
-                bytes.push(BASE64_PADDING);
-            }
-        }
-    }
-    bytes.extend_from_slice(b"\x1b\\");
+    let mut encoded = String::from("\x1b]52;c;");
+    nanocode_sys::base64::STANDARD.encode_string(text, &mut encoded);
+    encoded.push_str("\x1b\\");
+    bytes.extend_from_slice(encoded.as_bytes());
 }

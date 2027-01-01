@@ -1,3 +1,5 @@
+use std::{borrow::Cow, sync::Arc, time::Duration};
+
 use nanocode_tool_contracts::ToolDefinition;
 use nanocode_types_core::responses::CustomToolFormat;
 use serde_json::{Value, json};
@@ -29,13 +31,14 @@ pub fn exec_spec(
     code_mode_only: bool,
     compact: bool,
 ) -> ToolDefinition {
-    exec_spec_with(
+    exec_spec_for(
         definitions,
         provider_summaries,
         has_deferred_tools,
         code_mode_only,
         compact,
         &description::ExecLayout::default(),
+        false,
     )
 }
 
@@ -85,7 +88,7 @@ fn exec_spec_for(
     layout: &description::ExecLayout,
     prefer_direct: bool,
 ) -> ToolDefinition {
-    static LAST: std::sync::OnceLock<nanocode_sync::Atom<Option<std::sync::Arc<ExecSpec>>>> =
+    static LAST: std::sync::OnceLock<nanocode_sync::Atom<Option<Arc<ExecSpec>>>> =
         std::sync::OnceLock::new();
     let last = LAST.get_or_init(nanocode_sync::Atom::default);
     let flags = (
@@ -120,7 +123,7 @@ fn exec_spec_for(
         ),
         CustomToolFormat::grammar("lark", GRAMMAR),
     );
-    last.set(Some(std::sync::Arc::new(ExecSpec {
+    last.set(Some(Arc::new(ExecSpec {
         definitions: definitions.to_vec(),
         provider_summaries: provider_summaries.to_vec(),
         flags,
@@ -130,19 +133,19 @@ fn exec_spec_for(
     spec
 }
 
-pub const DEFAULT_YIELD: std::time::Duration = std::time::Duration::from_secs(10);
+pub const DEFAULT_YIELD: Duration = Duration::from_secs(10);
 
 pub fn wait_spec() -> ToolDefinition {
     static SPEC: std::sync::LazyLock<ToolDefinition> =
-        std::sync::LazyLock::new(|| wait_spec_yielding(DEFAULT_YIELD));
+        std::sync::LazyLock::new(|| wait_spec_with(DEFAULT_YIELD, None));
     SPEC.clone()
 }
 
-pub fn wait_spec_yielding(after: std::time::Duration) -> ToolDefinition {
+pub fn wait_spec_yielding(after: Duration) -> ToolDefinition {
     wait_spec_with(after, None)
 }
 
-pub fn wait_spec_with(after: std::time::Duration, budget: Option<usize>) -> ToolDefinition {
+pub fn wait_spec_with(after: Duration, budget: Option<usize>) -> ToolDefinition {
     let after = after.as_millis();
     let (budget_line, budget_schema) = budget.map_or_else(
         || {
@@ -161,30 +164,15 @@ pub fn wait_spec_with(after: std::time::Duration, budget: Option<usize>) -> Tool
     ToolDefinition::function(
         "wait",
         format!(
-            "Waits on a yielded `exec` cell and returns new output or completion.\n- Use `wait` only after `exec` returns `Script running with cell ID ...`.\n- `cell_id` identifies the running `exec` cell to resume.\n- `yield_time_ms` controls how long to wait for more output before yielding again. Defaults to {after} ms.\n- `max_tokens` limits how much new output this wait call returns. {budget_line}\n- `terminate: true` stops the running cell; false or omitted waits for output.\n- `wait` returns only the new output since the last yield, or the final completion or termination result for that cell.\n- If the cell is still running, `wait` may yield again with the same `cell_id`.\n- If the cell has already finished, `wait` returns the completed result and closes the cell.\n\
-             - Finish or terminate yielded cells before ending the turn. Do not rely on a later \
-             turn to resume a cell or recover unread output. Separate background shell processes \
-             can outlive the cell."
+            "Waits on a yielded `exec` cell and returns new output or completion.\n- Use `wait` only after `exec` returns `Script running with cell ID ...`.\n- `cell_id` identifies the running `exec` cell to resume.\n- `yield_time_ms` controls how long to wait for more output before yielding again. Defaults to {after} ms.\n- `max_tokens` limits how much new output this wait call returns. {budget_line}\n- `terminate: true` stops the running cell; false or omitted waits for output.\n- `wait` returns only the new output since the last yield, or the final completion or termination result for that cell.\n- If the cell is still running, `wait` may yield again with the same `cell_id`.\n- If the cell has already finished, `wait` returns the completed result and closes the cell.\n- Finish or terminate yielded cells before ending the turn. Do not rely on a later turn to resume a cell or recover unread output. Separate background shell processes can outlive the cell."
         ),
         json!({
             "type": "object",
             "properties": {
-                "cell_id": {
-                    "type": "string",
-                    "description": "Identifier of the running exec cell."
-                },
-                "max_tokens": {
-                    "type": "number",
-                    "description": budget_schema
-                },
-                "terminate": {
-                    "type": "boolean",
-                    "description": "True stops the running exec cell; false or omitted waits for output."
-                },
-                "yield_time_ms": {
-                    "type": "number",
-                    "description": format!("Wait before yielding more output. Defaults to {after} ms.")
-                }
+                "cell_id": { "type": "string", "description": "Identifier of the running exec cell." },
+                "max_tokens": { "type": "number", "description": budget_schema },
+                "terminate": { "type": "boolean", "description": "True stops the running exec cell; false or omitted waits for output." },
+                "yield_time_ms": { "type": "number", "description": format!("Wait before yielding more output. Defaults to {after} ms.") }
             },
             "required": ["cell_id"],
             "additionalProperties": false
@@ -208,7 +196,7 @@ pub fn exec_spec_budgeted(spec: ToolDefinition, tokens: usize) -> ToolDefinition
     spec.with_description(description)
 }
 
-pub fn exec_spec_yielding(spec: ToolDefinition, after: std::time::Duration) -> ToolDefinition {
+pub fn exec_spec_yielding(spec: ToolDefinition, after: Duration) -> ToolDefinition {
     let (default, after) = (DEFAULT_YIELD.as_millis(), after.as_millis());
     let description = spec
         .description()
@@ -245,9 +233,7 @@ pub fn unchanged_yield(text: &str, previous: Option<&str>) -> bool {
     let Some(running) = still_running(body) else {
         return false;
     };
-    if !running.contains(RUNNING_OUTPUT)
-        && running.lines().skip(1).all(|line| line.starts_with("- "))
-    {
+    if !running.contains(RUNNING_OUTPUT) && running.lines().skip(1).all(|l| l.starts_with("- ")) {
         return true;
     }
     previous
@@ -284,23 +270,21 @@ fn steady(listing: &str) -> Vec<String> {
         })
         .collect()
 }
+
 pub(crate) const MAX_JS_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
 
 pub(crate) fn integer_value(value: &Value) -> Result<u64, String> {
     let integer = match value {
-        Value::Number(number) => number.as_u64().or_else(|| {
-            number
-                .as_f64()
-                .filter(|float| {
-                    float.fract() == 0.0 && (0.0..=MAX_JS_SAFE_INTEGER as f64).contains(float)
-                })
-                .map(|float| float as u64)
+        Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.fract() == 0.0 && (0.0..=MAX_JS_SAFE_INTEGER as f64).contains(f))
+                .map(|f| f as u64)
         }),
-        Value::String(text) => text.trim().parse::<u64>().ok(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
         _ => None,
     };
     integer
-        .filter(|integer| *integer <= MAX_JS_SAFE_INTEGER)
+        .filter(|n| *n <= MAX_JS_SAFE_INTEGER)
         .ok_or_else(|| format!("expected a non-negative safe integer, got {value}"))
 }
 
@@ -325,37 +309,22 @@ pub(crate) struct WaitArguments {
 
 pub(crate) fn wait_arguments(input: &str) -> Result<(WaitArguments, u64), String> {
     let arguments = serde_json::from_str::<WaitArguments>(input)
-        .map_err(|error| format!("failed to parse wait arguments: {error}"))?;
+        .map_err(|e| format!("failed to parse wait arguments: {e}"))?;
     let cell_id = arguments
         .cell_id
         .parse::<u64>()
-        .map_err(|error| format!("invalid exec cell ID `{}`: {error}", arguments.cell_id))?;
+        .map_err(|e| format!("invalid exec cell ID `{}`: {e}", arguments.cell_id))?;
     Ok((arguments, cell_id))
 }
 
 fn cell_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     match <Value as serde::Deserialize>::deserialize(deserializer)? {
-        Value::String(text) => Ok(text),
-        Value::Number(number) => Ok(number.to_string()),
+        Value::String(s) => Ok(s),
+        Value::Number(n) => Ok(n.to_string()),
         other => Err(serde::de::Error::custom(format!(
             "expected an exec cell ID, got {other}"
         ))),
     }
-}
-
-fn optional_integer<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<usize>, D::Error> {
-    match <Value as serde::Deserialize>::deserialize(deserializer)? {
-        Value::Null => Ok(None),
-        value => integer_value(&value)
-            .map(|integer| Some(token_budget(integer)))
-            .map_err(serde::de::Error::custom),
-    }
-}
-
-pub(crate) fn token_budget(tokens: u64) -> usize {
-    usize::try_from(tokens).unwrap_or(usize::MAX)
 }
 
 fn requested_yield<'de, D: serde::Deserializer<'de>>(
@@ -367,6 +336,16 @@ fn requested_yield<'de, D: serde::Deserializer<'de>>(
             .map(Some)
             .map_err(serde::de::Error::custom),
     }
+}
+
+fn optional_integer<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    Ok(requested_yield(deserializer)?.map(token_budget))
+}
+
+pub(crate) fn token_budget(tokens: u64) -> usize {
+    usize::try_from(tokens).unwrap_or(usize::MAX)
 }
 
 fn optional_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -383,20 +362,20 @@ pub fn source_with_options<'a>(
     source: &'a str,
     yield_time_ms: Option<&Value>,
     max_output_tokens: Option<&Value>,
-) -> Result<std::borrow::Cow<'a, str>, String> {
+) -> Result<Cow<'a, str>, String> {
     let mut pragma = serde_json::Map::new();
     for (name, value) in [
         ("yield_time_ms", yield_time_ms),
         ("max_output_tokens", max_output_tokens),
     ] {
-        if let Some(value) = value.filter(|value| !value.is_null()) {
+        if let Some(value) = value.filter(|v| !v.is_null()) {
             let integer =
-                integer_value(value).map_err(|error| format!("exec argument `{name}`: {error}"))?;
+                integer_value(value).map_err(|e| format!("exec argument `{name}`: {e}"))?;
             pragma.insert(name.into(), integer.into());
         }
     }
     if pragma.is_empty() {
-        return Ok(std::borrow::Cow::Borrowed(source));
+        return Ok(Cow::Borrowed(source));
     }
     if source.trim_start().starts_with(EXEC_PRAGMA_PREFIX) {
         return Err(
@@ -404,87 +383,71 @@ pub fn source_with_options<'a>(
                 .to_owned(),
         );
     }
-    Ok(std::borrow::Cow::Owned(format!(
+    Ok(Cow::Owned(format!(
         "{EXEC_PRAGMA_PREFIX} {}\n{source}",
         Value::Object(pragma)
     )))
 }
 
-fn yield_ms(after: std::time::Duration) -> Value {
+fn yield_ms(after: Duration) -> Value {
     u64::try_from(after.as_millis()).unwrap_or(u64::MAX).into()
 }
 
-pub fn source_yielding(source: &str, after: std::time::Duration) -> std::borrow::Cow<'_, str> {
+fn source_with_default<'a>(source: &'a str, key: &str, value: Value) -> Cow<'a, str> {
     let (first, rest) = source.split_once('\n').unwrap_or((source, ""));
     let Some(pragma) = first.trim_start().strip_prefix(EXEC_PRAGMA_PREFIX) else {
         if source.trim().is_empty() || json_wrapper_key(source).is_some() {
-            return std::borrow::Cow::Borrowed(source);
+            return Cow::Borrowed(source);
         }
-        return std::borrow::Cow::Owned(format!(
+        return Cow::Owned(format!(
             "{EXEC_PRAGMA_PREFIX} {}\n{source}",
-            json!({ "yield_time_ms": yield_ms(after) })
+            json!({ key: value })
         ));
     };
     match serde_json::from_str(pragma) {
-        Ok(Value::Object(mut pragma)) if pragma.get("yield_time_ms").is_none_or(Value::is_null) => {
-            pragma.insert("yield_time_ms".into(), yield_ms(after));
-            std::borrow::Cow::Owned(format!(
+        Ok(Value::Object(mut pragma)) if pragma.get(key).is_none_or(Value::is_null) => {
+            pragma.insert(key.into(), value);
+            Cow::Owned(format!(
                 "{EXEC_PRAGMA_PREFIX} {}\n{rest}",
                 Value::Object(pragma)
             ))
         }
-        _ => std::borrow::Cow::Borrowed(source),
+        _ => Cow::Borrowed(source),
     }
 }
 
-pub fn source_budgeted(source: &str, tokens: usize) -> std::borrow::Cow<'_, str> {
-    let (first, rest) = source.split_once('\n').unwrap_or((source, ""));
-    let Some(pragma) = first.trim_start().strip_prefix(EXEC_PRAGMA_PREFIX) else {
-        if source.trim().is_empty() || json_wrapper_key(source).is_some() {
-            return std::borrow::Cow::Borrowed(source);
-        }
-        return std::borrow::Cow::Owned(format!(
-            "{EXEC_PRAGMA_PREFIX} {}\n{source}",
-            json!({ "max_output_tokens": tokens })
-        ));
-    };
-    match serde_json::from_str(pragma) {
-        Ok(Value::Object(mut pragma))
-            if pragma.get("max_output_tokens").is_none_or(Value::is_null) =>
-        {
-            pragma.insert("max_output_tokens".into(), tokens.into());
-            std::borrow::Cow::Owned(format!(
-                "{EXEC_PRAGMA_PREFIX} {}\n{rest}",
-                Value::Object(pragma)
-            ))
-        }
-        _ => std::borrow::Cow::Borrowed(source),
-    }
+pub fn source_yielding(source: &str, after: Duration) -> Cow<'_, str> {
+    source_with_default(source, "yield_time_ms", yield_ms(after))
 }
 
-pub fn wait_budgeted(input: &str, tokens: usize) -> std::borrow::Cow<'_, str> {
+pub fn source_budgeted(source: &str, tokens: usize) -> Cow<'_, str> {
+    source_with_default(source, "max_output_tokens", tokens.into())
+}
+
+fn wait_with_default<'a>(
+    input: &'a str,
+    key: &str,
+    value: Value,
+    skip_if_terminate: bool,
+) -> Cow<'a, str> {
     match serde_json::from_str(input) {
-        Ok(Value::Object(mut arguments))
-            if arguments.get("max_tokens").is_none_or(Value::is_null) =>
+        Ok(Value::Object(mut args))
+            if args.get(key).is_none_or(Value::is_null)
+                && (!skip_if_terminate || args.get("terminate") != Some(&Value::Bool(true))) =>
         {
-            arguments.insert("max_tokens".into(), tokens.into());
-            std::borrow::Cow::Owned(Value::Object(arguments).to_string())
+            args.insert(key.into(), value);
+            Cow::Owned(Value::Object(args).to_string())
         }
-        _ => std::borrow::Cow::Borrowed(input),
+        _ => Cow::Borrowed(input),
     }
 }
 
-pub fn wait_yielding(input: &str, after: std::time::Duration) -> std::borrow::Cow<'_, str> {
-    match serde_json::from_str(input) {
-        Ok(Value::Object(mut arguments))
-            if arguments.get("yield_time_ms").is_none_or(Value::is_null)
-                && arguments.get("terminate") != Some(&Value::Bool(true)) =>
-        {
-            arguments.insert("yield_time_ms".into(), yield_ms(after));
-            std::borrow::Cow::Owned(Value::Object(arguments).to_string())
-        }
-        _ => std::borrow::Cow::Borrowed(input),
-    }
+pub fn wait_budgeted(input: &str, tokens: usize) -> Cow<'_, str> {
+    wait_with_default(input, "max_tokens", tokens.into(), false)
+}
+
+pub fn wait_yielding(input: &str, after: Duration) -> Cow<'_, str> {
+    wait_with_default(input, "yield_time_ms", yield_ms(after), true)
 }
 
 const WRAPPER_KEYS: [&str; 2] = ["input", "code"];
@@ -494,8 +457,8 @@ pub fn json_wrapper_key(source: &str) -> Option<&'static str> {
     let rest = source.trim_start().strip_prefix('{')?.trim_start();
     WRAPPER_KEYS.into_iter().find(|key| {
         rest.strip_prefix('"')
-            .and_then(|rest| rest.strip_prefix(key))
-            .and_then(|rest| rest.strip_prefix('"'))
-            .is_some_and(|rest| rest.trim_start().starts_with(':'))
+            .and_then(|r| r.strip_prefix(key))
+            .and_then(|r| r.strip_prefix('"'))
+            .is_some_and(|r| r.trim_start().starts_with(':'))
     })
 }

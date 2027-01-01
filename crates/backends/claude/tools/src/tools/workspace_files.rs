@@ -1,5 +1,6 @@
 use crate::tools::{
-    SessionEnvironment, ToolContent, ToolOutput, media::MediaReadOptions, text_files::Known,
+    SessionEnvironment, ToolContent, ToolOutput, ToolResultBlock, media::MediaReadOptions,
+    text_files::Known,
 };
 use nanocode_sync::Atom;
 use serde_json::Value;
@@ -7,7 +8,7 @@ use std::{
     collections::HashMap,
     fs,
     hash::Hasher as _,
-    io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
+    io::{BufRead as _, BufReader, ErrorKind, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Component, Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -38,59 +39,49 @@ pub struct ClaudeWorkspaceFiles {
     reads: Arc<Atom<HashMap<PathBuf, Seen>>>,
 }
 
+fn canon(path: &Path, label: &str) -> Result<PathBuf, String> {
+    fs::canonicalize(path).map_err(|e| format!("{label}: {e}"))
+}
+
 impl ClaudeWorkspaceFiles {
-    pub fn new(root: impl AsRef<Path>) -> Result<Self, String> {
-        let given = root.as_ref();
-        let root = fs::canonicalize(given).map_err(|e| format!("workspace root: {e}"))?;
-        if !root.is_dir() {
-            return Err("workspace root is not a directory".into());
-        }
-        Ok(Self {
-            base: root.clone(),
-            confined: false,
+    fn init(root: PathBuf, base: PathBuf, confined: bool) -> Self {
+        Self {
             root,
+            base,
+            confined,
             media: MediaReadOptions::default(),
             read_first: false,
             read_token_budget: usize::MAX,
             reads: Arc::default(),
-        })
+        }
+    }
+
+    fn canonical_dir(dir: &Path, label: &str) -> Result<PathBuf, String> {
+        let real = canon(dir, label)?;
+        if !real.is_dir() {
+            return Err(format!("{label} is not a directory"));
+        }
+        Ok(real)
+    }
+
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, String> {
+        let root = Self::canonical_dir(root.as_ref(), "workspace root")?;
+        Ok(Self::init(root.clone(), root, false))
     }
 
     pub fn machine(directory: impl AsRef<Path>) -> Result<Self, String> {
-        let base = fs::canonicalize(directory.as_ref()).map_err(|e| format!("directory: {e}"))?;
-        if !base.is_dir() {
-            return Err("directory is not a directory".into());
-        }
+        let base = Self::canonical_dir(directory.as_ref(), "directory")?;
         let root = base
             .ancestors()
             .last()
             .ok_or("directory has no filesystem root")?
             .to_path_buf();
-        Ok(Self {
-            root,
-            base,
-            confined: false,
-            media: MediaReadOptions::default(),
-            read_first: false,
-            read_token_budget: usize::MAX,
-            reads: Arc::default(),
-        })
+        Ok(Self::init(root, base, false))
     }
 
     pub fn confined(directory: impl AsRef<Path>) -> Result<Self, String> {
-        let base = fs::canonicalize(directory.as_ref()).map_err(|e| format!("directory: {e}"))?;
-        if !base.is_dir() {
-            return Err("directory is not a directory".into());
-        }
-        Ok(Self {
-            root: base.clone(),
-            base,
-            confined: true,
-            media: MediaReadOptions::default(),
-            read_first: false,
-            read_token_budget: usize::MAX,
-            reads: Arc::default(),
-        })
+        let base = Self::canonical_dir(directory.as_ref(), "directory")?;
+        Ok(Self::init(base.clone(), base, true))
     }
 
     fn inside(&self, real: PathBuf) -> Result<PathBuf, String> {
@@ -112,7 +103,7 @@ impl ClaudeWorkspaceFiles {
         let real = loop {
             match fs::canonicalize(existing) {
                 Ok(real) => break real,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
                     existing = existing.parent().ok_or("file has no parent")?;
                 }
                 Err(e) => return Err(format!("parent: {e}")),
@@ -124,7 +115,7 @@ impl ClaudeWorkspaceFiles {
             .map_err(|e| format!("parent: {e}"))?;
         if missing
             .components()
-            .all(|component| matches!(component, Component::Normal(_)))
+            .all(|c| matches!(c, Component::Normal(_)))
         {
             Ok(())
         } else {
@@ -169,16 +160,13 @@ impl ClaudeWorkspaceFiles {
         match output.content {
             ToolContent::Text(text) if output.is_error => Err(text),
             ToolContent::Text(text) => Ok(text),
-            ToolContent::Blocks(blocks) => {
-                let mut text = String::new();
-                for block in blocks {
-                    match block {
-                        crate::tools::ToolResultBlock::Text { text: part } => text.push_str(&part),
-                        _ => return Err("Read returned media; use execute_output to preserve native Claude content blocks".into()),
-                    }
+            ToolContent::Blocks(blocks) => blocks.into_iter().try_fold(String::new(), |mut acc, b| match b {
+                ToolResultBlock::Text { text } => {
+                    acc.push_str(&text);
+                    Ok(acc)
                 }
-                Ok(text)
-            }
+                _ => Err("Read returned media; use execute_output to preserve native Claude content blocks".into()),
+            }),
         }
     }
 
@@ -192,51 +180,43 @@ impl ClaudeWorkspaceFiles {
         input: Value,
         session: Option<SessionEnvironment>,
     ) -> Result<ToolOutput, String> {
-        let this = self.clone();
-        let name = name.to_owned();
+        let (this, name) = (self.clone(), name.to_owned());
         nanocode_platform::spawn_blocking(move || {
-            let mut media = None;
             if name == "Read" {
-                let fields = input.as_object().ok_or("Read input must be an object")?;
-                if let Some(key) = fields.keys().find(|k| {
-                    !["file_path", "offset", "limit", "pages", "allow_large"].contains(&k.as_str())
-                }) {
-                    return Err(format!("unsupported Read option: {key}"));
+                if !input.is_object() {
+                    return Err("Read input must be an object".into());
                 }
+                super::text_files::check("Read", &input)?;
                 if input.get("allow_large").is_some_and(|v| !v.is_boolean()) {
                     return Err("allow_large must be a boolean".into());
                 }
                 let file_path = Self::field(&input, "file_path")?;
-                if let Some(error) = super::text_files::binary(file_path) {
-                    return Err(error);
+                if let Some(err) = super::text_files::binary(file_path) {
+                    return Err(err);
                 }
-                if let Some(error) = this.unreadable(file_path)? {
-                    return Ok(ToolOutput::error(error));
+                if let Some(err) = this.unreadable(file_path)? {
+                    return Ok(ToolOutput::error(err));
                 }
                 let (_, path) = this.file(file_path)?;
-                media = crate::tools::media::read(&path, &input, &this.media, session.as_ref())?;
-            }
-            Ok(match media {
-                Some(output) => output,
-                None if name == "Read" => match this.read(&input) {
+                if let Some(output) =
+                    crate::tools::media::read(&path, &input, &this.media, session.as_ref())?
+                {
+                    return Ok(output);
+                }
+                return Ok(match this.read(&input) {
                     Ok(text) => ToolOutput::text(text),
-                    Err(error) => ToolOutput::error(error),
-                },
-                None => this.execute_sync(&name, &input)?,
-            })
+                    Err(err) => ToolOutput::error(err),
+                });
+            }
+            super::text_files::check(&name, &input)?;
+            match name.as_str() {
+                "Write" => this.write(&input),
+                "Edit" => this.edit(&input),
+                _ => Err(format!("unknown workspace tool: {name}")),
+            }
         })
         .await
         .map_err(|e| format!("workspace task: {e}"))?
-    }
-
-    fn execute_sync(&self, name: &str, input: &Value) -> Result<ToolOutput, String> {
-        super::text_files::check(name, input)?;
-        match name {
-            "Read" => self.read(input).map(ToolOutput::text),
-            "Write" => self.write(input),
-            "Edit" => self.edit(input),
-            _ => Err(format!("unknown workspace tool: {name}")),
-        }
     }
 
     fn field<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -257,24 +237,18 @@ impl ClaudeWorkspaceFiles {
         path.strip_prefix(&self.root).unwrap_or(path).to_path_buf()
     }
 
-    fn existing(&self, text: &str) -> Result<(PathBuf, PathBuf), String> {
-        let real = fs::canonicalize(self.resolve(text)?).map_err(|e| format!("path: {e}"))?;
-        let real = self.inside(real)?;
-        Ok((self.relative_path(&real), real))
-    }
-
     fn file(&self, text: &str) -> Result<(PathBuf, PathBuf), String> {
-        let (rel, real) = self.existing(text)?;
+        let real = self.inside(canon(&self.resolve(text)?, "path")?)?;
         if !real.is_file() {
             return Err("path is not a regular file".into());
         }
-        Ok((rel, real))
+        Ok((self.relative_path(&real), real))
     }
 
     fn unreadable(&self, text: &str) -> Result<Option<String>, String> {
         let path = self.resolve(text)?;
         match fs::canonicalize(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(self.missing(&path))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some(self.missing(&path))),
             Ok(real) => Ok(self.inside(real)?.is_dir().then(|| {
                 format!(
                     "EISDIR: illegal operation on a directory, read '{}'",
@@ -290,8 +264,8 @@ impl ClaudeWorkspaceFiles {
             "File does not exist. Note: your current working directory is {}.",
             self.base.display()
         );
-        if let Some(similar) = self.beside(path).or_else(|| similar(path)) {
-            text.push_str(&format!(" Did you mean {similar}?"));
+        if let Some(sim) = self.beside(path).or_else(|| similar(path)) {
+            text.push_str(&format!(" Did you mean {sim}?"));
         }
         text
     }
@@ -300,8 +274,8 @@ impl ClaudeWorkspaceFiles {
         let parent = self.base.parent()?;
         let path = path
             .parent()
-            .and_then(|directory| fs::canonicalize(directory).ok())
-            .and_then(|directory| Some(directory.join(path.file_name()?)))
+            .and_then(|d| fs::canonicalize(d).ok())
+            .and_then(|d| Some(d.join(path.file_name()?)))
             .unwrap_or_else(|| path.to_path_buf());
         let rest = path.strip_prefix(parent).ok()?;
         if rest.as_os_str().is_empty() || path.starts_with(&self.base) {
@@ -313,8 +287,8 @@ impl ClaudeWorkspaceFiles {
 
     fn seen(&self, path: &Path, view: View) {
         if let Some(modified) = modified(path) {
-            self.reads.update(|reads| {
-                reads.insert(path.to_path_buf(), Seen { modified, view });
+            self.reads.update(|r| {
+                r.insert(path.to_path_buf(), Seen { modified, view });
             });
         }
     }
@@ -331,7 +305,7 @@ impl ClaudeWorkspaceFiles {
         let (_, path) = self.file(file_path)?;
         let metadata = fs::metadata(&path).map_err(|e| format!("read: {e}"))?;
         let size = metadata.len();
-        let read =
+        let (text, whole) =
             super::text_files::read_view(file_path, size, input, self.read_token_budget, || {
                 let mut file = fs::File::open(&path).map_err(|e| format!("read: {e}"))?;
                 let mut last = [0u8];
@@ -343,18 +317,17 @@ impl ClaudeWorkspaceFiles {
                     .map_err(|e| format!("read: {e}"))?;
                 Ok(BufReader::new(file)
                     .lines()
-                    .map(|line| line.map_err(|e| format!("read: {e}")))
+                    .map(|l| l.map_err(|e| format!("read: {e}")))
                     .chain(trailing.then(|| Ok(String::new()))))
-            });
-        let (text, whole) = read?;
+            })?;
         let paged = input
             .get("limit")
             .and_then(Value::as_u64)
-            .is_some_and(|limit| limit > 0)
+            .is_some_and(|l| l > 0)
             || input
                 .get("offset")
                 .and_then(Value::as_i64)
-                .is_some_and(|offset| offset > 1);
+                .is_some_and(|o| o > 1);
         if let Ok(modified) = metadata.modified() {
             let view = match (whole, paged) {
                 (true, _) => {
@@ -363,8 +336,8 @@ impl ClaudeWorkspaceFiles {
                 (false, true) => View::Part,
                 (false, false) => View::Truncated,
             };
-            self.reads.update(|reads| {
-                reads.insert(path.clone(), Seen { modified, view });
+            self.reads.update(|r| {
+                r.insert(path.clone(), Seen { modified, view });
             });
         }
         Ok(text)
@@ -388,23 +361,22 @@ impl ClaudeWorkspaceFiles {
                     }
                     return Ok((self.relative_path(&real), real));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
                     match fs::symlink_metadata(&path) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
+                        Ok(m) if m.file_type().is_symlink() => {
                             let target =
                                 fs::read_link(&path).map_err(|e| format!("read link: {e}"))?;
                             path = path.parent().ok_or("file has no parent")?.join(target);
                             continue;
                         }
                         Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
                         Err(e) => return Err(format!("check target: {e}")),
                     }
                     let parent = path.parent().ok_or("file has no parent")?;
                     self.creatable(parent)?;
                     fs::create_dir_all(parent).map_err(|e| format!("create directory: {e}"))?;
-                    let parent = fs::canonicalize(parent).map_err(|e| format!("parent: {e}"))?;
-                    let parent = self.inside(parent)?;
+                    let parent = self.inside(canon(parent, "parent")?)?;
                     let path = parent.join(path.file_name().ok_or("file has no name")?);
                     return Ok((self.relative_path(&path), path));
                 }
@@ -415,21 +387,19 @@ impl ClaudeWorkspaceFiles {
 
     fn link(&self, text: &str) -> Result<Option<String>, String> {
         let path = lexical(&self.resolve(text)?);
-        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Ok(None);
         }
-        Ok(landing(&path).map(|landing| {
-            format!(
-                "Refusing to write {}: it is a symbolic link. Write to the link's target path instead: {}.",
-                path.display(),
-                landing.display()
-            )
+        Ok(landing(&path).map(|l| {
+            format!("Refusing to write {}: it is a symbolic link. Write to the link's target path instead: {}.", path.display(), l.display())
         }))
     }
 
     fn write(&self, input: &Value) -> Result<ToolOutput, String> {
-        let content = Self::field(input, "content")?;
-        let file_path = Self::field(input, "file_path")?;
+        let (content, file_path) = (
+            Self::field(input, "content")?,
+            Self::field(input, "file_path")?,
+        );
         let link = self.link(file_path)?;
         if let Some(refusal) = &link
             && !self.resolve(file_path)?.exists()
@@ -438,20 +408,17 @@ impl ClaudeWorkspaceFiles {
         }
         let (_, path) = self.write_target(file_path)?;
         let existed = path.exists();
-        let seen = self.reads.read(|reads| reads.get(&path).copied());
-        if existed && self.read_first && seen.is_none() {
+        let seen = self.reads.read(|r| r.get(&path).copied());
+        if existed && self.read_first && seen.is_none_or(|s| matches!(s.view, View::Truncated)) {
             return Err(super::text_files::NOT_READ.into());
         }
-        if existed && let Some(seen) = seen {
-            if self.read_first && matches!(seen.view, View::Truncated) {
-                return Err(super::text_files::NOT_READ.into());
-            }
-            if modified(&path).is_some_and(|modified| modified > seen.modified) {
-                let current = digest(&fs::read(&path).map_err(|e| format!("read: {e}"))?);
-                if !matches!(seen.view, View::Whole(known) | View::Current(known) if known == current)
-                {
-                    return Err(super::text_files::MODIFIED_SINCE_READ.into());
-                }
+        if existed
+            && let Some(seen) = seen
+            && modified(&path).is_some_and(|m| m > seen.modified)
+        {
+            let cur = digest(&fs::read(&path).map_err(|e| format!("read: {e}"))?);
+            if !matches!(seen.view, View::Whole(k) | View::Current(k) if k == cur) {
+                return Err(super::text_files::MODIFIED_SINCE_READ.into());
             }
         }
         if let Some(refusal) = link {
@@ -469,7 +436,7 @@ impl ClaudeWorkspaceFiles {
         let edit = super::text_files::Edit::parse(input)?;
         let target = self.resolve(text)?;
         match fs::canonicalize(&target) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 if !edit.creates() {
                     return Err(self.missing(&target));
                 }
@@ -493,22 +460,22 @@ impl ClaudeWorkspaceFiles {
                     );
                 }
             }
-            Err(_) => {}
+            _ => {}
         }
         let (_, existing) = self.file(text)?;
         let content = Self::read_text(&existing)?;
         let current = digest(content.as_bytes());
-        let seen = self.reads.read(|reads| reads.get(&existing).copied());
+        let seen = self.reads.read(|r| r.get(&existing).copied());
         if self.read_first
             && edit.changes()
             && !edit.creates()
-            && seen.is_none_or(|seen| matches!(seen.view, View::Truncated))
+            && seen.is_none_or(|s| matches!(s.view, View::Truncated))
         {
             return Err(super::text_files::NOT_READ.into());
         }
-        let stale = seen.is_some_and(|seen| {
-            modified(&existing).is_some_and(|modified| modified > seen.modified)
-                && !matches!(seen.view, View::Whole(known) | View::Current(known) if known == current)
+        let stale = seen.is_some_and(|s| {
+            modified(&existing).is_some_and(|m| m > s.modified)
+                && !matches!(s.view, View::Whole(k) | View::Current(k) if k == current)
         });
         let (updated, _) = match edit.apply(&content) {
             Err(_) if self.read_first && stale && edit.changes() && !edit.creates() => {
@@ -516,16 +483,15 @@ impl ClaudeWorkspaceFiles {
             }
             applied => applied?,
         };
-        let known = match seen.map(|seen| seen.view) {
+        let known = match seen.map(|s| s.view) {
             _ if stale => Known::Stale,
-            Some(View::Current(known)) if known == current => Known::Current,
+            Some(View::Current(k)) if k == current => Known::Current,
             _ => Known::Unread,
         };
         if let Some(refusal) = self.link(text)? {
             return Ok(ToolOutput::error(refusal));
         }
         let (_, path) = self.write_target(text)?;
-
         if Self::read_text(&path)? != content {
             return Err("file changed during edit".into());
         }
@@ -534,7 +500,7 @@ impl ClaudeWorkspaceFiles {
         self.seen(
             &path,
             match known {
-                _ if matches!(seen.map(|seen| seen.view), Some(View::Truncated)) => View::Truncated,
+                _ if matches!(seen.map(|s| s.view), Some(View::Truncated)) => View::Truncated,
                 Known::Current => View::Current(updated),
                 Known::Unread | Known::Stale => View::Whole(updated),
             },
@@ -548,20 +514,20 @@ impl ClaudeWorkspaceFiles {
 }
 
 fn digest(bytes: &[u8]) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
-    hasher.write(bytes);
-    hasher.finish()
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
 }
 
 fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
+    for c in path.components() {
+        match c {
             Component::CurDir => {}
             Component::ParentDir => {
                 out.pop();
             }
-            component => out.push(component),
+            c => out.push(c),
         }
     }
     out
@@ -572,7 +538,7 @@ fn landing(link: &Path) -> Option<PathBuf> {
     loop {
         match fs::canonicalize(&path) {
             Ok(real) => return Some(real),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(_) => return None,
         }
         match fs::read_link(&path) {
@@ -583,27 +549,23 @@ fn landing(link: &Path) -> Option<PathBuf> {
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
+    fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 fn similar(path: &Path) -> Option<String> {
-    let name = path.file_name()?;
-    let stem = path.file_stem()?;
+    let (name, stem) = (path.file_name()?, path.file_stem()?);
     fs::read_dir(path.parent()?)
         .ok()?
         .flatten()
-        .map(|entry| entry.file_name())
+        .map(|e| e.file_name())
         .find(|entry| {
-            let entry = Path::new(entry);
-            entry.as_os_str() != name
-                && entry.file_stem() == Some(stem)
-                && entry.extension().is_none_or(|extension| {
-                    extension.to_str().is_some_and(|extension| {
-                        (1..=32).contains(&extension.chars().count())
-                            && extension
-                                .chars()
+            let p = Path::new(entry);
+            p.as_os_str() != name
+                && p.file_stem() == Some(stem)
+                && p.extension().is_none_or(|ext| {
+                    ext.to_str().is_some_and(|s| {
+                        (1..=32).contains(&s.chars().count())
+                            && s.chars()
                                 .all(|c| c.is_alphanumeric() || "_+~#-".contains(c))
                     })
                 })

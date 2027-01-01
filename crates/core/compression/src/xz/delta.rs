@@ -1,191 +1,89 @@
 use alloc::boxed::Box;
 
-use super::coder::{Code, Coder};
-use super::stream::{Action, Error, Status};
+use super::stream::{Action, Code, Coder, Error, Status};
 
 pub(crate) const MEMUSAGE_BYTES: u64 = 352;
-const DISTANCE_MIN: u32 = 1;
-const DISTANCE_MAX: u32 = 256;
-const HISTORY_BYTES: usize = DISTANCE_MAX as usize;
-const HISTORY_MASK: usize = HISTORY_BYTES - 1;
 
-struct History {
-    distance: usize,
+struct DeltaCoder {
+    next: Option<Coder>,
+    distance: u8,
     position: u8,
-    bytes: [u8; HISTORY_BYTES],
+    bytes: [u8; 256],
+    is_encoder: bool,
 }
 
-impl History {
-    fn new(distance: u32) -> Result<Self, Error> {
-        if !(DISTANCE_MIN..=DISTANCE_MAX).contains(&distance) {
+impl DeltaCoder {
+    fn new(distance: u32, next: Option<Coder>, is_encoder: bool) -> Result<Self, Error> {
+        if distance < 1 || distance > 256 {
             return Err(Error::Options);
         }
         Ok(Self {
-            distance: usize::try_from(distance).expect("a delta distance fits in usize"),
+            next,
+            distance: distance as u8,
             position: 0,
-            bytes: [0; HISTORY_BYTES],
+            bytes: [0; 256],
+            is_encoder,
         })
     }
 
-    fn recent(&self, back: usize) -> u8 {
-        assert!(back >= 1);
-        assert!(back <= HISTORY_BYTES);
-        self.bytes[(usize::from(self.position) + back) & HISTORY_MASK]
-    }
-
-    fn remember(&mut self, tail: &[u8], length: usize) {
-        assert!(tail.len() <= HISTORY_BYTES);
-        assert!(tail.len() <= length);
-        let position = usize::from(self.position);
-        let tail_start = length - tail.len();
-        for (offset, &byte) in tail.iter().enumerate() {
-            let back = (tail_start + offset) & HISTORY_MASK;
-            self.bytes[(position + HISTORY_BYTES - back) & HISTORY_MASK] = byte;
+    fn transform(&mut self, buf: &mut [u8]) {
+        for b in buf {
+            let prev = self.bytes[self.position.wrapping_sub(self.distance) as usize];
+            let orig = if self.is_encoder {
+                let s = *b;
+                *b = s.wrapping_sub(prev);
+                s
+            } else {
+                *b = b.wrapping_add(prev);
+                *b
+            };
+            self.bytes[self.position as usize] = orig;
+            self.position = self.position.wrapping_add(1);
         }
-        let advanced = (position + HISTORY_BYTES - (length & HISTORY_MASK)) & HISTORY_MASK;
-        self.position = u8::try_from(advanced).expect("a history position is below 256");
-    }
-
-    fn head_length(&self, length: usize) -> usize {
-        length.min(self.distance)
-    }
-
-    fn decode(&mut self, buffer: &mut [u8]) {
-        let distance = self.distance;
-        for index in 0..self.head_length(buffer.len()) {
-            buffer[index] = buffer[index].wrapping_add(self.recent(distance - index));
-        }
-        for index in distance..buffer.len() {
-            buffer[index] = buffer[index].wrapping_add(buffer[index - distance]);
-        }
-        let tail_start = buffer.len() - buffer.len().min(HISTORY_BYTES);
-        self.remember(&buffer[tail_start..], buffer.len());
-    }
-
-    fn encode(&mut self, input: &[u8], output: &mut [u8]) {
-        assert_eq!(input.len(), output.len());
-        let distance = self.distance;
-        let head = self.head_length(input.len());
-        for index in 0..head {
-            output[index] = input[index].wrapping_sub(self.recent(distance - index));
-        }
-        for ((target, &byte), &previous) in output[head..].iter_mut().zip(&input[head..]).zip(input)
-        {
-            *target = byte.wrapping_sub(previous);
-        }
-        let tail_start = input.len() - input.len().min(HISTORY_BYTES);
-        self.remember(&input[tail_start..], input.len());
-    }
-
-    fn encode_in_place(&mut self, buffer: &mut [u8]) {
-        let tail_start = buffer.len() - buffer.len().min(HISTORY_BYTES);
-        let mut tail = [0; HISTORY_BYTES];
-        let tail = &mut tail[..buffer.len() - tail_start];
-        tail.copy_from_slice(&buffer[tail_start..]);
-        let distance = self.distance;
-        for index in (distance..buffer.len()).rev() {
-            buffer[index] = buffer[index].wrapping_sub(buffer[index - distance]);
-        }
-        for index in 0..self.head_length(buffer.len()) {
-            buffer[index] = buffer[index].wrapping_sub(self.recent(distance - index));
-        }
-        self.remember(tail, buffer.len());
     }
 }
 
-struct DeltaDecoder {
-    next: Coder,
-    history: History,
-}
-
-impl Code for DeltaDecoder {
+impl Code for DeltaCoder {
     fn code(
         &mut self,
         input: &[u8],
-        input_position: &mut usize,
+        in_pos: &mut usize,
         output: &mut [u8],
-        output_position: &mut usize,
+        out_pos: &mut usize,
         action: Action,
     ) -> Result<Status, Error> {
-        let output_start = *output_position;
-        let result = self
-            .next
-            .code(input, input_position, output, output_position, action);
-        assert!(*output_position >= output_start);
-        self.history
-            .decode(&mut output[output_start..*output_position]);
-        result
-    }
-}
-
-struct DeltaEncoder {
-    next: Option<Coder>,
-    history: History,
-}
-
-impl DeltaEncoder {
-    fn copy_and_encode(
-        &mut self,
-        input: &[u8],
-        input_position: &mut usize,
-        output: &mut [u8],
-        output_position: &mut usize,
-        action: Action,
-    ) -> Status {
-        assert!(*input_position <= input.len());
-        assert!(*output_position <= output.len());
-        let size = (input.len() - *input_position).min(output.len() - *output_position);
-        self.history.encode(
-            &input[*input_position..*input_position + size],
-            &mut output[*output_position..*output_position + size],
-        );
-        *input_position += size;
-        *output_position += size;
-        if action != Action::Run && *input_position == input.len() {
-            Status::StreamEnd
-        } else {
-            Status::Ok
-        }
-    }
-}
-
-impl Code for DeltaEncoder {
-    fn code(
-        &mut self,
-        input: &[u8],
-        input_position: &mut usize,
-        output: &mut [u8],
-        output_position: &mut usize,
-        action: Action,
-    ) -> Result<Status, Error> {
-        let Some(next) = self.next.as_mut() else {
-            return Ok(self.copy_and_encode(
-                input,
-                input_position,
-                output,
-                output_position,
-                action,
-            ));
+        let start = *out_pos;
+        let res = match &mut self.next {
+            Some(next) => next.code(input, in_pos, output, out_pos, action),
+            None => {
+                let n = (input.len() - *in_pos).min(output.len() - *out_pos);
+                output[start..start + n].copy_from_slice(&input[*in_pos..*in_pos + n]);
+                *in_pos += n;
+                *out_pos += n;
+                Ok(if action != Action::Run && *in_pos == input.len() {
+                    Status::StreamEnd
+                } else {
+                    Status::Ok
+                })
+            }
         };
-        let output_start = *output_position;
-        let result = next.code(input, input_position, output, output_position, action);
-        assert!(*output_position >= output_start);
-        self.history
-            .encode_in_place(&mut output[output_start..*output_position]);
-        result
+        self.transform(&mut output[start..*out_pos]);
+        res
     }
 }
 
-pub(crate) fn validate(distance: u32) -> Result<(), Error> {
-    History::new(distance).map(|_| ())
+pub(crate) const fn validate(distance: u32) -> Result<(), Error> {
+    if distance < 1 || distance > 256 {
+        Err(Error::Options)
+    } else {
+        Ok(())
+    }
 }
 
 pub(crate) fn decoder(distance: u32, next: Coder) -> Result<Coder, Error> {
-    let history = History::new(distance)?;
-    Ok(Box::new(DeltaDecoder { next, history }))
+    Ok(Box::new(DeltaCoder::new(distance, Some(next), false)?))
 }
 
 pub(crate) fn encoder(distance: u32, next: Option<Coder>) -> Result<Coder, Error> {
-    let history = History::new(distance)?;
-    Ok(Box::new(DeltaEncoder { next, history }))
+    Ok(Box::new(DeltaCoder::new(distance, next, true)?))
 }

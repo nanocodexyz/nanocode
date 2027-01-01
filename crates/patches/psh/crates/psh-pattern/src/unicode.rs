@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::class::{ClassUnicode, Range, SCALAR_MAX};
-use crate::unicode_data as data;
+use crate::unicode_data::{self as data, NamedTable, PairSlice, RangeIter};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LookupError {
@@ -33,14 +33,14 @@ pub fn class(query: Query<'_>) -> Result<ClassUnicode, LookupError> {
         Canonical::Binary(name) => bool_property(name),
         Canonical::GeneralCategory(name) => general_category(name),
         Canonical::Script(name) => {
-            named_set(data::SCRIPT, name, LookupError::PropertyValueNotFound)
+            named_set(NamedTable::Script, name, LookupError::PropertyValueNotFound)
         }
         Canonical::ByValue { name: "Age", value } => ages(value),
         Canonical::ByValue {
             name: "Script_Extensions",
             value,
         } => named_set(
-            data::SCRIPT_EXTENSION,
+            NamedTable::ScriptExtension,
             value,
             LookupError::PropertyValueNotFound,
         ),
@@ -48,7 +48,7 @@ pub fn class(query: Query<'_>) -> Result<ClassUnicode, LookupError> {
             name: "Grapheme_Cluster_Break",
             value,
         } => named_set(
-            data::GRAPHEME_CLUSTER_BREAK,
+            NamedTable::GraphemeClusterBreak,
             value,
             LookupError::PropertyValueNotFound,
         ),
@@ -56,14 +56,18 @@ pub fn class(query: Query<'_>) -> Result<ClassUnicode, LookupError> {
             name: "Sentence_Break",
             value,
         } => named_set(
-            data::SENTENCE_BREAK,
+            NamedTable::SentenceBreak,
             value,
             LookupError::PropertyValueNotFound,
         ),
         Canonical::ByValue {
             name: "Word_Break",
             value,
-        } => named_set(data::WORD_BREAK, value, LookupError::PropertyValueNotFound),
+        } => named_set(
+            NamedTable::WordBreak,
+            value,
+            LookupError::PropertyValueNotFound,
+        ),
         Canonical::ByValue { .. } => Err(LookupError::PropertyNotFound),
     }
 }
@@ -143,38 +147,24 @@ fn canonical_script(normalized: &str) -> Option<&'static str> {
 }
 
 fn canonical_property(normalized: &str) -> Option<&'static str> {
-    data::PROPERTY_NAMES
-        .binary_search_by_key(&normalized, |&(name, _)| name)
-        .ok()
-        .map(|index| data::PROPERTY_NAMES[index].1)
+    data::property_name(normalized)
 }
 
-fn property_values(canonical: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    data::PROPERTY_VALUES
-        .binary_search_by_key(&canonical, |&(name, _)| name)
-        .ok()
-        .map(|index| data::PROPERTY_VALUES[index].1)
+fn property_values(canonical: &str) -> Option<PairSlice> {
+    data::property_values(canonical)
 }
 
-fn canonical_value(
-    values: &'static [(&'static str, &'static str)],
-    normalized: &str,
-) -> Option<&'static str> {
-    values
-        .binary_search_by_key(&normalized, |&(name, _)| name)
-        .ok()
-        .map(|index| values[index].1)
+fn canonical_value(values: PairSlice, normalized: &str) -> Option<&'static str> {
+    values.get(normalized)
 }
 
 fn named_set(
-    table: &'static [(&'static str, &'static [(u32, u32)])],
+    table: NamedTable,
     canonical: &str,
     missing: LookupError,
 ) -> Result<ClassUnicode, LookupError> {
-    table
-        .binary_search_by_key(&canonical, |&(name, _)| name)
-        .ok()
-        .map(|index| ClassUnicode::from_table(table[index].1))
+    data::named_ranges(table, canonical)
+        .map(ClassUnicode::from_table)
         .ok_or(missing)
 }
 
@@ -195,7 +185,7 @@ fn general_category(canonical: &str) -> Result<ClassUnicode, LookupError> {
             Ok(class)
         }
         name => named_set(
-            data::GENERAL_CATEGORY,
+            NamedTable::GeneralCategory,
             name,
             LookupError::PropertyValueNotFound,
         ),
@@ -206,38 +196,34 @@ fn bool_property(canonical: &str) -> Result<ClassUnicode, LookupError> {
     match canonical {
         "Decimal_Number" => Ok(perl_digit()),
         "White_Space" => Ok(perl_space()),
-        name => named_set(data::PROPERTY_BOOL, name, LookupError::PropertyNotFound),
+        name => named_set(
+            NamedTable::PropertyBool,
+            name,
+            LookupError::PropertyNotFound,
+        ),
     }
 }
 
-type AgeTable = (u32, u32, &'static [(u32, u32)]);
+type AgeTable = (u32, u32, RangeIter);
 
 fn ages(canonical: &str) -> Result<ClassUnicode, LookupError> {
-    let mut versions: Vec<AgeTable> = data::AGE
-        .iter()
-        .map(|&(name, table)| {
-            let (major, minor) = name[1..]
-                .split_once('_')
-                .expect("age names are V<major>_<minor>");
-            (
-                major.parse().expect("major version"),
-                minor.parse().expect("minor version"),
-                table,
-            )
-        })
-        .collect();
+    let mut versions: Vec<AgeTable> = Vec::new();
+    let mut limit: Option<(u32, u32)> = None;
+    for (name, table) in data::age_entries() {
+        let (major, minor) = name[1..]
+            .split_once('_')
+            .expect("age names are V<major>_<minor>");
+        let version = (
+            major.parse().expect("major version"),
+            minor.parse().expect("minor version"),
+        );
+        if name == canonical {
+            limit = Some(version);
+        }
+        versions.push((version.0, version.1, table));
+    }
+    let limit = limit.ok_or(LookupError::PropertyValueNotFound)?;
     versions.sort_by_key(|&(major, minor, _)| (major, minor));
-    let position = data::AGE
-        .iter()
-        .position(|&(name, _)| name == canonical)
-        .ok_or(LookupError::PropertyValueNotFound)?;
-    let (major, minor) = data::AGE[position].0[1..]
-        .split_once('_')
-        .expect("age names are V<major>_<minor>");
-    let limit: (u32, u32) = (
-        major.parse().expect("major version"),
-        minor.parse().expect("minor version"),
-    );
     let mut class = ClassUnicode::empty();
     for (major, minor, table) in versions {
         if (major, minor) <= limit {
@@ -248,15 +234,15 @@ fn ages(canonical: &str) -> Result<ClassUnicode, LookupError> {
 }
 
 pub fn perl_word() -> ClassUnicode {
-    ClassUnicode::from_table(data::PERL_WORD)
+    ClassUnicode::from_table(data::perl_word_ranges())
 }
 
 pub fn perl_digit() -> ClassUnicode {
-    ClassUnicode::from_table(data::PERL_DECIMAL)
+    ClassUnicode::from_table(data::perl_decimal_ranges())
 }
 
 pub fn perl_space() -> ClassUnicode {
-    ClassUnicode::from_table(data::PERL_SPACE)
+    ClassUnicode::from_table(data::perl_space_ranges())
 }
 
 pub fn is_word_character(c: char) -> bool {
@@ -265,34 +251,15 @@ pub fn is_word_character(c: char) -> bool {
         let byte = value as u8;
         return byte.is_ascii_alphanumeric() || byte == b'_';
     }
-    data::PERL_WORD
-        .binary_search_by(|&(start, end)| {
-            if end < value {
-                core::cmp::Ordering::Less
-            } else if start > value {
-                core::cmp::Ordering::Greater
-            } else {
-                core::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
+    data::is_perl_word(value)
 }
 
 pub fn simple_fold_overlaps(start: u32, end: u32) -> bool {
-    let table = data::CASE_FOLDING_SIMPLE;
-    let first = table.partition_point(|&(c, _)| c < start);
-    first < table.len() && table[first].0 <= end
+    data::simple_fold_overlaps(start, end)
 }
 
 pub fn simple_fold_range(start: u32, end: u32, out: &mut Vec<u32>) {
-    let table = data::CASE_FOLDING_SIMPLE;
-    let first = table.partition_point(|&(c, _)| c < start);
-    for &(c, mapped) in &table[first..] {
-        if c > end {
-            break;
-        }
-        out.extend_from_slice(mapped);
-    }
+    data::simple_fold_range(start, end, out);
 }
 
 pub fn normalize(name: &str) -> String {

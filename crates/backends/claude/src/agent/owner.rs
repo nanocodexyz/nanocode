@@ -1,50 +1,43 @@
-use super::{AgentFuture, NanocodeError, Result};
+use super::*;
 use crate::sim::{Mutation, mutated};
 use nanocode_platform::MaybeSend;
 use nanocode_sync::future::{self, Either};
-use nanocode_sync::{FutureExt as _, mpsc, oneshot};
-use nanocode_trace::Instrument as _;
+use nanocode_sync::mpsc;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 type Job<S> = Box<dyn for<'a> FnOnce(&'a mut S) -> AgentFuture<'a, ()> + Send>;
+type Tx<S> = mpsc::UnboundedSender<Desked<S>>;
+const LOAN_MSG: &str = "a loan holds its value until it is dropped";
 
-pub(super) struct Owner<S> {
-    jobs: mpsc::UnboundedSender<Job<S>>,
+fn stopped<T>(_: T) -> NanocodeError {
+    NanocodeError::AgentStopped
 }
-
-fn serve<S>(mut state: S, mut jobs: mpsc::UnboundedReceiver<Job<S>>) -> impl Future<Output = ()> {
-    async move {
-        while let Some(job) = jobs.recv().await {
-            job(&mut state).await;
-        }
-    }
-}
-
 #[cfg(not(target_family = "wasm"))]
 fn start(work: impl Future<Output = ()> + Send + 'static) -> Result<()> {
-    nanocode_platform::Handle::try_current()
-        .map_err(super::provider_error)?
-        .spawn(work);
+    let handle = nanocode_platform::Handle::try_current().map_err(provider_error)?;
+    handle.spawn(work);
     Ok(())
 }
-
 #[cfg(target_family = "wasm")]
 fn start(work: impl Future<Output = ()> + 'static) -> Result<()> {
     nanocode_platform::spawn_local(work);
     Ok(())
 }
-
+pub(super) struct Owner<S> {
+    jobs: mpsc::UnboundedSender<Job<S>>,
+}
 impl<S: MaybeSend + 'static> Owner<S> {
-    pub(super) fn spawn(state: S) -> Result<Self> {
-        let (jobs, received) = mpsc::unbounded_channel();
-        start(serve(state, received))?;
+    pub(super) fn spawn(mut state: S) -> Result<Self> {
+        let (jobs, mut rx) = mpsc::unbounded_channel::<Job<S>>();
+        start(async move {
+            while let Some(job) = rx.recv().await {
+                job(&mut state).await;
+            }
+        })?;
         Ok(Self { jobs })
     }
-
     pub(super) fn run<R, F>(
         &self,
         job: F,
@@ -54,41 +47,36 @@ impl<S: MaybeSend + 'static> Owner<S> {
         F: for<'a> FnOnce(&'a mut S) -> AgentFuture<'a, R> + Send + 'static,
     {
         let span = nanocode_trace::Span::current();
-        let (mut reply, replied) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         let job: Job<S> = Box::new(move |state| {
             Box::pin(
                 async move {
-                    if reply.is_closed() {
-                        return;
-                    }
-                    let work = AssertUnwindSafe(job(state)).catch_unwind();
-                    let output = {
-                        let abandoned = Box::pin(reply.closed());
-                        match future::select(Box::pin(work), abandoned).await {
-                            Either::Left((output, _)) => Some(output),
-                            Either::Right(_) => None,
+                    if !tx.is_closed() {
+                        let work = Box::pin(AssertUnwindSafe(job(state)).catch_unwind());
+                        let out = {
+                            let done = Box::pin(tx.closed());
+                            match future::select(work, done).await {
+                                Either::Left((out, _)) => Some(out),
+                                Either::Right(_) => None,
+                            }
+                        };
+                        if let Some(out) = out {
+                            drop(tx.send(out));
                         }
-                    };
-                    if let Some(output) = output {
-                        drop(reply.send(output));
                     }
                 }
                 .instrument(span),
             )
         });
-        let sent = self.jobs.send(job).is_ok();
+        drop(self.jobs.send(job));
         async move {
-            if !sent {
-                return Err(NanocodeError::AgentStopped);
-            }
-            match replied.await {
-                Ok(Ok(output)) => Ok(output),
+            match rx.await {
+                Ok(Ok(out)) => Ok(out),
                 Ok(Err(panic)) => std::panic::resume_unwind(panic),
                 Err(_) => Err(NanocodeError::AgentStopped),
             }
         }
     }
-
     pub(super) fn call<R, F>(
         &self,
         job: F,
@@ -100,202 +88,148 @@ impl<S: MaybeSend + 'static> Owner<S> {
         self.run(move |state| Box::pin(async move { job(state) }))
     }
 }
-
 enum Desked<S> {
     Lend(oneshot::Sender<Box<S>>),
     TryLend(oneshot::Sender<Option<Box<S>>>),
     Return(Box<S>),
 }
-
 pub(super) struct Desk<S> {
-    initial: nanocode_sync::Slot<Box<S>>,
-    messages: std::sync::OnceLock<mpsc::UnboundedSender<Desked<S>>>,
+    initial: Slot<Box<S>>,
+    messages: OnceLock<Tx<S>>,
     idle: Arc<AtomicBool>,
 }
-
 pub(super) struct Lent<S> {
     value: Option<Box<S>>,
-    back: mpsc::UnboundedSender<Desked<S>>,
+    back: Tx<S>,
 }
-
-struct Lending<S> {
-    receiver: oneshot::Receiver<Box<S>>,
-    back: mpsc::UnboundedSender<Desked<S>>,
-}
-
-struct Kept<S> {
-    here: Option<Box<S>>,
-    waiting: VecDeque<oneshot::Sender<Box<S>>>,
+struct Lending<S>(oneshot::Receiver<Box<S>>, Tx<S>);
+async fn keep<S>(
+    mut here: Option<Box<S>>,
     idle: Arc<AtomicBool>,
-}
-
-impl<S> Kept<S> {
-    fn give(&mut self, mut value: Box<S>) {
-        assert!(self.here.is_none(), "a lent value comes back once");
-        while let Some(waiter) = self.waiting.pop_front() {
-            match waiter.send(value) {
-                Ok(()) => return,
-                Err(back) => value = back,
-            }
-        }
-        self.here = Some(value);
-    }
-
-    fn lend(&mut self, waiter: oneshot::Sender<Box<S>>) -> bool {
-        let Some(value) = self.here.take() else {
-            self.waiting.push_back(waiter);
-            return false;
-        };
-        match waiter.send(value) {
-            Ok(()) => true,
-            Err(back) => {
-                self.here = Some(back);
-                false
-            }
-        }
-    }
-
-    fn try_lend(&mut self, waiter: oneshot::Sender<Option<Box<S>>>) {
-        let value = self.waiting.is_empty().then(|| self.here.take()).flatten();
-        if let Err(Some(back)) = waiter.send(value) {
-            self.here = Some(back);
-        }
-    }
-
-    fn handle(&mut self, message: Desked<S>) -> bool {
-        match message {
-            Desked::Lend(waiter) => self.lend(waiter),
-            Desked::TryLend(waiter) => {
-                self.try_lend(waiter);
-                false
-            }
-            Desked::Return(value) => {
-                self.give(value);
-                false
-            }
-        }
-    }
-
-    fn publish(&self) {
-        self.idle.store(self.here.is_some(), Ordering::Release);
-    }
-}
-
-async fn keep<S>(mut kept: Kept<S>, mut messages: mpsc::UnboundedReceiver<Desked<S>>) {
+    mut rx: mpsc::UnboundedReceiver<Desked<S>>,
+) {
+    let mut waiting: VecDeque<oneshot::Sender<Box<S>>> = VecDeque::new();
     let mut held = VecDeque::new();
-    while let Some(message) = messages.recv().await {
-        let lent = kept.handle(message);
-        kept.publish();
-        if !lent || !mutated(Mutation::LendBlocksOwner) {
-            continue;
-        }
-        while let Some(message) = messages.recv().await {
-            if matches!(message, Desked::Return(_)) {
-                kept.handle(message);
-                break;
+    let mut handle = |msg| match msg {
+        Desked::Lend(w) => match here.take() {
+            None => {
+                waiting.push_back(w);
+                (false, false)
             }
-            held.push_back(message);
+            Some(v) => match w.send(v) {
+                Ok(()) => (true, false),
+                Err(v) => {
+                    here = Some(v);
+                    (false, true)
+                }
+            },
+        },
+        Desked::TryLend(w) => {
+            let v = waiting.is_empty().then(|| here.take()).flatten();
+            if let Err(Some(v)) = w.send(v) {
+                here = Some(v);
+            }
+            (false, here.is_some())
         }
-        while let Some(message) = held.pop_front() {
-            kept.handle(message);
+        Desked::Return(mut v) => {
+            assert!(here.is_none(), "a lent value comes back once");
+            while let Some(w) = waiting.pop_front() {
+                match w.send(v) {
+                    Ok(()) => return (false, false),
+                    Err(back) => v = back,
+                }
+            }
+            here = Some(v);
+            (false, true)
         }
-        kept.publish();
+    };
+    while let Some(msg) = rx.recv().await {
+        let (lent, is_idle) = handle(msg);
+        idle.store(is_idle, Ordering::Release);
+        if lent && mutated(Mutation::LendBlocksOwner) {
+            let mut is_idle = false;
+            while let Some(msg) = rx.recv().await {
+                if matches!(msg, Desked::Return(_)) {
+                    is_idle = handle(msg).1;
+                    break;
+                }
+                held.push_back(msg);
+            }
+            while let Some(msg) = held.pop_front() {
+                is_idle = handle(msg).1;
+            }
+            idle.store(is_idle, Ordering::Release);
+        }
     }
 }
-
 impl<S: MaybeSend + 'static> Desk<S> {
     pub(super) fn spawn(state: S) -> Result<Self> {
         #[cfg(not(target_family = "wasm"))]
-        nanocode_platform::Handle::try_current().map_err(super::provider_error)?;
+        nanocode_platform::Handle::try_current().map_err(provider_error)?;
         Ok(Self {
-            initial: nanocode_sync::Slot::new(Some(Box::new(state))),
-            messages: std::sync::OnceLock::new(),
+            initial: Slot::new(Some(Box::new(state))),
+            messages: OnceLock::new(),
             idle: Arc::new(AtomicBool::new(true)),
         })
     }
-
-    fn channel(&self) -> Result<&mpsc::UnboundedSender<Desked<S>>> {
-        if let Some(messages) = self.messages.get() {
-            return Ok(messages);
+    fn channel(&self) -> Result<&Tx<S>> {
+        if let Some(m) = self.messages.get() {
+            return Ok(m);
         }
-        let (messages, received) = mpsc::unbounded_channel();
-        let kept = Kept {
-            here: self.initial.take(),
-            waiting: VecDeque::new(),
-            idle: Arc::clone(&self.idle),
-        };
-        start(keep(kept, received))?;
-        Ok(self.messages.get_or_init(|| messages))
+        let (tx, rx) = mpsc::unbounded_channel();
+        start(keep(self.initial.take(), Arc::clone(&self.idle), rx))?;
+        Ok(self.messages.get_or_init(|| tx))
     }
-
     pub(super) fn busy(&self) -> bool {
         !self.idle.load(Ordering::Acquire)
     }
-
     pub(super) async fn lend(&self) -> Result<Lent<S>> {
-        let messages = self.channel()?;
-        let (sender, receiver) = oneshot::channel();
-        messages
-            .send(Desked::Lend(sender))
-            .map_err(|_| NanocodeError::AgentStopped)?;
-        let mut lending = Lending {
-            receiver,
-            back: messages.clone(),
-        };
-        let value = (&mut lending.receiver)
-            .await
-            .map_err(|_| NanocodeError::AgentStopped)?;
-        Ok(Lent {
-            value: Some(value),
-            back: messages.clone(),
-        })
+        let back = self.channel()?;
+        let (tx, rx) = oneshot::channel();
+        back.send(Desked::Lend(tx)).map_err(stopped)?;
+        let mut l = Lending(rx, back.clone());
+        let v = (&mut l.0).await.map_err(stopped)?;
+        Ok(Lent::new(v, back))
     }
-
     pub(super) async fn try_lend(&self) -> Result<Option<Lent<S>>> {
-        let messages = self.channel()?;
-        let (sender, receiver) = oneshot::channel();
-        messages
-            .send(Desked::TryLend(sender))
-            .map_err(|_| NanocodeError::AgentStopped)?;
-        let value = receiver.await.map_err(|_| NanocodeError::AgentStopped)?;
-        Ok(value.map(|value| Lent {
-            value: Some(value),
-            back: messages.clone(),
-        }))
+        let back = self.channel()?;
+        let (tx, rx) = oneshot::channel();
+        back.send(Desked::TryLend(tx)).map_err(stopped)?;
+        let v = rx.await.map_err(stopped)?;
+        Ok(v.map(|v| Lent::new(v, back)))
     }
 }
-
-impl<S> Deref for Lent<S> {
-    type Target = S;
-
-    fn deref(&self) -> &S {
-        self.value
-            .as_deref()
-            .expect("a loan holds its value until it is dropped")
-    }
-}
-
-impl<S> DerefMut for Lent<S> {
-    fn deref_mut(&mut self) -> &mut S {
-        self.value
-            .as_deref_mut()
-            .expect("a loan holds its value until it is dropped")
-    }
-}
-
-impl<S> Drop for Lent<S> {
-    fn drop(&mut self) {
-        if let Some(value) = self.value.take() {
-            drop(self.back.send(Desked::Return(value)));
+impl<S> Lent<S> {
+    fn new(v: Box<S>, back: &Tx<S>) -> Self {
+        Self {
+            value: Some(v),
+            back: back.clone(),
         }
     }
 }
-
+impl<S> Deref for Lent<S> {
+    type Target = S;
+    fn deref(&self) -> &S {
+        self.value.as_deref().expect(LOAN_MSG)
+    }
+}
+impl<S> DerefMut for Lent<S> {
+    fn deref_mut(&mut self) -> &mut S {
+        self.value.as_deref_mut().expect(LOAN_MSG)
+    }
+}
+impl<S> Drop for Lent<S> {
+    fn drop(&mut self) {
+        if let Some(v) = self.value.take() {
+            drop(self.back.send(Desked::Return(v)));
+        }
+    }
+}
 impl<S> Drop for Lending<S> {
     fn drop(&mut self) {
-        self.receiver.close();
-        if let Ok(value) = self.receiver.try_recv() {
-            drop(self.back.send(Desked::Return(value)));
+        self.0.close();
+        if let Ok(v) = self.0.try_recv() {
+            drop(self.1.send(Desked::Return(v)));
         }
     }
 }
