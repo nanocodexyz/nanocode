@@ -11,11 +11,7 @@ impl CodePointSet {
     }
 
     pub(super) fn from_ranges(ranges: &[(u32, u32)]) -> Self {
-        let mut set = Self {
-            ranges: ranges.to_vec(),
-        };
-        set.normalize();
-        set
+        ranges.iter().copied().collect()
     }
 
     fn normalize(&mut self) {
@@ -115,5 +111,15 @@ impl CodePointSet {
             ranges.push((next, CODE_POINT_MAX));
         }
         Self { ranges }
+    }
+}
+
+impl FromIterator<(u32, u32)> for CodePointSet {
+    fn from_iter<I: IntoIterator<Item = (u32, u32)>>(iter: I) -> Self {
+        let mut set = Self {
+            ranges: iter.into_iter().collect(),
+        };
+        set.normalize();
+        set
     }
 }

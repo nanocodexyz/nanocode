@@ -59,7 +59,18 @@ fn listed(dir: &Path, file: &str) -> impl Iterator<Item = String> {
 }
 
 fn archive(objects: &[PathBuf]) -> Vec<u8> {
-    let mut out = b"!<arch>\n".to_vec();
+    let capacity = 8 + objects
+        .iter()
+        .map(|object| {
+            fs::metadata(object)
+                .ok()
+                .and_then(|meta| usize::try_from(meta.len()).ok())
+                .unwrap_or(0)
+                + 62
+        })
+        .sum::<usize>();
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(b"!<arch>\n");
     for (index, object) in objects.iter().enumerate() {
         let bytes = fs::read(object).expect("a compiled object");
         let header = format!(
@@ -305,6 +316,32 @@ fn is_cxx(path: &Path) -> bool {
         .is_some_and(|extension| extension == "cpp" || extension == "cc" || extension == "cxx")
 }
 
+fn opt_flag(wasm: bool) -> String {
+    if let Ok(value) = env::var("NANOCODE_CAPI_OPT") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return if value.starts_with("-O") {
+                value.to_owned()
+            } else {
+                format!("-O{value}")
+            };
+        }
+    }
+    if !wasm && env::var("OPT_LEVEL").as_deref() == Ok("0") {
+        "-O0".to_owned()
+    } else {
+        "-O2".to_owned()
+    }
+}
+
+struct Unit<'a> {
+    index: usize,
+    source: &'a Path,
+    flags: &'a [String],
+    wasm_arity: bool,
+    size: u64,
+}
+
 /// A 128-bit key over everything the archive is built from.
 struct Key([DefaultHasher; 2]);
 
@@ -368,6 +405,7 @@ fn cache_entry(
     host: &str,
     families: &[&str],
     apple: Option<&(String, PathBuf)>,
+    opt: &str,
 ) -> Option<(PathBuf, PathBuf, String)> {
     let base = match env::var_os("NANOCODE_CAPI_CACHE") {
         Some(dir) if dir.is_empty() || dir == "0" => return None,
@@ -388,6 +426,7 @@ fn cache_entry(
     key.add(target.as_bytes());
     key.add(host.as_bytes());
     key.add(families.join(",").as_bytes());
+    key.add(opt.as_bytes());
     key.add(compiler.as_encoded_bytes());
     key.add(&version);
     if let Some((triple, sysroot)) = apple {
@@ -533,16 +572,27 @@ fn main() {
     let jobs: usize = env::var("NUM_JOBS")
         .ok()
         .and_then(|jobs| jobs.parse().ok())
+        .or_else(|| thread::available_parallelism().ok().map(usize::from))
         .unwrap_or(1)
         .max(1);
     let runtime = root.join("cxx");
     println!("cargo:rerun-if-changed=cxx");
     let apple = apple(&target);
+    println!("cargo:rerun-if-env-changed=NANOCODE_CAPI_OPT");
+    let opt = opt_flag(wasm);
     // About 500 C and C++ files compile below. What they make depends only on the inputs
     // cache_entry hashes, so a build whose inputs another build already compiled copies its
     // archive and table instead.
     println!("cargo:rerun-if-env-changed=NANOCODE_CAPI_CACHE");
-    let cache = cache_entry(&root, &compiler, &target, &host, &families, apple.as_ref());
+    let cache = cache_entry(
+        &root,
+        &compiler,
+        &target,
+        &host,
+        &families,
+        apple.as_ref(),
+        &opt,
+    );
     let entry = cache.as_ref().map(|(entry, _, _)| entry.clone());
     let _claim = entry.as_deref().and_then(claim);
     if let Some(cxx_runtime) = entry.as_deref().and_then(|entry| restore(entry, &out)) {
@@ -620,12 +670,8 @@ fn main() {
                 root.display()
             ))
             .arg(format!("-ffile-prefix-map={}=/nanocode/out", out.display()))
-            .args([
-                "-O2",
-                "-DNDEBUG",
-                "-DCYTHON_LIMITED_API=1",
-                "-fvisibility=hidden",
-            ])
+            .arg(&opt)
+            .args(["-DNDEBUG", "-DCYTHON_LIMITED_API=1", "-fvisibility=hidden"])
             .args(defines)
             .arg("-I")
             .arg(&include)
@@ -657,7 +703,9 @@ fn main() {
             hits.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        command.arg("-MD").arg("-MF").arg(&depfile);
+        if slot.is_some() {
+            command.arg("-MD").arg("-MF").arg(&depfile);
+        }
         let mut command = match &launcher {
             Some(launcher) => {
                 let args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
@@ -693,17 +741,6 @@ fn main() {
     let sources: Vec<PathBuf> = sorted(&root.join("c"), |path| {
         path.extension().is_some_and(|extension| extension == "c")
     });
-    let first = objects.len();
-    let units: Vec<(usize, &Path, &[String])> = sources
-        .iter()
-        .enumerate()
-        .map(|(offset, source)| (first + offset, source.as_path(), &[][..]))
-        .collect();
-    objects.extend(pool(jobs, &units, |&(index, source, flags)| {
-        let object = out.join(format!("{index}.o"));
-        compile(source, &object, flags);
-        object
-    }));
     let mut libs: Vec<(Vec<String>, Vec<PathBuf>)> = Vec::new();
     for dir in sorted(&root.join("lib"), |path| path.is_dir()) {
         let only: Vec<String> = listed(&dir, "families").collect();
@@ -731,17 +768,6 @@ fn main() {
         };
         libs.push((flags, sources));
     }
-    let mut units: Vec<(usize, &Path, &[String])> = Vec::new();
-    for (flags, sources) in &libs {
-        for source in sources {
-            units.push((objects.len() + units.len(), source, flags));
-        }
-    }
-    objects.extend(pool(jobs, &units, |&(index, source, flags)| {
-        let object = out.join(format!("{index}.o"));
-        compile(source, &object, flags);
-        object
-    }));
     let mut modules: Vec<(String, String, Vec<String>, Vec<PathBuf>)> = Vec::new();
     for dir in sorted(&root.join("ext"), |path| path.is_dir()) {
         let name = dir
@@ -797,17 +823,48 @@ fn main() {
         cxx_runtime |= sources.iter().any(|source| is_cxx(source));
         modules.push((name, symbol, defines, sources));
     }
-    let mut units: Vec<(usize, &Path, &[String])> = Vec::new();
-    for (_, _, defines, sources) in &modules {
+    let mut units: Vec<Unit<'_>> = Vec::new();
+    for source in &sources {
+        units.push(Unit {
+            index: units.len(),
+            source,
+            flags: &[],
+            wasm_arity: false,
+            size: fs::metadata(source).map_or(0, |meta| meta.len()),
+        });
+    }
+    for (flags, sources) in &libs {
         for source in sources {
-            units.push((objects.len() + units.len(), source, defines));
+            units.push(Unit {
+                index: units.len(),
+                source,
+                flags,
+                wasm_arity: false,
+                size: fs::metadata(source).map_or(0, |meta| meta.len()),
+            });
         }
     }
-    let built = pool(jobs, &units, |&(index, source, defines)| {
+    let ext_start = units.len();
+    for (_, _, defines, sources) in &modules {
+        for source in sources {
+            units.push(Unit {
+                index: units.len(),
+                source,
+                flags: defines,
+                wasm_arity: wasm,
+                size: fs::metadata(source).map_or(0, |meta| meta.len()),
+            });
+        }
+    }
+    units.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.index.cmp(&b.index)));
+    let mut built = pool(jobs, &units, |unit| {
+        let index = unit.index;
+        let source = unit.source;
+        let defines = unit.flags;
         let object = out.join(format!("{index}.o"));
         compile(source, &object, defines);
         let mut table = false;
-        if wasm {
+        if unit.wasm_arity {
             let cxx = is_cxx(source);
             let functions = address_taken(&object);
             let mut wrapper = format!("#include {:?}\n", source.display().to_string());
@@ -848,7 +905,9 @@ fn main() {
         }
         (index, object, table)
     });
+    built.sort_by_key(|(index, _, _)| *index);
     let mut built = built.into_iter();
+    objects.extend(built.by_ref().take(ext_start).map(|(_, object, _)| object));
     for (name, symbol, _, sources) in &modules {
         for (index, object, has_table) in built.by_ref().take(sources.len()) {
             if has_table {

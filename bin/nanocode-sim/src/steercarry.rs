@@ -1789,7 +1789,9 @@ async fn epoch_work(
         !case.store.facts_only(),
         case.store == Store::StoredCodex,
         None,
-        gated.clone().filter(|_| mutation != CarryMutation::GateDropped),
+        gated
+            .clone()
+            .filter(|_| mutation != CarryMutation::GateDropped),
     )?;
     let at = *seen.stage.get();
     let facts = case.store.facts_only();
@@ -2286,7 +2288,6 @@ fn logical_turn(body: &str) -> Option<u64> {
     id.rsplit(':').next()?.parse().ok()
 }
 
-
 fn check_read(seed: u64, clock: &Arc<Clock>, media: &Media, store: Store) -> Option<bool> {
     let seen = Atom::new(None);
     let (_, result) = epoch(seed, clock, "steer_carry read", async {
@@ -2348,6 +2349,26 @@ fn check_codex_envelope() -> Result<(), String> {
     Ok(())
 }
 
+struct CarryMutationReset;
+
+impl Drop for CarryMutationReset {
+    fn drop(&mut self) {
+        nanocode_durability::sim::mutate(nanocode_durability::sim::Mutation::None);
+        nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+        nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
+        nanocode_backend_antigravity::sim::mutate(
+            nanocode_backend_antigravity::sim::Mutation::None,
+        );
+        nanocode::session_host::inbox_sim::mutate(
+            nanocode::session_host::inbox_sim::Mutation::None,
+        );
+        nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+        nanocode_gatelog::sim::mutate(nanocode_gatelog::sim::Mutation::None);
+        nanocode_agent::gate_log_sim::mutate(nanocode_agent::gate_log_sim::Mutation::None);
+        nanocode_agent::backend::sim::mutate(nanocode_agent::backend::sim::Mutation::None);
+    }
+}
+
 fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
     nanocode_durability::sim::mutate(mutation.durability());
     nanocode::claude::sim::mutate(mutation.claude());
@@ -2358,6 +2379,8 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
     nanocode_gatelog::sim::mutate(mutation.gatelog());
     nanocode_agent::gate_log_sim::mutate(mutation.runtime_gates());
     nanocode_agent::backend::sim::mutate(mutation.agent_turns());
+    let _reset = CarryMutationReset;
+    let early = mutation != CarryMutation::None;
     let mut stats = CarryStats {
         seeds: 1,
         ..CarryStats::default()
@@ -2368,48 +2391,60 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         && let Err(error) = check_codex_envelope()
     {
         wrong.push(error);
+        if early {
+            return Outcome {
+                digest,
+                stats,
+                wrong: Some(wrong.join(" | ")),
+            };
+        }
     }
     let mut cases = Vec::new();
     if gatelog {
         for backend in [Backend::Claude, Backend::Codex, Backend::Gemini] {
             for first in FIRSTS {
                 for crash in FACTS_CRASHES {
-                    cases.push(Case { backend, first, crash, store: Store::FactsGated });
+                    cases.push(Case {
+                        backend,
+                        first,
+                        crash,
+                        store: Store::FactsGated,
+                    });
                 }
             }
         }
     } else {
-    for backend in BACKENDS {
-        for first in FIRSTS {
-            for crash in CRASHES {
+        for backend in BACKENDS {
+            for first in FIRSTS {
+                for crash in CRASHES {
+                    cases.push(Case {
+                        backend,
+                        first,
+                        crash,
+                        store: Store::Kv,
+                    });
+                }
+            }
+        }
+        for backend in BACKENDS {
+            cases.push(Case {
+                backend,
+                first: First::Read,
+                crash: Crash::Never,
+                store: Store::PrunedKv,
+            });
+        }
+        for backend in [Backend::Claude, Backend::Codex, Backend::Gemini] {
+            for crash in FACTS_CRASHES {
                 cases.push(Case {
                     backend,
-                    first,
+                    first: First::Read,
                     crash,
-                    store: Store::Kv,
+                    store: Store::FactsGated,
                 });
             }
         }
     }
-    for backend in BACKENDS {
-        cases.push(Case {
-            backend,
-            first: First::Read,
-            crash: Crash::Never,
-            store: Store::PrunedKv,
-        });
-    }
-    for backend in [Backend::Claude, Backend::Codex, Backend::Gemini] {
-        for crash in FACTS_CRASHES {
-            cases.push(Case {
-                backend,
-                first: First::Read,
-                crash,
-                store: Store::FactsGated,
-            });
-        }
-    }
-    } // end else !gatelog
     cases.push(Case {
         backend: Backend::Codex,
         first: First::Read,
@@ -2436,6 +2471,13 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         );
         if !run.wrong.is_empty() {
             wrong.push(format!("{name}: {}", run.wrong.join("; ")));
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
         }
     }
     let clock = Clock::new();
@@ -2446,7 +2488,16 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("steer_order {calls}").as_bytes());
         }
-        Err(error) => wrong.push(error),
+        Err(error) => {
+            wrong.push(error);
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
+        }
     }
     stats.cases += 1;
     nanocode::claude::sim::mutate(mutation.claude());
@@ -2457,7 +2508,16 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("steer_compact {calls}").as_bytes());
         }
-        Err(error) => wrong.push(format!("steer_compact: {error}")),
+        Err(error) => {
+            wrong.push(format!("steer_compact: {error}"));
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
+        }
     }
     stats.cases += 1;
     match crate::steerpreempt::check(seed, &clock) {
@@ -2465,7 +2525,16 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("steer_preempt {calls}").as_bytes());
         }
-        Err(error) => wrong.push(error),
+        Err(error) => {
+            wrong.push(error);
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
+        }
     }
     stats.cases += 1;
     match crate::steerread::check(seed) {
@@ -2473,7 +2542,16 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("steer_read {calls} {read:016x}").as_bytes());
         }
-        Err(error) => wrong.push(error),
+        Err(error) => {
+            wrong.push(error);
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
+        }
     }
     stats.cases += 1;
     nanocode::claude::sim::mutate(mutation.claude());
@@ -2484,7 +2562,16 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("max_tokens_thinking {calls}").as_bytes());
         }
-        Err(error) => wrong.push(error),
+        Err(error) => {
+            wrong.push(error);
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
+        }
     }
     stats.cases += 1;
     nanocode::claude::sim::mutate(mutation.claude());
@@ -2495,7 +2582,16 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("prompt_image {calls}").as_bytes());
         }
-        Err(error) => wrong.push(error),
+        Err(error) => {
+            wrong.push(error);
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
+        }
     }
     stats.cases += 1;
     if matches!(
@@ -2515,7 +2611,16 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("gate_tools {calls}").as_bytes());
         }
-        Err(error) => wrong.push(error),
+        Err(error) => {
+            wrong.push(error);
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
+        }
     }
     stats.cases += 1;
     match crate::gatetable::check(seed) {
@@ -2523,12 +2628,30 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("gate_table {calls}").as_bytes());
         }
-        Err(error) => wrong.push(error),
+        Err(error) => {
+            wrong.push(error);
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
+        }
     }
     stats.cases += 1;
     match crate::gatecells::check(seed) {
         Ok(turns) => digest = fnv(digest, format!("gate_cells {turns}").as_bytes()),
-        Err(error) => wrong.push(error),
+        Err(error) => {
+            wrong.push(error);
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
+        }
     }
     stats.cases += 1;
     nanocode::claude::sim::mutate(mutation.claude());

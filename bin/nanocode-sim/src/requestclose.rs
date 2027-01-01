@@ -1172,7 +1172,7 @@ struct Outcome {
     wrong: Option<String>,
 }
 
-fn simulate(seed: u64) -> Outcome {
+fn simulate(seed: u64, early: bool) -> Outcome {
     let mut stats = RequestCloseStats {
         seeds: 1,
         ..RequestCloseStats::default()
@@ -1199,6 +1199,13 @@ fn simulate(seed: u64) -> Outcome {
         (Ended::Finished, Some(Err(error))) => wrong.push(error),
         (ended, _) => wrong.push(format!("headless Bash hold ended {ended:?}")),
     }
+    if early && !wrong.is_empty() {
+        return Outcome {
+            digest,
+            stats,
+            wrong: Some(wrong.join(" | ")),
+        };
+    }
     for case in CASES {
         let (run, calls) = simulate_case(seed, case);
         stats.cases += 1;
@@ -1211,6 +1218,9 @@ fn simulate(seed: u64) -> Outcome {
         );
         if !run.wrong.is_empty() {
             wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
+            if early {
+                break;
+            }
         }
     }
     Outcome {
@@ -1228,7 +1238,8 @@ pub fn judge(
     totals: &mut RequestCloseStats,
 ) -> Option<String> {
     mutation.apply();
-    let first = simulate(seed);
+    let early = mutation != RequestCloseMutation::None;
+    let first = simulate(seed, early);
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {:?}", first.digest, first.stats);
@@ -1236,7 +1247,7 @@ pub fn judge(
     if first.wrong.is_some() || !twice {
         return first.wrong;
     }
-    let second = simulate(seed);
+    let second = simulate(seed, early);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",

@@ -27,9 +27,10 @@ fn tables() -> &'static Tables {
 }
 
 fn groups<const LENGTH: usize>() -> Groups<LENGTH> {
-    let mut pairs: Vec<([u32; LENGTH], u32)> = unicode::CASE_FOLDING
-        .iter()
-        .filter_map(|&(unfold, fold)| Some((<[u32; LENGTH]>::try_from(fold).ok()?, unfold)))
+    let mut pairs: Vec<([u32; LENGTH], u32)> = unicode::case_foldings()
+        .filter_map(|(unfold, fold)| {
+            Some((<[u32; LENGTH]>::try_from(fold.as_slice()).ok()?, unfold))
+        })
         .collect();
     pairs.sort_unstable();
     let mut groups: Vec<Group<LENGTH>> = Vec::new();
@@ -67,11 +68,8 @@ fn groups<const LENGTH: usize>() -> Groups<LENGTH> {
     }
 }
 
-fn unfold_key(code: u32) -> Option<&'static [u32]> {
-    unicode::CASE_FOLDING
-        .binary_search_by_key(&code, |&(unfold, _)| unfold)
-        .ok()
-        .map(|index| unicode::CASE_FOLDING[index].1)
+fn unfold_key(code: u32) -> Option<unicode::Fold> {
+    unicode::case_fold(code)
 }
 
 fn find<const LENGTH: usize>(groups: &Groups<LENGTH>, fold: [u32; LENGTH]) -> Option<&[u32]> {
@@ -88,7 +86,7 @@ fn one_unfolds(code: u32) -> Option<&'static [u32]> {
 
 fn simple_fold(code: u32) -> u32 {
     match unfold_key(code) {
-        Some([fold]) => *fold,
+        Some(unicode::Fold::One([fold])) => fold,
         _ => code,
     }
 }
@@ -163,7 +161,7 @@ fn items_by_str(pattern: &[u32]) -> Vec<Item> {
         }
     }
     match first_key {
-        Some(&[fold]) => {
+        Some(unicode::Fold::One([fold])) => {
             items.push(Item {
                 consumed: 1,
                 codes: vec![fold],
@@ -177,7 +175,7 @@ fn items_by_str(pattern: &[u32]) -> Vec<Item> {
                 }
             }
         }
-        Some(&[first, second]) => {
+        Some(unicode::Fold::Two([first, second])) => {
             for &unfold in find(&tables.two, [first, second]).unwrap_or_default() {
                 if unfold != original[0] {
                     items.push(Item {
@@ -196,7 +194,7 @@ fn items_by_str(pattern: &[u32]) -> Vec<Item> {
                 }
             }
         }
-        Some(&[first, second, third]) => {
+        Some(unicode::Fold::Three([first, second, third])) => {
             for &unfold in find(&tables.three, [first, second, third]).unwrap_or_default() {
                 if unfold != original[0] {
                     items.push(Item {
@@ -221,7 +219,6 @@ fn items_by_str(pattern: &[u32]) -> Vec<Item> {
                 }
             }
         }
-        Some(_) => unreachable!("case folding maps to one to three code points"),
         None => {
             for &unfold in one_unfolds(original[0]).unwrap_or_default() {
                 items.push(Item {

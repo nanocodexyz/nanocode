@@ -1,6 +1,6 @@
 use super::{
     Anchor, Region, SearchError,
-    compile::{Instruction, Program, contains_range},
+    compile::{Instruction, Program},
     unicode,
 };
 
@@ -50,7 +50,7 @@ pub(super) fn is_word(character: char) -> bool {
     if code < LATIN1_LIMIT && LATIN1_NUMBER_WORDS.contains(&code) {
         return true;
     }
-    contains_range(unicode::WORD, code)
+    unicode::contains_word(code)
 }
 
 #[inline]

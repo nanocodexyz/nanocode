@@ -953,7 +953,7 @@ impl<'a> Parser<'a> {
                 }
                 ClassToken::CharType { kind, negated } => {
                     let mut added = match kind {
-                        CharType::Word => CodePointSet::from_ranges(unicode::WORD),
+                        CharType::Word => CodePointSet::from_iter(unicode::WORD),
                         other => char_type_set(other),
                     };
                     if negated {
@@ -964,7 +964,7 @@ impl<'a> Parser<'a> {
                 }
                 ClassToken::Property { negated } => {
                     let mut added = match self.property()? {
-                        PropertySet::Word => CodePointSet::from_ranges(unicode::WORD),
+                        PropertySet::Word => CodePointSet::from_iter(unicode::WORD),
                         PropertySet::Ranges(ranges) => ranges,
                     };
                     if negated {
@@ -1222,25 +1222,25 @@ fn property_set(name: &str) -> Result<PropertySet, Error> {
         "space" | "whitespace" => unicode::WHITE_SPACE,
         _ => return Err(Error::Unsupported("character property")),
     };
-    Ok(PropertySet::Ranges(CodePointSet::from_ranges(ranges)))
+    Ok(PropertySet::Ranges(CodePointSet::from_iter(ranges)))
 }
 
 fn posix_set(name: &str) -> Result<CodePointSet, Error> {
     Ok(match name {
         "ascii" => CodePointSet::from_ranges(&[(0, ASCII_LIMIT - 1)]),
         "xdigit" => char_type_set(CharType::HexDigit),
-        "word" => CodePointSet::from_ranges(unicode::WORD),
-        "space" => CodePointSet::from_ranges(unicode::WHITE_SPACE),
-        "digit" => CodePointSet::from_ranges(unicode::DECIMAL_NUMBER),
+        "word" => CodePointSet::from_iter(unicode::WORD),
+        "space" => CodePointSet::from_iter(unicode::WHITE_SPACE),
+        "digit" => CodePointSet::from_iter(unicode::DECIMAL_NUMBER),
         _ => return Err(Error::Unsupported("POSIX bracket")),
     })
 }
 
 pub(super) fn char_type_set(kind: CharType) -> CodePointSet {
     match kind {
-        CharType::Word => CodePointSet::from_ranges(unicode::WORD),
-        CharType::Space => CodePointSet::from_ranges(unicode::WHITE_SPACE),
-        CharType::Digit => CodePointSet::from_ranges(unicode::DECIMAL_NUMBER),
+        CharType::Word => CodePointSet::from_iter(unicode::WORD),
+        CharType::Space => CodePointSet::from_iter(unicode::WHITE_SPACE),
+        CharType::Digit => CodePointSet::from_iter(unicode::DECIMAL_NUMBER),
         CharType::HexDigit => CodePointSet::from_ranges(&[
             ('0' as u32, '9' as u32),
             ('A' as u32, 'F' as u32),

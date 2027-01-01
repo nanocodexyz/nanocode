@@ -290,6 +290,7 @@ struct Args {
     seed_lines: bool,
     /// Worker threads that run seeds at once (--jobs N); output is identical to --jobs 1.
     jobs: usize,
+    stop_after: Option<u64>,
     scenario: Scenario,
     turns: TurnOptions,
     whole: WholeOptions,
@@ -375,7 +376,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|cell_calls|long_thread|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|event_cursor|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|computer_fast|mcp_events|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|slog|write_set|scope|pg_pool|formats|memory|audit_parity|cross_provider_parity|pi_parity|freehand|cold_resume_wire|wire_parity|harness_bisect|acp|log_query|hand_auto|naming|nested_meta|prompt_cache|shard_pack] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|cell_calls|long_thread|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|event_cursor|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|computer_fast|mcp_events|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|slog|write_set|scope|pg_pool|formats|memory|audit_parity|cross_provider_parity|pi_parity|freehand|cold_resume_wire|wire_parity|harness_bisect|acp|log_query|hand_auto|naming|nested_meta|prompt_cache|shard_pack] [--ops N] [--twice] [--seed-lines] [--jobs N] [--stop-after N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -502,6 +503,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     };
     let mut twice = false;
     let mut jobs = 1_usize;
+    let mut stop_after = None;
     let mut seed_lines = false;
     let mut scenario = Scenario::Agents;
     let mut mutation = None;
@@ -614,6 +616,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--codex-input-files" => nanocode_backend_codex::sim::release_input_files(true),
             "--seed-lines" => seed_lines = true,
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,
+            "--stop-after" => {
+                stop_after = Some(rest.next()?.parse().ok().filter(|&count| count > 0)?);
+            }
             "--trace-dir" => live::trace_to(rest.next()?),
             "--subagents-board" => boardagents::enable(),
             "--wiring" => {
@@ -886,6 +891,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         twice,
         seed_lines,
         jobs,
+        stop_after,
         scenario,
         turns,
         whole,
@@ -2251,27 +2257,33 @@ fn each_seed(
     jobs: usize,
     totals: &mut Totals,
     caught: &mut Caught,
-    mut settle: impl FnMut(u64, Option<String>),
+    mut settle: impl FnMut(u64, Option<String>) -> bool,
 ) {
     if jobs <= 1 {
         for seed in args.seeds.clone() {
             let verdict = judge_one(seed, args, totals, caught);
-            settle(seed, verdict);
+            if !settle(seed, verdict) {
+                break;
+            }
         }
         return;
     }
     let seeds: Vec<u64> = args.seeds.clone().collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         for worker in 0..jobs.min(seeds.len()) {
             let sender = sender.clone();
-            let (next, seeds) = (&next, &seeds);
+            let (next, stop, seeds) = (&next, &stop, &seeds);
             std::thread::Builder::new()
                 .name(format!("seed-worker-{worker}"))
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn_scoped(scope, move || {
                     loop {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(&seed) = seeds.get(index) else {
                             break;
@@ -2289,13 +2301,22 @@ fn each_seed(
         drop(sender);
         let mut waiting = BTreeMap::new();
         let mut settled = 0_usize;
+        let mut stopped = false;
         for (index, verdict, own, own_caught) in receiver {
             waiting.insert(index, (verdict, own, own_caught));
             while let Some((verdict, own, own_caught)) = waiting.remove(&settled) {
                 totals.add(&own);
                 merge_caught(caught, &own_caught);
-                settle(seeds[settled], verdict);
+                let keep_going = settle(seeds[settled], verdict);
                 settled += 1;
+                if !keep_going {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                break;
             }
         }
     });
@@ -2484,6 +2505,7 @@ fn main() -> ExitCode {
                 | Scenario::GcUnwind
                 | Scenario::InterpDrop
                 | Scenario::Memory
+                | Scenario::HostInterrupt
         ) {
         // Mutations flip process-wide switches, the executor, alloc and memory scenarios measure
         // the process itself, and runtime drives the whole runtime, whose ID counters are
@@ -2505,7 +2527,7 @@ fn main() -> ExitCode {
         }
         let Some(message) = verdict else {
             passed += 1;
-            return;
+            return true;
         };
         failed += 1;
         let mut replay = replay(seed, &args);
@@ -2517,6 +2539,7 @@ fn main() -> ExitCode {
         } else if failed <= u64::try_from(CAUGHT_SHOWN_MAX).expect("a small count fits in u64") {
             println!("CAUGHT seed={seed} {message} :: replay: {replay}");
         }
+        args.stop_after.is_none_or(|limit| failed < limit)
     });
     let Totals {
         agent_totals,

@@ -273,7 +273,7 @@ impl ParseState {
         let (regex, can_cache) = match (pattern.has_captures, captures) {
             (true, Some((region, text))) => {
                 let source = substitute_backrefs(
-                    super::syntaxes::REGEXES[pattern.regex as usize],
+                    super::syntaxes::regexes()[pattern.regex as usize],
                     region,
                     text,
                 );

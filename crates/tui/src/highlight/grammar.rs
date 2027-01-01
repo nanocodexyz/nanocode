@@ -1,10 +1,4 @@
-use super::{
-    regex::Regex,
-    syntaxes::{
-        ATOMS, CAPTURE_LISTS, CONTEXT_LISTS, CONTEXTS, MATCHES, PATTERN_LISTS, REGEXES,
-        SCOPE_LISTS, SCOPES, SYNTAXES,
-    },
-};
+use super::{regex::Regex, syntaxes};
 use std::{marker::PhantomData, ops::Deref, sync::OnceLock};
 
 const ATOMS_PER_HALF: usize = 4;
@@ -31,7 +25,7 @@ impl Scope {
             "a scope has at most eight atoms"
         );
         for (index, atom) in atoms.iter().enumerate() {
-            let number = ATOMS
+            let number = syntaxes::atoms()
                 .binary_search(atom)
                 .unwrap_or_else(|_| panic!("the generated atoms include {atom}"))
                 as u64
@@ -75,23 +69,37 @@ impl Scope {
 }
 
 pub(super) trait Pooled: Sized + 'static {
-    const POOL: &'static [Self];
+    fn pool() -> &'static [Self];
 }
 
 impl Pooled for u16 {
-    const POOL: &'static [Self] = SCOPE_LISTS;
+    fn pool() -> &'static [Self] {
+        syntaxes::scope_lists()
+    }
 }
 
 impl Pooled for u32 {
-    const POOL: &'static [Self] = CONTEXT_LISTS;
+    fn pool() -> &'static [Self] {
+        syntaxes::context_lists()
+    }
 }
 
 impl Pooled for Pattern {
-    const POOL: &'static [Self] = PATTERN_LISTS;
+    fn pool() -> &'static [Self] {
+        syntaxes::pattern_lists()
+    }
 }
 
 impl Pooled for (usize, List<u16>) {
-    const POOL: &'static [Self] = CAPTURE_LISTS;
+    fn pool() -> &'static [Self] {
+        syntaxes::capture_lists()
+    }
+}
+
+impl Pooled for &'static str {
+    fn pool() -> &'static [Self] {
+        syntaxes::extension_lists()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -115,7 +123,7 @@ impl<T> List<T> {
 
 impl<T: Pooled> List<T> {
     fn items(&self) -> &'static [T] {
-        &T::POOL[self.start as usize..(self.start + self.len) as usize]
+        &T::pool()[self.start as usize..(self.start + self.len) as usize]
     }
 }
 
@@ -137,7 +145,7 @@ impl<T: Pooled> IntoIterator for List<T> {
 }
 
 pub(super) fn scope(index: u16) -> Scope {
-    SCOPES[usize::from(index)]
+    syntaxes::scopes()[usize::from(index)]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,16 +188,16 @@ pub(super) struct Context {
 
 pub struct Syntax {
     pub name: &'static str,
-    pub(super) file_extensions: &'static [&'static str],
+    pub(super) file_extensions: List<&'static str>,
     pub(super) start: u32,
 }
 
-pub(super) const fn context(index: u32) -> &'static Context {
-    &CONTEXTS[index as usize]
+pub(super) fn context(index: u32) -> &'static Context {
+    &syntaxes::contexts()[index as usize]
 }
 
-pub(super) const fn match_pattern(index: u32) -> &'static MatchPattern {
-    &MATCHES[index as usize]
+pub(super) fn match_pattern(index: u32) -> &'static MatchPattern {
+    &syntaxes::matches()[index as usize]
 }
 
 pub struct SyntaxSet {
@@ -200,17 +208,26 @@ pub struct SyntaxSet {
 impl SyntaxSet {
     pub(super) fn load() -> Self {
         Self {
-            regexes: REGEXES.iter().map(|_| OnceLock::new()).collect(),
-            patterns: CONTEXTS.iter().map(|_| OnceLock::new()).collect(),
+            regexes: syntaxes::regexes()
+                .iter()
+                .map(|_| OnceLock::new())
+                .collect(),
+            patterns: syntaxes::contexts()
+                .iter()
+                .map(|_| OnceLock::new())
+                .collect(),
         }
     }
 
     pub fn find_syntax_by_name(&self, name: &str) -> Option<&'static Syntax> {
-        SYNTAXES.iter().rev().find(|syntax| syntax.name == name)
+        syntaxes::syntaxes()
+            .iter()
+            .rev()
+            .find(|syntax| syntax.name == name)
     }
 
     pub fn find_syntax_by_extension(&self, extension: &str) -> Option<&'static Syntax> {
-        SYNTAXES.iter().rev().find(|syntax| {
+        syntaxes::syntaxes().iter().rev().find(|syntax| {
             syntax
                 .file_extensions
                 .iter()
@@ -220,7 +237,7 @@ impl SyntaxSet {
 
     pub fn find_syntax_by_token(&self, token: &str) -> Option<&'static Syntax> {
         self.find_syntax_by_extension(token).or_else(|| {
-            SYNTAXES
+            syntaxes::syntaxes()
                 .iter()
                 .rev()
                 .find(|syntax| syntax.name.eq_ignore_ascii_case(token))
@@ -234,7 +251,8 @@ impl SyntaxSet {
 
     pub(super) fn regex(&self, index: u32) -> &Regex {
         self.regexes[index as usize].get_or_init(|| {
-            Regex::new(REGEXES[index as usize]).expect("every generated syntax regex compiles")
+            Regex::new(syntaxes::regexes()[index as usize])
+                .expect("every generated syntax regex compiles")
         })
     }
 
@@ -244,10 +262,11 @@ impl SyntaxSet {
 }
 
 fn flatten(context: u32) -> Box<[u32]> {
+    let contexts = syntaxes::contexts();
     let mut matches = Vec::new();
     let mut stack: Vec<(u32, usize)> = vec![(context, 0)];
     while let Some(top) = stack.last_mut() {
-        let patterns = CONTEXTS[top.0 as usize].patterns;
+        let patterns = contexts[top.0 as usize].patterns;
         let Some(&pattern) = patterns.get(top.1) else {
             stack.pop();
             continue;
@@ -257,7 +276,7 @@ fn flatten(context: u32) -> Box<[u32]> {
             Pattern::Match(index) => matches.push(index),
             Pattern::Include(included) => {
                 assert!(
-                    stack.len() < CONTEXTS.len(),
+                    stack.len() < contexts.len(),
                     "syntax includes do not form a cycle"
                 );
                 stack.push((included, 0));

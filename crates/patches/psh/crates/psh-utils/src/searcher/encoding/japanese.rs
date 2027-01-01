@@ -1,4 +1,4 @@
-use super::data::JIS0212_INDEX;
+use super::data;
 use super::{
     ASCII_END, AsciiRun, BMP_BYTES_MAX, Decoded, DecoderResult, JIS0208, Transcode, WORD_BYTES,
     ascii_word, copy_ascii_run, put_scalar,
@@ -58,7 +58,7 @@ fn jis0212_trail(transcode: &mut Transcode<'_, '_>, lead: u8, byte: u8) -> Optio
     if !(0xA1..=0xFE).contains(&byte) {
         return Some(malformed(transcode, byte));
     }
-    match JIS0212_INDEX.get(usize::from(lead) * ROW_CELLS + usize::from(byte - 0xA1)) {
+    match data::jis0212_index().get(usize::from(lead) * ROW_CELLS + usize::from(byte - 0xA1)) {
         Some(code_point) => {
             transcode.write_scalar(u32::from(code_point));
             None
@@ -92,7 +92,7 @@ fn euc_jp_character(source: &[u8], read: usize) -> Option<(u32, usize)> {
                 return None;
             }
             let pointer = usize::from(second - 0xA1) * ROW_CELLS + usize::from(third - 0xA1);
-            Some((u32::from(JIS0212_INDEX.get(pointer)?), 3))
+            Some((u32::from(data::jis0212_index().get(pointer)?), 3))
         }
         _ => None,
     }

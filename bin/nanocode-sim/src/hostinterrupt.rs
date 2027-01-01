@@ -22,18 +22,18 @@ use nanocode::{
     hedge::{HedgePolicy, Hedging},
     http::{BoxFuture, Error, Request, Response, Sender},
     session_host::{
-        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox,
-        TurnLog, TurnRecord, TurnState,
+        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox, TurnLog,
+        TurnRecord, TurnState,
     },
 };
 use nanocode_agent::GateLog;
+use nanocode_backend_codex::{client, sim::Mutation as CodexMutation};
 use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
-use nanocode_tool_host::effects::EffectClass;
-use nanocode_backend_codex::{client, sim::Mutation as CodexMutation};
 use nanocode_http::sim::Mutation as HttpMutation;
 use nanocode_subagents::sim::Mutation as SubagentsMutation;
 use nanocode_sync::Atom;
+use nanocode_tool_host::effects::EffectClass;
 use serde_json::{Value, json};
 
 mod continued;
@@ -227,8 +227,12 @@ impl HostInterruptMutation {
             _ => ClaudeMutation::None,
         });
         nanocode_backend_antigravity::sim::mutate(match self {
-            Self::AntigravityFactsJournalOnStore => nanocode_backend_antigravity::sim::Mutation::FactsJournalOnStore,
-            Self::AntigravityFactsResumeExecutes => nanocode_backend_antigravity::sim::Mutation::FactsResumeExecutes,
+            Self::AntigravityFactsJournalOnStore => {
+                nanocode_backend_antigravity::sim::Mutation::FactsJournalOnStore
+            }
+            Self::AntigravityFactsResumeExecutes => {
+                nanocode_backend_antigravity::sim::Mutation::FactsResumeExecutes
+            }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         });
         nanocode_gates::sim::mutate(match self {
@@ -238,7 +242,9 @@ impl HostInterruptMutation {
             _ => nanocode_gates::sim::Mutation::None,
         });
         nanocode_agent::gate_log_sim::mutate(match self {
-            Self::RecoveredTurnsDropped => nanocode_agent::gate_log_sim::Mutation::RecoveredTurnsDropped,
+            Self::RecoveredTurnsDropped => {
+                nanocode_agent::gate_log_sim::Mutation::RecoveredTurnsDropped
+            }
             Self::GateTurnsUnread => nanocode_agent::gate_log_sim::Mutation::TurnsUnread,
             Self::FencedLogReused => nanocode_agent::gate_log_sim::Mutation::FencedLogReused,
             Self::ForkTurnsUnhooked => nanocode_agent::gate_log_sim::Mutation::ForkTurnsUnhooked,
@@ -254,7 +260,6 @@ impl HostInterruptMutation {
             _ => nanocode::session_host::inbox_sim::Mutation::None,
         });
     }
-
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -931,7 +936,9 @@ async fn gate_interrupted(process: &GateProcess, _wire: &Wire) -> Result<(), Str
             Driven::Finished(record) => format!("a {:?} request", record.state),
             other => format!("{other:?}"),
         };
-        return Err(format!("gatelog drive returned {driven} instead of Interrupted"));
+        return Err(format!(
+            "gatelog drive returned {driven} instead of Interrupted"
+        ));
     };
     if id != REQUEST {
         return Err(format!("the drive interrupted {id} instead of {REQUEST}"));
@@ -944,7 +951,9 @@ async fn gate_interrupted(process: &GateProcess, _wire: &Wire) -> Result<(), Str
         .map(|record| record.map(|record| record.state))
         .map_err(|error| format!("turn: {error}"))?;
     if state != Some(TurnState::Running) {
-        return Err(format!("the host-interrupted request is {state:?} instead of running"));
+        return Err(format!(
+            "the host-interrupted request is {state:?} instead of running"
+        ));
     }
     Ok(())
 }
@@ -1038,7 +1047,9 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                             return Ok((seen, None));
                         }
                     }
-                    gate_finished(&process).await.map(|record| (seen, Some(record)))
+                    gate_finished(&process)
+                        .await
+                        .map(|record| (seen, Some(record)))
                 })
                 .await
             },
@@ -1072,8 +1083,9 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         return (run, calls);
     }
     let Some(record) = record else {
-        run.wrong
-            .push(format!("the request was still open after {EPOCHS_MAX} epochs"));
+        run.wrong.push(format!(
+            "the request was still open after {EPOCHS_MAX} epochs"
+        ));
         return (run, calls);
     };
     if record.state != TurnState::Completed {
@@ -1094,7 +1106,10 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             .map(|(_, body)| body.as_str())
             .unwrap_or_default()
     };
-    let submits = sent.iter().filter(|(step, _)| *step == Step::Submit).count();
+    let submits = sent
+        .iter()
+        .filter(|(step, _)| *step == Step::Submit)
+        .count();
     if case.delegated && submits != 1 {
         run.wrong.push(format!(
             "the interrupted child submitted its result {submits} times instead of once"
@@ -1119,7 +1134,11 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             "the completed tool round ran {lookups} times instead of {expected}"
         ));
     }
-    let rerun = if case.delegated { Step::Submit } else { Step::Answer };
+    let rerun = if case.delegated {
+        Step::Submit
+    } else {
+        Step::Answer
+    };
     let (cut, resent) = (
         case.backend.conversation(body(Step::Interrupt)),
         case.backend.conversation(body(rerun)),
@@ -1173,11 +1192,14 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("reopened {identified} {calls}").as_bytes());
             if let Err(error) = result {
-                wrong.push(format!("reopened Claude (identified={identified}): {error}"));
+                wrong.push(format!(
+                    "reopened Claude (identified={identified}): {error}"
+                ));
             }
         }
     }
-    if mutation == HostInterruptMutation::ResumedBeforeClose {
+    let early = mutation != HostInterruptMutation::None;
+    if mutation == HostInterruptMutation::ResumedBeforeClose || (early && !wrong.is_empty()) {
         return Outcome {
             digest,
             stats,
@@ -1186,6 +1208,13 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
     }
     if let Err(error) = retry::verify(seed) {
         wrong.push(error);
+        if early {
+            return Outcome {
+                digest,
+                stats,
+                wrong: Some(wrong.join(" | ")),
+            };
+        }
     }
     if matches!(
         mutation,
@@ -1193,6 +1222,13 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
     ) && let Err(error) = retry::verify_first_retry(seed)
     {
         wrong.push(error);
+        if early {
+            return Outcome {
+                digest,
+                stats,
+                wrong: Some(wrong.join(" | ")),
+            };
+        }
     }
     let cases = BACKENDS
         .map(|backend| Case::of(seed, backend, false))
@@ -1217,13 +1253,23 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
         stats.interrupts += case.interrupts();
         stats.failures += case.failures;
         stats.model_calls += calls;
-        digest = fnv(digest, format!("{case:?} {} {calls}", run.epochs).as_bytes());
+        digest = fnv(
+            digest,
+            format!("{case:?} {} {calls}", run.epochs).as_bytes(),
+        );
         if case.facts_only {
             stats.facts_only += 1;
             stats.facts_only_epochs += run.epochs;
         }
         if !run.wrong.is_empty() {
             wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
         }
     }
     let plan = delivered::Plan::of(seed, Backend::Claude);
@@ -1261,6 +1307,13 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
         );
         if !failed.is_empty() {
             wrong.push(format!("pinned {case:?} {plan:?}: {}", failed.join("; ")));
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
         }
     }
     let moved = moved::Case::of(seed);
@@ -1270,6 +1323,13 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
     digest = fnv(digest, format!("moved {moved:?} {calls}").as_bytes());
     if !failed.is_empty() {
         wrong.push(format!("moved root {moved:?}: {}", failed.join("; ")));
+        if early {
+            return Outcome {
+                digest,
+                stats,
+                wrong: Some(wrong.join(" | ")),
+            };
+        }
     }
     for backend in BACKENDS {
         for durability in identified::DURABILITIES {
@@ -1288,18 +1348,35 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
                     "identified child {backend:?} {durability:?}: {}",
                     failed.join("; ")
                 ));
+                if early {
+                    return Outcome {
+                        digest,
+                        stats,
+                        wrong: Some(wrong.join(" | ")),
+                    };
+                }
             }
         }
     }
     for follow_up in continued::FOLLOW_UPS {
         let (failed, calls) = continued::simulate_case(seed, follow_up);
         stats.model_calls += calls;
-        digest = fnv(digest, format!("continued {follow_up:?} {calls}").as_bytes());
+        digest = fnv(
+            digest,
+            format!("continued {follow_up:?} {calls}").as_bytes(),
+        );
         if !failed.is_empty() {
             wrong.push(format!(
                 "submitted child, follow-up {follow_up:?}: {}",
                 failed.join("; ")
             ));
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
         }
     }
     if mutation == HostInterruptMutation::None {
@@ -1310,6 +1387,13 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
     digest = fnv(digest, format!("fenced {calls}").as_bytes());
     if !failed.is_empty() {
         wrong.push(format!("fenced owner: {}", failed.join("; ")));
+        if early {
+            return Outcome {
+                digest,
+                stats,
+                wrong: Some(wrong.join(" | ")),
+            };
+        }
     }
     for lost in lost::LOSSES {
         let (failed, calls) = lost::simulate_case(seed, lost);
@@ -1317,6 +1401,13 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
         digest = fnv(digest, format!("lost {lost:?} {calls}").as_bytes());
         if !failed.is_empty() {
             wrong.push(format!("lost state {lost:?}: {}", failed.join("; ")));
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
         }
     }
     for (harness, follow_up) in persist::CASES {
@@ -1331,6 +1422,13 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
                 "persistence reply {harness:?} {follow_up:?}: {}",
                 failed.join("; ")
             ));
+            if early {
+                return Outcome {
+                    digest,
+                    stats,
+                    wrong: Some(wrong.join(" | ")),
+                };
+            }
         }
     }
     Outcome {

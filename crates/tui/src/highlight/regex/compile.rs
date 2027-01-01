@@ -778,7 +778,7 @@ fn required_sets(root: &Node) -> Vec<FirstBytes> {
 fn word_first_bytes(negated: bool) -> ByteBits {
     static WORD: OnceLock<[ByteBits; 2]> = OnceLock::new();
     let both = WORD.get_or_init(|| {
-        let mut set = CodePointSet::from_ranges(unicode::WORD);
+        let mut set = CodePointSet::from_iter(unicode::WORD);
         for code in super::machine::LATIN1_NUMBER_WORDS {
             set.add(code);
         }

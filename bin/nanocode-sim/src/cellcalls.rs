@@ -1835,13 +1835,23 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     );
     let tools = CellTools::encode(&[json!({ "kind": "function", "name": "t", "tool_name": "t" })])
         .expect("the cell tool encodes");
-    let checked = runtime_checks(seed, mutation);
+    let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
+    if let Err(error) = runtime_checks(seed, mutation) {
+        return CellCallsOutcome {
+            digest,
+            shape,
+            stats: CellCallsStats {
+                seeds: 1,
+                calls,
+                batches: calls.div_ceil(batch),
+            },
+            wrong: Some(error),
+        };
+    }
     crate::host::enter(seed, &Clock::new());
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
-    let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
 
-    let wrong = checked
-        .and_then(|()| root_recovery(seed, mutation))
+    let wrong = root_recovery(seed, mutation)
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| severed_cell(seed, mutation))
         .and_then(|()| {
@@ -1876,52 +1886,48 @@ fn clocked(seed: u64, check: impl FnOnce(&Clock) -> Result<(), String>) -> Resul
     crate::host::entered(seed, &clock, || check(&clock))
 }
 
+struct EngineMutationReset;
+
+impl Drop for EngineMutationReset {
+    fn drop(&mut self) {
+        mutate_engine(EngineMutation::None);
+    }
+}
+
 fn runtime_checks(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
     mutate_engine(if mutation == CellCallsMutation::ImageNotInflated {
         EngineMutation::ImageNotInflated
     } else {
         EngineMutation::None
     });
-    let embedded = embedded_snapshot_loads()
-        .map_err(|error| format!("the embedded Code Mode image does not load: {error}"));
-    let admitted = crate::host::entered(seed, &Clock::new(), || admission(seed, mutation));
-    let observed = clocked(seed, |clock| observer_save(seed, mutation, clock));
-    let overlapped = nested_concurrency(seed, mutation);
-    let idle = clocked(seed, |clock| idle_catalog(seed, mutation, clock));
-    let reopened = clocked(seed, |clock| finished_reopen(seed, mutation, clock));
-    let recovered = clocked(seed, |clock| {
+    let _reset = EngineMutationReset;
+    embedded_snapshot_loads()
+        .map_err(|error| format!("the embedded Code Mode image does not load: {error}"))?;
+    crate::host::entered(seed, &Clock::new(), || admission(seed, mutation))?;
+    clocked(seed, |clock| observer_save(seed, mutation, clock))?;
+    nested_concurrency(seed, mutation)?;
+    clocked(seed, |clock| idle_catalog(seed, mutation, clock))?;
+    clocked(seed, |clock| finished_reopen(seed, mutation, clock))?;
+    clocked(seed, |clock| {
         mutate_code_mode(code_mode_mutation(mutation));
         let checked = finished_recovery(seed, clock);
         mutate_code_mode(CodeModeMutation::None);
         checked
-    });
-    let registry = clocked(seed, |clock| idle_registry(seed, mutation, clock));
-    let shared = clocked(seed, |clock| shared_registry(seed, mutation, clock));
-    let ungated = mutation == CellCallsMutation::CellsUngated;
-    let lazy = clocked(seed, |clock| lazy::lazy_gate(seed, clock, ungated));
-    let remote_restart = crate::host::entered(seed, &Clock::new(), || {
+    })?;
+    clocked(seed, |clock| idle_registry(seed, mutation, clock))?;
+    clocked(seed, |clock| shared_registry(seed, mutation, clock))?;
+    clocked(seed, |clock| remote_default_yield(seed, mutation, clock))?;
+    crate::host::entered(seed, &Clock::new(), || {
         restart::run(mutation == CellCallsMutation::RestartClosesLink)
-    });
-    let remote_yield = clocked(seed, |clock| remote_default_yield(seed, mutation, clock));
-    let dropped = clocked(seed, |clock| {
+    })?;
+    let ungated = mutation == CellCallsMutation::CellsUngated;
+    clocked(seed, |clock| lazy::lazy_gate(seed, clock, ungated))?;
+    clocked(seed, |clock| {
         mutate_code_mode(code_mode_mutation(mutation));
         let checked = dropped::dropped(seed, clock);
         mutate_code_mode(CodeModeMutation::None);
         checked
-    });
-    embedded
-        .and_then(|()| admitted)
-        .and_then(|()| observed)
-        .and_then(|()| overlapped)
-        .and_then(|()| idle)
-        .and_then(|()| reopened)
-        .and_then(|()| recovered)
-        .and_then(|()| registry)
-        .and_then(|()| shared)
-        .and_then(|()| remote_yield)
-        .and_then(|()| remote_restart)
-        .and_then(|()| lazy)
-        .and_then(|()| dropped)
+    })
 }
 
 pub fn judge(

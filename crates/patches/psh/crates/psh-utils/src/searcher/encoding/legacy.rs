@@ -1,4 +1,4 @@
-use super::data::BIG5_ASTRAL_POINTERS;
+use super::data;
 use super::{
     ASCII_END, AsciiRun, BIG5, BMP_BYTES_MAX, Decoded, DecoderResult, EUC_KR, JIS0208,
     SCALAR_BYTES_MAX, Transcode, WORD_BYTES, ascii_word, copy_ascii_run, put_scalar,
@@ -213,7 +213,7 @@ impl<K: TwoByte> TwoByteDecoder<K> {
 }
 
 pub(super) struct SingleByteDecoder {
-    index: &'static [u16; 128],
+    index: [u16; 128],
     utf8: Box<[u32; BYTE_VALUES]>,
 }
 
@@ -311,7 +311,8 @@ fn byte_run(source: &[u8], destination: &mut [u8], table: &[u32; BYTE_VALUES]) -
 }
 
 impl SingleByteDecoder {
-    pub(super) fn new(index: &'static [u16; 128]) -> SingleByteDecoder {
+    pub(super) fn new(table: u8) -> SingleByteDecoder {
+        let index = data::single_byte_index(table);
         let utf8 = Box::new(std::array::from_fn(|byte| {
             if byte < usize::from(ASCII_END) {
                 return utf8_entry(byte as u32);
@@ -425,8 +426,8 @@ impl TwoByte for Big5 {
                 None => malformed_trail(byte),
             };
         };
-        let bit = pointer - BIG5.pointer_first;
-        if BIG5_ASTRAL_POINTERS[bit / BIG5_POINTER_BITS] & (1 << (bit % BIG5_POINTER_BITS)) != 0 {
+        let bit = pointer - BIG5.pointer_first();
+        if data::big5_astral_word(bit / BIG5_POINTER_BITS) & (1 << (bit % BIG5_POINTER_BITS)) != 0 {
             return Trail::Scalar(BIG5_ASTRAL_PLANE | u32::from(low_bits));
         }
         Trail::Scalar(u32::from(low_bits))
