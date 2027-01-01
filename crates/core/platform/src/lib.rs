@@ -40,7 +40,6 @@ pub use native::{
     spawn_task, system_time, timeout, timeout_at,
 };
 
-#[cfg(not(target_family = "wasm"))]
 pub mod fs_tools;
 
 #[cfg(not(target_family = "wasm"))]

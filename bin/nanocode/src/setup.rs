@@ -11,14 +11,12 @@ use nanocode::antigravity::{
     Projects, RetryPolicy, Route, SUBSCRIPTION_REDIRECT_URI, Saved, Store, SubscriptionLogin,
     SubscriptionStore, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE,
 };
-use nanocode_executor::{TcpListener, TcpStream};
 use nanocode_http::Method;
-use nanocode_io::{AsyncReadExt as _, AsyncWriteExt as _};
+use nanocode_http::provider::bind_loopback;
 use nanocode_sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use nanocode_tui::transcript::NoticeLevel;
 use std::{
     io::{BufRead, IsTerminal, Write},
-    net::Ipv4Addr,
     path::Path,
     process::{Command, Stdio},
     sync::Arc,
@@ -551,14 +549,10 @@ async fn subscription_login(report: &mut Report, open_browser: bool) -> Result<S
 }
 async fn plan_login(report: &mut Report, open_browser: bool) -> Result<String> {
     let client = PlanClient::from_env(&lookup)?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    let cb = bind_loopback(&[], PLAN_CALLBACK_PATH)
         .await
         .map_err(|e| format!("could not listen for the Google sign-in callback: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("could not listen for the Google sign-in callback: {e}"))?
-        .port();
-    let origin = format!("http://127.0.0.1:{port}");
+    let origin = format!("http://127.0.0.1:{}", cb.port);
     let login = PlanLogin::new(client, format!("{origin}{PLAN_CALLBACK_PATH}"))?;
     report.say(browse_if(
         "the Google AI plan sign-in",
@@ -567,12 +561,19 @@ async fn plan_login(report: &mut Report, open_browser: bool) -> Result<String> {
     ));
     let timeout = format!("the Google AI plan sign-in timed out; run {PLAN_LOGIN_COMMAND} again");
     let browser = async {
-        plan_callback(&listener)
+        cb.await_callback(Duration::from_secs(600), SIGNED_IN_HTML, FAILED_HTML)
             .await
-            .map(|(s, t)| (Some(s), format!("{origin}{t}")))
+            .map(|params| {
+                let qs = params
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                format!("{origin}{PLAN_CALLBACK_PATH}?{qs}")
+            })
             .map_err(|e| format!("the Google sign-in callback failed: {e}"))
     };
-    let received: Result<(Option<TcpStream>, String)> = match report {
+    let received: Result<String> = match report {
         Report::Notices { codes, events } => {
             let Some((_, waiting)) = codes.as_mut() else {
                 return Err("the Google AI plan sign-in has no callback input channel".into());
@@ -586,67 +587,21 @@ async fn plan_login(report: &mut Report, open_browser: bool) -> Result<String> {
             );
             nanocode_sync::select! {
                 r = browser => Ok(r?),
-                p = waiting.recv() => p.map(|c| (None, c)).ok_or_else(|| "the Google AI plan sign-in input closed".into()),
+                p = waiting.recv() => p.ok_or_else(|| "the Google AI plan sign-in input closed".into()),
                 () = nanocode_platform::sleep(Duration::from_secs(600)) => Err(timeout.into()),
             }
         }
         Report::Terminal => nanocode_sync::select! {
             r = browser => Ok(r?),
             Some(p) = ask("Paste the URL the browser ended on after signing in:".to_owned()), if !open_browser => {
-                (!p.is_empty()).then_some((None, p)).ok_or_else(|| "no callback URL provided; run nanocode login google-ai-plan in a terminal or use /login google-ai-plan".into())
+                (!p.is_empty()).then_some(p).ok_or_else(|| "no callback URL provided; run nanocode login google-ai-plan in a terminal or use /login google-ai-plan".into())
             }
             () = nanocode_platform::sleep(Duration::from_secs(600)) => Err(timeout.into()),
         },
     };
     report.release_codes();
-    let (stream, callback) = received?;
-    let res = login.exchange(&callback, Client::native_sender()?).await;
-    if let Some(mut stream) = stream {
-        plan_reply(
-            &mut stream,
-            200,
-            if res.is_ok() {
-                SIGNED_IN_HTML
-            } else {
-                FAILED_HTML
-            },
-        )
-        .await;
-    }
-    let creds = res?;
+    let creds = login.exchange(&received?, Client::native_sender()?).await?;
     PlanStore::locate(None, &lookup)?.save(&creds).await?;
     report.say("Saved the Google AI plan credentials separately from the Antigravity subscription and Google Cloud credentials.");
     Ok(creds.client.client_id)
-}
-async fn plan_callback(listener: &TcpListener) -> std::io::Result<(TcpStream, String)> {
-    loop {
-        let (mut stream, _) = listener.accept().await?;
-        let (mut req, mut buf) = (Vec::new(), [0; 2048]);
-        while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 16 * 1024 {
-            let n = stream.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            req.extend_from_slice(&buf[..n]);
-        }
-        let target = String::from_utf8_lossy(&req)
-            .lines()
-            .next()
-            .and_then(|l| l.strip_prefix("GET ")?.split(' ').next())
-            .unwrap_or_default()
-            .to_owned();
-        if target.split('?').next() == Some(PLAN_CALLBACK_PATH) {
-            return Ok((stream, target));
-        }
-        plan_reply(&mut stream, 404, "").await;
-    }
-}
-async fn plan_reply(stream: &mut TcpStream, status: u16, body: &str) {
-    let reason = if status == 200 { "OK" } else { "Not Found" };
-    let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    drop(stream.write_all(resp.as_bytes()).await);
-    drop(stream.shutdown().await);
 }

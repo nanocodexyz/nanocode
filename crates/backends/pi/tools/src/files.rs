@@ -14,21 +14,22 @@ fn read_local(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn write_local(path: &Path, bytes: &[u8], append: bool) -> Result<(), String> {
-    if let Some(p) = path.parent()
-        && !p.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-    }
-    let res = if append {
+    if append {
+        if let Some(p) = path.parent()
+            && !p.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .and_then(|mut f| f.write_all(bytes))
+            .map_err(|e| e.to_string())
     } else {
-        std::fs::write(path, bytes)
-    };
-    res.map_err(|e| e.to_string())
+        nanocode_platform::fs_tools::write_file_creating_parents(path, bytes)
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl FileHost for LocalFiles {

@@ -92,7 +92,7 @@ pub(crate) async fn read_file(
         check_size(file, bytes.len(), MAX_PDF_BYTES, "PDF")?;
         return Ok(FileContent::Pdf(bytes));
     }
-    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+    if nanocode_platform::fs_tools::is_likely_binary(&bytes) {
         if let Some(mime) = image_mime(&bytes) {
             check_size(file, bytes.len(), MAX_IMAGE_BYTES, "image")?;
             return Ok(FileContent::Image { mime, bytes });
@@ -236,15 +236,8 @@ fn local(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-fn ensure_parent(path: &Path) -> Result<(), String> {
-    path.parent().map_or(Ok(()), |p| {
-        std::fs::create_dir_all(p).map_err(|e| e.to_string())
-    })
-}
-
 fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    ensure_parent(path)?;
-    std::fs::write(path, bytes).map_err(|e| e.to_string())
+    nanocode_platform::fs_tools::write_file_creating_parents(path, bytes).map_err(|e| e.to_string())
 }
 
 impl FileHost for LocalFiles {
@@ -274,7 +267,9 @@ impl FileHost for LocalFiles {
         contents: &'a str,
     ) -> ProcessFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            ensure_parent(path)?;
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)

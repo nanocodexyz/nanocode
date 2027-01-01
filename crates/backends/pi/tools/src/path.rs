@@ -1,4 +1,4 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 fn normalize_unicode_spaces(text: &str) -> String {
     text.chars()
@@ -37,21 +37,9 @@ fn home_dir() -> Option<String> {
 }
 
 pub fn resolve_to_cwd(file_path: &str, cwd: &Path) -> PathBuf {
-    normalize_path(&cwd.join(expand_path(file_path)))
+    nanocode_platform::fs_tools::resolve_workspace_path(cwd, &expand_path(file_path))
 }
 
 pub fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir if out.pop() => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
+    nanocode_platform::fs_tools::resolve_workspace_path(Path::new("."), &path.to_string_lossy())
 }

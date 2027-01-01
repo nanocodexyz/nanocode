@@ -140,10 +140,6 @@ pub(super) fn chatgpt_snapshot(
     )
 }
 
-pub(super) fn form_encode(fields: &[(&str, &str)]) -> String {
-    nanocode_http::provider::form_encode(fields)
-}
-
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn unix_now() -> i64 {
     nanocode_platform::system_time()

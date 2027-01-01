@@ -1,5 +1,4 @@
 use core::fmt::Write;
-use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
 pub struct SseEvent {
@@ -115,50 +114,6 @@ impl SseDecoder {
     }
 }
 
-pub struct RetryBackoff {
-    pub initial: Duration,
-    pub max: Duration,
-    pub multiplier: u32,
-    pub max_retries: u32,
-    attempt: u32,
-    current: Duration,
-}
-
-impl RetryBackoff {
-    pub fn new(initial: Duration, max: Duration, multiplier: u32, max_retries: u32) -> Self {
-        Self {
-            initial,
-            max,
-            multiplier,
-            max_retries,
-            attempt: 0,
-            current: initial,
-        }
-    }
-
-    pub fn next_delay(&mut self) -> Option<Duration> {
-        if self.attempt >= self.max_retries {
-            return None;
-        }
-        let delay = self.current.min(self.max);
-        self.current = self.current.saturating_mul(self.multiplier).min(self.max);
-        self.attempt += 1;
-        Some(delay)
-    }
-
-    pub fn reset(&mut self) {
-        self.attempt = 0;
-        self.current = self.initial;
-    }
-
-    pub fn parse_retry_after(header: &str) -> Option<Duration> {
-        if let Ok(secs) = header.trim().parse::<u64>() {
-            return Some(Duration::from_secs(secs));
-        }
-        None
-    }
-}
-
 pub fn url_encode(input: &str) -> String {
     let mut out = String::new();
     for b in input.bytes() {
@@ -250,129 +205,12 @@ pub fn parse_query_params(input: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn extract_callback_code(input: &str, expected_state: Option<&str>) -> Result<String, String> {
-    let params = parse_query_params(input);
-    if let Some(expected) = expected_state {
-        let state = params
-            .iter()
-            .find(|(k, _)| k == "state")
-            .map(|(_, v)| v.as_str());
-        if state != Some(expected) {
-            return Err("callback state does not match".into());
-        }
-    }
-    if let Some((_, err)) = params.iter().find(|(k, _)| k == "error") {
-        return Err(format!("OAuth error: {err}"));
-    }
-    params
-        .iter()
-        .find(|(k, _)| k == "code")
-        .map(|(_, v)| v.clone())
-        .filter(|c| !c.trim().is_empty())
-        .ok_or_else(|| "no authorization code in callback".into())
-}
-
-pub fn base64url_encode(bytes: &[u8]) -> String {
-    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let (b0, b1, b2) = (
-            chunk[0] as u32,
-            chunk.get(1).copied().unwrap_or(0) as u32,
-            chunk.get(2).copied().unwrap_or(0) as u32,
-        );
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(CHARS[(triple & 0x3F) as usize] as char);
-        }
-    }
-    out
-}
-
 #[cfg(not(target_family = "wasm"))]
 mod native {
     use nanocode_executor::{TcpListener, TcpStream};
     use nanocode_io::{AsyncReadExt, AsyncWriteExt};
-    use nanocode_platform::TemporaryFile;
-    use serde::Serialize;
-    use serde::de::DeserializeOwned;
-    use std::io::Write;
     use std::net::Ipv4Addr;
-    use std::path::Path;
     use std::time::Duration;
-
-    use crate::Client;
-
-    #[derive(Clone, Debug)]
-    pub struct OAuthTokens {
-        pub access_token: String,
-        pub refresh_token: Option<String>,
-        pub expires_at_ms: Option<i64>,
-    }
-
-    impl OAuthTokens {
-        pub fn is_fresh(&self, now_ms: i64, skew_ms: i64) -> bool {
-            match self.expires_at_ms {
-                Some(exp) => now_ms + skew_ms < exp,
-                None => true,
-            }
-        }
-    }
-
-    pub fn write_private_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
-            }
-            #[cfg(not(unix))]
-            std::fs::create_dir_all(parent)?;
-        }
-        let bytes =
-            serde_json::to_vec_pretty(value).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut tmp = TemporaryFile::new_in(parent)?;
-        tmp.write_all(&bytes)?;
-        tmp.as_file().sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        tmp.persist(path)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let val = serde_json::from_slice(&bytes)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                Ok(Some(val))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub struct LoopbackConfig {
-        pub ports: Vec<u16>,
-        pub path: String,
-    }
 
     pub struct LoopbackCallback {
         listener: TcpListener,
@@ -489,63 +327,7 @@ mod native {
         drop(stream.write_all(resp.as_bytes()).await);
         drop(stream.shutdown().await);
     }
-
-    pub async fn post_form_json<T: DeserializeOwned>(
-        client: &Client,
-        url: &str,
-        pairs: &[(&str, &str)],
-    ) -> Result<T, String> {
-        let body = super::form_encode(pairs);
-        let resp = client
-            .post(url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| format!("request failed: {e}"))?;
-        let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("body read failed: {e}"))?;
-        if !status.is_success() {
-            let detail = String::from_utf8_lossy(&bytes);
-            return Err(format!("HTTP {status}: {detail}"));
-        }
-        serde_json::from_slice(&bytes).map_err(|e| format!("JSON decode failed: {e}"))
-    }
-
-    pub async fn post_json_value(
-        client: &Client,
-        url: &str,
-        bearer: Option<&str>,
-        body: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        let mut req = client.post(url).header("Content-Type", "application/json");
-        if let Some(token) = bearer {
-            req = req.bearer_auth(token);
-        }
-        let payload = serde_json::to_vec(body).map_err(|e| format!("serialize failed: {e}"))?;
-        let resp = req
-            .body(payload)
-            .send()
-            .await
-            .map_err(|e| format!("request failed: {e}"))?;
-        let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("body read failed: {e}"))?;
-        if !status.is_success() {
-            let detail = String::from_utf8_lossy(&bytes);
-            return Err(format!("HTTP {status}: {detail}"));
-        }
-        serde_json::from_slice(&bytes).map_err(|e| format!("JSON decode failed: {e}"))
-    }
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use native::{
-    LoopbackCallback, LoopbackConfig, OAuthTokens, bind_loopback, post_form_json, post_json_value,
-    read_json_file, write_private_json,
-};
+pub use native::{LoopbackCallback, bind_loopback};

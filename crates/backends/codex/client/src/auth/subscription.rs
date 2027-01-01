@@ -15,7 +15,7 @@ use super::{
     OpenAiAuth, OpenAiAuthError, OpenAiAuthFuture, OpenAiAuthMode, OpenAiAuthSnapshot,
     OpenAiAuthSource, login_required,
     oauth::{
-        AUTH_ISSUER, OAUTH_CLIENT_ID, OAuthTokens, chatgpt_snapshot, decode_id_claims, form_encode,
+        AUTH_ISSUER, OAUTH_CLIENT_ID, OAuthTokens, chatgpt_snapshot, decode_id_claims,
         is_permanent_refresh_error, jwt_expiration_millis, refresh_error_code, refresh_request,
         token_endpoint, unix_millis,
     },
@@ -535,7 +535,7 @@ impl ChatGptSubscription {
             .post(
                 token_endpoint(&self.inner.issuer),
                 "application/x-www-form-urlencoded",
-                form_encode(&[
+                nanocode_http::provider::form_encode(&[
                     ("grant_type", "authorization_code"),
                     ("code", &code),
                     ("redirect_uri", &redirect),

@@ -2668,18 +2668,14 @@ impl DurableFold for ClaudeFold {
         let encoded = match &self.template {
             Some(template) => {
                 let mut request = template.request.clone();
-                request.container.clone_from(&self.container);
-                if request.diagnostics.is_some() {
-                    request.diagnostics =
-                        Some(serde_json::json!({"previous_message_id": self.previous_message_id}));
-                }
+                self.prepare_request(&mut request);
                 match self.indexed {
                     true => serde_json::to_vec(&IndexedRequest {
                         request: &request,
                         messages: &self.messages,
                     }),
                     false => {
-                        request.messages = self.messages.iter().filter_map(|k| k.owned()).collect();
+                        request.messages = self.owned_messages();
                         serde_json::to_vec(&request)
                     }
                 }
@@ -2797,38 +2793,26 @@ impl DurableFold for ClaudeFold {
 }
 impl ClaudeFold {
     fn skeleton(&self) -> Self {
-        Self {
-            template: self.template.clone(),
-            messages: FoldMessages::default(),
-            indexed: self.indexed,
-            settled: self.settled.clone(),
-            previous_message_id: self.previous_message_id.clone(),
-            container: self.container.clone(),
-            inputs: self.inputs.clone(),
-            nested: self.nested.clone(),
-            abandoned: self.abandoned.clone(),
-            phase: self.phase.clone(),
-            open: self.open.clone(),
-            prepared_usage: self.prepared_usage.clone(),
-            course: self.course.clone(),
-            tasks: self.tasks.clone(),
-            code_calls: self.code_calls.clone(),
-            continuing: self.continuing,
-            answered: self.answered.clone(),
-            rapid: self.rapid,
-            rounds: self.rounds,
-            last_requested_at: self.last_requested_at,
-            steers: self.steers.clone(),
-            unplaced: self.unplaced.clone(),
-            pending: self.pending.clone(),
-            cold_sealed: 0,
-            cold_pending: 0,
-            result_hashes: ResultBloom::default(),
-            all_results_known: false,
-            wire_seed: None,
-            wire_body: None,
-            digests_from: 0,
+        let mut s = self.clone();
+        s.messages = FoldMessages::default();
+        s.cold_sealed = 0;
+        s.cold_pending = 0;
+        s.result_hashes = ResultBloom::default();
+        s.all_results_known = false;
+        s.wire_seed = None;
+        s.wire_body = None;
+        s.digests_from = 0;
+        s
+    }
+    fn prepare_request(&self, request: &mut MessagesRequest) {
+        request.container.clone_from(&self.container);
+        if request.diagnostics.is_some() {
+            request.diagnostics =
+                Some(serde_json::json!({"previous_message_id": self.previous_message_id}));
         }
+    }
+    fn owned_messages(&self) -> Vec<Message> {
+        self.messages.iter().filter_map(|k| k.owned()).collect()
     }
     fn render(
         &self,
@@ -2841,17 +2825,12 @@ impl ClaudeFold {
             ));
         }
         let mut request = template.clone();
-        request.container.clone_from(&self.container);
-        if request.diagnostics.is_some() {
-            request.diagnostics =
-                Some(serde_json::json!({"previous_message_id": self.previous_message_id}));
-        }
-        let messages = self.messages.iter().filter_map(|k| k.owned()).collect();
+        self.prepare_request(&mut request);
         crate::agent::rendered_body(
             &rendering.policy,
             &rendering.wire_profile,
             request,
-            messages,
+            self.owned_messages(),
         )
         .map(String::into_bytes)
         .map_err(|error| FoldError::Encode(error.to_string()))
@@ -2898,17 +2877,12 @@ impl ClaudeFold {
             return Ok(None);
         }
         let mut request = request.clone();
-        request.container.clone_from(&self.container);
-        if request.diagnostics.is_some() {
-            request.diagnostics =
-                Some(serde_json::json!({"previous_message_id": self.previous_message_id}));
-        }
-        let messages = self.messages.iter().filter_map(|k| k.owned()).collect();
+        self.prepare_request(&mut request);
         crate::agent::rendered_wire(
             &rendering.policy,
             &rendering.wire_profile,
             request,
-            messages,
+            self.owned_messages(),
         )
         .map(Some)
         .map_err(|error| FoldError::Encode(error.to_string()))
@@ -3311,7 +3285,7 @@ impl ClaudeFold {
             .find_map(|message| message.content.iter().find(answered).cloned())
     }
     #[cfg(not(nanocode_gates_only))]
-    pub(crate) fn based(checkpoint: &RawValue) -> Result<Vec<Message>, FoldError> {
+    fn base_fold(checkpoint: &RawValue) -> Result<Self, FoldError> {
         let mut fold = Self::default();
         fold.base(
             0,
@@ -3321,20 +3295,16 @@ impl ClaudeFold {
                 checkpoint,
             },
         )?;
-        Ok(fold.messages.iter().filter_map(|k| k.owned()).collect())
+        Ok(fold)
+    }
+    #[cfg(not(nanocode_gates_only))]
+    pub(crate) fn based(checkpoint: &RawValue) -> Result<Vec<Message>, FoldError> {
+        Ok(Self::base_fold(checkpoint)?.owned_messages())
     }
     #[cfg(not(nanocode_gates_only))]
     pub(crate) fn seeded(checkpoint: &RawValue) -> Result<Vec<ClaudeDecision>, FoldError> {
-        let mut fold = Self::default();
-        fold.base(
-            0,
-            &Base {
-                state: String::new(),
-                revision: 0,
-                checkpoint,
-            },
-        )?;
-        let messages: Vec<Message> = fold.messages.iter().filter_map(|k| k.owned()).collect();
+        let fold = Self::base_fold(checkpoint)?;
+        let messages = fold.owned_messages();
         assert_eq!(
             messages.len(),
             fold.messages.len(),

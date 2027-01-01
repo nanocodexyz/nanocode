@@ -415,15 +415,7 @@ fn apply_in(patch: &str, workspace: &Path, lenient: bool) -> Result<String, Stri
         match op {
             PatchOperation::Write { path, contents } => {
                 let t = resolve(workspace, path);
-                if let Some(parent) = t.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        format!(
-                            "Failed to create parent directories for {}: {e}",
-                            t.display()
-                        )
-                    })?;
-                }
-                std::fs::write(&t, contents.as_bytes())
+                nanocode_platform::fs_tools::write_file_creating_parents(&t, contents.as_bytes())
                     .map_err(|e| format!("Failed to write file {}: {e}", t.display()))?;
             }
             PatchOperation::Delete { path } => {

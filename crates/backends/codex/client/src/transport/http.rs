@@ -584,88 +584,39 @@ impl SseStream {
 
 #[derive(Default)]
 pub(crate) struct SseDecoder {
-    bytes: Vec<u8>,
-    cursor: usize,
-    scan_start: usize,
-    data: Vec<String>,
+    inner: nanocode_http::provider::SseDecoder,
+    pending: std::collections::VecDeque<nanocode_http::provider::SseEvent>,
     finished: bool,
     received: Option<(u64, RetryReceipt)>,
-    track_events: bool,
-    event: Option<String>,
-    dispatched_event: Option<String>,
+    pub(super) track_events: bool,
+    pub(super) dispatched_event: Option<String>,
 }
 
 impl SseDecoder {
     pub(crate) fn push(&mut self, chunk: &[u8]) {
         self.received = Some((monotonic_now_ns(), RetryReceipt::now()));
-        self.compact();
-        self.bytes.extend_from_slice(chunk);
+        let events = self.inner.push(chunk);
+        self.pending.extend(events);
     }
 
     pub(crate) fn finish(&mut self) {
         self.finished = true;
-        self.compact();
-        if !self.bytes.is_empty() {
-            self.bytes.push(b'\n');
+        if let Some(event) = self.inner.finish() {
+            self.pending.push_back(event);
         }
-        self.bytes.push(b'\n');
     }
 
     pub(crate) fn next(&mut self) -> Result<Option<String>, ResponsesError> {
         loop {
-            let Some(rel) = memchr::memchr(b'\n', &self.bytes[self.scan_start..]) else {
-                self.scan_start = self.bytes.len();
+            let Some(event) = self.pending.pop_front() else {
                 return Ok(None);
             };
-            let (start, nl) = (self.cursor, self.scan_start + rel);
-            self.cursor = nl + 1;
-            self.scan_start = self.cursor;
-            let end = nl - usize::from(nl > start && self.bytes[nl - 1] == b'\r');
-            let line = std::str::from_utf8(&self.bytes[start..end]).map_err(|e| {
-                ResponsesError::InvalidSseUtf8 {
-                    detail: e.to_string(),
-                }
-            })?;
-            if line.is_empty() {
-                let name = self.event.take();
-                if self.data.is_empty() {
-                    if self.finished && self.cursor == self.bytes.len() {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                let event = if self.data.len() == 1 {
-                    self.data.pop().expect("one SSE data line exists")
-                } else {
-                    let s = self.data.join("\n");
-                    self.data.clear();
-                    s
-                };
-                if event == "[DONE]" {
-                    continue;
-                }
-                self.dispatched_event = name;
-                return Ok(Some(event));
+            if event.data == "[DONE]" {
+                continue;
             }
-            if let Some(d) = line.strip_prefix("data:") {
-                self.data.push(d.strip_prefix(' ').unwrap_or(d).to_owned());
-            } else if self.track_events
-                && let Some(n) = line.strip_prefix("event:")
-            {
-                self.event = Some(n.strip_prefix(' ').unwrap_or(n).to_owned());
-            }
+            self.dispatched_event = if self.track_events { event.event } else { None };
+            return Ok(Some(event.data));
         }
-    }
-
-    fn compact(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let rem = self.bytes.len() - self.cursor;
-        self.bytes.copy_within(self.cursor.., 0);
-        self.bytes.truncate(rem);
-        self.scan_start -= self.cursor;
-        self.cursor = 0;
     }
 }
 

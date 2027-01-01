@@ -22,7 +22,7 @@ use super::{
     OpenAiAuth, OpenAiAuthError, OpenAiAuthFuture, OpenAiAuthMode, OpenAiAuthSnapshot,
     OpenAiAuthSource, login_required,
     oauth::{
-        AUTH_ISSUER, OAUTH_CLIENT_ID, OAuthTokens, chatgpt_snapshot, decode_id_claims, form_encode,
+        AUTH_ISSUER, OAUTH_CLIENT_ID, OAuthTokens, chatgpt_snapshot, decode_id_claims,
         is_permanent_refresh_error, jwt_expiration, refresh_error_code, refresh_request,
         token_endpoint, unix_now,
     },
@@ -1203,7 +1203,7 @@ async fn exchange_code(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<StoredCredentials, ChatGptAuthError> {
-    let body = form_encode(&[
+    let body = nanocode_http::provider::form_encode(&[
         ("grant_type", "authorization_code"),
         ("code", code),
         ("redirect_uri", redirect_uri),

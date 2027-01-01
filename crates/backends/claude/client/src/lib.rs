@@ -1522,9 +1522,7 @@ impl MessagesRequest {
         )
     }
     pub fn cache_system_prefix(&mut self) -> Result<(), ClaudeError> {
-        let layout = MessageLayout::of(&self.messages);
-        self.cache_system_tail_with(layout, false)?;
-        self.cache_tools_tail_with(layout, false, CACHE_BREAKPOINTS - 1)
+        self.cache_system_prefix_for(&self.messages.clone(), false)
     }
     #[doc(hidden)]
     pub fn cache_system_prefix_with<M: WireMessage>(
@@ -1836,6 +1834,23 @@ pub struct CacheCreation {
 }
 
 impl Usage {
+    fn apply_delta(&mut self, d: UsageDelta) {
+        self.input_tokens = d.input_tokens.unwrap_or(self.input_tokens);
+        self.cache_read_input_tokens = d
+            .cache_read_input_tokens
+            .unwrap_or(self.cache_read_input_tokens);
+        self.cache_creation_input_tokens = d
+            .cache_creation_input_tokens
+            .unwrap_or(self.cache_creation_input_tokens);
+        self.output_tokens = d.output_tokens.unwrap_or(self.output_tokens);
+        self.reasoning_output_tokens = d
+            .reasoning_output_tokens
+            .unwrap_or(self.reasoning_output_tokens);
+        self.cost = d.cost.or(self.cost);
+        self.speed = d.speed.or(self.speed);
+        self.iterations = d.iterations;
+        self.count_iterations();
+    }
     fn count_iterations(&mut self) {
         let iterations = std::mem::take(&mut self.iterations);
         if self.input_tokens
@@ -2346,14 +2361,9 @@ impl ClaudeClient {
         connect_timeout: Duration,
         idle_timeout: Duration,
     ) -> Result<HttpClient, nanocode_http::Error> {
-        nanocode_tls::install_default_rustls_crypto_provider();
-        nanocode_http::Client::builder()
-            .http1_header_order(transport::HTTP1_HEADER_ORDER)
+        Self::http_client_builder()
             .connect_timeout(connect_timeout)
             .read_timeout(idle_timeout)
-            .default_headers(nanocode_http::accept_encoding(
-                nanocode_http::header::HeaderMap::new(),
-            ))
             .build()
     }
     #[cfg(not(target_family = "wasm"))]
@@ -2907,7 +2917,7 @@ impl ClaudeClient {
                     );
                     continue;
                 }
-                nanocode_sync::sort::insertion_by(&mut credentials, |a, b| b.len().cmp(&a.len()));
+                sort_credentials(&mut credentials);
                 return Err(ClaudeError::Http {
                     status,
                     body: scrub_credentials(body, &credentials),
@@ -2915,7 +2925,7 @@ impl ClaudeClient {
                     should_retry,
                 });
             }
-            nanocode_sync::sort::insertion_by(&mut credentials, |a, b| b.len().cmp(&a.len()));
+            sort_credentials(&mut credentials);
             return Ok((resp, credentials));
         }
     }
@@ -3012,6 +3022,10 @@ impl ClaudeClient {
             subscription: self.subscription_compatibility,
         }))
     }
+}
+
+fn sort_credentials(creds: &mut Vec<String>) {
+    nanocode_sync::sort::insertion_by(creds, |a, b| b.len().cmp(&a.len()));
 }
 
 fn collect_credentials(headers: &HeaderMap, creds: &mut Vec<String>) {
@@ -4545,46 +4559,39 @@ impl BlockAccumulator {
             Err(e) => Err((fragments, Some(e))),
         }
     }
-    fn sealed(self) -> Self {
-        match self {
-            Self::Text { mut text, extra } => {
-                text.shrink_to_fit();
-                Self::Text { text, extra }
-            }
+    fn sealed(mut self) -> Self {
+        match &mut self {
+            Self::Text { text, .. } => text.shrink_to_fit(),
             Self::Thinking {
-                mut thinking,
-                mut signature,
-                extra,
+                thinking,
+                signature,
+                ..
             } => {
                 thinking.shrink_to_fit();
                 signature.shrink_to_fit();
-                Self::Thinking {
-                    thinking,
-                    signature,
-                    extra,
-                }
             }
-            Self::Tool {
-                kind,
-                id,
-                name,
-                initial,
-                mut fragments,
-                extra,
-            } => {
-                fragments.shrink_to_fit();
-                assert_eq!(fragments.capacity(), fragments.len());
-                if fragments.is_empty() {
-                    return Self::raw_tool(kind, id, name, initial, fragments, extra);
-                }
-                match Self::canonical_object(fragments) {
-                    Ok(input) => Self::Other(kind.into_block(id, name, input, extra)),
-                    Err((fragments, _)) => {
-                        Self::raw_tool(kind, id, name, initial, fragments, extra)
-                    }
-                }
+            Self::Tool { fragments, .. } => fragments.shrink_to_fit(),
+            Self::Other(_) => return self,
+        }
+        if let Self::Tool {
+            kind,
+            id,
+            name,
+            initial,
+            fragments,
+            extra,
+        } = self
+        {
+            assert_eq!(fragments.capacity(), fragments.len());
+            if fragments.is_empty() {
+                return Self::raw_tool(kind, id, name, initial, fragments, extra);
             }
-            other => other,
+            match Self::canonical_object(fragments) {
+                Ok(input) => Self::Other(kind.into_block(id, name, input, extra)),
+                Err((fragments, _)) => Self::raw_tool(kind, id, name, initial, fragments, extra),
+            }
+        } else {
+            self
         }
     }
     fn finish(self) -> Result<ContentBlock, ClaudeError> {
@@ -4773,22 +4780,7 @@ impl MessageAccumulator {
                 self.message.container = delta.container.or(self.message.container.take());
                 self.message.stop_reason = delta.stop_reason.or(self.message.stop_reason);
                 self.message.stop_details = delta.stop_details.or(self.message.stop_details.take());
-                let u = &mut self.message.usage;
-                u.input_tokens = usage.input_tokens.unwrap_or(u.input_tokens);
-                u.cache_read_input_tokens = usage
-                    .cache_read_input_tokens
-                    .unwrap_or(u.cache_read_input_tokens);
-                u.cache_creation_input_tokens = usage
-                    .cache_creation_input_tokens
-                    .unwrap_or(u.cache_creation_input_tokens);
-                u.output_tokens = usage.output_tokens.unwrap_or(u.output_tokens);
-                u.reasoning_output_tokens = usage
-                    .reasoning_output_tokens
-                    .unwrap_or(u.reasoning_output_tokens);
-                u.cost = usage.cost.or(u.cost);
-                u.speed = usage.speed.or(u.speed);
-                u.iterations = usage.iterations;
-                u.count_iterations();
+                self.message.usage.apply_delta(usage);
             }
             StreamEvent::MessageStop => {
                 self.stopped = true;
