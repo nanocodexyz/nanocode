@@ -13,9 +13,7 @@ use nanocode_zstd::{DecoderOptions, StreamingDecoder};
 use serde::Serialize;
 use serde_json::{Value, value::RawValue};
 
-use crate::{
-    ClaudeError, ClaudeToolSpec, MessageDigests, MessageLayout, RecordSource, WireMessage,
-};
+use crate::{ClaudeError, ClaudeToolSpec, MessageDigests, MessageLayout, RecordSource, WireMessage};
 
 const SPILL_WIRE_CHUNKS: bool = cfg!(not(target_family = "wasm"));
 const NO_WIRE_ID: usize = usize::MAX;
@@ -60,13 +58,10 @@ impl WireStamp {
         if self.edits == earlier.edits {
             return Some(usize::MAX);
         }
-        let ok = self.edit_floor < usize::MAX
-            && earlier.edits >= self.prev_edits
-            && earlier.edits < self.edits;
+        let ok = self.edit_floor < usize::MAX && earlier.edits >= self.prev_edits && earlier.edits < self.edits;
         if ok { Some(self.edit_floor) } else { None }
     }
 }
-
 pub(crate) struct Encoded<T> {
     value: T,
     pub(crate) raw: Box<RawValue>,
@@ -81,19 +76,10 @@ fn pack_id(id: Option<u64>) -> usize {
         .unwrap_or(NO_WIRE_ID)
 }
 fn set_stamp(current: &mut Option<WireStamp>, ids: &mut Vec<usize>, stamp: Option<WireStamp>) {
-    if stamp.is_some() && !ids.is_empty() {
-        *ids = Vec::new();
-    }
+    (stamp.is_some() && !ids.is_empty()).then(|| *ids = Vec::new());
     *current = stamp;
 }
-
-fn known_prefix<M: WireMessage>(
-    mine: Option<WireStamp>,
-    len: usize,
-    ids: &[usize],
-    msgs: &[M],
-    theirs: Option<WireStamp>,
-) -> usize {
+fn known_prefix<M: WireMessage>(mine: Option<WireStamp>, len: usize, ids: &[usize], msgs: &[M], theirs: Option<WireStamp>) -> usize {
     if let (Some(m), Some(t)) = (mine, theirs)
         && let Some(upto) = t.shares(m)
     {
@@ -109,9 +95,7 @@ fn known_prefix<M: WireMessage>(
 }
 fn fingerprint(checks: &[u64]) -> u64 {
     let mut h = Xxh64::default();
-    for c in checks {
-        h.update(&c.to_le_bytes());
-    }
+    checks.iter().for_each(|c| h.update(&c.to_le_bytes()));
     h.finish()
 }
 fn le_u32(b: &[u8], at: usize) -> Option<usize> {
@@ -138,22 +122,13 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 fn shrink_cap<T>(v: &mut Vec<T>) {
-    if v.capacity() > 4 * CHAIN_MARK_EVERY {
-        v.shrink_to(2 * CHAIN_MARK_EVERY);
-    }
+    (v.capacity() > 4 * CHAIN_MARK_EVERY).then(|| v.shrink_to(2 * CHAIN_MARK_EVERY));
 }
-
 #[derive(Clone)]
 struct Mark(usize, Box<[u8]>, Box<[u8]>, Option<Xxh64>, bool);
 impl Mark {
     fn new(at: usize, r: &Blake3, s: &Blake3, c: Option<Xxh64>, marked: bool) -> Self {
-        Self(
-            at,
-            r.state().into_boxed_slice(),
-            s.state().into_boxed_slice(),
-            c,
-            marked,
-        )
+        Self(at, r.state().into_boxed_slice(), s.state().into_boxed_slice(), c, marked)
     }
     fn chain(&self) -> (usize, Blake3, Blake3, Option<Xxh64>) {
         (
@@ -164,7 +139,6 @@ impl Mark {
         )
     }
 }
-
 struct SeedReader<'a>(&'a [u8]);
 impl<'a> SeedReader<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -185,11 +159,8 @@ impl<'a> SeedReader<'a> {
 }
 fn parse_seed_head(seed: &[u8]) -> Option<(usize, u64)> {
     let mut r = SeedReader(seed);
-    (r.take(1)? == [SEED_TAG])
-        .then(|| Some((r.usize()?, r.word()?)))
-        .flatten()
+    (r.take(1)? == [SEED_TAG]).then(|| Some((r.usize()?, r.word()?))).flatten()
 }
-
 #[derive(Default)]
 pub(crate) struct Hashed {
     hashes_from: usize,
@@ -217,22 +188,13 @@ impl Hashed {
             return known;
         }
         let tail = &self.digests[known - self.hashes_from..];
-        known
-            + tail
-                .iter()
-                .zip(fresh)
-                .take_while(|(k, m)| k.sent == m.sent)
-                .count()
+        known + tail.iter().zip(fresh).take_while(|(k, m)| k.sent == m.sent).count()
     }
     pub(crate) fn missing(&self, shared: usize, known: usize) -> Range<usize> {
         let start = if self.len <= shared {
             self.len
         } else {
-            self.marks
-                .iter()
-                .rev()
-                .find(|m| m.0 <= shared)
-                .map_or(0, |m| m.0)
+            self.marks.iter().rev().find(|m| m.0 <= shared).map_or(0, |m| m.0)
         };
         let end = self.hashes_from.min(known);
         start.min(end)..end
@@ -249,26 +211,14 @@ impl Hashed {
         let missing = self.missing(shared, known);
         assert_eq!(filled.len(), missing.len());
         let (at, mut read, mut sent, mut cs) = if self.len <= shared {
-            (
-                self.len,
-                self.read.clone(),
-                self.sent.clone(),
-                self.checks_hash.clone(),
-            )
+            (self.len, self.read.clone(), self.sent.clone(), self.checks_hash.clone())
         } else {
             self.marks
                 .iter()
                 .rev()
                 .find(|m| m.0 <= shared)
                 .map(Mark::chain)
-                .unwrap_or_else(|| {
-                    (
-                        0,
-                        Blake3::default(),
-                        Blake3::default(),
-                        Some(Xxh64::default()),
-                    )
-                })
+                .unwrap_or_else(|| (0, Blake3::default(), Blake3::default(), Some(Xxh64::default())))
         };
         let Self {
             mut hashes_from,
@@ -351,9 +301,7 @@ impl Hashed {
         let mut marks: Vec<Mark> = marks.into_iter().filter(|m| m.0 < at).collect();
         if cs.is_none() && checks_from == 0 && at <= checks.len() {
             let mut h = Xxh64::default();
-            for c in &checks[..at] {
-                h.update(&c.to_le_bytes());
-            }
+            checks[..at].iter().for_each(|c| h.update(&c.to_le_bytes()));
             cs = Some(h);
         }
         for (off, d) in digests[at - hashes_from..].iter().enumerate() {
@@ -366,9 +314,7 @@ impl Hashed {
             sent.update(d.sent.as_bytes());
             if let Some(h) = &mut cs {
                 match idx.checked_sub(checks_from).and_then(|i| checks.get(i)) {
-                    Some(&c) => {
-                        h.update(&c.to_le_bytes());
-                    }
+                    Some(&c) => h.update(&c.to_le_bytes()),
                     None => cs = None,
                 }
             }
@@ -377,11 +323,7 @@ impl Hashed {
         assert_eq!(len, checks_from + checks.len());
         if digests.len() >= 2 * CHAIN_MARK_EVERY {
             let keep = hashes_from + digests.len() - CHAIN_MARK_EVERY;
-            if let Some(m) = marks
-                .iter()
-                .rev()
-                .find(|m| m.0 > hashes_from && m.0 <= keep)
-            {
+            if let Some(m) = marks.iter().rev().find(|m| m.0 > hashes_from && m.0 <= keep) {
                 digests.drain(..m.0 - hashes_from);
                 hashes_from = m.0;
                 shrink_cap(&mut digests);
@@ -390,9 +332,7 @@ impl Hashed {
                     checks_from = m.0;
                     shrink_cap(&mut checks);
                 }
-                if marks.capacity() > marks.len().saturating_mul(2).max(64) {
-                    marks.shrink_to_fit();
-                }
+                (marks.capacity() > marks.len().saturating_mul(2).max(64)).then(|| marks.shrink_to_fit());
             }
         }
         Self {
@@ -412,17 +352,13 @@ impl Hashed {
     }
     pub(crate) fn seed(&self, claims_short: bool) -> Option<Vec<u8>> {
         let count = self.len;
-        if count == 0 || self.checks_from + self.checks.len() != count {
-            return None;
-        }
+        (count != 0 && self.checks_from + self.checks.len() == count).then_some(())?;
         let print = match &self.checks_hash {
             Some(h) => h.finish(),
             None if self.checks_from == 0 => fingerprint(&self.checks),
             None => {
                 let (pc, chunks) = self.planted_chunks.as_ref()?;
-                if *pc != self.checks_from {
-                    return None;
-                }
+                (*pc == self.checks_from).then_some(())?;
                 let (mut h, mut seen) = (Xxh64::default(), 0);
                 for chunk in chunks {
                     for c in chunk.cached_checks()?.iter() {
@@ -430,30 +366,15 @@ impl Hashed {
                         seen += 1;
                     }
                 }
-                if seen != self.checks_from {
-                    return None;
-                }
-                for c in &self.checks {
-                    h.update(&c.to_le_bytes());
-                }
+                (seen == self.checks_from).then_some(())?;
+                self.checks.iter().for_each(|c| h.update(&c.to_le_bytes()));
                 h.finish()
             }
         };
-        let latest = self
-            .marks
-            .iter()
-            .rev()
-            .find(|m| m.0 % CHAIN_MARK_EVERY == 0);
-        let kept: Vec<_> = self
-            .marks
-            .iter()
-            .filter(|m| m.4 || latest.is_some_and(|l| l.0 == m.0))
-            .collect();
+        let latest = self.marks.iter().rev().find(|m| m.0 % CHAIN_MARK_EVERY == 0);
+        let kept: Vec<_> = self.marks.iter().filter(|m| m.4 || latest.is_some_and(|l| l.0 == m.0)).collect();
         let mut seed = vec![SEED_TAG];
-        put_u64(
-            &mut seed,
-            (if claims_short { count - 1 } else { count }) as u64,
-        );
+        put_u64(&mut seed, (if claims_short { count - 1 } else { count }) as u64);
         put_u64(&mut seed, print);
         put_bytes(&mut seed, &self.read.state());
         put_bytes(&mut seed, &self.sent.state());
@@ -474,17 +395,13 @@ impl Hashed {
     ) -> Result<Option<Self>, ClaudeError> {
         let parsed = (|| {
             let mut r = SeedReader(seed);
-            if r.take(1)? != [SEED_TAG] {
-                return None;
-            }
+            (r.take(1)? == [SEED_TAG]).then_some(())?;
             let (count, print) = (r.usize()?, r.word()?);
             let (read, sent, n) = (r.hasher()?, r.hasher()?, r.usize()?);
             let mut marks = Vec::with_capacity(n);
             for _ in 0..n {
                 let (at, mr, ms) = (r.usize()?, r.hasher()?, r.hasher()?);
-                if at >= count || marks.last().is_some_and(|l: &Mark| l.0 >= at) {
-                    return None;
-                }
+                (at < count && marks.last().is_none_or(|l: &Mark| l.0 < at)).then_some(())?;
                 marks.push(Mark::new(at, &mr, &ms, None, false));
             }
             r.0.is_empty().then_some((count, print, read, sent, marks))
@@ -495,10 +412,7 @@ impl Hashed {
         if count == 0 || count > messages.len() {
             return Ok(None);
         }
-        let ids = messages[..count]
-            .iter()
-            .map(|m| pack_id(m.wire_id()))
-            .collect();
+        let ids = messages[..count].iter().map(|m| pack_id(m.wire_id())).collect();
         let mut out = Self {
             hashes_from: count,
             ids,
@@ -526,9 +440,8 @@ impl Hashed {
             if let Some(chunks) = chunks {
                 out.checks_from = st;
                 out.planted_chunks = Some((st, chunks));
-                for m in &messages[st..count] {
-                    out.checks.push(m.wire_check(encode)?);
-                }
+                let checks: Result<Vec<_>, _> = messages[st..count].iter().map(|m| m.wire_check(encode)).collect();
+                out.checks.extend(checks?);
                 return Ok(Some(out));
             }
         }
@@ -546,7 +459,6 @@ impl Hashed {
         Ok((!verify || fingerprint(&out.checks) == print).then_some(out))
     }
 }
-
 #[derive(Default)]
 struct Layouts {
     ids: Vec<usize>,
@@ -563,7 +475,6 @@ pub trait WireChunkStore: Send + Sync {
     }
     fn drop_chunk(&self, id: u64);
 }
-
 struct SectionChecks {
     ends: Arc<[u32]>,
     checks: OnceLock<Box<[u64]>>,
@@ -576,7 +487,6 @@ enum Source {
     Frame(Arc<ExternalBlob>),
     Section(SectionBytes, Range<usize>, Arc<SectionChecks>),
 }
-
 pub struct ExternalChunk {
     id: u64,
     len: usize,
@@ -607,13 +517,7 @@ impl ExternalChunk {
             source: Source::Frame(Arc::new(blob)),
         }
     }
-    fn from_section(
-        id: u64,
-        s: SectionBytes,
-        r: Range<usize>,
-        len: usize,
-        ends: Arc<[u32]>,
-    ) -> Self {
+    fn from_section(id: u64, s: SectionBytes, r: Range<usize>, len: usize, ends: Arc<[u32]>) -> Self {
         let sc = SectionChecks {
             ends,
             checks: OnceLock::new(),
@@ -703,11 +607,7 @@ impl ExternalChunk {
     pub fn read_bytes_into(&self, dst: &mut Vec<u8>) -> bool {
         self.read_bytes_into_with(dst, &mut StreamingDecoder::default())
     }
-    pub(crate) fn read_bytes_into_with(
-        &self,
-        dst: &mut Vec<u8>,
-        dec: &mut StreamingDecoder,
-    ) -> bool {
+    pub(crate) fn read_bytes_into_with(&self, dst: &mut Vec<u8>, dec: &mut StreamingDecoder) -> bool {
         let mut read_blob = |b: &ExternalBlob| {
             sized(dst, b.len());
             b.read_at(0, dst)
@@ -722,9 +622,7 @@ impl ExternalChunk {
                 true
             }
             Source::Blob(b) => read_blob(b),
-            Source::Frame(b) => b
-                .read()
-                .is_some_and(|f| inflate_with(&f, self.len, dst, dec)),
+            Source::Frame(b) => b.read().is_some_and(|f| inflate_with(&f, self.len, dst, dec)),
             Source::Section(s, r, c) => {
                 if let Some(b) = c.spilled.get() {
                     return read_blob(b);
@@ -756,10 +654,7 @@ pub(crate) fn sized(dst: &mut Vec<u8>, len: usize) {
 }
 impl fmt::Debug for ExternalChunk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExternalChunk")
-            .field("id", &self.id)
-            .field("len", &self.len)
-            .finish()
+        f.debug_struct("ExternalChunk").field("id", &self.id).field("len", &self.len).finish()
     }
 }
 impl Drop for ExternalChunk {
@@ -769,7 +664,6 @@ impl Drop for ExternalChunk {
         }
     }
 }
-
 #[derive(Clone, Debug)]
 pub(crate) enum SealedChunk {
     Plain(u64, Arc<str>),
@@ -789,7 +683,6 @@ impl SealedChunk {
         }
     }
 }
-
 enum WireBodyFrame {
     Inline(Arc<[u8]>),
     External(Arc<ExternalBlob>),
@@ -824,8 +717,7 @@ impl WireBodySection {
     }
     #[must_use]
     pub fn len(&self) -> u64 {
-        (self.head.len() + self.table.len() + self.ends.len() + self.seed.len()) as u64
-            + self.frames_len
+        (self.head.len() + self.table.len() + self.ends.len() + self.seed.len()) as u64 + self.frames_len
     }
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -845,27 +737,19 @@ impl WireBodySection {
         w(&self.table)?;
         w(&self.ends)?;
         w(&self.seed)?;
-        for f in &self.frames {
-            match f {
-                WireBodyFrame::Inline(b) => w(b)?,
-                WireBodyFrame::External(b) => w(&b.read().expect("external frame"))?,
-                WireBodyFrame::Section(s, r) => w(&s.read(r.clone()).expect("section frame"))?,
-            }
-        }
+        self.frames.iter().try_for_each(|f| match f {
+            WireBodyFrame::Inline(b) => w(b),
+            WireBodyFrame::External(b) => w(&b.read().expect("external frame")),
+            WireBodyFrame::Section(s, r) => w(&s.read(r.clone()).expect("section frame")),
+        })?;
         Ok(())
     }
 }
-
 fn inflate(frame: &[u8], size: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(size);
     inflate_with(frame, size, &mut out, &mut StreamingDecoder::default()).then_some(out)
 }
-pub(crate) fn inflate_with(
-    frame: &[u8],
-    size: usize,
-    dst: &mut Vec<u8>,
-    dec: &mut StreamingDecoder,
-) -> bool {
+pub(crate) fn inflate_with(frame: &[u8], size: usize, dst: &mut Vec<u8>, dec: &mut StreamingDecoder) -> bool {
     let opts = DecoderOptions {
         max_output_size: Some(size),
         single_frame: true,
@@ -878,9 +762,7 @@ fn compute_chunk_checks(plain: &[u8], ends: &[u32]) -> Option<Box<[u64]>> {
     let (mut out, mut start) = (Vec::with_capacity(ends.len()), 0);
     for &e in ends {
         let e = e as usize;
-        if start > 0 && plain.get(start - 1) != Some(&b',') {
-            return None;
-        }
+        (start == 0 || plain.get(start - 1) == Some(&b',')).then_some(())?;
         out.push(crate::message_check(text.get(start..e)?));
         start = e + 1;
     }
@@ -891,13 +773,10 @@ fn walk_ranges(
     total: usize,
     mut next_at: impl FnMut(usize, usize) -> Option<Range<usize>>,
 ) -> Option<(Vec<Range<usize>>, Vec<u32>)> {
-    let (mut end, mut ranges, mut ends) =
-        (first_end, vec![0..first_end], vec![wire_end(first_end)]);
+    let (mut end, mut ranges, mut ends) = (first_end, vec![0..first_end], vec![wire_end(first_end)]);
     while end < total {
         let r = next_at(ranges.len(), end)?;
-        if r.start != end + 1 {
-            return None;
-        }
+        (r.start == end + 1).then_some(())?;
         end = r.end;
         ends.push(wire_end(end));
         ranges.push(r);
@@ -916,8 +795,7 @@ fn spill_and_adopt<M: WireMessage>(
     let handle = if let Some(s) = store.filter(|s| s.put(id, bytes)) {
         Some(Arc::new(ExternalChunk::new(id, bytes.len(), Arc::clone(s))))
     } else if store.is_none() && SPILL_WIRE_CHUNKS {
-        nanocode_sync::external_put_uncompressed_raw(bytes)
-            .map(|b| Arc::new(ExternalChunk::from_blob(b)))
+        nanocode_sync::external_put_uncompressed_raw(bytes).map(|b| Arc::new(ExternalChunk::from_blob(b)))
     } else {
         None
     };
@@ -929,14 +807,7 @@ fn spill_and_adopt<M: WireMessage>(
     }
     fallback(id)
 }
-fn push_table_entry(
-    t: &mut Vec<u8>,
-    off: u64,
-    flen: usize,
-    plen: usize,
-    first: u32,
-    count: usize,
-) -> Option<u32> {
+fn push_table_entry(t: &mut Vec<u8>, off: u64, flen: usize, plen: usize, first: u32, count: usize) -> Option<u32> {
     let c = u32::try_from(count).ok()?;
     put_u64(t, off);
     put_u32(t, flen)?;
@@ -945,7 +816,6 @@ fn push_table_entry(
     t.extend_from_slice(&c.to_le_bytes());
     Some(c)
 }
-
 struct SealedMeta(usize, Arc<[u32]>, Option<Arc<[u8]>>);
 
 #[derive(Default)]
@@ -978,14 +848,7 @@ impl CachedBody {
         }
         Arc::get_mut(&mut self.tail).expect("owned tail")
     }
-    fn push_sealed<M: WireMessage>(
-        &mut self,
-        sealed: SealedChunk,
-        count: usize,
-        ends: Arc<[u32]>,
-        frame: Option<Arc<[u8]>>,
-        msgs: Option<&[M]>,
-    ) {
+    fn push_sealed<M: WireMessage>(&mut self, sealed: SealedChunk, count: usize, ends: Arc<[u32]>, frame: Option<Arc<[u8]>>, msgs: Option<&[M]>) {
         self.sealed_bytes += sealed.len() + usize::from(!self.sealed.is_empty());
         self.sealed_messages += count;
         self.sealed.push(sealed);
@@ -999,23 +862,15 @@ impl CachedBody {
     }
     pub(crate) fn truncate(&mut self, at: usize) -> usize {
         self.checks.truncate(at);
-        if self.planted.is_some_and(|(_, tot, _, _)| at < tot) {
-            self.planted = None;
-        }
+        self.planted.is_some_and(|(_, tot, _, _)| at < tot).then(|| self.planted = None);
         let len = self.total_messages();
         if at >= len {
             return len;
         }
         if at >= self.sealed_messages {
             let kt = at - self.sealed_messages;
-            let kb = if kt == 0 {
-                0
-            } else {
-                self.tail_ranges[kt - 1].end
-            };
-            if kb < self.tail.len() {
-                self.owned_tail(kb).truncate(kb);
-            }
+            let kb = if kt == 0 { 0 } else { self.tail_ranges[kt - 1].end };
+            (kb < self.tail.len()).then(|| self.owned_tail(kb).truncate(kb));
             self.tail_ranges.truncate(kt);
             self.ids.truncate(at);
             return at;
@@ -1037,12 +892,7 @@ impl CachedBody {
         self.checks.truncate(self.sealed_messages);
         self.sealed_messages
     }
-    fn planted<M: WireMessage>(
-        section: &SectionBytes,
-        seed: &[u8],
-        messages: &[M],
-        store: Option<&Arc<dyn WireChunkStore>>,
-    ) -> Option<Self> {
+    fn planted<M: WireMessage>(section: &SectionBytes, seed: &[u8], messages: &[M], store: Option<&Arc<dyn WireChunkStore>>) -> Option<Self> {
         let head = section.read(0..WIRE_BODY_HEAD.min(section.len()))?;
         let fl = WIRE_BODY_HEAD
             .checked_add(le_u32(&head, 4)?.checked_mul(WIRE_BODY_CHUNK)?)?
@@ -1050,16 +900,12 @@ impl CachedBody {
             .checked_add(le_u32(&head, 16)?)?;
         let front = section.read(0..fl.min(section.len()))?;
         let b: &[u8] = &front;
-        if b.first() != Some(&WIRE_BODY_VERSION) {
-            return None;
-        }
+        (b.first() == Some(&WIRE_BODY_VERSION)).then_some(())?;
         let (chunks, total) = (le_u32(b, 4)?, le_u32(b, 8)?);
         let lens_at = WIRE_BODY_HEAD.checked_add(chunks.checked_mul(WIRE_BODY_CHUNK)?)?;
         let seed_at = lens_at.checked_add(le_u32(b, 12)?)?;
         let frames_at = seed_at.checked_add(le_u32(b, 16)?)?;
-        if frames_at.checked_add(le_u64(b, 20)?)? != section.len()
-            || b.get(seed_at..frames_at)? != seed
-        {
+        if frames_at.checked_add(le_u64(b, 20)?)? != section.len() || b.get(seed_at..frames_at)? != seed {
             return None;
         }
         let lengths = inflate(&b[lens_at..seed_at], total.checked_mul(4)?)?;
@@ -1068,72 +914,45 @@ impl CachedBody {
         for chunk in 0..chunks {
             let e = WIRE_BODY_HEAD + chunk * WIRE_BODY_CHUNK;
             let (first, count) = (le_u32(b, e + 16)?, le_u32(b, e + 20)?);
-            if first != body.sealed_messages || count == 0 {
-                return None;
-            }
+            (first == body.sealed_messages && count != 0).then_some(())?;
             if first + count > messages.len() {
-                if lazy.is_some() {
-                    return None;
-                }
+                lazy.is_none().then_some(())?;
                 break;
             }
             let fa = frames_at.checked_add(le_u64(b, e)?)?;
             let (flen, plen) = (le_u32(b, e + 8)?, le_u32(b, e + 12)?);
             let fe = fa.checked_add(flen)?;
-            if fe > section.len() {
-                return None;
-            }
-            let raw_lens = lengths
-                .get(first * 4..(first + count) * 4)?
-                .as_chunks::<4>()
-                .0;
-            let (mut ranges, mut ends, mut end) =
-                (Vec::with_capacity(count), Vec::with_capacity(count), 0usize);
+            (fe <= section.len()).then_some(())?;
+            let raw_lens = lengths.get(first * 4..(first + count) * 4)?.as_chunks::<4>().0;
+            let (mut ranges, mut ends, mut end) = (Vec::with_capacity(count), Vec::with_capacity(count), 0usize);
             for (i, l) in raw_lens.iter().enumerate() {
                 let s = if i == 0 { 0 } else { end + 1 };
                 end = s.checked_add(usize::try_from(u32::from_le_bytes(*l)).ok()?)?;
                 ends.push(u32::try_from(end).ok()?);
                 ranges.push(s..end);
             }
-            if end != plen {
-                return None;
-            }
+            (end == plen).then_some(())?;
             let ends: Arc<[u32]> = Arc::from(ends);
             let slice = &messages[first..first + count];
             if lazy.is_some() {
-                let h = ExternalChunk::from_section(
-                    next_sealed_id(),
-                    section.clone(),
-                    fa..fe,
-                    plen,
-                    Arc::clone(&ends),
-                );
-                body.push_sealed(
-                    SealedChunk::External(Arc::new(h)),
-                    count,
-                    ends,
-                    None,
-                    Some(slice),
-                );
+                let h = ExternalChunk::from_section(next_sealed_id(), section.clone(), fa..fe, plen, Arc::clone(&ends));
+                body.push_sealed(SealedChunk::External(Arc::new(h)), count, ends, None, Some(slice));
                 continue;
             }
             let frame = section.read(fa..fe)?;
             let plain_bytes = inflate(&frame, plen)?;
             let plain_str = std::str::from_utf8(&plain_bytes).ok()?;
-            for (i, r) in ranges.iter().enumerate() {
-                if i > 0 && plain_bytes.get(r.start - 1) != Some(&b',') {
-                    return None;
-                }
-                body.checks
-                    .push(crate::message_check(plain_str.get(r.clone())?));
-            }
+            ranges.iter().enumerate().try_for_each(|(i, r)| {
+                (i == 0 || plain_bytes.get(r.start - 1) == Some(&b',')).then_some(())?;
+                Some(body.checks.push(crate::message_check(plain_str.get(r.clone())?)))
+            })?;
             let sealed = spill_and_adopt(&plain_bytes, plain_str, &ranges, slice, store, |id| {
                 let plain: Arc<str> = Arc::from(plain_str);
-                for (i, r) in ranges.iter().enumerate() {
-                    if let Some(s) = SharedStr::slice(Arc::clone(&plain), r.clone()) {
-                        slice[i].adopt_wire(s);
-                    }
-                }
+                ranges
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| SharedStr::slice(Arc::clone(&plain), r.clone()).map(|s| (i, s)))
+                    .for_each(|(i, s)| slice[i].adopt_wire(s));
                 SealedChunk::Plain(id, plain)
             });
             let kf = matches!(sealed, SealedChunk::Plain(_, _)).then(|| Arc::from(frame.as_ref()));
@@ -1147,12 +966,7 @@ impl CachedBody {
         }
         (!body.sealed.is_empty()).then_some(body)
     }
-    pub(crate) fn try_adopt_chunk<M: WireMessage>(
-        &mut self,
-        msgs: &[M],
-        at: usize,
-        store: Option<&Arc<dyn WireChunkStore>>,
-    ) -> usize {
+    pub(crate) fn try_adopt_chunk<M: WireMessage>(&mut self, msgs: &[M], at: usize, store: Option<&Arc<dyn WireChunkStore>>) -> usize {
         if !self.tail.is_empty() {
             return 0;
         }
@@ -1167,13 +981,7 @@ impl CachedBody {
                 return 0;
             };
             let n = ranges.len();
-            self.push_sealed(
-                SealedChunk::External(c),
-                n,
-                Arc::from(ends),
-                None,
-                Some(&msgs[at..at + n]),
-            );
+            self.push_sealed(SealedChunk::External(c), n, Arc::from(ends), None, Some(&msgs[at..at + n]));
             return n;
         }
         let Some(first) = msgs.get(at).and_then(WireMessage::shared_wire) else {
@@ -1184,9 +992,7 @@ impl CachedBody {
             return 0;
         }
         let Some((ranges, ends)) = walk_ranges(first.range().end, owner.len(), |off, end| {
-            if owner.as_bytes().get(end) != Some(&b',') {
-                return None;
-            }
+            (owner.as_bytes().get(end) == Some(&b',')).then_some(())?;
             let next = msgs.get(at + off)?.shared_wire()?;
             Arc::ptr_eq(next.owner(), &owner).then(|| next.range())
         }) else {
@@ -1220,12 +1026,7 @@ impl CachedBody {
             })
             .chain(self.tail_ranges.iter().map(|r| self.tail.get(r.clone())))
     }
-    pub(crate) fn try_adopt_cold_run<M: WireMessage>(
-        &mut self,
-        msgs: &[M],
-        at: usize,
-        store: Option<&Arc<dyn WireChunkStore>>,
-    ) -> usize {
+    pub(crate) fn try_adopt_cold_run<M: WireMessage>(&mut self, msgs: &[M], at: usize, store: Option<&Arc<dyn WireChunkStore>>) -> usize {
         let len = self.tail.len();
         let mut ranges = Vec::new();
         let added = M::append_cold_run(msgs, at, self.owned_tail(len), &mut ranges);
@@ -1233,29 +1034,18 @@ impl CachedBody {
             return 0;
         }
         if !self.checks.is_empty() && self.checks.len() == self.total_messages() {
-            self.checks.extend(
-                ranges
-                    .iter()
-                    .map(|r| crate::message_check(&self.tail[r.clone()])),
-            );
+            self.checks.extend(ranges.iter().map(|r| crate::message_check(&self.tail[r.clone()])));
         }
         self.tail_ranges.extend(ranges);
         if self.stamp.is_none() {
-            self.ids
-                .extend(msgs[at..at + added].iter().map(|m| pack_id(m.wire_id())));
+            self.ids.extend(msgs[at..at + added].iter().map(|m| pack_id(m.wire_id())));
         }
         if self.tail.len() >= CHUNK_TARGET {
             self.seal_tail(msgs, store);
         }
         added
     }
-    pub(crate) fn append<M: WireMessage>(
-        &mut self,
-        json: &str,
-        id: Option<u64>,
-        msgs: &[M],
-        store: Option<&Arc<dyn WireChunkStore>>,
-    ) {
+    pub(crate) fn append<M: WireMessage>(&mut self, json: &str, id: Option<u64>, msgs: &[M], store: Option<&Arc<dyn WireChunkStore>>) {
         let len = self.tail.len();
         let tail = self.owned_tail(len);
         if !tail.is_empty() {
@@ -1265,12 +1055,8 @@ impl CachedBody {
         tail.push_str(json);
         let end = tail.len();
         self.tail_ranges.push(start..end);
-        if self.stamp.is_none() {
-            self.ids.push(pack_id(id));
-        }
-        if self.tail.len() >= CHUNK_TARGET {
-            self.seal_tail(msgs, store);
-        }
+        self.stamp.is_none().then(|| self.ids.push(pack_id(id)));
+        (self.tail.len() >= CHUNK_TARGET).then(|| self.seal_tail(msgs, store));
     }
     fn seal_tail<M: WireMessage>(&mut self, msgs: &[M], store: Option<&Arc<dyn WireChunkStore>>) {
         let chunk: Arc<str> = if let Some(t) = Arc::get_mut(&mut self.tail) {
@@ -1286,9 +1072,7 @@ impl CachedBody {
         let slice = &msgs[self.sealed_messages..self.sealed_messages + count];
         let sealed = spill_and_adopt(chunk.as_bytes(), &chunk, &ranges, slice, store, |id| {
             for (i, r) in ranges.iter().enumerate() {
-                if let Some(s) = SharedStr::slice(Arc::clone(&chunk), r.clone()) {
-                    slice[i].adopt_wire(s);
-                }
+                SharedStr::slice(Arc::clone(&chunk), r.clone()).map(|s| slice[i].adopt_wire(s));
             }
             SealedChunk::Plain(id, Arc::clone(&chunk))
         });
@@ -1305,8 +1089,7 @@ impl CachedBody {
                 && let Some(cc) = e.cached_checks()
                 && cc.len() == m.0
             {
-                self.checks
-                    .extend_from_slice(&cc[self.checks.len() - first..]);
+                self.checks.extend_from_slice(&cc[self.checks.len() - first..]);
                 first += m.0;
                 continue;
             }
@@ -1323,58 +1106,37 @@ impl CachedBody {
         }
         let known = self.checks.len().checked_sub(self.sealed_messages)?;
         for r in self.tail_ranges.iter().skip(known) {
-            self.checks
-                .push(crate::message_check(self.tail.get(r.clone())?));
+            self.checks.push(crate::message_check(self.tail.get(r.clone())?));
         }
         Some(())
     }
     fn wire_body(&mut self, seed: Vec<u8>, budget: Option<u64>) -> Option<WireBodySection> {
         let has_tail = !self.tail.is_empty() && !self.tail_ranges.is_empty();
-        if self.sealed.is_empty() && !has_tail {
-            return None;
-        }
+        (!self.sealed.is_empty() || has_tail).then_some(())?;
         let cc = self.sealed.len() + usize::from(has_tail);
-        let (mut table, mut frames) = (
-            Vec::with_capacity(cc * WIRE_BODY_CHUNK),
-            Vec::with_capacity(cc),
-        );
-        let (mut flen_tot, mut tail_len, mut first, mut scratch) =
-            (0_u64, 0_u64, 0_u32, Vec::new());
-        let pack =
-            |data: &[u8], slot: Option<&mut Option<Arc<[u8]>>>| -> Option<(usize, WireBodyFrame)> {
-                let f: Arc<[u8]> = nanocode_zstd::compress(data, WIRE_BODY_FRAME_LEVEL)
-                    .ok()?
-                    .into();
-                let n = f.len();
-                if let Some(s) = slot {
-                    *s = Some(Arc::clone(&f));
-                    return Some((n, WireBodyFrame::Inline(f)));
-                }
-                match nanocode_sync::external_put_uncompressed_raw(&f) {
-                    Some(b) => Some((n, WireBodyFrame::External(Arc::new(b)))),
-                    None => Some((n, WireBodyFrame::Inline(f))),
-                }
-            };
+        let (mut table, mut frames) = (Vec::with_capacity(cc * WIRE_BODY_CHUNK), Vec::with_capacity(cc));
+        let (mut flen_tot, mut tail_len, mut first, mut scratch) = (0_u64, 0_u64, 0_u32, Vec::new());
+        let pack = |data: &[u8], slot: Option<&mut Option<Arc<[u8]>>>| -> Option<(usize, WireBodyFrame)> {
+            let f: Arc<[u8]> = nanocode_zstd::compress(data, WIRE_BODY_FRAME_LEVEL).ok()?.into();
+            let n = f.len();
+            if let Some(s) = slot {
+                *s = Some(Arc::clone(&f));
+                return Some((n, WireBodyFrame::Inline(f)));
+            }
+            match nanocode_sync::external_put_uncompressed_raw(&f) {
+                Some(b) => Some((n, WireBodyFrame::External(Arc::new(b)))),
+                None => Some((n, WireBodyFrame::Inline(f))),
+            }
+        };
         for (c, m) in self.sealed.iter().zip(self.meta.iter_mut()) {
             let (fl, wf) = match (m.2.as_ref(), c) {
                 (Some(f), _) => (f.len(), WireBodyFrame::Inline(Arc::clone(f))),
                 (None, SealedChunk::External(e)) if e.section_frame().is_some() => {
-                    let (s, r) = e.section_frame()?;
-                    (r.len(), WireBodyFrame::Section(s, r))
+                    e.section_frame().map(|(s, r)| (r.len(), WireBodyFrame::Section(s, r)))?
                 }
-                (None, SealedChunk::External(e)) if e.frame_blob().is_some() => {
-                    let b = e.frame_blob()?;
-                    (b.len(), WireBodyFrame::External(b))
-                }
-                (None, SealedChunk::Plain(_, t)) => {
-                    pack(t.as_bytes(), (cc <= 4).then_some(&mut m.2))?
-                }
-                (None, SealedChunk::External(e)) => {
-                    if !e.read_bytes_into(&mut scratch) {
-                        return None;
-                    }
-                    pack(&scratch, None)?
-                }
+                (None, SealedChunk::External(e)) if e.frame_blob().is_some() => e.frame_blob().map(|b| (b.len(), WireBodyFrame::External(b)))?,
+                (None, SealedChunk::Plain(_, t)) => pack(t.as_bytes(), (cc <= 4).then_some(&mut m.2))?,
+                (None, SealedChunk::External(e)) => e.read_bytes_into(&mut scratch).then_some(()).and_then(|_| pack(&scratch, None))?,
             };
             first += push_table_entry(&mut table, flen_tot, fl, c.len(), first, m.0)?;
             flen_tot += fl as u64;
@@ -1384,17 +1146,8 @@ impl CachedBody {
             }
         }
         if has_tail {
-            let f: Arc<[u8]> = nanocode_zstd::compress(self.tail.as_bytes(), WIRE_BODY_FRAME_LEVEL)
-                .ok()?
-                .into();
-            first += push_table_entry(
-                &mut table,
-                flen_tot,
-                f.len(),
-                self.tail.len(),
-                first,
-                self.tail_ranges.len(),
-            )?;
+            let f: Arc<[u8]> = nanocode_zstd::compress(self.tail.as_bytes(), WIRE_BODY_FRAME_LEVEL).ok()?.into();
+            first += push_table_entry(&mut table, flen_tot, f.len(), self.tail.len(), first, self.tail_ranges.len())?;
             tail_len = f.len() as u64;
             flen_tot += tail_len;
             frames.push(WireBodyFrame::Inline(f));
@@ -1408,20 +1161,15 @@ impl CachedBody {
             }
         }
         if has_tail {
-            for r in &self.tail_ranges {
-                put_u32(&mut ends, r.end - r.start)?;
-            }
+            self.tail_ranges.iter().try_for_each(|r| put_u32(&mut ends, r.end - r.start))?;
         }
         let ends = nanocode_zstd::compress(&ends, WIRE_BODY_FRAME_LEVEL).ok()?;
         let tot = (WIRE_BODY_HEAD + table.len() + ends.len() + seed.len()) as u64 + flen_tot;
-        if budget.is_some_and(|l| tot >= l) {
-            return None;
-        }
+        budget.is_none_or(|l| tot < l).then_some(())?;
         if self.checks.len() < first as usize && self.fill_checks().is_none() {
             self.checks.clear();
         }
-        let checks =
-            (self.checks.len() == first as usize).then(|| std::mem::take(&mut self.checks).into());
+        let checks = (self.checks.len() == first as usize).then(|| std::mem::take(&mut self.checks).into());
         let mut head = [0_u8; WIRE_BODY_HEAD];
         head[0] = WIRE_BODY_VERSION;
         head[4..8].copy_from_slice(&u32::try_from(cc).ok()?.to_le_bytes());
@@ -1448,14 +1196,10 @@ impl CachedBody {
         }
     }
     pub(crate) fn snapshot(&mut self) -> (Arc<[SealedChunk]>, Arc<String>, usize) {
-        let s = self
-            .frozen
-            .get_or_insert_with(|| Arc::from(self.sealed.as_slice()))
-            .clone();
+        let s = self.frozen.get_or_insert_with(|| Arc::from(self.sealed.as_slice())).clone();
         (s, Arc::clone(&self.tail), self.len())
     }
 }
-
 #[derive(Default)]
 pub struct ImageCache {
     ids: Vec<usize>,
@@ -1477,10 +1221,7 @@ impl ImageCache {
     }
     pub fn truncate(&mut self, at: usize) {
         let k = self.non_zero.partition_point(|&(m, _)| m < at);
-        self.total -= self.non_zero[k..]
-            .iter()
-            .map(|&(_, c)| c as usize)
-            .sum::<usize>();
+        self.total -= self.non_zero[k..].iter().map(|&(_, c)| c as usize).sum::<usize>();
         self.sizes.truncate(self.total);
         self.ids.truncate(at);
         self.len = self.len.min(at);
@@ -1491,8 +1232,7 @@ impl ImageCache {
             self.ids.push(pack_id(id));
         }
         if n > 0 {
-            self.non_zero
-                .push((self.len, u32::try_from(n).unwrap_or(u32::MAX)));
+            self.non_zero.push((self.len, u32::try_from(n).unwrap_or(u32::MAX)));
             self.total += n;
         }
         self.len += 1;
@@ -1530,7 +1270,6 @@ impl ImageCache {
         self.total
     }
 }
-
 #[derive(Default)]
 pub struct WireCache {
     tools: Atom<Option<Arc<Encoded<Vec<ClaudeToolSpec>>>>>,
@@ -1563,12 +1302,8 @@ impl WireCache {
     }
     pub fn fresh_empty(&self) -> Self {
         let f = Self::default();
-        if let Some(s) = self.planning.get() {
-            f.plan_bodies(s.clone());
-        }
-        if let Some(s) = self.chunk_store.get() {
-            f.set_chunk_store(Arc::clone(s));
-        }
+        self.planning.get().map(|s| f.plan_bodies(s.clone()));
+        self.chunk_store.get().map(|s| f.set_chunk_store(Arc::clone(s)));
         f
     }
     pub(crate) fn plans(&self) -> bool {
@@ -1580,21 +1315,13 @@ impl WireCache {
     pub fn layout<M: WireMessage>(&self, msgs: &[M]) -> MessageLayout {
         self.layout_stamped(msgs, None)
     }
-    pub fn layout_stamped<M: WireMessage>(
-        &self,
-        msgs: &[M],
-        stamp: Option<WireStamp>,
-    ) -> MessageLayout {
+    pub fn layout_stamped<M: WireMessage>(&self, msgs: &[M], stamp: Option<WireStamp>) -> MessageLayout {
         let mut l = self.layouts.take().unwrap_or_default();
         let known = known_prefix(l.stamp, l.len, &l.ids, msgs, stamp);
         l.ids.truncate(known);
-        l.runs
-            .truncate(l.runs.partition_point(|&(at, _)| at < known));
+        l.runs.truncate(l.runs.partition_point(|&(at, _)| at < known));
         l.len = l.len.min(known);
-        let mut cur = l
-            .runs
-            .last()
-            .map_or_else(MessageLayout::default, |&(_, v)| v);
+        let mut cur = l.runs.last().map_or_else(MessageLayout::default, |&(_, v)| v);
         for (off, m) in msgs[known..].iter().enumerate() {
             cur = cur.then(m.layout());
             if stamp.is_none() {
@@ -1618,14 +1345,8 @@ impl WireCache {
     pub fn harvest_wire_body(&self, cs: bool) -> Option<WireBodySection> {
         self.harvest_wire_body_within(cs, None)
     }
-    pub fn harvest_wire_body_within(
-        &self,
-        cs: bool,
-        budget: Option<u64>,
-    ) -> Option<WireBodySection> {
-        if budget == Some(0) {
-            return None;
-        }
+    pub fn harvest_wire_body_within(&self, cs: bool, budget: Option<u64>) -> Option<WireBodySection> {
+        (budget != Some(0)).then_some(())?;
         let seed = self.harvest_seed(cs)?;
         let mut body = self.body.take()?;
         let sec = body.wire_body(seed, budget);
@@ -1674,28 +1395,13 @@ impl WireCache {
     pub(crate) fn keep_hashed(&self, h: Hashed) {
         self.hashed.put(h);
     }
-    pub(crate) fn tools(
-        &self,
-        tools: &[ClaudeToolSpec],
-    ) -> Result<Arc<Encoded<Vec<ClaudeToolSpec>>>, ClaudeError> {
+    pub(crate) fn tools(&self, tools: &[ClaudeToolSpec]) -> Result<Arc<Encoded<Vec<ClaudeToolSpec>>>, ClaudeError> {
         static LIVE: LazyLock<Entries<Vec<ClaudeToolSpec>>> = LazyLock::new(Atom::default);
-        remembered(
-            &self.tools,
-            &LIVE,
-            tools,
-            |v| v.as_slice() == tools,
-            || tools.to_vec(),
-        )
+        remembered(&self.tools, &LIVE, tools, |v| v.as_slice() == tools, || tools.to_vec())
     }
     pub(crate) fn system(&self, sys: &Arc<Value>) -> Result<Arc<Encoded<Arc<Value>>>, ClaudeError> {
         static LIVE: LazyLock<Entries<Arc<Value>>> = LazyLock::new(Atom::default);
-        remembered(
-            &self.system,
-            &LIVE,
-            &**sys,
-            |v| Arc::ptr_eq(v, sys) || v == sys,
-            || Arc::clone(sys),
-        )
+        remembered(&self.system, &LIVE, &**sys, |v| Arc::ptr_eq(v, sys) || v == sys, || Arc::clone(sys))
     }
     pub(crate) fn body(&self) -> Option<CachedBody> {
         self.body.take()
@@ -1719,7 +1425,6 @@ impl WireCache {
         }
     }
 }
-
 fn remembered<T, Q: Serialize + ?Sized>(
     last: &Atom<Option<Arc<Encoded<T>>>>,
     live: &Entries<T>,
@@ -1730,11 +1435,7 @@ fn remembered<T, Q: Serialize + ?Sized>(
     if let Some(e) = last.read(|l| l.as_ref().filter(|e| equal(&e.value)).map(Arc::clone)) {
         return Ok(e);
     }
-    let found = live.read(|es| {
-        es.iter()
-            .filter_map(Weak::upgrade)
-            .find(|e| equal(&e.value))
-    });
+    let found = live.read(|es| es.iter().filter_map(Weak::upgrade).find(|e| equal(&e.value)));
     let entry = match found {
         Some(e) => e,
         None => {

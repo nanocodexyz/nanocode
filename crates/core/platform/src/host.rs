@@ -24,9 +24,7 @@ thread_local! {
 pub fn install(host: Rc<dyn Host>) -> std::io::Result<()> {
     HOST.with_borrow_mut(|current| {
         if current.is_some() {
-            return Err(std::io::Error::other(
-                "a platform host is already installed",
-            ));
+            return Err(std::io::Error::other("a platform host is already installed"));
         }
         *current = Some(host);
         Ok(())

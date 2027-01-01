@@ -1,3 +1,4 @@
+use crate::theme::Theme;
 use crate::ui::{
     buffer::Buffer,
     layout::Rect,
@@ -5,9 +6,6 @@ use crate::ui::{
     text::Line,
     widgets::{Block, BorderType, Borders, Clear, Widget},
 };
-
-use crate::theme::Theme;
-
 #[must_use]
 pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);
@@ -19,7 +17,6 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
         height,
     }
 }
-
 #[must_use]
 pub fn bottom(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);
@@ -31,14 +28,7 @@ pub fn bottom(area: Rect, width: u16, height: u16) -> Rect {
         height,
     }
 }
-
-pub fn frame(
-    area: Rect,
-    buffer: &mut Buffer,
-    theme: &Theme,
-    title: &str,
-    footer: Option<&str>,
-) -> Rect {
+pub fn frame(area: Rect, buffer: &mut Buffer, theme: &Theme, title: &str, footer: Option<&str>) -> Rect {
     Clear.render(area, buffer);
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -46,15 +36,10 @@ pub fn frame(
         .border_style(Style::default().fg(theme.border()))
         .title(Line::styled(
             format!(" {title} "),
-            Style::default()
-                .fg(theme.accent())
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.accent()).add_modifier(Modifier::BOLD),
         ));
     if let Some(footer) = footer {
-        block = block.title_bottom(Line::styled(
-            format!(" {footer} "),
-            Style::default().fg(theme.muted()),
-        ));
+        block = block.title_bottom(Line::styled(format!(" {footer} "), Style::default().fg(theme.muted())));
     }
     let inner = block.inner(area);
     block.render(area, buffer);

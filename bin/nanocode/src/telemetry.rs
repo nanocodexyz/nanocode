@@ -1,11 +1,8 @@
-use std::time::Instant;
-
+pub use crate::turn_spans::TurnSpans;
 use nanocode_observability::{METRICS_TARGET, SpanContext, TUI_TARGET};
 use nanocode_trace::{Level, Span, field::Empty};
 use nanocode_tui::input::{Event, KeyCode, KeyModifiers, MouseEventKind};
-
-pub use crate::turn_spans::TurnSpans;
-
+use std::time::Instant;
 pub fn input_span(event: &Event) -> Span {
     let action = match event {
         Event::Key(key) => match key.code {
@@ -57,7 +54,6 @@ pub fn input_span(event: &Event) -> Span {
     };
     nanocode_trace::info_span!(target: TUI_TARGET, "nc.input", input.action = action, input.redraw = Empty, session.id = Empty)
 }
-
 pub struct FrameMetrics {
     enabled: bool,
     input: Option<Instant>,
@@ -65,7 +61,6 @@ pub struct FrameMetrics {
     resize: Option<Instant>,
     input_context: Option<SpanContext>,
 }
-
 impl FrameMetrics {
     pub fn new() -> Self {
         Self {
@@ -76,33 +71,28 @@ impl FrameMetrics {
             input_context: None,
         }
     }
-
     pub fn wakeup(&self) {
         if self.enabled {
             nanocode_trace::event!(target: METRICS_TARGET, Level::INFO, { monotonic_counter.nc.loop.wakeups = 1_u64 });
         }
     }
-
     pub fn input(&mut self, resize: bool, span: &Span) {
         if !self.enabled {
             return;
         }
         let now = Instant::now();
         self.input.get_or_insert(now);
-        self.input_context
-            .get_or_insert_with(|| nanocode_observability::span_context(span));
+        self.input_context.get_or_insert_with(|| nanocode_observability::span_context(span));
         if resize {
             self.resize.get_or_insert(now);
             nanocode_trace::event!(target: METRICS_TARGET, Level::INFO, { monotonic_counter.nc.resize.events = 1_u64 });
         }
     }
-
     pub fn stream(&mut self) {
         if self.enabled {
             self.stream.get_or_insert_with(Instant::now);
         }
     }
-
     pub fn frame(&mut self, session: Option<&str>) -> Span {
         let span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.frame", session.id = session, frame.input = self.input.is_some(), frame.stream = self.stream.is_some(), frame.resize = self.resize.is_some(), frame.input_ms = Empty, frame.stream_ms = Empty, frame.resize_ms = Empty, thread.cpu_ns = Empty, otel.status_code = Empty);
         if let Some(ctx) = self.input_context.take() {
@@ -110,11 +100,9 @@ impl FrameMetrics {
         }
         span
     }
-
     pub fn begin(&self) -> Option<Instant> {
         self.enabled.then(Instant::now)
     }
-
     pub fn presented(&mut self, started: Option<Instant>, span: &Span) {
         let Some(started) = started else { return };
         let now = Instant::now();
@@ -140,17 +128,14 @@ impl FrameMetrics {
         }
     }
 }
-
 pub fn frame_cpu(span: &Span) -> Option<u64> {
     (!span.is_disabled()).then(thread_cpu_ns).flatten()
 }
-
 pub fn record_frame_cpu(span: &Span, started: Option<u64>) {
     if let (Some(started), Some(finished)) = (started, thread_cpu_ns()) {
         span.record("thread.cpu_ns", finished.saturating_sub(started));
     }
 }
-
 fn thread_cpu_ns() -> Option<u64> {
     #[cfg(unix)]
     return u64::try_from(nanocode_platform::unix::thread_cpu_time().ok()?.as_nanos()).ok();

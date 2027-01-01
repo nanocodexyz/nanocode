@@ -115,11 +115,7 @@ impl Verifier for Named {
 }
 
 pub fn profile_of(s: &str) -> String {
-    if !s.is_empty()
-        && !s.starts_with("x-")
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-    {
+    if !s.is_empty() && !s.starts_with("x-") && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
         return s.to_owned();
     }
     let mut hex = String::from("x-");
@@ -144,14 +140,6 @@ fn task_of(s: &str, k: u64) -> TaskId {
 fn task_attempt(id: &TaskId, s: &str) -> Option<u64> {
     id.0.strip_prefix(s)?.strip_prefix('/')?.parse().ok()
 }
-fn claim_op(task: TaskId, lease_ms: u64) -> Op {
-    Op::Claim {
-        task,
-        lease_ms,
-        fence: None,
-        cap: None,
-    }
-}
 fn keyed_write(by: Option<String>, key: String, at_ms: u64, op: Op) -> Write {
     Write {
         by,
@@ -160,10 +148,6 @@ fn keyed_write(by: Option<String>, key: String, at_ms: u64, op: Op) -> Write {
         op,
     }
 }
-fn steer_u64(n: usize) -> u64 {
-    u64::try_from(n).expect("a steer count fits in u64")
-}
-
 fn session_task(root: &str, s: &str, a: AgentId, parent: &TaskId, k: u64, spec: &str) -> NewTask {
     let labels = BTreeMap::from([
         ("session".into(), s.to_owned()),
@@ -181,27 +165,23 @@ fn session_task(root: &str, s: &str, a: AgentId, parent: &TaskId, k: u64, spec: 
 }
 
 fn fold_phase(f: &Fold, id: &TaskId) -> Option<(Phase, u64)> {
-    let gone = || {
-        (
-            Phase::Done {
-                result: String::new(),
-                worker: None,
-            },
-            0,
-        )
-    };
-    f.task(id)
-        .map(|t| (t.phase.clone(), t.attempts))
-        .or_else(|| f.gone(id).then(gone))
+    f.task(id).map(|t| (t.phase.clone(), t.attempts)).or_else(|| {
+        f.gone(id).then(|| {
+            (
+                Phase::Done {
+                    result: String::new(),
+                    worker: None,
+                },
+                0,
+            )
+        })
+    })
 }
 
 fn latest_claim(f: &Fold, id: &TaskId, w: &str) -> Option<(ClaimId, bool)> {
     f.entries().iter().rev().find_map(|e| match &e.change {
         Change::Claimed {
-            claim,
-            took_over,
-            worker,
-            ..
+            claim, took_over, worker, ..
         } if e.task == *id && worker == w => Some((claim.clone(), took_over.is_some())),
         _ => None,
     })
@@ -213,20 +193,13 @@ fn finished(phase: &Phase) -> Res<Option<AgentStatus>> {
             .map(|output| Some(AgentStatus::Completed { output }))
             .map_err(|e| format!("board result {result:?} is not JSON: {e}")),
         Phase::Failed { .. } if mutated(Mutation::SubagentFailuresUnread) => Ok(None),
-        Phase::Failed { error, .. } => Ok(Some(AgentStatus::Failed {
-            error: error.clone(),
-        })),
+        Phase::Failed { error, .. } => Ok(Some(AgentStatus::Failed { error: error.clone() })),
         Phase::Cancelled { .. } => Ok(Some(AgentStatus::Closed)),
         _ => Ok(None),
     }
 }
 
-async fn open(
-    host: &Arc<dyn LogHost>,
-    scope: &str,
-    profile: Option<&str>,
-    retain: Option<&Retain>,
-) -> Res<Option<Board>> {
+async fn open(host: &Arc<dyn LogHost>, scope: &str, profile: Option<&str>, retain: Option<&Retain>) -> Res<Option<Board>> {
     let fold = retain.map_or_else(Fold::new, |r| {
         let mut f = Fold::retaining(r.clone());
         f.keep_labels(&KEPT_LABELS);
@@ -247,9 +220,8 @@ async fn open(
 }
 
 async fn open_plain(host: &Arc<dyn LogHost>, scope: &str, profile: Option<&str>) -> Res<Board> {
-    Board::open(Arc::clone(host), scope, identity(profile)?)
-        .await
-        .map_err(|e| format!("open {scope}: {e}"))
+    let b = Board::open(Arc::clone(host), scope, identity(profile)?).await;
+    b.map_err(|e| format!("open {scope}: {e}"))
 }
 
 async fn ensure_chartered(b: &mut Board, at: u64) -> Result<(), BoardError> {
@@ -349,21 +321,16 @@ struct Driver {
 impl Driver {
     async fn drive(mut self) {
         loop {
-            let d = self.desk.insert(
-                self.post
-                    .desk
-                    .take()
-                    .expect("only the post's one driver takes its desk"),
-            );
+            let d = self
+                .desk
+                .insert(self.post.desk.take().expect("only the post's one driver takes its desk"));
             while let Ok(letter) = d.letters.try_recv() {
                 self.post.pending.fetch_sub(1, Ordering::SeqCst);
                 letter(&mut d.inner).await;
             }
             d.inner.settle().await;
             self.release();
-            if self.post.pending.load(Ordering::SeqCst) <= 0
-                || self.post.driving.swap(true, Ordering::SeqCst)
-            {
+            if self.post.pending.load(Ordering::SeqCst) <= 0 || self.post.driving.swap(true, Ordering::SeqCst) {
                 return;
             }
             self.driving = true;
@@ -371,10 +338,7 @@ impl Driver {
     }
     fn release(&mut self) {
         if let Some(d) = self.desk.take() {
-            assert!(
-                self.post.desk.put(d).is_none(),
-                "the post's desk has one home"
-            );
+            assert!(self.post.desk.put(d).is_none(), "the post's desk has one home");
         }
         self.driving = false;
         self.post.driving.store(false, Ordering::SeqCst);
@@ -438,10 +402,7 @@ impl BoardCoordination {
         let post = Post {
             driving: AtomicBool::new(false),
             pending: AtomicIsize::new(0),
-            desk: Slot::new(Some(Desk {
-                inner,
-                letters: received,
-            })),
+            desk: Slot::new(Some(Desk { inner, letters: received })),
         };
         Arc::new(Self {
             hosts,
@@ -480,10 +441,7 @@ impl BoardCoordination {
         None
     }
 
-    async fn call<R: Send + 'static>(
-        &self,
-        job: impl for<'a> FnOnce(&'a mut Inner) -> ReadFuture<'a, R> + Send + 'static,
-    ) -> Option<R> {
+    async fn call<R: Send + 'static>(&self, job: impl for<'a> FnOnce(&'a mut Inner) -> ReadFuture<'a, R> + Send + 'static) -> Option<R> {
         let (tx, rx) = oneshot::channel();
         let driver = self.send(Box::new(move |i| {
             Box::pin(async move {
@@ -497,29 +455,13 @@ impl BoardCoordination {
         rx.await.ok()
     }
 
-    async fn read_or<R: Send + 'static>(
-        &self,
-        default: R,
-        f: impl FnOnce(&Inner) -> R + Send + 'static,
-    ) -> R {
-        self.call(|i| Box::pin(async move { f(i) }))
-            .await
-            .unwrap_or(default)
+    async fn read_or<R: Send + 'static>(&self, default: R, f: impl FnOnce(&Inner) -> R + Send + 'static) -> R {
+        self.call(|i| Box::pin(async move { f(i) })).await.unwrap_or(default)
     }
-    fn call_res<'a, R: Send + 'static>(
-        &'a self,
-        f: impl for<'b> FnOnce(&'b mut Inner) -> ResFut<'b, R> + Send + 'static,
-    ) -> ResFut<'a, R> {
-        Box::pin(async move {
-            self.call(f)
-                .await
-                .unwrap_or_else(|| Err(STOPPED.to_owned()))
-        })
+    fn call_res<'a, R: Send + 'static>(&'a self, f: impl for<'b> FnOnce(&'b mut Inner) -> ResFut<'b, R> + Send + 'static) -> ResFut<'a, R> {
+        Box::pin(async move { self.call(f).await.unwrap_or_else(|| Err(STOPPED.to_owned())) })
     }
-    fn send_change(
-        &self,
-        f: impl for<'a> FnOnce(&'a mut Inner) -> ReadFuture<'a, ()> + Send + 'static,
-    ) {
+    fn send_change(&self, f: impl for<'a> FnOnce(&'a mut Inner) -> ReadFuture<'a, ()> + Send + 'static) {
         drop(self.send(Box::new(move |i| {
             Box::pin(async move {
                 f(i).await;
@@ -543,27 +485,22 @@ impl BoardCoordination {
         self.read_or(0, |i| i.workers.len()).await
     }
     pub async fn holding(&self) -> Option<Holding> {
-        self.read_or(None, |i| i.dispatcher.as_ref().map(|b| b.fold().holding()))
-            .await
+        self.read_or(None, |i| i.dispatcher.as_ref().map(|b| b.fold().holding())).await
     }
     pub async fn stats(&self) -> BoardStats {
-        self.read_or(BoardStats::default(), |i| i.stats.clone())
-            .await
+        self.read_or(BoardStats::default(), |i| i.stats.clone()).await
     }
     pub async fn errors(&self) -> Vec<String> {
-        self.read_or(vec![STOPPED.to_owned()], |i| i.errors.clone())
-            .await
+        self.read_or(vec![STOPPED.to_owned()], |i| i.errors.clone()).await
     }
     pub async fn terminal_after(&self, cursor: u64) -> (Vec<(TaskId, Phase)>, u64) {
-        self.call(move |i| Box::pin(i.terminal_after(cursor)))
-            .await
-            .unwrap_or((Vec::new(), cursor))
+        let r = self.call(move |i| Box::pin(i.terminal_after(cursor))).await;
+        r.unwrap_or((Vec::new(), cursor))
     }
     pub async fn children(&self, parent: &str) -> Vec<String> {
         let p = parent.to_owned();
-        self.call(move |i| Box::pin(async move { i.children(&p).await }))
-            .await
-            .unwrap_or_default()
+        let r = self.call(move |i| Box::pin(async move { i.children(&p).await })).await;
+        r.unwrap_or_default()
     }
     pub async fn audit(&self) -> Res<BoardStats> {
         self.call_res(|i| Box::pin(i.audit())).await
@@ -594,10 +531,8 @@ impl Inner {
             return (Vec::new(), cursor);
         };
         let f = b.fold();
-        let term = f
-            .entries()
-            .iter()
-            .filter(|e| e.seq > cursor && e.change.terminal())
+        let entries = f.entries().iter().filter(|e| e.seq > cursor && e.change.terminal());
+        let term: Vec<_> = entries
             .filter_map(|e| f.task(&e.task).map(|t| (e.task.clone(), t.phase.clone())))
             .collect();
         (term, f.next().saturating_sub(1))
@@ -608,28 +543,16 @@ impl Inner {
             return Vec::new();
         };
         let (prefix, root) = (format!("{parent}/"), TaskId(format!("root:{parent}")));
-        b.fold()
-            .tasks()
-            .iter()
-            .filter(|(id, t)| {
-                id.0.ends_with("/1")
-                    && t.spec
-                        .parent
-                        .as_ref()
-                        .is_some_and(|u| u.0.starts_with(&prefix) || *u == root)
-            })
-            .filter_map(|(_, t)| t.spec.labels.get("session").cloned())
-            .collect()
+        let it = b.fold().tasks().iter();
+        let it = it.filter(|(id, t)| id.0.ends_with("/1") && t.spec.parent.as_ref().is_some_and(|u| u.0.starts_with(&prefix) || *u == root));
+        it.filter_map(|(_, t)| t.spec.labels.get("session").cloned()).collect()
     }
 
     async fn agents(&mut self, root: &str) -> Res<BoardAgents> {
-        let b = self
-            .dispatcher_board()
-            .await
-            .ok_or("the subagent board is not open")?;
-        b.catch_up()
-            .await
-            .map_err(|e| format!("the subagent board did not refresh: {e}"))?;
+        let b = self.dispatcher_board().await;
+        let b = b.ok_or("the subagent board is not open")?;
+        let c = b.catch_up().await;
+        c.map_err(|e| format!("the subagent board did not refresh: {e}"))?;
         let f = b.fold();
         let mut latest = BTreeMap::<AgentId, (u64, &Phase)>::new();
         for (id, t) in f.tasks() {
@@ -643,26 +566,18 @@ impl Inner {
                 .parse()
                 .map(AgentId::new)
                 .map_err(|e| format!("board task {id} has agent label {a:?}: {e}"))?;
-            let (_, k) =
-                id.0.rsplit_once('/')
-                    .ok_or_else(|| format!("board task {id} has no attempt number"))?;
-            let k: u64 = k
-                .parse()
-                .map_err(|e| format!("board task {id} has attempt {k:?}: {e}"))?;
+            let (_, k) = id.0.rsplit_once('/').ok_or_else(|| format!("board task {id} has no attempt number"))?;
+            let k: u64 = k.parse().map_err(|e| format!("board task {id} has attempt {k:?}: {e}"))?;
             if latest.get(&agent).is_none_or(|(seen, _)| *seen < k) {
                 latest.insert(agent, (k, &t.phase));
             }
         }
-        let evicted: BTreeSet<_> = f
-            .evicted_tasks()
-            .filter(|(_, t)| t.labels.get("root").map(String::as_str) == Some(root))
+        let evicted = f.evicted_tasks().filter(|(_, t)| t.labels.get("root").map(String::as_str) == Some(root));
+        let evicted = evicted
             .filter_map(|(_, t)| t.labels.get("agent")?.parse().ok().map(AgentId::new))
-            .filter(|a| !latest.contains_key(a))
-            .collect();
-        let mut out: BoardAgents = latest
-            .into_iter()
-            .map(|(a, (_, p))| Ok((a, finished(p)?)))
-            .collect::<Res<_>>()?;
+            .filter(|a| !latest.contains_key(a));
+        let evicted: BTreeSet<_> = evicted.collect();
+        let mut out: BoardAgents = latest.into_iter().map(|(a, (_, p))| Ok((a, finished(p)?))).collect::<Res<_>>()?;
         out.extend(evicted.into_iter().map(|a| (a, Some(AgentStatus::Closed))));
         Ok(out)
     }
@@ -671,37 +586,23 @@ impl Inner {
         let Some(policy) = self.brief else {
             return Ok(None);
         };
-        let task = self
-            .task_id(s)
-            .ok_or_else(|| format!("subagent brief: session {s} has no board task"))?;
-        let b = self
-            .dispatcher_board()
-            .await
-            .ok_or("subagent brief: the board is not open")?;
-        b.catch_up()
-            .await
-            .map_err(|e| format!("subagent brief: board refresh: {e}"))?;
+        let task = self.task_id(s).ok_or_else(|| format!("subagent brief: session {s} has no board task"))?;
+        let b = self.dispatcher_board().await;
+        let b = b.ok_or("subagent brief: the board is not open")?;
+        let c = b.catch_up().await;
+        c.map_err(|e| format!("subagent brief: board refresh: {e}"))?;
         let res = b.fold().brief(&task, &policy);
-        res.map(|b| Some(b.text))
-            .map_err(|e| format!("subagent brief for {}: {e:?}", task.0))
+        res.map(|b| Some(b.text)).map_err(|e| format!("subagent brief for {}: {e:?}", task.0))
     }
 
     async fn steer(&mut self, root: &str, id: AgentId, body: String) -> Res<()> {
-        let s = self
-            .session_of(root, id)
-            .await
-            .ok_or_else(|| format!("steer: agent {id} has no board session"))?;
-        let task = self
-            .task_id(&s)
-            .ok_or_else(|| format!("steer: session {s} has no board task"))?;
+        let s = self.session_of(root, id).await;
+        let s = s.ok_or_else(|| format!("steer: agent {id} has no board session"))?;
+        let task = self.task_id(&s).ok_or_else(|| format!("steer: session {s} has no board task"))?;
         let at = self.tick();
-        let b = self
-            .dispatcher_board()
-            .await
-            .ok_or("steer: the board is not open")?;
-        b.steer(at, task.clone(), body)
-            .await
-            .map_err(|e| format!("steer {task}: {e}"))?;
+        let b = self.dispatcher_board().await;
+        let b = b.ok_or("steer: the board is not open")?;
+        b.steer(at, task.clone(), body).await.map_err(|e| format!("steer {task}: {e}"))?;
         if let Some(st) = self.sessions.get_mut(&s) {
             st.sends.push(st.boundaries);
         }
@@ -711,9 +612,7 @@ impl Inner {
     async fn boundary(&mut self, s: &str) -> Res<Vec<String>> {
         let Some((task, claim, heard)) = self.sessions.get_mut(s).and_then(|st| {
             let c = st.claim.clone()?;
-            let h = (!mutated(Mutation::SteersTakenMidTurn))
-                .then_some(st.heard)
-                .flatten();
+            let h = (!mutated(Mutation::SteersTakenMidTurn)).then_some(st.heard).flatten();
             st.boundaries += 1;
             Some((st.task(s), c, h))
         }) else {
@@ -723,10 +622,8 @@ impl Inner {
             return Ok(Vec::new());
         }
         let at = self.tick();
-        let b = self
-            .worker(s)
-            .await
-            .ok_or_else(|| format!("steers for {task}: the worker board is not open"))?;
+        let b = self.worker(s).await;
+        let b = b.ok_or_else(|| format!("steers for {task}: the worker board is not open"))?;
         let steers = b.boundary(at, &task, &claim, heard).await.map_err(|e| {
             let err = format!("steers for {task}: {e}");
             self.fail(err.clone());
@@ -737,41 +634,33 @@ impl Inner {
             let n = steers.len().min(st.sends.len());
             st.sends.drain(..n);
         }
-        self.stats.delivered += steer_u64(steers.len());
+        self.stats.delivered += steers.len() as u64;
         Ok(steers.into_iter().map(|x| x.body).collect())
     }
 
     async fn heed_heard(&mut self, s: &str) -> Res<()> {
-        let Some((task, claim, mut upto)) = self
-            .sessions
-            .get(s)
-            .and_then(|st| Some((st.task(s), st.claim.clone()?, st.heard)))
-        else {
+        let Some((task, claim, mut upto)) = self.sessions.get(s).and_then(|st| Some((st.task(s), st.claim.clone()?, st.heard))) else {
             return Ok(());
         };
         let at = self.tick();
-        let b = self
-            .worker(s)
-            .await
-            .ok_or_else(|| format!("heed {task}: the worker board is not open"))?;
+        let b = self.worker(s).await;
+        let b = b.ok_or_else(|| format!("heed {task}: the worker board is not open"))?;
         let mut unheard = 0;
         loop {
-            let steers = b
-                .boundary(at, &task, &claim, upto.take())
-                .await
-                .map_err(|e| format!("heed {task}: {e}"))?;
+            let steers = b.boundary(at, &task, &claim, upto.take()).await;
+            let steers = steers.map_err(|e| format!("heed {task}: {e}"))?;
             let Some(last) = steers.last() else {
                 break;
             };
             upto = Some(last.seq);
             unheard += steers.len();
         }
-        self.stats.unheard += steer_u64(unheard);
+        self.stats.unheard += unheard as u64;
         if let Some(st) = self.sessions.get_mut(s) {
             st.heard = None;
             let n = unheard.min(st.sends.len());
             let missed = st.sends.drain(..n).filter(|x| *x < st.boundaries).count();
-            self.stats.missed += steer_u64(missed);
+            self.stats.missed += missed as u64;
         }
         Ok(())
     }
@@ -780,10 +669,9 @@ impl Inner {
         if let Some(e) = self.errors.first() {
             return Err(format!("board coordination error: {e}"));
         }
-        let b = open(&self.host, &self.scope, Some(AUDITOR), None)
-            .await
-            .map_err(|e| format!("board audit open: {e}"))?
-            .ok_or("board audit open is pending")?;
+        let b = open(&self.host, &self.scope, Some(AUDITOR), None).await;
+        let b = b.map_err(|e| format!("board audit open: {e}"))?;
+        let b = b.ok_or("board audit open is pending")?;
         let f = b.fold();
         if f.access().owner() != Some(PRINCIPAL) && !f.tasks().is_empty() {
             return Err(format!("board owner is {:?}", f.access().owner()));
@@ -792,10 +680,7 @@ impl Inner {
             if let Change::Claimed { worker, .. } = &e.change {
                 let s = f.task(&e.task).and_then(|t| t.spec.labels.get("session"));
                 if s.map(|s| worker_of(s)).as_ref() != Some(worker) {
-                    return Err(format!(
-                        "board claim of {} by {worker}, which is not its session {s:?}",
-                        e.task
-                    ));
+                    return Err(format!("board claim of {} by {worker}, which is not its session {s:?}", e.task));
                 }
             }
         }
@@ -808,17 +693,14 @@ impl Inner {
         }
         for (s, st) in &self.sessions {
             let id = st.task(s);
-            let t = f.task(&id).ok_or_else(|| {
-                format!("board has no task {id} for session {s}, which the registry added")
-            })?;
+            let t = f
+                .task(&id)
+                .ok_or_else(|| format!("board has no task {id} for session {s}, which the registry added"))?;
             if let Some(exp) = &st.last_output {
                 let ok = matches!((exp, &t.phase), (Some(out), Phase::Done { result, .. }) if result == out)
                     || matches!((exp, &t.phase), (None, Phase::Failed { .. }));
                 if !ok {
-                    return Err(format!(
-                        "board task {id} is {:?}, but the registry reported {exp:?}",
-                        Some(&t.phase)
-                    ));
+                    return Err(format!("board task {id} is {:?}, but the registry reported {exp:?}", Some(&t.phase)));
                 }
             }
         }
@@ -847,9 +729,7 @@ impl Inner {
         };
         let _ = b.catch_up().await;
         let before = b.fold().next();
-        let res = b
-            .submit_keyed(&h.key, h.write.at_ms, h.write.op.clone())
-            .await;
+        let res = b.submit_keyed(&h.key, h.write.at_ms, h.write.op.clone()).await;
         self.finished(h, res, before);
     }
 
@@ -868,10 +748,7 @@ impl Inner {
             }
             Err(Rejected(NotHolder)) => {
                 self.stats.fenced += 1;
-                self.fail(format!(
-                    "finish {}: fenced, {} no longer holds the claim",
-                    h.task, h.session
-                ));
+                self.fail(format!("finish {}: fenced, {} no longer holds the claim", h.task, h.session));
             }
             Err(e) => self.fail(format!("finish {} ({}): {e}", h.task, h.key)),
         }
@@ -912,9 +789,7 @@ impl Inner {
             let Some(root) = l.get("root") else { continue };
             let (Some(s), Some(a)) = (l.get("session"), l.get("agent")) else {
                 if !self.roots.contains(root) {
-                    return Err(format!(
-                        "reopen did not restore root {root} from board task {id}"
-                    ));
+                    return Err(format!("reopen did not restore root {root} from board task {id}"));
                 }
                 continue;
             };
@@ -922,14 +797,10 @@ impl Inner {
                 continue;
             };
             if self.agents.get(&(root.clone(), AgentId::new(a))) != Some(s) {
-                return Err(format!(
-                    "reopen did not restore agent {a} of {root} from board task {id}"
-                ));
+                return Err(format!("reopen did not restore agent {a} of {root} from board task {id}"));
             }
             if self.sessions.get(s).is_none_or(|st| st.k < k) {
-                return Err(format!(
-                    "reopen did not restore session {s} at attempt {k} from board task {id}"
-                ));
+                return Err(format!("reopen did not restore session {s} at attempt {k} from board task {id}"));
             }
         }
         Ok(())
@@ -947,25 +818,20 @@ impl Inner {
             return;
         }
         let (mut roots, mut attempts, mut errors) = (Vec::new(), Vec::new(), Vec::new());
-        let mut scan =
-            |id: &TaskId, l: &BTreeMap<String, String>, parent: Option<TaskId>, live: bool| {
-                let Some(root) = l.get("root") else { return };
-                let (Some(s), Some(a)) = (l.get("session"), l.get("agent")) else {
-                    if live {
-                        roots.push(root.clone());
-                    }
-                    return;
-                };
-                match (task_attempt(id, s), a.parse::<u64>(), parent) {
-                    (Some(k), Ok(a), Some(p)) => {
-                        attempts.push((root.clone(), AgentId::new(a), s.clone(), p, k))
-                    }
-                    (_, _, p) if live => errors.push(format!(
-                        "reopen: board task {id} has labels {l:?} and parent {p:?}"
-                    )),
-                    _ => {}
+        let mut scan = |id: &TaskId, l: &BTreeMap<String, String>, parent: Option<TaskId>, live: bool| {
+            let Some(root) = l.get("root") else { return };
+            let (Some(s), Some(a)) = (l.get("session"), l.get("agent")) else {
+                if live {
+                    roots.push(root.clone());
                 }
+                return;
             };
+            match (task_attempt(id, s), a.parse::<u64>(), parent) {
+                (Some(k), Ok(a), Some(p)) => attempts.push((root.clone(), AgentId::new(a), s.clone(), p, k)),
+                (_, _, p) if live => errors.push(format!("reopen: board task {id} has labels {l:?} and parent {p:?}")),
+                _ => {}
+            }
+        };
         for (id, t) in b.fold().tasks() {
             scan(id, &t.spec.labels, t.spec.parent.clone(), true);
         }
@@ -978,10 +844,7 @@ impl Inner {
         }
         for (root, agent, s, parent, k) in attempts {
             self.agents.insert((root, agent), s.clone());
-            let st = self
-                .sessions
-                .entry(s)
-                .or_insert_with(|| Session::new(parent.clone(), k));
+            let st = self.sessions.entry(s).or_insert_with(|| Session::new(parent.clone(), k));
             if k > st.k {
                 (st.k, st.parent) = (k, parent);
             }
@@ -1055,12 +918,7 @@ impl Inner {
         id
     }
 
-    async fn post_claim(
-        &mut self,
-        s: &str,
-        task: NewTask,
-        held: Option<Held>,
-    ) -> Result<Option<ClaimId>, NewTask> {
+    async fn post_claim(&mut self, s: &str, task: NewTask, held: Option<Held>) -> Result<Option<ClaimId>, NewTask> {
         let (id, worker) = (task.id.clone(), worker_of(s));
         if self.worker(s).await.is_some() {
             let (post_at, claim_at) = (self.tick(), self.tick());
@@ -1070,12 +928,13 @@ impl Inner {
                 let before = b.fold().next();
                 let mut writes: Vec<_> = held.iter().map(|h| h.write.clone()).collect();
                 let post_w = keyed_write(None, format!("post:{id}"), post_at, Op::Post { task });
-                let claim_w = keyed_write(
-                    Some(worker.clone()),
-                    format!("claim:{id}:1"),
-                    claim_at,
-                    claim_op(id.clone(), LEASE_MS),
-                );
+                let op_c = Op::Claim {
+                    task: id.clone(),
+                    lease_ms: LEASE_MS,
+                    fence: None,
+                    cap: None,
+                };
+                let claim_w = keyed_write(Some(worker.clone()), format!("claim:{id}:1"), claim_at, op_c);
                 writes.extend([post_w, claim_w]);
                 let (mut vs, _) = b.submit_group(writes).await;
                 let (claimed, posted, finished) = (vs.pop(), vs.pop(), vs.pop());
@@ -1088,8 +947,7 @@ impl Inner {
                     _ => {}
                 }
                 if let Some(h) = held {
-                    let v =
-                        finished.unwrap_or_else(|| Err(BoardError::Dropped("unsettled".into())));
+                    let v = finished.unwrap_or_else(|| Err(BoardError::Dropped("unsettled".into())));
                     self.finished(h, v, before);
                 }
                 match claimed {
@@ -1126,15 +984,16 @@ impl Inner {
         let (phase, attempts) = fold_phase(b.fold(), &id).unzip();
         let (mut claims, mut took_over, mut failure) = (0, false, None);
         let claim = match phase {
-            Some(Phase::Claimed {
-                claim,
-                worker: h,
-                until_ms,
-            }) if h == worker && until_ms > at => Some(claim),
+            Some(Phase::Claimed { claim, worker: h, until_ms }) if h == worker && until_ms > at => Some(claim),
             Some(p) if p.terminal() => None,
             Some(_) => {
                 let key = format!("claim:{id}:{}", attempts.unwrap_or(0) + 1);
-                let op = claim_op(id.clone(), LEASE_MS);
+                let op = Op::Claim {
+                    task: id.clone(),
+                    lease_ms: LEASE_MS,
+                    fence: None,
+                    cap: None,
+                };
                 match b.submit_keyed(&key, at, op).await {
                     Ok(_) => {
                         claims = 1;
@@ -1180,14 +1039,7 @@ impl Inner {
         }
     }
 
-    async fn added(
-        &mut self,
-        root: &str,
-        id: AgentId,
-        s: &str,
-        parent: Option<AgentId>,
-        spec: &str,
-    ) {
+    async fn added(&mut self, root: &str, id: AgentId, s: &str, parent: Option<AgentId>, spec: &str) {
         self.agents.insert((root.to_owned(), id), s.to_owned());
         if let Some(st) = self.sessions.get(s) {
             if st.claim.is_none() {
@@ -1196,10 +1048,8 @@ impl Inner {
             return;
         }
         let root_id = self.ensure_root(root).await;
-        let parent_task = parent
-            .and_then(|p| self.agents.get(&(root.to_owned(), p)).cloned())
-            .and_then(|p| self.task_id(&p))
-            .unwrap_or(root_id);
+        let parent_task = parent.and_then(|p| self.agents.get(&(root.to_owned(), p)).cloned());
+        let parent_task = parent_task.and_then(|p| self.task_id(&p)).unwrap_or(root_id);
         let mut k = 0;
         if let Some(b) = self.fresh_dispatcher().await {
             let f = b.fold();
@@ -1215,8 +1065,7 @@ impl Inner {
             let t = session_task(root, s, id, &parent_task, k, spec);
             self.post_or_group(s, t).await
         };
-        self.sessions
-            .insert(s.to_owned(), Session::new(parent_task, k));
+        self.sessions.insert(s.to_owned(), Session::new(parent_task, k));
         self.finish_claim(s, grouped, restored).await;
     }
 
@@ -1259,14 +1108,7 @@ impl Inner {
         self.finish_claim(s, grouped, false).await;
     }
 
-    async fn finish(
-        &mut self,
-        root: &str,
-        id: AgentId,
-        s: &str,
-        status: &AgentStatus,
-        rev: Option<u64>,
-    ) {
+    async fn finish(&mut self, root: &str, id: AgentId, s: &str, status: &AgentStatus, rev: Option<u64>) {
         let outcome = match status {
             AgentStatus::Completed { output } => Outcome::Done(output.to_string()),
             AgentStatus::Failed { error } => Outcome::Failed(error.clone()),
@@ -1282,11 +1124,7 @@ impl Inner {
                 return Some(false);
             };
             Some(cur.as_ref().is_some_and(|c| {
-                f.entries()
-                    .iter()
-                    .find(|e| e.seq == *seq)
-                    .is_none_or(|e| e.task != *c)
-                    && f.task(c).is_some_and(|t| !t.phase.terminal())
+                f.entries().iter().find(|e| e.seq == *seq).is_none_or(|e| e.task != *c) && f.task(c).is_some_and(|t| !t.phase.terminal())
             }))
         });
         match replayed {
@@ -1313,18 +1151,13 @@ impl Inner {
         let task = st.task(s);
         let Some(claim) = st.claim.clone() else {
             let p = self.phase(&task).await;
-            self.fail(format!(
-                "finish {task} ({key}): {s} holds no claim, the task is {p:?}"
-            ));
+            self.fail(format!("finish {task} ({key}): {s} holds no claim, the task is {p:?}"));
             return;
         };
         if let Err(e) = self.heed_heard(s).await {
             self.fail(format!("finish {task} ({key}): {e}"));
         }
-        let last = match &outcome {
-            Outcome::Done(out) => Some(out.clone()),
-            Outcome::Failed(_) => None,
-        };
+        let last = if let Outcome::Done(out) = &outcome { Some(out.clone()) } else { None };
         let at = self.tick();
         if self.worker(s).await.is_none() {
             return;
@@ -1348,11 +1181,7 @@ impl Inner {
         let Some(task) = self.task_id(s) else { return };
         let (op, ctx) = (Op::Reply { task, body }, format!("reply {key}"));
         if self.dispatch_op(key, op, false, &ctx).await {
-            *(if steer {
-                &mut self.stats.steers
-            } else {
-                &mut self.stats.replies
-            }) += 1;
+            *if steer { &mut self.stats.steers } else { &mut self.stats.replies } += 1;
         }
     }
 
@@ -1425,19 +1254,15 @@ impl Coordination for BoardCoordination {
         match update {
             AgentUpdate::Added(d) => {
                 let (id, s, p, task) = (d.id, d.session_id.clone(), d.parent, d.task.clone());
-                self.send_change(move |i| {
-                    Box::pin(async move { i.added(&root, id, &s, p, &task).await })
-                });
+                self.send_change(move |i| Box::pin(async move { i.added(&root, id, &s, p, &task).await }));
             }
-            AgentUpdate::Status { id, status } | AgentUpdate::Completion { id, status, .. } => {
-                let rev = match update {
-                    AgentUpdate::Completion { revision, .. } => Some(*revision),
-                    _ => None,
-                };
+            AgentUpdate::Status { id, status } => {
                 let (id, st) = (*id, status.clone());
-                self.send_change(move |i| {
-                    Box::pin(async move { i.status(&root, id, &st, rev).await })
-                });
+                self.send_change(move |i| Box::pin(async move { i.status(&root, id, &st, None).await }));
+            }
+            AgentUpdate::Completion { id, status, revision } => {
+                let (id, st, rev) = (*id, status.clone(), Some(*revision));
+                self.send_change(move |i| Box::pin(async move { i.status(&root, id, &st, rev).await }));
             }
             AgentUpdate::Message(m) => {
                 let mid = m.message_id.value().to_string();
@@ -1450,9 +1275,7 @@ impl Coordination for BoardCoordination {
                         _ => None,
                     })
                     .collect();
-                self.send_change(move |i| {
-                    Box::pin(async move { i.reply_all(&root, &mid, agents).await })
-                });
+                self.send_change(move |i| Box::pin(async move { i.reply_all(&root, &mid, agents).await }));
             }
             AgentUpdate::Event { .. } => {}
         }
@@ -1483,9 +1306,7 @@ impl Coordination for BoardCoordination {
         self.hosts.stop_all();
     }
     fn release_root(&self, root: &str) {
-        self.hosts.pools.update(|m| {
-            m.remove(root);
-        });
+        self.hosts.pools.update(|m| drop(m.remove(root)));
         if let Some(h) = self.hosts.hosted.update(|m| m.remove(root)) {
             h.stop.abort();
         }
@@ -1588,25 +1409,12 @@ impl Hosts {
         let Some(parent) = reg.session_handle(root) else {
             return;
         };
-        let placed = Arc::new(SubagentPool::clocked(
-            parent,
-            &reg,
-            root,
-            Arc::clone(&d.now_ms),
-        ));
-        let pool = self.pools.update(|m| {
-            Arc::clone(
-                m.entry(root.to_owned())
-                    .or_insert_with(|| Arc::clone(&placed)),
-            )
-        });
+        let placed = Arc::new(SubagentPool::clocked(parent, &reg, root, Arc::clone(&d.now_ms)));
+        let pool = self
+            .pools
+            .update(|m| Arc::clone(m.entry(root.to_owned()).or_insert_with(|| Arc::clone(&placed))));
         let scope = dispatch_scope(&self.scope, root);
-        let (serving, stop) = abortable(serve(
-            Arc::clone(&self.host),
-            scope,
-            Arc::clone(&pool),
-            d.clone(),
-        ));
+        let (serving, stop) = abortable(serve(Arc::clone(&self.host), scope, Arc::clone(&pool), d.clone()));
         let h = Hosted {
             pool,
             policy: d.policy,
@@ -1620,9 +1428,7 @@ impl Hosts {
                 let _ = serving.await;
             })
         {
-            self.hosted.update(|m| {
-                m.remove(root);
-            });
+            self.hosted.update(|m| drop(m.remove(root)));
         }
     }
 
@@ -1640,10 +1446,8 @@ impl Hosts {
         let board = open_plain(&self.host, &scope, Some(AUDITOR)).await?;
         let f = board.fold();
         let intents = nanocode_dispatch::intents(f, &h.policy);
-        let phases = intents
-            .iter()
-            .filter_map(|i| Some((i.task.0.clone(), f.task(&i.task)?.phase.clone())))
-            .collect();
+        let it = intents.iter().filter_map(|i| Some((i.task.0.clone(), f.task(&i.task)?.phase.clone())));
+        let phases = it.collect();
         let agents = h.pool.agents().await;
         Ok(Some(HostedView {
             scope,
@@ -1654,10 +1458,8 @@ impl Hosts {
     }
 
     async fn post(&self, root: &str, task: NewTask) -> Res<()> {
-        let now = self
-            .dispatching
-            .read(|d| d.as_ref().map(|d| (d.now_ms)()))
-            .ok_or("dispatching is off")?;
+        let now = self.dispatching.read(|d| d.as_ref().map(|d| (d.now_ms)()));
+        let now = now.ok_or("dispatching is off")?;
         let scope = dispatch_scope(&self.scope, root);
         let mut b = open_plain(&self.host, &scope, Some(DISPATCH_POSTER)).await?;
         match b.submit(now, Op::Post { task }).await {
@@ -1678,9 +1480,8 @@ async fn nap(ms: u64) {
 
 async fn open_dispatcher(host: &Arc<dyn LogHost>, scope: &str, d: &Dispatching) -> Res<Dispatcher> {
     let mut b = open_plain(host, scope, None).await?;
-    ensure_chartered(&mut b, (d.now_ms)())
-        .await
-        .map_err(|e| format!("charter {scope}: {e}"))?;
+    let e = ensure_chartered(&mut b, (d.now_ms)()).await;
+    e.map_err(|e| format!("charter {scope}: {e}"))?;
     Ok(Dispatcher::new(b, d.policy.clone(), d.brief))
 }
 
@@ -1727,26 +1528,23 @@ fn claims(disp: &Dispatcher, pool: &SubagentPool, d: &Dispatching, now: u64) -> 
         }
         let task = intent.task;
         let op = match f.task(&task).map(|t| &t.phase) {
-            Some(Phase::Open) if pool.ended(&agent) != Some(Ended::Stopped) => {
-                Some(claim_op(task, d.lease_ms))
-            }
-            Some(Phase::Claimed {
-                claim,
-                worker,
-                until_ms,
-            }) if *worker == disp.worker_of(&agent) => {
+            Some(Phase::Open) if pool.ended(&agent) != Some(Ended::Stopped) => Some(Op::Claim {
+                task,
+                lease_ms: d.lease_ms,
+                fence: None,
+                cap: None,
+            }),
+            Some(Phase::Claimed { claim, worker, until_ms }) if *worker == disp.worker_of(&agent) => {
                 let claim = claim.clone();
                 match pool.ended(&agent) {
-                    Some(Ended::Completed(o)) => Some(Op::Finish {
-                        task,
-                        claim,
-                        outcome: Outcome::Done(o),
-                    }),
-                    Some(Ended::Failed(e)) => Some(Op::Finish {
-                        task,
-                        claim,
-                        outcome: Outcome::Failed(e),
-                    }),
+                    e @ (Some(Ended::Completed(_) | Ended::Failed(_))) => {
+                        let outcome = match e.unwrap() {
+                            Ended::Completed(o) => Outcome::Done(o),
+                            Ended::Failed(e) => Outcome::Failed(e),
+                            _ => unreachable!(),
+                        };
+                        Some(Op::Finish { task, claim, outcome })
+                    }
                     Some(Ended::Stopped) => Some(Op::Release {
                         task,
                         claim,

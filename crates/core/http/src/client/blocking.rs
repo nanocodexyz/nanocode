@@ -90,8 +90,7 @@ impl ClientBuilder {
                     while let Some((request, reply)) = queue.recv().await {
                         let res = async {
                             let resp = worker.execute(request).await?;
-                            let (status, headers, url) =
-                                (resp.status(), resp.headers().clone(), resp.url().clone());
+                            let (status, headers, url) = (resp.status(), resp.headers().clone(), resp.url().clone());
                             Ok(Response {
                                 status,
                                 headers,
@@ -111,9 +110,7 @@ impl ClientBuilder {
 
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("blocking::Client")
-            .field("client", &self.client)
-            .finish()
+        f.debug_struct("blocking::Client").field("client", &self.client).finish()
     }
 }
 
@@ -142,9 +139,7 @@ impl Client {
         self.jobs
             .send((request, reply))
             .map_err(|_| super::Error::request("the blocking HTTP worker stopped"))?;
-        answer
-            .recv()
-            .map_err(|_| super::Error::request("the blocking HTTP worker stopped"))?
+        answer.recv().map_err(|_| super::Error::request("the blocking HTTP worker stopped"))?
     }
 }
 

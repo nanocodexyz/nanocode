@@ -22,11 +22,9 @@ const RESIZED_IMAGE_BYTES_ESTIMATE: usize = 7_373;
 const ORIGINAL_IMAGE_PATCH_SIZE: u32 = 32;
 const ORIGINAL_IMAGE_MAX_PATCHES: usize = 10_000;
 const MEDIA_ESTIMATE_CACHE_SIZE: usize = 32;
-const PDF_PAGE_BYTES_ESTIMATE: usize =
-    RESIZED_IMAGE_BYTES_ESTIMATE + nanocode_image::PDF_PAGE_TEXT_TOKENS * APPROX_BYTES_PER_TOKEN;
+const PDF_PAGE_BYTES_ESTIMATE: usize = RESIZED_IMAGE_BYTES_ESTIMATE + nanocode_image::PDF_PAGE_TEXT_TOKENS * APPROX_BYTES_PER_TOKEN;
 
-pub const CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE: &str =
-    "Output exceeded the available model context and was truncated";
+pub const CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE: &str = "Output exceeded the available model context and was truncated";
 pub const SUMMARIZATION_PROMPT: &str = concat!(
     "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a structured handoff summary ",
     "for another LLM that will resume the task.\n\n",
@@ -107,20 +105,12 @@ pub fn local_trigger() -> ResponseItem {
 
 #[must_use]
 pub fn trigger_for(model: &str) -> ResponseItem {
-    if remote_compaction(model) {
-        trigger()
-    } else {
-        local_trigger()
-    }
+    if remote_compaction(model) { trigger() } else { local_trigger() }
 }
 
 #[must_use]
 pub fn summary_message(summary: &str) -> ResponseItem {
-    let body = if summary.is_empty() {
-        "(no summary available)"
-    } else {
-        summary
-    };
+    let body = if summary.is_empty() { "(no summary available)" } else { summary };
     user_text(format!("{SUMMARY_PREFIX}\n{body}"))
 }
 
@@ -143,10 +133,7 @@ pub(crate) fn remove_first_item(items: &mut Vec<ResponseItem>) {
                 role: MessageRole::Developer,
                 ..
             } => anchor += 1,
-            ResponseItem::Message {
-                role: MessageRole::User,
-                ..
-            } => {
+            ResponseItem::Message { role: MessageRole::User, .. } => {
                 if is_contextual_user_message(item) {
                     anchor += 1;
                 } else if !seen_task {
@@ -171,33 +158,18 @@ fn paired_call_id(item: &ResponseItem) -> Option<&str> {
         | ResponseItem::FunctionCallOutput { call_id, .. }
         | ResponseItem::CustomToolCall { call_id, .. }
         | ResponseItem::CustomToolCallOutput { call_id, .. } => Some(call_id),
-        ResponseItem::ToolSearchCall {
-            call_id: Some(id), ..
-        }
-        | ResponseItem::ToolSearchOutput {
-            call_id: Some(id), ..
-        }
-        | ResponseItem::LocalShellCall {
-            call_id: Some(id), ..
-        } => Some(id),
+        ResponseItem::ToolSearchCall { call_id: Some(id), .. }
+        | ResponseItem::ToolSearchOutput { call_id: Some(id), .. }
+        | ResponseItem::LocalShellCall { call_id: Some(id), .. } => Some(id),
         _ => None,
     }
 }
 
 fn user_text(text: String) -> ResponseItem {
-    ResponseItem::message(
-        MessageRole::User,
-        [ContentItem::InputText {
-            text: text.into_boxed_str(),
-        }],
-    )
+    ResponseItem::message(MessageRole::User, [ContentItem::InputText { text: text.into_boxed_str() }])
 }
 
-pub fn trim_tool_outputs_to_fit_context_window(
-    history: &mut ResponseHistory,
-    request_prefix: &[ResponseItem],
-    context_window_tokens: u64,
-) -> usize {
+pub fn trim_tool_outputs_to_fit_context_window(history: &mut ResponseHistory, request_prefix: &[ResponseItem], context_window_tokens: u64) -> usize {
     let usable = u128::from(context_window_tokens.saturating_mul(95) / 100);
     let mut est: u128 = request_prefix
         .iter()
@@ -213,11 +185,8 @@ pub fn trim_tool_outputs_to_fit_context_window(
         let Some(out) = rewritten_tool_output(item) else {
             break;
         };
-        let before = u128::from(estimate_item_tokens(item))
-            + notice.map_or(0, |n| u128::from(estimate_item_tokens(n)));
-        est = est
-            .saturating_sub(before)
-            .saturating_add(u128::from(estimate_item_tokens(&out)));
+        let before = u128::from(estimate_item_tokens(item)) + notice.map_or(0, |n| u128::from(estimate_item_tokens(n)));
+        est = est.saturating_sub(before).saturating_add(u128::from(estimate_item_tokens(&out)));
         consumed += 1 + usize::from(notice.is_some());
         rewritten.push(out);
     }
@@ -229,9 +198,7 @@ pub fn trim_tool_outputs_to_fit_context_window(
     count
 }
 
-fn history_item_groups<T: Borrow<ResponseItem>>(
-    items: impl IntoIterator<Item = T>,
-) -> std::vec::IntoIter<(T, Option<T>)> {
+fn history_item_groups<T: Borrow<ResponseItem>>(items: impl IntoIterator<Item = T>) -> std::vec::IntoIter<(T, Option<T>)> {
     let mut iter = items.into_iter().peekable();
     let mut groups = Vec::new();
     while let Some(src) = iter.next() {
@@ -250,14 +217,11 @@ fn is_image_resize_notice(item: &ResponseItem) -> bool {
 
 fn rewritten_tool_output(item: &ResponseItem) -> Option<ResponseItem> {
     let mut out = match item {
-        ResponseItem::FunctionCallOutput { .. }
-        | ResponseItem::CustomToolCallOutput { .. }
-        | ResponseItem::ToolSearchOutput { .. } => item.clone(),
+        ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. } | ResponseItem::ToolSearchOutput { .. } => item.clone(),
         _ => return None,
     };
     match &mut out {
-        ResponseItem::FunctionCallOutput { output, .. }
-        | ResponseItem::CustomToolCallOutput { output, .. } => {
+        ResponseItem::FunctionCallOutput { output, .. } | ResponseItem::CustomToolCallOutput { output, .. } => {
             *output = FunctionOutputBody::Text(CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE.into());
         }
         ResponseItem::ToolSearchOutput { tools, .. } => tools.clear(),
@@ -267,11 +231,7 @@ fn rewritten_tool_output(item: &ResponseItem) -> Option<ResponseItem> {
 }
 
 #[must_use]
-pub fn install_history(
-    history: &[ResponseItem],
-    initial_context: &[ResponseItem],
-    compaction: ResponseItem,
-) -> Vec<ResponseItem> {
+pub fn install_history(history: &[ResponseItem], initial_context: &[ResponseItem], compaction: ResponseItem) -> Vec<ResponseItem> {
     install_history_with_provenance(history, initial_context, compaction, &BTreeSet::new())
 }
 
@@ -284,9 +244,7 @@ pub fn install_history_with_provenance(
 ) -> Vec<ResponseItem> {
     let mut retained: Vec<ResponseItem> = retained_item_groups(history.iter(), client_authored)
         .filter(|(item, _)| {
-            (item.is_user_message()
-                && !is_contextual_user_message(item)
-                && !is_summary_message(item))
+            (item.is_user_message() && !is_contextual_user_message(item) && !is_summary_message(item))
                 || is_client_developer_message(item, client_authored)
                 || is_retained_agent_message(item)
         })
@@ -305,15 +263,11 @@ pub fn install_history_with_provenance(
             .filter(|item| !is_image_resize_notice(item))
             .map(|mut item| {
                 if !is_client_developer_message(&item, client_authored)
-                    && let ResponseItem::Message {
-                        ref mut content, ..
-                    } = item
+                    && let ResponseItem::Message { ref mut content, .. } = item
                 {
                     content.retain(|p| matches!(p, ContentItem::InputText { .. }));
                     if content.is_empty() {
-                        content.push(ContentItem::InputText {
-                            text: Box::from(""),
-                        });
+                        content.push(ContentItem::InputText { text: Box::from("") });
                     }
                 }
                 item
@@ -332,10 +286,7 @@ pub fn install_history_with_provenance(
 
 fn is_retained_agent_message(item: &ResponseItem) -> bool {
     let ResponseItem::AgentMessage {
-        author,
-        recipient,
-        content,
-        ..
+        author, recipient, content, ..
     } = item
     else {
         return false;
@@ -344,14 +295,9 @@ fn is_retained_agent_message(item: &ResponseItem) -> bool {
         Some(AgentMessageContent::InputText { text }) => text.as_ref(),
         _ => "",
     };
-    let descendant = author
-        .strip_prefix(recipient.as_ref())
-        .is_some_and(|s| s.starts_with('/'))
-        && (text.starts_with("Message Type: MESSAGE\n")
-            || text.starts_with("Message Type: CHANNEL_POST\n"));
-    !descendant
-        && !text.starts_with("Message Type: FINAL_ANSWER\n")
-        && estimate_item_tokens(item) <= MAX_RETAINED_AGENT_MESSAGE_TOKENS
+    let descendant = author.strip_prefix(recipient.as_ref()).is_some_and(|s| s.starts_with('/'))
+        && (text.starts_with("Message Type: MESSAGE\n") || text.starts_with("Message Type: CHANNEL_POST\n"));
+    !descendant && !text.starts_with("Message Type: FINAL_ANSWER\n") && estimate_item_tokens(item) <= MAX_RETAINED_AGENT_MESSAGE_TOKENS
 }
 
 fn is_client_developer_message(item: &ResponseItem, client_authored: &BTreeSet<String>) -> bool {
@@ -361,9 +307,7 @@ fn is_client_developer_message(item: &ResponseItem, client_authored: &BTreeSet<S
             role: MessageRole::Developer,
             ..
         }
-    ) && item
-        .id()
-        .is_some_and(|id| client_authored.contains(id.as_str()))
+    ) && item.id().is_some_and(|id| client_authored.contains(id.as_str()))
 }
 
 fn retained_item_groups<T: Borrow<ResponseItem>>(
@@ -372,28 +316,21 @@ fn retained_item_groups<T: Borrow<ResponseItem>>(
 ) -> std::vec::IntoIter<(T, Option<T>)> {
     history_item_groups(items)
         .flat_map(|(src, mut notice)| {
-            let indep =
-                notice.take_if(|i| is_client_developer_message((*i).borrow(), client_authored));
+            let indep = notice.take_if(|i| is_client_developer_message((*i).borrow(), client_authored));
             std::iter::once((src, notice)).chain(indep.map(|i| (i, None)))
         })
         .collect::<Vec<_>>()
         .into_iter()
 }
 
-fn truncate_retained_messages(
-    items: Vec<ResponseItem>,
-    max_tokens: usize,
-    client_authored: &BTreeSet<String>,
-) -> Vec<ResponseItem> {
+fn truncate_retained_messages(items: Vec<ResponseItem>, max_tokens: usize, client_authored: &BTreeSet<String>) -> Vec<ResponseItem> {
     let mut remaining = max_tokens;
     let mut retained = Vec::with_capacity(items.len());
     for (item, notice) in retained_item_groups(items, client_authored).rev() {
         if remaining == 0 {
             continue;
         }
-        let notice_tokens = notice
-            .as_ref()
-            .map_or(0, |i| message_token_count(i, false).max(1));
+        let notice_tokens = notice.as_ref().map_or(0, |i| message_token_count(i, false).max(1));
         let available = remaining.saturating_sub(notice_tokens);
         let dev = is_client_developer_message(&item, client_authored);
         let content_tokens = message_token_count(&item, !dev);
@@ -407,9 +344,7 @@ fn truncate_retained_messages(
                 retained.push(n);
             }
             retained.push(item);
-            remaining = remaining
-                .saturating_sub(tokens)
-                .saturating_sub(notice_tokens);
+            remaining = remaining.saturating_sub(tokens).saturating_sub(notice_tokens);
             continue;
         }
         let budget = if dev {
@@ -455,36 +390,22 @@ fn truncate_retained_messages(
 }
 
 fn is_image_content(part: &ContentItem) -> bool {
-    matches!(
-        part,
-        ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. }
-    )
+    matches!(part, ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. })
 }
 
 fn content_part_tokens(part: &ContentItem, include_media: bool) -> usize {
     match part {
-        ContentItem::InputText { text }
-        | ContentItem::OutputText { text, .. }
-        | ContentItem::Refusal { refusal: text } => approx_tokens(text.len()),
-        ContentItem::InputImage { image_url, detail } if include_media => {
-            approx_tokens(image_bytes(image_url, *detail))
-        }
-        ContentItem::InputImageFile { .. } if include_media => {
-            approx_tokens(RESIZED_IMAGE_BYTES_ESTIMATE)
-        }
-        ContentItem::InputFile { file_data, .. } if include_media => {
-            approx_tokens(file_bytes_estimate(file_data))
-        }
+        ContentItem::InputText { text } | ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => approx_tokens(text.len()),
+        ContentItem::InputImage { image_url, detail } if include_media => approx_tokens(image_bytes(image_url, *detail)),
+        ContentItem::InputImageFile { .. } if include_media => approx_tokens(RESIZED_IMAGE_BYTES_ESTIMATE),
+        ContentItem::InputFile { file_data, .. } if include_media => approx_tokens(file_bytes_estimate(file_data)),
         _ => 0,
     }
 }
 
 fn message_token_count(item: &ResponseItem, include_media: bool) -> usize {
     match item {
-        ResponseItem::Message { content, .. } => content
-            .iter()
-            .map(|p| content_part_tokens(p, include_media))
-            .sum(),
+        ResponseItem::Message { content, .. } => content.iter().map(|p| content_part_tokens(p, include_media)).sum(),
         _ => usize::try_from(estimate_item_tokens(item)).unwrap_or(usize::MAX),
     }
 }
@@ -505,9 +426,9 @@ fn truncate_text_part(text: &mut Box<str>, remaining: &mut usize) -> bool {
 
 fn retain_part(part: &mut ContentItem, remaining: &mut usize, charge_audio: bool) -> bool {
     let bytes = match part {
-        ContentItem::InputText { text }
-        | ContentItem::OutputText { text, .. }
-        | ContentItem::Refusal { refusal: text } => return truncate_text_part(text, remaining),
+        ContentItem::InputText { text } | ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
+            return truncate_text_part(text, remaining);
+        }
         ContentItem::InputAudio { audio_url } if charge_audio => audio_bytes(audio_url),
         ContentItem::InputFile { file_data, .. } => {
             if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) {
@@ -533,13 +454,7 @@ fn truncate_message_with_images(mut item: ResponseItem, max_tokens: usize) -> Op
     while let Some(last) = content.len().checked_sub(1) {
         let image_idx = match &content[last] {
             p if is_image_content(p) => Some(last),
-            ContentItem::InputText { text }
-                if text.as_ref() == "</image>"
-                    && last > 0
-                    && is_image_content(&content[last - 1]) =>
-            {
-                Some(last - 1)
-            }
+            ContentItem::InputText { text } if text.as_ref() == "</image>" && last > 0 && is_image_content(&content[last - 1]) => Some(last - 1),
             _ => None,
         };
         if let Some(idx) = image_idx {
@@ -548,10 +463,7 @@ fn truncate_message_with_images(mut item: ResponseItem, max_tokens: usize) -> Op
                     if text.as_ref() == "<image>"
                         || (text.starts_with("<image name=") && text.ends_with('>')));
             let start = idx - usize::from(has_open);
-            let tokens: usize = content[start..]
-                .iter()
-                .map(|p| content_part_tokens(p, true))
-                .sum();
+            let tokens: usize = content[start..].iter().map(|p| content_part_tokens(p, true)).sum();
             let fits = tokens <= remaining;
             remaining = remaining.saturating_sub(tokens);
             if fits {
@@ -599,9 +511,7 @@ pub fn truncate_middle_with_token_budget(text: &str, max_tokens: usize) -> Strin
     let kept = max_bytes - widest.len();
     let left = kept.saturating_mul(3) / 10;
     let prefix_end = text.floor_char_boundary(left);
-    let suffix_start = text
-        .ceil_char_boundary(text.len().saturating_sub(kept - left))
-        .max(prefix_end);
+    let suffix_start = text.ceil_char_boundary(text.len().saturating_sub(kept - left)).max(prefix_end);
     format!(
         "{}…{} tokens truncated…{}",
         &text[..prefix_end],
@@ -620,9 +530,7 @@ fn model_visible_len(item: &ResponseItem) -> usize {
         ResponseItem::Message { content, .. } => content
             .iter()
             .map(|p| match p {
-                ContentItem::InputText { text }
-                | ContentItem::OutputText { text, .. }
-                | ContentItem::Refusal { refusal: text } => text.len(),
+                ContentItem::InputText { text } | ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => text.len(),
                 ContentItem::InputImage { image_url, detail } => image_bytes(image_url, *detail),
                 ContentItem::InputImageFile { detail, .. } => image_file_bytes(*detail),
                 ContentItem::InputAudio { audio_url } => audio_bytes(audio_url),
@@ -630,58 +538,33 @@ fn model_visible_len(item: &ResponseItem) -> usize {
             })
             .fold(0, usize::saturating_add),
         ResponseItem::AgentMessage {
-            author,
-            recipient,
-            content,
-            ..
+            author, recipient, content, ..
         } => content
             .iter()
             .map(|p| match p {
                 AgentMessageContent::InputText { text } => text.len(),
-                AgentMessageContent::EncryptedContent { encrypted_content } => {
-                    encrypted_content.len().saturating_mul(9).div_ceil(16)
-                }
+                AgentMessageContent::EncryptedContent { encrypted_content } => encrypted_content.len().saturating_mul(9).div_ceil(16),
             })
-            .fold(
-                author.len().saturating_add(recipient.len()),
-                usize::saturating_add,
-            ),
+            .fold(author.len().saturating_add(recipient.len()), usize::saturating_add),
         ResponseItem::Reasoning {
-            encrypted_content: Some(c),
-            ..
+            encrypted_content: Some(c), ..
         }
         | ResponseItem::ContextCompaction {
-            encrypted_content: Some(c),
-            ..
+            encrypted_content: Some(c), ..
         }
-        | ResponseItem::Compaction {
-            encrypted_content: c,
-            ..
-        } => (c.len().saturating_mul(3) / 4).saturating_sub(650),
+        | ResponseItem::Compaction { encrypted_content: c, .. } => (c.len().saturating_mul(3) / 4).saturating_sub(650),
         ResponseItem::FunctionCall {
             name,
             namespace,
             arguments: input,
             ..
         }
-        | ResponseItem::CustomToolCall {
-            name,
-            namespace,
-            input,
-            ..
-        } => name
+        | ResponseItem::CustomToolCall { name, namespace, input, .. } => name
             .len()
             .saturating_add(namespace.as_deref().unwrap_or("functions").len())
             .saturating_add(input.len()),
-        ResponseItem::FunctionCallOutput {
-            call_id, output, ..
-        } => output_bytes(output).saturating_add(call_id.len()),
-        ResponseItem::CustomToolCallOutput {
-            call_id,
-            name,
-            output,
-            ..
-        } => output_bytes(output)
+        ResponseItem::FunctionCallOutput { call_id, output, .. } => output_bytes(output).saturating_add(call_id.len()),
+        ResponseItem::CustomToolCallOutput { call_id, name, output, .. } => output_bytes(output)
             .saturating_add(call_id.len())
             .saturating_add(name.as_deref().unwrap_or_default().len()),
         ResponseItem::AdditionalTools { tools, .. } => json_bytes(tools),
@@ -689,19 +572,11 @@ fn model_visible_len(item: &ResponseItem) -> usize {
         ResponseItem::ToolSearchOutput { tools, .. } => json_bytes(tools),
         ResponseItem::LocalShellCall { action, .. } => json_bytes(action),
         ResponseItem::WebSearchCall { action, .. } => action.as_ref().map_or(0, json_bytes),
-        ResponseItem::ImageGenerationCall {
-            revised_prompt,
-            result,
-            ..
-        } => revised_prompt
+        ResponseItem::ImageGenerationCall { revised_prompt, result, .. } => revised_prompt
             .as_deref()
             .unwrap_or_default()
             .len()
-            .saturating_add(if result.is_empty() {
-                0
-            } else {
-                RESIZED_IMAGE_BYTES_ESTIMATE
-            }),
+            .saturating_add(if result.is_empty() { 0 } else { RESIZED_IMAGE_BYTES_ESTIMATE }),
         _ => 0,
     }
 }
@@ -717,17 +592,11 @@ fn output_bytes(output: &FunctionOutputBody) -> usize {
             .iter()
             .map(|p| match p {
                 FunctionOutputContent::InputText { text } => text.len(),
-                FunctionOutputContent::InputImage { image_url, detail } => {
-                    image_bytes(image_url, *detail)
-                }
+                FunctionOutputContent::InputImage { image_url, detail } => image_bytes(image_url, *detail),
                 FunctionOutputContent::InputImageFile { detail, .. } => image_file_bytes(*detail),
                 FunctionOutputContent::InputAudio { audio_url } => audio_bytes(audio_url),
-                FunctionOutputContent::InputFile { file_data, .. } => {
-                    file_bytes_estimate(file_data)
-                }
-                FunctionOutputContent::EncryptedContent { encrypted_content } => {
-                    encrypted_content.len().saturating_mul(9).div_ceil(16)
-                }
+                FunctionOutputContent::InputFile { file_data, .. } => file_bytes_estimate(file_data),
+                FunctionOutputContent::EncryptedContent { encrypted_content } => encrypted_content.len().saturating_mul(9).div_ceil(16),
             })
             .fold(0, usize::saturating_add),
     }
@@ -736,17 +605,11 @@ fn output_bytes(output: &FunctionOutputBody) -> usize {
 fn image_bytes(url: &str, detail: Option<ImageDetail>) -> usize {
     if detail == Some(ImageDetail::Original) {
         cached_estimate(url, || {
-            let bytes = decode_base64_data_url(url, true, |mime| {
-                mime.get(..6)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("image/"))
-            })?;
+            let bytes = decode_base64_data_url(url, true, |mime| mime.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("image/")))?;
             let (w, h) = nanocode_image::dimensions(&bytes)?;
-            let patches = usize::try_from(
-                u64::from(w.div_ceil(ORIGINAL_IMAGE_PATCH_SIZE))
-                    * u64::from(h.div_ceil(ORIGINAL_IMAGE_PATCH_SIZE)),
-            )
-            .unwrap_or(usize::MAX)
-            .min(ORIGINAL_IMAGE_MAX_PATCHES);
+            let patches = usize::try_from(u64::from(w.div_ceil(ORIGINAL_IMAGE_PATCH_SIZE)) * u64::from(h.div_ceil(ORIGINAL_IMAGE_PATCH_SIZE)))
+                .unwrap_or(usize::MAX)
+                .min(ORIGINAL_IMAGE_MAX_PATCHES);
             Some(patches.saturating_mul(APPROX_BYTES_PER_TOKEN))
         })
         .unwrap_or(RESIZED_IMAGE_BYTES_ESTIMATE)
@@ -772,23 +635,15 @@ fn file_bytes_estimate(file_data: &str) -> usize {
         return file_data.len();
     }
     cached_estimate(file_data, || {
-        let bytes = decode_base64_data_url(file_data, false, |mime| {
-            mime.eq_ignore_ascii_case("application/pdf")
-        })?;
+        let bytes = decode_base64_data_url(file_data, false, |mime| mime.eq_ignore_ascii_case("application/pdf"))?;
         Some(nanocode_image::pdf_pages(&bytes)?.saturating_mul(PDF_PAGE_BYTES_ESTIMATE))
     })
     .unwrap_or(file_data.len())
 }
 
-fn decode_base64_data_url(
-    url: &str,
-    case_insensitive_scheme: bool,
-    mime_ok: impl FnOnce(&str) -> bool,
-) -> Option<Vec<u8>> {
+fn decode_base64_data_url(url: &str, case_insensitive_scheme: bool, mime_ok: impl FnOnce(&str) -> bool) -> Option<Vec<u8>> {
     let rest = if case_insensitive_scheme {
-        url.get(..5)
-            .filter(|p| p.eq_ignore_ascii_case("data:"))
-            .map(|_| &url[5..])?
+        url.get(..5).filter(|p| p.eq_ignore_ascii_case("data:")).map(|_| &url[5..])?
     } else {
         url.strip_prefix("data:")?
     };

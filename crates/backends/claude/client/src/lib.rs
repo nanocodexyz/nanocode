@@ -1,7 +1,5 @@
 #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
-compile_error!(
-    "nanocode-backend-claude-client supports native targets and hosted wasm*-unknown-unknown targets; WASI is not yet supported"
-);
+compile_error!("nanocode-backend-claude-client supports native targets and hosted wasm*-unknown-unknown targets; WASI is not yet supported");
 
 use nanocode_agent_types::{ClaudeTokens, EstimatedUsdCost, ServiceTier, UsdAmount};
 use nanocode_bytes::Bytes;
@@ -46,10 +44,7 @@ pub mod thread;
 pub mod transport;
 mod wire_cache;
 mod wire_plan;
-pub use auth::{
-    ClaudeAccessToken, ClaudeAuthOrKey, ClaudeAuthPool, ClaudeFall, ClaudeTokenSource,
-    RefreshingClaudeAuth,
-};
+pub use auth::{ClaudeAccessToken, ClaudeAuthOrKey, ClaudeAuthPool, ClaudeFall, ClaudeTokenSource, RefreshingClaudeAuth};
 #[cfg(not(target_family = "wasm"))]
 pub use federation::{ClaudeIdentityTokenSource, ClaudeTokenCache, ClaudeWorkloadIdentity};
 #[cfg(not(target_family = "wasm"))]
@@ -58,8 +53,7 @@ pub use openai_responses::is_openai_model;
 pub use root_region::{RegionError, RootRegion, checksum as root_region_checksum};
 pub use subscription_wire::{SessionDigest, SubscriptionIdentity};
 pub use thread::{
-    CreateReason, MESSAGE_THREADS_BETA, MessageThread, THREAD_IDLE_EXPIRY, ThreadErrorCode,
-    ThreadMode, ThreadParam, ThreadRecovery, ThreadTurn,
+    CreateReason, MESSAGE_THREADS_BETA, MessageThread, THREAD_IDLE_EXPIRY, ThreadErrorCode, ThreadMode, ThreadParam, ThreadRecovery, ThreadTurn,
 };
 use transport::{
     HttpClient, HttpError, HttpResponse,
@@ -68,8 +62,7 @@ use transport::{
 pub use wire_cache::{ExternalChunk, WireBodySection, WireCache, WireChunkStore, WireStamp};
 pub use wire_plan::{Hold, PlannedMessage, RecordBatch, RecordSource, Splice, spliced};
 pub const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
-pub const ANTHROPIC_SUBSCRIPTION_MESSAGES_URL: &str =
-    "https://api.anthropic.com/v1/messages?beta=true";
+pub const ANTHROPIC_SUBSCRIPTION_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages?beta=true";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const HEDGE_HEADER: &str = "x-nanocode-hedge";
 #[cfg(not(target_family = "wasm"))]
@@ -130,9 +123,7 @@ impl fmt::Display for ClaudeError {
             Self::Http { status, body, .. } => write!(f, "Messages HTTP {status}: {body}"),
             Self::Transport(v) => write!(f, "Messages transport: {v}"),
             Self::Json(v) => write!(f, "Messages JSON: {v}"),
-            Self::StreamError { kind, message } => {
-                write!(f, "Messages stream error {kind}: {message}")
-            }
+            Self::StreamError { kind, message } => write!(f, "Messages stream error {kind}: {message}"),
             Self::Protocol(v) => write!(f, "Messages protocol: {v}"),
             Self::IncompleteStream => f.write_str("Messages stream ended before message_stop"),
             Self::AuthUnavailable(v) => fmt::Display::fmt(v, f),
@@ -170,9 +161,7 @@ impl ClaudeError {
     pub fn is_throttled(&self) -> bool {
         match self {
             Self::Http { status, .. } => matches!(status, 429 | 529),
-            Self::StreamError { kind, .. } => {
-                matches!(kind.as_str(), "rate_limit_error" | "overloaded_error")
-            }
+            Self::StreamError { kind, .. } => matches!(kind.as_str(), "rate_limit_error" | "overloaded_error"),
             _ => false,
         }
     }
@@ -180,21 +169,21 @@ impl ClaudeError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Http {
-                status,
-                body,
-                should_retry,
-                ..
+                status, body, should_retry, ..
             } => should_retry.unwrap_or_else(|| {
                 (retry::retryable_status_with_body(*status, body)
-                    || (*status == 402 && transient_payment(body)))
-                    && !upstream_rejected(body)
+                    || (*status == 402
+                        && json::from_str::<Value>(body).is_ok_and(|v| v["type"].as_str().is_some_and(|k| TRANSIENT_PAYMENT_PROBLEMS.contains(&k)))))
+                    && !json::from_str::<Value>(body).is_ok_and(|v| {
+                        [&v["detail"], &v["error"]["message"]]
+                            .into_iter()
+                            .filter_map(Value::as_str)
+                            .any(upstream_client_error)
+                    })
             }),
             Self::Transport(e) => transport::is_transient(e),
             Self::StreamError { kind, message } => {
-                matches!(
-                    kind.as_str(),
-                    "overloaded_error" | "api_error" | "rate_limit_error" | "timeout_error"
-                ) && !upstream_client_error(message)
+                matches!(kind.as_str(), "overloaded_error" | "api_error" | "rate_limit_error" | "timeout_error") && !upstream_client_error(message)
             }
             Self::IncompleteStream => true,
             _ => false,
@@ -209,17 +198,11 @@ impl nanocode_agent_types::BackendFailure for ClaudeError {
                 let e = &j["error"];
                 e["code"] == "context_length_exceeded"
                     || e["type"] == "context_length_exceeded"
-                    || e["message"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("prompt is too long"))
+                    || e["message"].as_str().is_some_and(|s| s.starts_with("prompt is too long"))
             })
         };
         let kind = match self {
-            Self::Http {
-                status: 400 | 413,
-                body,
-                ..
-            } if ctx_err(body) => K::ContextWindowExceeded,
+            Self::Http { status: 400 | 413, body, .. } if ctx_err(body) => K::ContextWindowExceeded,
             Self::Http { status, .. } => K::from_http_status(*status),
             Self::AuthUnavailable(_) => K::Auth,
             Self::Transport(HttpError::Transport { timeout: true, .. }) => K::Timeout,
@@ -227,9 +210,7 @@ impl nanocode_agent_types::BackendFailure for ClaudeError {
             Self::Transport(_) | Self::IncompleteStream => K::Transport,
             Self::StreamError { kind, message } => match kind.as_str() {
                 "context_length_exceeded" => K::ContextWindowExceeded,
-                "invalid_request_error" if message.starts_with("prompt is too long") => {
-                    K::ContextWindowExceeded
-                }
+                "invalid_request_error" if message.starts_with("prompt is too long") => K::ContextWindowExceeded,
                 "rate_limit_error" => K::RateLimit,
                 "overloaded_error" => K::ServiceUnavailable,
                 "authentication_error" | "permission_error" => K::Auth,
@@ -259,9 +240,7 @@ impl nanocode_agent_types::BackendFailure for ClaudeError {
     fn rejected(&self) -> bool {
         !self.retryable()
             && match self {
-                Self::Http { status, .. } => {
-                    (400..500).contains(status) && !matches!(status, 408 | 409 | 425 | 429)
-                }
+                Self::Http { status, .. } => (400..500).contains(status) && !matches!(status, 408 | 409 | 425 | 429),
                 Self::StreamError { kind, .. } => kind == "invalid_request_error",
                 _ => false,
             }
@@ -278,30 +257,11 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) {
         return Some(Duration::from_secs(val.parse().unwrap_or(u64::MAX)));
     }
-    let deadline = nanocode_platform::parse_http_date(val)
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    let now = nanocode_platform::system_time()
-        .duration_since(nanocode_platform::UNIX_EPOCH)
-        .ok()?;
+    let deadline = nanocode_platform::parse_http_date(val).ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let now = nanocode_platform::system_time().duration_since(nanocode_platform::UNIX_EPOCH).ok()?;
     Some(deadline.saturating_sub(now))
 }
-fn transient_payment(body: &str) -> bool {
-    json::from_str::<Value>(body).is_ok_and(|v| {
-        v["type"]
-            .as_str()
-            .is_some_and(|k| TRANSIENT_PAYMENT_PROBLEMS.contains(&k))
-    })
-}
-fn upstream_rejected(body: &str) -> bool {
-    json::from_str::<Value>(body).is_ok_and(|v| {
-        [&v["detail"], &v["error"]["message"]]
-            .into_iter()
-            .filter_map(Value::as_str)
-            .any(upstream_client_error)
-    })
-}
+
 fn upstream_client_error(detail: &str) -> bool {
     detail
         .split_once(": ")
@@ -311,9 +271,7 @@ fn upstream_client_error(detail: &str) -> bool {
         .is_some_and(|c| (400..=499).contains(&c) && !retry::retryable_status(c))
 }
 fn rejects_gzip(status: u16, from_anthropic: bool, body: &str) -> bool {
-    matches!(status, 400 | 403 | 415)
-        && !retry::is_cloudflare_waf_html(body)
-        && (!from_anthropic || (status == 400 && invalid_json(body)))
+    matches!(status, 400 | 403 | 415) && !retry::is_cloudflare_waf_html(body) && (!from_anthropic || (status == 400 && invalid_json(body)))
 }
 fn invalid_json(body: &str) -> bool {
     let Ok(v) = json::from_str::<Value>(body) else {
@@ -327,10 +285,8 @@ fn invalid_json(body: &str) -> bool {
     v["reason"] == "bad_json" && v["error"].as_str().is_some_and(bad_json)
 }
 fn bad_json(text: &str) -> bool {
-    text.strip_prefix("bad json: ").is_some_and(|d| {
-        d.starts_with("invalid character ")
-            || matches!(d, "unexpected EOF" | "unexpected end of JSON input" | "EOF")
-    })
+    text.strip_prefix("bad json: ")
+        .is_some_and(|d| d.starts_with("invalid character ") || matches!(d, "unexpected EOF" | "unexpected end of JSON input" | "EOF"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,17 +397,11 @@ impl<'de> Deserialize<'de> for RawInput {
             fn visit_unit<E: de::Error>(self) -> Result<RawInput, E> {
                 Ok(RawInput::from_value(&Value::Null))
             }
-            fn visit_newtype_struct<D: de::Deserializer<'de>>(
-                self,
-                d: D,
-            ) -> Result<RawInput, D::Error> {
+            fn visit_newtype_struct<D: de::Deserializer<'de>>(self, d: D) -> Result<RawInput, D::Error> {
                 Value::deserialize(d).map(|v| RawInput::from_value(&v))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<RawInput, A::Error> {
-                let mut items = Vec::new();
-                while let Some(item) = seq.next_element()? {
-                    items.push(item);
-                }
+                let items: Vec<Value> = std::iter::from_fn(|| seq.next_element().transpose()).collect::<Result<_, _>>()?;
                 Ok(RawInput::from_value(&Value::Array(items)))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawInput, A::Error> {
@@ -693,11 +643,7 @@ impl ContentBlock {
     pub fn tool_result(id: impl Into<String>, content: impl Into<String>, is_error: bool) -> Self {
         Self::tool_result_content(id, ToolResultContent::Text(content.into()), is_error)
     }
-    pub fn tool_result_content(
-        id: impl Into<String>,
-        content: ToolResultContent,
-        is_error: bool,
-    ) -> Self {
+    pub fn tool_result_content(id: impl Into<String>, content: ToolResultContent, is_error: bool) -> Self {
         Self::ToolResult {
             tool_use_id: id.into(),
             content,
@@ -708,11 +654,7 @@ impl ContentBlock {
     pub fn tool_result_blocks(id: impl Into<String>, blocks: Vec<Value>, is_error: bool) -> Self {
         Self::tool_result_content(id, ToolResultContent::Blocks(blocks), is_error)
     }
-    pub fn tool_result_with_status(
-        id: impl Into<String>,
-        content: ToolResultContent,
-        status: ToolResultStatus,
-    ) -> Self {
+    pub fn tool_result_with_status(id: impl Into<String>, content: ToolResultContent, status: ToolResultStatus) -> Self {
         Self::ToolResult {
             tool_use_id: id.into(),
             content,
@@ -722,17 +664,13 @@ impl ContentBlock {
     }
     pub fn tool_result_status(&self) -> Option<ToolResultStatus> {
         match self {
-            Self::ToolResult { extra, .. } => extra
-                .get(TOOL_RESULT_STATUS)
-                .and_then(Value::as_str)
-                .and_then(ToolResultStatus::parse),
+            Self::ToolResult { extra, .. } => extra.get(TOOL_RESULT_STATUS).and_then(Value::as_str).and_then(ToolResultStatus::parse),
             _ => None,
         }
     }
     #[doc(hidden)]
     pub fn set_cache_control(&mut self, control: &CacheControl) -> Result<(), ClaudeError> {
-        self.extra_mut()
-            .insert("cache_control".to_owned(), serde_json::to_value(control)?);
+        self.extra_mut().insert("cache_control".to_owned(), serde_json::to_value(control)?);
         Ok(())
     }
     #[doc(hidden)]
@@ -1023,9 +961,7 @@ impl CacheLayout {
     }
     const fn invalid_message(self) -> Option<&'static str> {
         match self.bits & CACHE_INVALID_MASK {
-            CACHE_INVALID_INELIGIBLE => {
-                Some("cache_control cannot target thinking or empty text blocks")
-            }
+            CACHE_INVALID_INELIGIBLE => Some("cache_control cannot target thinking or empty text blocks"),
             CACHE_INVALID_CONTROL => Some("invalid cache_control type or TTL"),
             _ => None,
         }
@@ -1054,16 +990,10 @@ impl CacheLayout {
         }
         let ttl = match control {
             None => None,
-            Some(_) if !eligible => {
-                self.bits |= CACHE_INVALID_INELIGIBLE;
-                return;
-            }
+            Some(_) if !eligible => return self.bits |= CACHE_INVALID_INELIGIBLE,
             Some(v) => match CacheControl::deserialize(v) {
                 Ok(c) => Some(c.effective_ttl()),
-                Err(_) => {
-                    self.bits |= CACHE_INVALID_CONTROL;
-                    return;
-                }
+                Err(_) => return self.bits |= CACHE_INVALID_CONTROL,
             },
         };
         if let Some(ttl) = ttl {
@@ -1081,11 +1011,7 @@ impl CacheLayout {
         if (self.bits & CACHE_SHORT_TTL != 0) && (next.bits & CACHE_LONG_TTL != 0) {
             bits |= CACHE_LONG_AFTER_SHORT;
         }
-        let last = if next.bits & CACHE_LAST_MASK != 0 {
-            next.bits
-        } else {
-            self.bits
-        } & CACHE_LAST_MASK;
+        let last = if next.bits & CACHE_LAST_MASK != 0 { next.bits } else { self.bits } & CACHE_LAST_MASK;
         bits |= last | (next.bits & CACHE_INVALID_MASK);
         Self {
             breakpoints: self.breakpoints.saturating_add(next.breakpoints),
@@ -1099,11 +1025,7 @@ impl CacheLayout {
         if let (Some(auto), Some(last)) = (automatic, self.last_eligible()) {
             let ttl = auto.effective_ttl();
             match last {
-                Some(exp) if exp != ttl => {
-                    return Err(proto(
-                        "automatic cache TTL conflicts with the final cache breakpoint",
-                    ));
-                }
+                Some(exp) if exp != ttl => return Err(proto("automatic cache TTL conflicts with the final cache breakpoint")),
                 None => self.push(ttl),
                 Some(_) => {}
             }
@@ -1112,9 +1034,7 @@ impl CacheLayout {
             return Err(proto("at most four cache breakpoints are allowed"));
         }
         if self.bits & CACHE_LONG_AFTER_SHORT != 0 {
-            return Err(proto(
-                "1h cache breakpoints must precede 5m cache breakpoints",
-            ));
+            return Err(proto("1h cache breakpoints must precede 5m cache breakpoints"));
         }
         Ok(usize::from(self.breakpoints))
     }
@@ -1155,8 +1075,7 @@ impl MessageLayout {
             Role::System => return None,
         };
         let bytes = json.as_bytes();
-        let has_marker = memchr::memchr_iter(b'"', bytes)
-            .any(|at| MARKERS.iter().any(|m| bytes[at..].starts_with(m)));
+        let has_marker = memchr::memchr_iter(b'"', bytes).any(|at| MARKERS.iter().any(|m| bytes[at..].starts_with(m)));
         (json.starts_with(prefix) && !has_marker).then_some(Self::plain_eligible())
     }
     pub(crate) fn message(msg: &Message) -> Self {
@@ -1166,12 +1085,10 @@ impl MessageLayout {
             cache.block(ctrl, elig);
         }
         if msg.role == Role::System
-            && msg.content.iter().any(|b| {
-                matches!(
-                    b,
-                    ContentBlock::ToolAddition { .. } | ContentBlock::ToolRemoval { .. }
-                )
-            })
+            && msg
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolAddition { .. } | ContentBlock::ToolRemoval { .. }))
         {
             cache.bits |= CACHE_TOOL_CHANGES;
         }
@@ -1196,9 +1113,7 @@ impl MessageLayout {
         let mut out = [0; LAYOUT_BYTES];
         out[..4].copy_from_slice(&u32::from(self.cache.breakpoints).to_le_bytes());
         out[4] = (self.cache.bits & CACHE_LAST_MASK) >> CACHE_LAST_SHIFT;
-        out[5] = (self.cache.bits & 0b111)
-            | (u8::from(self.tool_changes()) << 3)
-            | (u8::from(self.system_message) << 4);
+        out[5] = (self.cache.bits & 0b111) | (u8::from(self.tool_changes()) << 3) | (u8::from(self.system_message) << 4);
         Some(out)
     }
     #[must_use]
@@ -1208,13 +1123,7 @@ impl MessageLayout {
             return None;
         }
         let breakpoints = u16::try_from(u32::from_le_bytes([b0, b1, b2, b3])).ok()?;
-        let bits = (last << CACHE_LAST_SHIFT)
-            | (flags & 0b111)
-            | if flags & 8 != 0 {
-                CACHE_TOOL_CHANGES
-            } else {
-                0
-            };
+        let bits = (last << CACHE_LAST_SHIFT) | (flags & 0b111) | if flags & 8 != 0 { CACHE_TOOL_CHANGES } else { 0 };
         Some(Self {
             cache: CacheLayout { breakpoints, bits },
             system_message: flags & 16 != 0,
@@ -1222,9 +1131,7 @@ impl MessageLayout {
     }
     #[must_use]
     pub fn of<M: WireMessage>(messages: &[M]) -> Self {
-        messages
-            .iter()
-            .fold(Self::default(), |acc, m| acc.then(m.layout()))
+        messages.iter().fold(Self::default(), |acc, m| acc.then(m.layout()))
     }
 }
 
@@ -1268,12 +1175,7 @@ pub trait WireMessage {
     fn wire_id(&self) -> Option<u64> {
         None
     }
-    fn append_cold_run(
-        _messages: &[Self],
-        _at: usize,
-        _out: &mut String,
-        _ranges: &mut Vec<Range<usize>>,
-    ) -> usize
+    fn append_cold_run(_messages: &[Self], _at: usize, _out: &mut String, _ranges: &mut Vec<Range<usize>>) -> usize
     where
         Self: Sized,
     {
@@ -1282,33 +1184,20 @@ pub trait WireMessage {
     fn layout(&self) -> MessageLayout {
         MessageLayout::message(&self.message())
     }
-    fn encoded<'a>(
-        &'a self,
-        _subscription: bool,
-        encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
-    ) -> Result<Encoded<'a>, ClaudeError> {
+    fn encoded<'a>(&'a self, _subscription: bool, encode: &dyn Fn(&Message) -> Result<String, ClaudeError>) -> Result<Encoded<'a>, ClaudeError> {
         encode(&self.message()).map(Encoded::Owned)
     }
-    fn digests(
-        &self,
-        encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
-    ) -> Result<MessageDigests, ClaudeError> {
+    fn digests(&self, encode: &dyn Fn(&Message) -> Result<String, ClaudeError>) -> Result<MessageDigests, ClaudeError> {
         Ok(MessageDigests::of(&self.encoded(false, encode)?))
     }
-    fn wire_check(
-        &self,
-        encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
-    ) -> Result<u64, ClaudeError> {
+    fn wire_check(&self, encode: &dyn Fn(&Message) -> Result<String, ClaudeError>) -> Result<u64, ClaudeError> {
         self.encoded(false, encode).map(|j| message_check(&j))
     }
     fn planned(&self) -> Option<PlannedMessage> {
         None
     }
     fn compacted(&self) -> bool {
-        self.message()
-            .content
-            .iter()
-            .any(|b| matches!(b, ContentBlock::Compaction { .. }))
+        self.message().content.iter().any(|b| matches!(b, ContentBlock::Compaction { .. }))
     }
     fn shared_wire(&self) -> Option<SharedStr> {
         None
@@ -1372,30 +1261,19 @@ impl<T: WireMessage + ?Sized> WireMessage for &T {
     fn message(&self) -> MessageView<'_> {
         (**self).message()
     }
-    #[inline]
     fn wire_id(&self) -> Option<u64> {
         (**self).wire_id()
     }
     fn layout(&self) -> MessageLayout {
         (**self).layout()
     }
-    fn encoded<'a>(
-        &'a self,
-        s: bool,
-        e: &dyn Fn(&Message) -> Result<String, ClaudeError>,
-    ) -> Result<Encoded<'a>, ClaudeError> {
+    fn encoded<'a>(&'a self, s: bool, e: &dyn Fn(&Message) -> Result<String, ClaudeError>) -> Result<Encoded<'a>, ClaudeError> {
         (**self).encoded(s, e)
     }
-    fn digests(
-        &self,
-        e: &dyn Fn(&Message) -> Result<String, ClaudeError>,
-    ) -> Result<MessageDigests, ClaudeError> {
+    fn digests(&self, e: &dyn Fn(&Message) -> Result<String, ClaudeError>) -> Result<MessageDigests, ClaudeError> {
         (**self).digests(e)
     }
-    fn wire_check(
-        &self,
-        e: &dyn Fn(&Message) -> Result<String, ClaudeError>,
-    ) -> Result<u64, ClaudeError> {
+    fn wire_check(&self, e: &dyn Fn(&Message) -> Result<String, ClaudeError>) -> Result<u64, ClaudeError> {
         (**self).wire_check(e)
     }
     fn planned(&self) -> Option<PlannedMessage> {
@@ -1427,19 +1305,15 @@ fn validate_cache_layout(
     let mut layout = CacheLayout::default();
     for tool in tools {
         match tool {
-            ClaudeToolSpec::Client(t) => {
-                layout.marked(t.cache_control.as_ref().map(CacheControl::effective_ttl))
-            }
+            ClaudeToolSpec::Client(t) => layout.marked(t.cache_control.as_ref().map(CacheControl::effective_ttl)),
             ClaudeToolSpec::Server(t) => layout.block(t.options.get("cache_control"), true),
         }
     }
     match system {
         Some(Value::String(t)) => layout.block(None, !t.is_empty()),
-        Some(Value::Array(blocks)) => {
-            for b in blocks {
-                layout.block(b.get("cache_control"), cacheable_json_block(b));
-            }
-        }
+        Some(Value::Array(blocks)) => blocks
+            .into_iter()
+            .for_each(|b| layout.block(b.get("cache_control"), cacheable_json_block(&b))),
         _ => {}
     }
     layout.then(messages.cache).validate(automatic)
@@ -1453,21 +1327,15 @@ pub fn fingerprint_bytes(bytes: &[u8]) -> String {
 }
 #[doc(hidden)]
 pub fn cache_tail<M: WireMessage>(messages: &[M]) -> Option<(usize, usize)> {
-    messages.iter().enumerate().rev().find_map(|(i, m)| {
-        m.message()
-            .content
-            .iter()
-            .rposition(|b| b.cache_slot().1)
-            .map(|blk| (i, blk))
-    })
+    messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, m)| m.message().content.iter().rposition(|b| b.cache_slot().1).map(|blk| (i, blk)))
 }
 fn mark_system_tail(system: Option<&mut Value>, marker: Value) {
     if let Some(Value::Array(blocks)) = system
-        && let Some(blk) = blocks
-            .iter_mut()
-            .rev()
-            .find(|b| cacheable_json_block(b))
-            .and_then(Value::as_object_mut)
+        && let Some(blk) = blocks.iter_mut().rev().find(|b| cacheable_json_block(b)).and_then(Value::as_object_mut)
     {
         blk.entry("cache_control").or_insert(marker);
     }
@@ -1475,10 +1343,7 @@ fn mark_system_tail(system: Option<&mut Value>, marker: Value) {
 fn cacheable_json_block(block: &Value) -> bool {
     match block.get("type").and_then(Value::as_str) {
         Some("thinking" | "redacted_thinking") => false,
-        Some("text") => block
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|t| !t.is_empty()),
+        Some("text") => block.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()),
         _ => true,
     }
 }
@@ -1486,21 +1351,8 @@ fn cacheable_json_block(block: &Value) -> bool {
 impl MessagesRequest {
     fn head(&self) -> Self {
         Self {
-            model: self.model.clone(),
-            max_tokens: self.max_tokens,
-            cache_control: self.cache_control.clone(),
-            output_config: self.output_config.clone(),
-            speed: self.speed,
-            tool_choice: self.tool_choice.clone(),
-            thinking: self.thinking.clone(),
-            context_management: self.context_management.clone(),
-            compaction: self.compaction.clone(),
-            diagnostics: self.diagnostics.clone(),
-            system: self.system.clone(),
             messages: Vec::new(),
-            container: self.container.clone(),
-            tools: self.tools.clone(),
-            effort_updates: self.effort_updates,
+            ..self.clone()
         }
     }
     pub fn apply_cache_ttl(&mut self) {
@@ -1527,36 +1379,16 @@ impl MessagesRequest {
         }
         for tool in &mut self.tools {
             match tool {
-                ClaudeToolSpec::Client(t) => {
-                    if let Some(c) = t.cache_control.as_mut() {
-                        c.ttl = ttl;
-                    }
-                }
-                ClaudeToolSpec::Server(t) => {
-                    if let Some(c) = t
-                        .options
-                        .get_mut("cache_control")
-                        .and_then(Value::as_object_mut)
-                    {
-                        set_ttl(c);
-                    }
-                }
+                ClaudeToolSpec::Client(t) => drop(t.cache_control.as_mut().map(|c| c.ttl = ttl)),
+                ClaudeToolSpec::Server(t) => drop(t.options.get_mut("cache_control").and_then(Value::as_object_mut).map(|c| set_ttl(c))),
             }
         }
     }
     pub fn validate_cache_control(&self) -> Result<(), ClaudeError> {
-        self.validate_cache_with(MessageLayout::of(&self.messages))
-    }
-    fn validate_cache_with(&self, m: MessageLayout) -> Res<()> {
-        self.cache_breakpoints_with(m).map(drop)
+        self.cache_breakpoints_with(MessageLayout::of(&self.messages)).map(drop)
     }
     fn cache_breakpoints_with(&self, m: MessageLayout) -> Res<usize> {
-        validate_cache_layout(
-            &self.tools,
-            self.system.as_deref(),
-            m,
-            self.cache_control.as_ref(),
-        )
+        validate_cache_layout(&self.tools, self.system.as_deref(), m, self.cache_control.as_ref())
     }
     pub fn cache_system_prefix(&mut self) -> Result<(), ClaudeError> {
         let layout = MessageLayout::of(&self.messages);
@@ -1564,28 +1396,17 @@ impl MessagesRequest {
         self.cache_tools_tail_with(layout, false, CACHE_BREAKPOINTS - 1)
     }
     #[doc(hidden)]
-    pub fn cache_system_prefix_with<M: WireMessage>(
-        &mut self,
-        messages: &[M],
-    ) -> Result<(), ClaudeError> {
+    pub fn cache_system_prefix_with<M: WireMessage>(&mut self, messages: &[M]) -> Result<(), ClaudeError> {
         self.cache_system_prefix_for(messages, false)
     }
     #[doc(hidden)]
-    pub fn cache_system_prefix_for<M: WireMessage>(
-        &mut self,
-        messages: &[M],
-        subscription: bool,
-    ) -> Result<(), ClaudeError> {
+    pub fn cache_system_prefix_for<M: WireMessage>(&mut self, messages: &[M], subscription: bool) -> Result<(), ClaudeError> {
         let layout = MessageLayout::of(messages);
         self.cache_system_tail_with(layout, subscription)?;
         self.cache_tools_tail_with(layout, subscription, CACHE_BREAKPOINTS - 1)
     }
     #[doc(hidden)]
-    pub fn cache_prefix_with(
-        &mut self,
-        messages: MessageLayout,
-        subscription: bool,
-    ) -> Result<(), ClaudeError> {
+    pub fn cache_prefix_with(&mut self, messages: MessageLayout, subscription: bool) -> Result<(), ClaudeError> {
         self.cache_system_tail_with(messages, subscription)?;
         self.cache_tools_tail_with(messages, subscription, CACHE_BREAKPOINTS)
     }
@@ -1618,50 +1439,37 @@ impl MessagesRequest {
         let marker = json::to_value(&control)?;
         match &mut self.tools[at] {
             ClaudeToolSpec::Client(t) => t.cache_control = Some(control),
-            ClaudeToolSpec::Server(t) => {
-                t.options.insert("cache_control".to_owned(), marker);
-            }
+            ClaudeToolSpec::Server(t) => drop(t.options.insert("cache_control".to_owned(), marker)),
         }
-        if !self
-            .wire_cache_breakpoints_with(m, sub)
-            .is_ok_and(|n| n <= limit)
-        {
+        if !self.wire_cache_breakpoints_with(m, sub).is_ok_and(|n| n <= limit) {
             match &mut self.tools[at] {
                 ClaudeToolSpec::Client(t) => t.cache_control = None,
-                ClaudeToolSpec::Server(t) => {
-                    t.options.remove("cache_control");
-                }
+                ClaudeToolSpec::Server(t) => drop(t.options.remove("cache_control")),
             }
         }
         Ok(())
     }
     fn cache_system_tail_with(&mut self, m: MessageLayout, sub: bool) -> Res<()> {
-        self.validate_cache_with(m)?;
+        self.cache_breakpoints_with(m).map(drop)?;
         let Some(control) = self.cache_control.as_ref() else {
             return Ok(());
         };
         let mut blocks = match self.system.as_deref() {
             Some(Value::String(t)) if !t.is_empty() => vec![json::json!({"type":"text","text":t})],
-            Some(Value::Array(b)) if b.iter().any(|x| x.get("cache_control").is_some()) => {
-                return Ok(());
-            }
+            Some(Value::Array(b)) if b.iter().any(|x| x.get("cache_control").is_some()) => return Ok(()),
             Some(Value::Array(b)) => b.clone(),
             _ => return Ok(()),
         };
-        let Some(blk) = blocks.iter_mut().rev().find(|b| {
-            b.get("type").and_then(Value::as_str) == Some("text")
-                && b.get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| !t.is_empty())
-        }) else {
+        let Some(blk) = blocks
+            .iter_mut()
+            .rev()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("text") && b.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()))
+        else {
             return Ok(());
         };
         blk["cache_control"] = json::to_value(control)?;
         let prev = self.system.replace(Arc::new(Value::Array(blocks)));
-        if !self
-            .wire_cache_breakpoints_with(m, sub)
-            .is_ok_and(|n| n <= CACHE_BREAKPOINTS)
-        {
+        if !self.wire_cache_breakpoints_with(m, sub).is_ok_and(|n| n <= CACHE_BREAKPOINTS) {
             self.system = prev;
         }
         Ok(())
@@ -1675,9 +1483,7 @@ impl MessagesRequest {
         subscription: bool,
         owned: impl Fn(&mut M) -> &mut Message,
     ) -> Result<(), ClaudeError> {
-        self.cache_floors_editing(layout, messages, floors, subscription, |m, edit| {
-            edit(owned(m))
-        })
+        self.cache_floors_editing(layout, messages, floors, subscription, |m, edit| edit(owned(m)))
     }
     #[doc(hidden)]
     pub fn cache_floors_editing<M: WireMessage>(
@@ -1686,10 +1492,7 @@ impl MessagesRequest {
         messages: &mut [M],
         floors: [Option<usize>; 2],
         sub: bool,
-        edit: impl Fn(
-            &mut M,
-            &mut dyn FnMut(&mut Message) -> Result<(), ClaudeError>,
-        ) -> Result<(), ClaudeError>,
+        edit: impl Fn(&mut M, &mut dyn FnMut(&mut Message) -> Result<(), ClaudeError>) -> Result<(), ClaudeError>,
     ) -> Result<(), ClaudeError> {
         let Some(control) = self.cache_control.clone() else {
             return Ok(());
@@ -1698,10 +1501,7 @@ impl MessagesRequest {
         for floor in floors.into_iter().flatten() {
             if let Some(at) = cache_tail(&messages[..floor])
                 && !blocks.contains(&at)
-                && messages[at.0].message().content[at.1]
-                    .cache_slot()
-                    .0
-                    .is_none()
+                && messages[at.0].message().content[at.1].cache_slot().0.is_none()
             {
                 blocks.push(at);
             }
@@ -1747,9 +1547,7 @@ impl MessagesRequest {
             }
         }
         for (msg, blk) in blocks.into_iter().take(spare) {
-            edit(&mut messages[msg], &mut |m| {
-                m.content[blk].set_cache_control(&control)
-            })?;
+            edit(&mut messages[msg], &mut |m| m.content[blk].set_cache_control(&control))?;
         }
         Ok(())
     }
@@ -1767,10 +1565,7 @@ impl MessagesRequest {
     #[doc(hidden)]
     pub fn release_system_marker_for(&mut self, subscription: bool) -> bool {
         let marked = match self.system.as_deref() {
-            Some(Value::Array(b)) => b
-                .iter()
-                .filter(|x| x.get("cache_control").is_some())
-                .count(),
+            Some(Value::Array(b)) => b.iter().filter(|x| x.get("cache_control").is_some()).count(),
             _ => 0,
         };
         if marked == 0 {
@@ -1852,11 +1647,7 @@ pub struct Usage {
     pub reasoning_output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation: Option<CacheCreation>,
-    #[serde(
-        default,
-        with = "nanocode_agent_types::usage::usd_number",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, with = "nanocode_agent_types::usage::usd_number", skip_serializing_if = "Option::is_none")]
     pub cost: Option<UsdAmount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost: Option<EstimatedUsdCost>,
@@ -1879,12 +1670,7 @@ pub struct CacheCreation {
 impl Usage {
     fn count_iterations(&mut self) {
         let iterations = std::mem::take(&mut self.iterations);
-        if self.input_tokens
-            + self.cache_read_input_tokens
-            + self.cache_creation_input_tokens
-            + self.output_tokens
-            > 0
-        {
+        if self.input_tokens + self.cache_read_input_tokens + self.cache_creation_input_tokens + self.output_tokens > 0 {
             return;
         }
         for it in iterations {
@@ -1908,10 +1694,7 @@ impl Usage {
             Speed::Fast => ServiceTier::Fast,
             Speed::Standard => ServiceTier::Standard,
         };
-        requested
-            .map_or(ServiceTier::Standard, tier)
-            .served(self.speed.map(tier))
-            != ServiceTier::Standard
+        requested.map_or(ServiceTier::Standard, tier).served(self.speed.map(tier)) != ServiceTier::Standard
     }
     #[must_use]
     pub const fn tokens(&self, requested_ttl: Option<CacheTtl>) -> ClaudeTokens {
@@ -2078,10 +1861,7 @@ pub type ClaudeAuthFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 pub trait ClaudeAuthProvider: Send + Sync {
     fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>>;
-    fn recover_unauthorized<'a>(
-        &'a self,
-        _rejected: &'a HeaderMap,
-    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+    fn recover_unauthorized<'a>(&'a self, _rejected: &'a HeaderMap) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async { Ok(false) })
     }
     fn recover_throttled<'a>(
@@ -2105,9 +1885,7 @@ impl fmt::Display for ClaudeAuthUnavailable {
 impl std::error::Error for ClaudeAuthUnavailable {}
 impl ClaudeAuthUnavailable {
     pub fn new(reason: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            reason: reason.into(),
-        }
+        Self { reason: reason.into() }
     }
     pub fn reason(&self) -> &str {
         &self.reason
@@ -2194,14 +1972,11 @@ impl WireProfile<'_> {
         cache: Option<&WireCache>,
         stamp: Option<WireStamp>,
     ) -> Result<PreparedWire, ClaudeError> {
-        let layout = cache.map_or_else(
-            || MessageLayout::of(messages),
-            |c| c.layout_stamped(messages, stamp),
-        );
+        let layout = cache.map_or_else(|| MessageLayout::of(messages), |c| c.layout_stamped(messages, stamp));
         let openai = openai_responses::is_openai_model(&head.model);
         let subscription = self.subscription && !openai;
         if !subscription && !openai {
-            head.validate_cache_with(layout)?;
+            head.cache_breakpoints_with(layout).map(drop)?;
         }
         let wire = self.wire_body(head, messages, streaming, cache, stamp)?;
         Ok(PreparedWire {
@@ -2218,26 +1993,14 @@ impl WireProfile<'_> {
                 streaming,
                 spliced: SplicedWire {
                     agent: !head.tools.is_empty() || head.thinking.is_some(),
-                    compaction: head.compaction.is_some()
-                        || messages.first().is_some_and(WireMessage::compacted),
+                    compaction: head.compaction.is_some() || messages.first().is_some_and(WireMessage::compacted),
                     context_management: head.context_management.is_some(),
                     effort_updates: head.effort_updates,
                     mid_conversation_system: layout.system_message,
-                    structured_outputs: head
-                        .output_config
-                        .as_ref()
-                        .is_some_and(|c| c.format.is_some()),
+                    structured_outputs: head.output_config.as_ref().is_some_and(|c| c.format.is_some()),
                     thinking: head.thinking.is_some(),
-                    thinking_binding: head
-                        .thinking
-                        .as_ref()
-                        .is_some_and(|t| t.get("block_binding").is_some()),
-                    thinking_updates: head
-                        .thinking
-                        .as_ref()
-                        .and_then(|t| t.get("display"))
-                        .and_then(Value::as_str)
-                        == Some("updates"),
+                    thinking_binding: head.thinking.as_ref().is_some_and(|t| t.get("block_binding").is_some()),
+                    thinking_updates: head.thinking.as_ref().and_then(|t| t.get("display")).and_then(Value::as_str) == Some("updates"),
                 },
                 tool_changes: layout.tool_changes(),
                 speed: head.speed.is_some(),
@@ -2254,14 +2017,7 @@ impl WireProfile<'_> {
         stamp: Option<WireStamp>,
     ) -> Result<WireBody, ClaudeError> {
         if self.subscription && !openai_responses::is_openai_model(&head.model) {
-            let (body, messages) = subscription_wire::wire(
-                head,
-                messages,
-                streaming,
-                self.identity,
-                self.session,
-                self.cache_tail,
-            )?;
+            let (body, messages) = subscription_wire::wire(head, messages, streaming, self.identity, self.session, self.cache_tail)?;
             Ok(WireBody {
                 body: WireBytes::Whole(Arc::new(body)),
                 messages,
@@ -2350,24 +2106,12 @@ impl ClaudeClient {
         }
     }
     pub fn new(http: HttpClient, endpoint: impl Into<String>, api_key: impl Into<String>) -> Self {
-        Self::with_auth(
-            http,
-            endpoint,
-            ClientAuth::ApiKey(Arc::from(api_key.into())),
-        )
+        Self::with_auth(http, endpoint, ClientAuth::ApiKey(Arc::from(api_key.into())))
     }
-    pub fn with_auth_headers(
-        http: HttpClient,
-        endpoint: impl Into<String>,
-        headers: HeaderMap,
-    ) -> Self {
+    pub fn with_auth_headers(http: HttpClient, endpoint: impl Into<String>, headers: HeaderMap) -> Self {
         Self::with_auth(http, endpoint, ClientAuth::Headers(headers))
     }
-    pub fn with_auth_provider(
-        http: HttpClient,
-        endpoint: impl Into<String>,
-        provider: Arc<dyn ClaudeAuthProvider>,
-    ) -> Self {
+    pub fn with_auth_provider(http: HttpClient, endpoint: impl Into<String>, provider: Arc<dyn ClaudeAuthProvider>) -> Self {
         Self::with_auth(http, endpoint, ClientAuth::Provider(provider))
     }
     #[cfg(not(target_family = "wasm"))]
@@ -2378,31 +2122,22 @@ impl ClaudeClient {
             .connect_timeout(MESSAGES_CONNECT_TIMEOUT)
             .read_timeout(MESSAGES_STREAM_IDLE_TIMEOUT)
             .head_timeout(MESSAGES_HEAD_TIMEOUT)
-            .default_headers(nanocode_http::accept_encoding(
-                nanocode_http::header::HeaderMap::new(),
-            ))
+            .default_headers(nanocode_http::accept_encoding(nanocode_http::header::HeaderMap::new()))
     }
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn build_http_client(
-        connect_timeout: Duration,
-        idle_timeout: Duration,
-    ) -> Result<HttpClient, nanocode_http::Error> {
+    pub(crate) fn build_http_client(connect_timeout: Duration, idle_timeout: Duration) -> Result<HttpClient, nanocode_http::Error> {
         nanocode_tls::install_default_rustls_crypto_provider();
         nanocode_http::Client::builder()
             .http1_header_order(transport::HTTP1_HEADER_ORDER)
             .connect_timeout(connect_timeout)
             .read_timeout(idle_timeout)
-            .default_headers(nanocode_http::accept_encoding(
-                nanocode_http::header::HeaderMap::new(),
-            ))
+            .default_headers(nanocode_http::accept_encoding(nanocode_http::header::HeaderMap::new()))
             .build()
     }
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn http_client() -> HttpClient {
-        Self::http_client_builder()
-            .build()
-            .expect("the Claude HTTP client builds")
+        Self::http_client_builder().build().expect("the Claude HTTP client builds")
     }
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
@@ -2420,11 +2155,7 @@ impl ClaudeClient {
         idle_timeout: Duration,
     ) -> Result<Self, nanocode_http::Error> {
         let http = Self::build_http_client(connect_timeout, idle_timeout)?;
-        Ok(Self::new(
-            http,
-            format!("{}/messages", base_url.trim_end_matches('/')),
-            api_key,
-        ))
+        Ok(Self::new(http, format!("{}/messages", base_url.trim_end_matches('/')), api_key))
     }
     #[must_use]
     pub const fn with_responses_api(mut self) -> Self {
@@ -2511,10 +2242,7 @@ impl ClaudeClient {
             root,
         }))
     }
-    async fn adopt_root_region(
-        &self,
-        body: &RequestBody,
-    ) -> Option<Result<HttpResponse, HttpError>> {
+    async fn adopt_root_region(&self, body: &RequestBody) -> Option<Result<HttpResponse, HttpError>> {
         let root = self.root.as_ref()?;
         let prefetch = root.prefetch.take()?;
         let Some(bytes) = body.as_bytes() else {
@@ -2530,9 +2258,7 @@ impl ClaudeClient {
         }
         let _ = prefetch.claim.send(());
         match prefetch.response.await {
-            Ok(buf) => {
-                Some(buf.map(|(st, h, b)| HttpResponse::new(st, h, Box::pin(stream::iter([b])))))
-            }
+            Ok(buf) => Some(buf.map(|(st, h, b)| HttpResponse::new(st, h, Box::pin(stream::iter([b]))))),
             Err(_) => {
                 nanocode_trace::warn!("mapped root request dropped before its response");
                 None
@@ -2559,28 +2285,15 @@ impl ClaudeClient {
     ) -> Result<HttpResponse, HttpError> {
         let layer = self.http_layer.as_deref();
         match &self.http {
-            HttpConnection::Client(c) => {
-                transport::post(c, endpoint, headers, body, gzip, anthropic_version, layer).await
-            }
-            HttpConnection::Transport(t) => {
-                transport::post_with(
-                    t.as_ref(),
-                    endpoint,
-                    headers,
-                    body,
-                    anthropic_version,
-                    layer,
-                )
-                .await
-            }
+            HttpConnection::Client(c) => transport::post(c, endpoint, headers, body, gzip, anthropic_version, layer).await,
+            HttpConnection::Transport(t) => transport::post_with(t.as_ref(), endpoint, headers, body, anthropic_version, layer).await,
         }
     }
     pub fn official(http: HttpClient, api_key: impl Into<String>) -> Self {
         Self::new(http, ANTHROPIC_MESSAGES_URL, api_key)
     }
     pub fn subscription(http: HttpClient, provider: Arc<dyn ClaudeAuthProvider>) -> Self {
-        Self::with_auth_provider(http, ANTHROPIC_SUBSCRIPTION_MESSAGES_URL, provider)
-            .subscription_compatibility()
+        Self::with_auth_provider(http, ANTHROPIC_SUBSCRIPTION_MESSAGES_URL, provider).subscription_compatibility()
     }
     #[must_use]
     pub const fn uses_subscription(&self) -> bool {
@@ -2618,8 +2331,7 @@ impl ClaudeClient {
     pub fn freeze_wire_profile(&self, automatic_cache: bool) -> FrozenWireProfile {
         let mut id = SubscriptionIdentity::clone(&self.subscription_identity);
         id.version = Some(id.version().to_owned());
-        id.install_id
-            .get_or_insert_with(|| self.subscription_session.to_string());
+        id.install_id.get_or_insert_with(|| self.subscription_session.to_string());
         id.platform.get_or_insert_with(|| {
             if cfg!(target_os = "macos") {
                 "darwin"
@@ -2644,9 +2356,7 @@ impl ClaudeClient {
             enabled: self.subscription_compatibility,
             identity: id,
             session: self.subscription_session.to_string(),
-            cache_tail: self.subscription_compatibility
-                && self.subscription_cache_tail
-                && automatic_cache,
+            cache_tail: self.subscription_compatibility && self.subscription_cache_tail && automatic_cache,
         }
     }
     #[doc(hidden)]
@@ -2665,11 +2375,7 @@ impl ClaudeClient {
             subscription_wire::prepare(request, &self.subscription_identity);
         }
     }
-    pub fn request_body(
-        &self,
-        request: &MessagesRequest,
-        streaming: bool,
-    ) -> Result<String, ClaudeError> {
+    pub fn request_body(&self, request: &MessagesRequest, streaming: bool) -> Result<String, ClaudeError> {
         self.wire_profile()
             .wire_body(request, &request.messages, streaming, None, None)
             .map(|w| w.body.whole().to_owned())
@@ -2691,12 +2397,7 @@ impl ClaudeClient {
         }
     }
     #[doc(hidden)]
-    pub fn prepare_wire<M: WireMessage>(
-        &self,
-        head: &MessagesRequest,
-        messages: &[M],
-        streaming: bool,
-    ) -> Result<PreparedWire, ClaudeError> {
+    pub fn prepare_wire<M: WireMessage>(&self, head: &MessagesRequest, messages: &[M], streaming: bool) -> Result<PreparedWire, ClaudeError> {
         self.prepare_cached_wire(head, messages, streaming, None)
     }
     #[doc(hidden)]
@@ -2707,8 +2408,7 @@ impl ClaudeClient {
         streaming: bool,
         cache: Option<&WireCache>,
     ) -> Result<PreparedWire, ClaudeError> {
-        self.wire_profile()
-            .prepare_cached_wire(head, messages, streaming, cache)
+        self.wire_profile().prepare_cached_wire(head, messages, streaming, cache)
     }
     #[doc(hidden)]
     #[must_use]
@@ -2733,13 +2433,9 @@ impl ClaudeClient {
             return Ok(());
         };
         if self.subscription_compatibility {
-            return Err(proto(
-                "message threads need the Messages API wire, not the subscription wire",
-            ));
+            return Err(proto("message threads need the Messages API wire, not the subscription wire"));
         }
-        let metadata = self
-            .subscription_identity
-            .api_metadata(&self.subscription_session)?;
+        let metadata = self.subscription_identity.api_metadata(&self.subscription_session)?;
         let cache = cache.filter(|_| matches!(param, ThreadParam::Create));
         wire.thread = Some(
             api_body(
@@ -2768,9 +2464,7 @@ impl ClaudeClient {
         let posted = self.post_admitted(wire, hedge).await;
         match &posted {
             Ok(_) => permit.accepted(),
-            Err(e @ ClaudeError::Http { retry_after, .. }) if e.is_throttled() => {
-                permit.throttled(*retry_after)
-            }
+            Err(e @ ClaudeError::Http { retry_after, .. }) if e.is_throttled() => permit.throttled(*retry_after),
             Err(_) => drop(permit),
         }
         posted
@@ -2785,55 +2479,34 @@ impl ClaudeClient {
         self.admission.try_admit().map(AdmissionPermit)
     }
     #[doc(hidden)]
-    pub async fn stream_admitted(
-        &self,
-        wire: &PreparedWire,
-        permit: AdmissionPermit,
-    ) -> Result<ClaudeStream, ClaudeError> {
+    pub async fn stream_admitted(&self, wire: &PreparedWire, permit: AdmissionPermit) -> Result<ClaudeStream, ClaudeError> {
         let (resp, creds) = self.post_with_permit(wire, permit.0, false).await?;
         self.stream_response_for(wire, resp, creds)
     }
     #[doc(hidden)]
-    pub async fn stream_hedge(
-        &self,
-        wire: &PreparedWire,
-        permit: AdmissionPermit,
-    ) -> Result<ClaudeStream, ClaudeError> {
+    pub async fn stream_hedge(&self, wire: &PreparedWire, permit: AdmissionPermit) -> Result<ClaudeStream, ClaudeError> {
         let (resp, creds) = self.post_with_permit(wire, permit.0, true).await?;
         self.stream_response_for(wire, resp, creds)
     }
-    pub fn wire_headers(
-        &self,
-        headers: HeaderMap,
-        wire: &PreparedWire,
-        hedge: bool,
-    ) -> Result<HeaderMap, ClaudeError> {
+    pub fn wire_headers(&self, headers: HeaderMap, wire: &PreparedWire, hedge: bool) -> Result<HeaderMap, ClaudeError> {
         if self.speaks_responses(wire) {
             return openai_responses::wire_headers(headers, hedge);
         }
         let mut h = messages_headers(
             headers,
             wire,
-            self.subscription_compatibility
-                .then_some(&*self.subscription_identity),
+            self.subscription_compatibility.then_some(&*self.subscription_identity),
             &self.subscription_session,
             hedge,
         )?;
         if self.custom_endpoint {
-            h.entry("anthropic-version")
-                .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
-            h.entry(CONTENT_TYPE)
-                .or_insert(HeaderValue::from_static("application/json"));
+            h.entry("anthropic-version").or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
+            h.entry(CONTENT_TYPE).or_insert(HeaderValue::from_static("application/json"));
         }
         Ok(h)
     }
-    async fn post_admitted(
-        &self,
-        wire: &PreparedWire,
-        hedge: bool,
-    ) -> Result<(HttpResponse, Vec<String>), ClaudeError> {
-        let (mut retried, mut throttled, mut credentials) =
-            (false, Vec::new(), Vec::<String>::new());
+    async fn post_admitted(&self, wire: &PreparedWire, hedge: bool) -> Result<(HttpResponse, Vec<String>), ClaudeError> {
+        let (mut retried, mut throttled, mut credentials) = (false, Vec::new(), Vec::<String>::new());
         let speaks_oai = self.speaks_responses(wire);
         let endpoint: Cow<'_, str> = if speaks_oai {
             Cow::Owned(openai_responses::endpoint_url(
@@ -2845,21 +2518,10 @@ impl ClaudeClient {
             Cow::Borrowed(&self.endpoint)
         };
         let openai_body = if speaks_oai {
-            let resolved = if wire.planned() {
-                Some(wire.resolved().await?)
-            } else {
-                None
-            };
+            let resolved = if wire.planned() { Some(wire.resolved().await?) } else { None };
             let active = resolved.as_ref().unwrap_or(wire);
-            let cache_key = self
-                .prompt_cache_key
-                .as_deref()
-                .unwrap_or(&self.subscription_session);
-            Some(openai_responses::build_request_body(
-                active.sent_body().as_bytes(),
-                cache_key,
-                true,
-            )?)
+            let cache_key = self.prompt_cache_key.as_deref().unwrap_or(&self.subscription_session);
+            Some(openai_responses::build_request_body(active.sent_body().as_bytes(), cache_key, true)?)
         } else {
             None
         };
@@ -2879,13 +2541,11 @@ impl ClaudeClient {
             } else {
                 self.adopt_root_region(&body).await
             };
-            if let Some(root) = self.root.as_ref().filter(|_| {
-                !speaks_oai
-                    && wire.flags.spliced.agent
-                    && wire.flags.streaming
-                    && !hedge
-                    && adopted.is_none()
-            }) && let Some(bytes) = body.as_bytes()
+            if let Some(root) = self
+                .root
+                .as_ref()
+                .filter(|_| !speaks_oai && wire.flags.spliced.agent && wire.flags.streaming && !hedge && adopted.is_none())
+                && let Some(bytes) = body.as_bytes()
             {
                 let mut kept = headers.clone();
                 let drop_keys: Vec<_> = kept
@@ -2896,19 +2556,12 @@ impl ClaudeClient {
                 for name in drop_keys {
                     kept.remove(name);
                 }
-                root.sink
-                    .store(Some(root_region::encode(&self.endpoint, &kept, bytes)));
+                root.sink.store(Some(root_region::encode(&self.endpoint, &kept, bytes)));
             }
-            let gzip = !speaks_oai
-                && body
-                    .as_bytes()
-                    .is_some_and(|b| self.gzip_request_body(b.len()));
+            let gzip = !speaks_oai && body.as_bytes().is_some_and(|b| self.gzip_request_body(b.len()));
             let resp = match adopted {
                 Some(r) => r?,
-                None => {
-                    self.send_http(&endpoint, headers, body, gzip, !speaks_oai)
-                        .await?
-                }
+                None => self.send_http(&endpoint, headers, body, gzip, !speaks_oai).await?,
             };
             if resp.status() == StatusCode::UNAUTHORIZED
                 && !retried
@@ -2966,20 +2619,14 @@ impl ClaudeClient {
             && matches!(self.http, HttpConnection::Client(_))
             && bytes >= GZIP_MIN_BODY_BYTES
             && !self.gzip_rejected.load(Ordering::Relaxed)
-            && nanocode_url::Url::parse(&self.endpoint)
-                .is_ok_and(|u| u.host_str() == Some(FIRST_PARTY_HOST))
+            && nanocode_url::Url::parse(&self.endpoint).is_ok_and(|u| u.host_str() == Some(FIRST_PARTY_HOST))
     }
     pub fn can_preconnect(&self) -> bool {
-        matches!(
-            (&self.http, &self.http_layer),
-            (HttpConnection::Client(_), None)
-        )
+        matches!((&self.http, &self.http_layer), (HttpConnection::Client(_), None))
     }
     pub async fn preconnect(&self) -> Result<(), ClaudeError> {
         match (&self.http, &self.http_layer) {
-            (HttpConnection::Client(c), None) => transport::preconnect(c, &self.endpoint)
-                .await
-                .map_err(ClaudeError::Transport),
+            (HttpConnection::Client(c), None) => transport::preconnect(c, &self.endpoint).await.map_err(ClaudeError::Transport),
             _ => Ok(()),
         }
     }
@@ -2988,19 +2635,11 @@ impl ClaudeClient {
         self.create_prepared(&wire).await
     }
     #[doc(hidden)]
-    pub async fn create_prepared(
-        &self,
-        wire: &PreparedWire,
-    ) -> Result<MessageResponse, ClaudeError> {
+    pub async fn create_prepared(&self, wire: &PreparedWire) -> Result<MessageResponse, ClaudeError> {
         let (response, credentials) = self.post(wire).await?;
         let mut resp = if self.speaks_responses(wire) {
-            let mut stream =
-                openai_responses::stream_response(response, credentials, wire.model.clone())?;
-            let first = stream
-                .next()
-                .await
-                .transpose()?
-                .ok_or(ClaudeError::IncompleteStream)?;
+            let mut stream = openai_responses::stream_response(response, credentials, wire.model.clone())?;
+            let first = stream.next().await.transpose()?.ok_or(ClaudeError::IncompleteStream)?;
             collect_stream(first, stream).await?
         } else {
             let mut message: MessageResponse = response.json().await?;
@@ -3022,22 +2661,13 @@ impl ClaudeClient {
         let (resp, creds) = self.post(wire).await?;
         self.stream_response_for(wire, resp, creds)
     }
-    fn stream_response_for(
-        &self,
-        wire: &PreparedWire,
-        resp: HttpResponse,
-        creds: Vec<String>,
-    ) -> Result<ClaudeStream, ClaudeError> {
+    fn stream_response_for(&self, wire: &PreparedWire, resp: HttpResponse, creds: Vec<String>) -> Result<ClaudeStream, ClaudeError> {
         if self.speaks_responses(wire) {
             return openai_responses::stream_response(resp, creds, wire.model.clone());
         }
         self.stream_response(resp, creds)
     }
-    fn stream_response(
-        &self,
-        mut resp: HttpResponse,
-        creds: Vec<String>,
-    ) -> Result<ClaudeStream, ClaudeError> {
+    fn stream_response(&self, mut resp: HttpResponse, creds: Vec<String>) -> Result<ClaudeStream, ClaudeError> {
         let events = resp.take_events();
         let is_sse = resp
             .headers()
@@ -3091,9 +2721,7 @@ impl ArmedRoot {
         let (sender, response) = nanocode_sync::oneshot::channel();
         let (claim, claimed) = nanocode_sync::oneshot::channel::<()>();
         let (posting, abort) = nanocode_sync::future::abortable(async move {
-            let posted = client
-                .send_http(&region.endpoint, headers, region.body.into(), false, true)
-                .await;
+            let posted = client.send_http(&region.endpoint, headers, region.body.into(), false, true).await;
             let buffered = match posted {
                 Ok(resp) => {
                     let (st, h) = (resp.status(), resp.headers().clone());
@@ -3112,11 +2740,7 @@ impl ArmedRoot {
             response,
         });
         let mut posting = Box::pin(posting);
-        if posting
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-        {
+        if posting.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending() {
             nanocode_platform::spawn(async move {
                 let _ = posting.await;
             });
@@ -3138,15 +2762,13 @@ pub fn messages_headers(
     let mut betas = Vec::new();
     let add_beta = |betas: &mut Vec<&str>, b: &'static str| {
         if !betas.contains(&b) {
-            betas.push(b);
+            betas.push(b)
         }
     };
     for value in headers.get_all("anthropic-beta") {
-        let text = value.to_str().map_err(|_| {
-            ClaudeAuthUnavailable::new(
-                "the Claude authentication anthropic-beta header is not visible ASCII",
-            )
-        })?;
+        let text = value
+            .to_str()
+            .map_err(|_| ClaudeAuthUnavailable::new("the Claude authentication anthropic-beta header is not visible ASCII"))?;
         for b in text.split(',').map(str::trim).filter(|b| !b.is_empty()) {
             if !betas.contains(&b) {
                 betas.push(b);
@@ -3191,11 +2813,7 @@ pub fn messages_headers(
         }
     }
     if s.thinking {
-        for b in [
-            "interleaved-thinking-2025-05-14",
-            "thinking-token-count-2026-05-13",
-            "effort-2025-11-24",
-        ] {
+        for b in ["interleaved-thinking-2025-05-14", "thinking-token-count-2026-05-13", "effort-2025-11-24"] {
             add_beta(&mut betas, b);
         }
     }
@@ -3207,10 +2825,7 @@ pub fn messages_headers(
         (s.effort_updates, EFFORT_UPDATES_BETA),
         (s.compaction, COMPACTION_BETA),
         (f.tool_changes, INLINE_TOOLS_BETA),
-        (
-            s.mid_conversation_system,
-            "mid-conversation-system-2026-04-07",
-        ),
+        (s.mid_conversation_system, "mid-conversation-system-2026-04-07"),
         (s.structured_outputs, STRUCTURED_OUTPUTS_BETA),
         (f.cache_keepalive, "cache-keepalive-2026-09-03"),
         (wire.thread.is_some(), MESSAGE_THREADS_BETA),
@@ -3220,9 +2835,7 @@ pub fn messages_headers(
         }
     }
     if !betas.is_empty() {
-        let val = HeaderValue::from_str(&betas.join(",")).map_err(|_| {
-            ClaudeAuthUnavailable::new("the combined anthropic-beta header is invalid")
-        })?;
+        let val = HeaderValue::from_str(&betas.join(",")).map_err(|_| ClaudeAuthUnavailable::new("the combined anthropic-beta header is invalid"))?;
         headers.insert("anthropic-beta", val);
     }
     if let Some(id) = subscription {
@@ -3231,10 +2844,7 @@ pub fn messages_headers(
             ("x-stainless-lang", "js"),
             ("x-stainless-runtime", "node"),
             ("x-stainless-runtime-version", "v26.12.1"),
-            (
-                "x-stainless-package-version",
-                subscription_wire::CLAUDE_CODE_SDK_VERSION,
-            ),
+            ("x-stainless-package-version", subscription_wire::CLAUDE_CODE_SDK_VERSION),
             ("x-stainless-retry-count", "0"),
             ("accept", "application/json"),
             ("accept-encoding", "gzip, deflate, br, zstd"),
@@ -3244,30 +2854,19 @@ pub fn messages_headers(
             headers.insert(name, HeaderValue::from_static(val));
         }
         for (name, val) in [
-            (
-                "user-agent",
-                format!("claude-cli/{} (external, cli)", id.version()),
-            ),
-            (
-                "x-stainless-timeout",
-                MESSAGES_HEAD_TIMEOUT.as_secs().to_string(),
-            ),
+            ("user-agent", format!("claude-cli/{} (external, cli)", id.version())),
+            ("x-stainless-timeout", MESSAGES_HEAD_TIMEOUT.as_secs().to_string()),
             ("x-stainless-os", id.os()),
             ("x-stainless-arch", id.arch()),
             ("x-claude-code-session-id", session.to_owned()),
         ] {
-            headers.insert(
-                name,
-                HeaderValue::from_str(&val)
-                    .map_err(|_| proto("invalid subscription wire header"))?,
-            );
+            headers.insert(name, HeaderValue::from_str(&val).map_err(|_| proto("invalid subscription wire header"))?);
         }
         headers.remove("x-claude-code-request-class");
     } else {
         headers.insert(
             "x-claude-code-session-id",
-            HeaderValue::from_str(session)
-                .map_err(|_| proto("invalid Claude Code session header"))?,
+            HeaderValue::from_str(session).map_err(|_| proto("invalid Claude Code session header"))?,
         );
     }
     if hedge {
@@ -3342,9 +2941,7 @@ impl Joined {
             }
             match chunk {
                 wire_cache::SealedChunk::Plain(_, t) => out.push_str(t),
-                wire_cache::SealedChunk::External(e) => {
-                    out.push_str(&e.read().expect("external wire chunk"))
-                }
+                wire_cache::SealedChunk::External(e) => out.push_str(&e.read().expect("external wire chunk")),
             }
         }
         if !self.messages_tail.is_empty() {
@@ -3358,16 +2955,9 @@ impl Joined {
         out
     }
     fn push_message_pieces<'a>(&'a self, pieces: &mut Vec<(&'a str, wire_plan::Kind)>) {
-        if self
-            .sealed
-            .iter()
-            .any(|c| matches!(c, wire_cache::SealedChunk::External(_)))
-        {
+        if self.sealed.iter().any(|c| matches!(c, wire_cache::SealedChunk::External(_))) {
             let m = self.head.len();
-            pieces.push((
-                &WireBytes::joined_whole(self)[m..m + self.messages_len],
-                wire_plan::Kind::Message,
-            ));
+            pieces.push((&WireBytes::joined_whole(self)[m..m + self.messages_len], wire_plan::Kind::Message));
             return;
         }
         for (i, chunk) in self.sealed.iter().enumerate() {
@@ -3493,29 +3083,17 @@ impl Stream for JoinedParts {
                     continue;
                 }
                 return match &j.sealed[idx] {
-                    wire_cache::SealedChunk::Plain(id, t) => ready_part(
-                        Bytes::from_owner(JoinedChunk::Sealed(Arc::clone(t))),
-                        Some(*id),
-                    ),
-                    wire_cache::SealedChunk::External(e) if this.by_ref && e.is_wire_store() => {
-                        ready_part(Bytes::new(), Some(e.id()))
-                    }
+                    wire_cache::SealedChunk::Plain(id, t) => ready_part(Bytes::from_owner(JoinedChunk::Sealed(Arc::clone(t))), Some(*id)),
+                    wire_cache::SealedChunk::External(e) if this.by_ref && e.is_wire_store() => ready_part(Bytes::new(), Some(e.id())),
                     wire_cache::SealedChunk::External(e) => ready_part(this.read_external(e), None),
                 };
             }
             match rel - sealed_steps {
-                0 if !j.messages_tail.is_empty() && !j.sealed.is_empty() => {
-                    return ready_part(Bytes::from_static(b","), None);
-                }
+                0 if !j.messages_tail.is_empty() && !j.sealed.is_empty() => return ready_part(Bytes::from_static(b","), None),
                 1 if !j.messages_tail.is_empty() => {
-                    return ready_part(
-                        Bytes::from_owner(JoinedChunk::MessagesTail(Arc::clone(&j.messages_tail))),
-                        None,
-                    );
+                    return ready_part(Bytes::from_owner(JoinedChunk::MessagesTail(Arc::clone(&j.messages_tail))), None);
                 }
-                2 if !j.tail.is_empty() => {
-                    return ready_part(Bytes::from_owner(JoinedChunk::Tail(j)), None);
-                }
+                2 if !j.tail.is_empty() => return ready_part(Bytes::from_owner(JoinedChunk::Tail(j)), None),
                 0..=2 => {}
                 _ => return Poll::Ready(None),
             }
@@ -3590,13 +3168,7 @@ impl PreparedWire {
     #[must_use]
     pub fn spliced(body: String, flags: SplicedWire) -> Self {
         let model = (!body.is_empty())
-            .then(|| {
-                serde_json::from_str::<Value>(&body)
-                    .ok()?
-                    .get("model")?
-                    .as_str()
-                    .map(str::to_owned)
-            })
+            .then(|| serde_json::from_str::<Value>(&body).ok()?.get("model")?.as_str().map(str::to_owned))
             .flatten()
             .unwrap_or_default();
         let openai = openai_responses::is_openai_model(&model);
@@ -3633,16 +3205,12 @@ impl PreparedWire {
         match self.thread.as_ref().unwrap_or(&self.body) {
             WireBytes::Whole(b) => Bytes::from_owner(SharedBody(Arc::clone(b))).into(),
             WireBytes::Joined(j) => RequestBody::shared(Arc::new(JoinedSource(Arc::clone(j)))),
-            WireBytes::Plan(p) => {
-                RequestBody::shared(Arc::new(wire_plan::Source::from(Arc::clone(p))))
-            }
+            WireBytes::Plan(p) => RequestBody::shared(Arc::new(wire_plan::Source::from(Arc::clone(p)))),
         }
     }
     fn contiguous_request_body(&self) -> RequestBody {
         match self.thread.as_ref().unwrap_or(&self.body) {
-            WireBytes::Joined(j) if j.whole.get().is_some() => {
-                Bytes::from_owner(JoinedChunk::Whole(Arc::clone(j))).into()
-            }
+            WireBytes::Joined(j) if j.whole.get().is_some() => Bytes::from_owner(JoinedChunk::Whole(Arc::clone(j))).into(),
             WireBytes::Joined(j) => Bytes::from(j.concat()).into(),
             _ => self.request_body(),
         }
@@ -3652,16 +3220,8 @@ impl PreparedWire {
             return Box::new(p.pieces());
         }
         let mut cuts = vec![(self.messages.clone(), wire_plan::Kind::Message)];
-        cuts.extend(
-            self.system
-                .iter()
-                .map(|s| (s.range.clone(), wire_plan::Kind::System)),
-        );
-        cuts.extend(
-            self.tools
-                .iter()
-                .map(|s| (s.range.clone(), wire_plan::Kind::Tools)),
-        );
+        cuts.extend(self.system.iter().map(|s| (s.range.clone(), wire_plan::Kind::System)));
+        cuts.extend(self.tools.iter().map(|s| (s.range.clone(), wire_plan::Kind::Tools)));
         nanocode_sync::sort::insertion_by(&mut cuts, |a, b| a.0.start.cmp(&b.0.start));
         let (mut pieces, mut from) = (Vec::with_capacity(cuts.len() * 2 + 1), 0);
         for (range, kind) in cuts {
@@ -3677,14 +3237,8 @@ impl PreparedWire {
                 pieces.push((self.body.slice(range), kind));
             }
         }
-        pieces.push((
-            self.body.slice(from..self.body.len()),
-            wire_plan::Kind::Literal,
-        ));
-        assert_eq!(
-            pieces.iter().map(|(p, _)| p.len()).sum::<usize>(),
-            self.body.len()
-        );
+        pieces.push((self.body.slice(from..self.body.len()), wire_plan::Kind::Literal));
+        assert_eq!(pieces.iter().map(|(p, _)| p.len()).sum::<usize>(), self.body.len());
         Box::new(pieces.into_iter())
     }
     pub fn durable_input(&self) -> Result<Box<RawValue>, ClaudeError> {
@@ -3699,10 +3253,7 @@ impl PreparedWire {
         let (conversation, sent) = self.digests.unwrap_or_else(|| self.stream_digests());
         let prefix = self.prefix_digest();
         let mut whole = Blake3::new();
-        whole
-            .update(prefix.as_bytes())
-            .update(conversation.as_bytes())
-            .update(sent.as_bytes());
+        whole.update(prefix.as_bytes()).update(conversation.as_bytes()).update(sent.as_bytes());
         Ok(serde_json::value::to_raw_value(&Digest {
             wire: self.wire_name(),
             digest: whole.finalize().to_hex().to_string(),
@@ -3728,15 +3279,11 @@ impl PreparedWire {
                 wire_plan::Kind::System => self.system.as_ref(),
                 wire_plan::Kind::Tools => self.tools.as_ref(),
             };
-            let d = span
-                .and_then(|s| s.digest)
-                .unwrap_or_else(|| nanocode_digest::blake3(piece.as_bytes()));
+            let d = span.and_then(|s| s.digest).unwrap_or_else(|| nanocode_digest::blake3(piece.as_bytes()));
             parts.update(&at.to_le_bytes()).update(d.as_bytes());
         }
         let mut prefix = Blake3::new();
-        prefix
-            .update(literal.finalize().as_bytes())
-            .update(parts.finalize().as_bytes());
+        prefix.update(literal.finalize().as_bytes()).update(parts.finalize().as_bytes());
         prefix.finalize()
     }
     #[must_use]
@@ -3749,19 +3296,14 @@ impl PreparedWire {
         serde_json::from_str::<Digest>(recorded).is_ok_and(|d| {
             d.wire == self.wire_name()
                 && d.conversation.is_some_and(|rec| {
-                    self.digests
-                        .is_some_and(|(c, _)| rec == c.to_hex().as_str())
-                        || rec == self.stream_digests().0.to_hex().as_str()
+                    self.digests.is_some_and(|(c, _)| rec == c.to_hex().as_str()) || rec == self.stream_digests().0.to_hex().as_str()
                 })
         })
     }
     fn stream_digests(&self) -> (Hash, Hash) {
         assert!(!self.planned());
         let (mut hasher, mut markers, mut kept_bytes) = (Blake3::new(), Blake3::new(), 0_u64);
-        for (mut rest, _) in self
-            .pieces()
-            .filter(|(_, k)| *k == wire_plan::Kind::Message)
-        {
+        for (mut rest, _) in self.pieces().filter(|(_, k)| *k == wire_plan::Kind::Message) {
             while let Some((kept, after)) = cache_marker(rest) {
                 hasher.update(kept.as_bytes());
                 kept_bytes += kept.len() as u64;
@@ -3856,14 +3398,8 @@ fn api_body<M: WireMessage>(
     let owned_tools = (cached_tools.is_none() && !tools.is_empty())
         .then(|| serde_json::value::to_raw_value(tools))
         .transpose()?;
-    let system_raw = cached_system
-        .as_ref()
-        .map(|e| &*e.raw)
-        .or(owned_system.as_deref());
-    let tools_raw = cached_tools
-        .as_ref()
-        .map(|e| &*e.raw)
-        .or(owned_tools.as_deref());
+    let system_raw = cached_system.as_ref().map(|e| &*e.raw).or(owned_system.as_deref());
+    let tools_raw = cached_tools.as_ref().map(|e| &*e.raw).or(owned_tools.as_deref());
     let encode = |m: &Message| serde_json::to_string(m).map_err(ClaudeError::from);
     let fields = serde_json::to_string(&Head {
         model: &head.model,
@@ -3882,19 +3418,11 @@ fn api_body<M: WireMessage>(
         thread,
         stream: streaming,
     })?;
-    let container = head
-        .container
-        .as_deref()
-        .map(serde_json::to_string)
-        .transpose()?;
+    let container = head.container.as_deref().map(serde_json::to_string).transpose()?;
     const SYSTEM: &str = ",\"system\":";
     const OPEN: &str = ",\"messages\":[";
     let fields = &fields[..fields.len() - 1];
-    let opening = [
-        fields,
-        system_raw.map_or("", |_| SYSTEM),
-        system_raw.map_or("", RawValue::get),
-    ];
+    let opening = [fields, system_raw.map_or("", |_| SYSTEM), system_raw.map_or("", RawValue::get)];
     let start = opening.iter().map(|p| p.len()).sum::<usize>() + OPEN.len();
     let tail = [
         container.as_ref().map_or("", |_| "\"container\":"),
@@ -3946,8 +3474,7 @@ fn api_body<M: WireMessage>(
         })
     };
     let Some(cache) = cache else {
-        let mut whole =
-            String::with_capacity(start + tail_len + messages.len().saturating_mul(256));
+        let mut whole = String::with_capacity(start + tail_len + messages.len().saturating_mul(256));
         opening.iter().for_each(|p| whole.push_str(p));
         whole.push_str(OPEN);
         let (mut rh, mut sh) = (Blake3::new(), Blake3::new());
@@ -3973,10 +3500,7 @@ fn api_body<M: WireMessage>(
             digests: Some((rh.finalize(), sh.finalize())),
         });
     };
-    let mut cached = cache
-        .body()
-        .or_else(|| cache.planted_body_for_seed(messages))
-        .unwrap_or_default();
+    let mut cached = cache.body().or_else(|| cache.planted_body_for_seed(messages)).unwrap_or_default();
     let store = cache.chunk_store();
     let mut at = cached.truncate(cached.known_stamped(messages, stamp));
     while at < messages.len() {
@@ -4033,23 +3557,13 @@ fn resumed_hashed<M: WireMessage>(
     encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
 ) -> Result<wire_cache::Hashed, ClaudeError> {
     let known = prev.known_stamped(messages, stamp);
-    let fresh = messages[known..]
-        .iter()
-        .map(|m| m.digests(encode))
-        .collect::<Result<Vec<_>, _>>()?;
+    let fresh = messages[known..].iter().map(|m| m.digests(encode)).collect::<Result<Vec<_>, _>>()?;
     let shared = prev.shared(known, &fresh);
     let filled = messages[prev.missing(shared, known)]
         .iter()
         .map(|m| m.digests(encode))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(prev.resume(
-        shared,
-        known,
-        messages[known..].iter().map(WireMessage::wire_id),
-        filled,
-        fresh,
-        stamp,
-    ))
+    Ok(prev.resume(shared, known, messages[known..].iter().map(WireMessage::wire_id), filled, fresh, stamp))
 }
 
 fn planned_body<M: WireMessage>(
@@ -4060,12 +3574,7 @@ fn planned_body<M: WireMessage>(
     encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
 ) -> Result<WireBody, ClaudeError> {
     assert!(parts.messages.is_empty());
-    let hashed = resumed_hashed(
-        cache.seeded_hashed(messages, encode)?,
-        messages,
-        stamp,
-        encode,
-    )?;
+    let hashed = resumed_hashed(cache.seeded_hashed(messages, encode)?, messages, stamp, encode)?;
     parts.messages = messages
         .iter()
         .map(|m| match m.planned() {
@@ -4089,14 +3598,8 @@ fn planned_body<M: WireMessage>(
     let range = plan.messages_start()..plan.messages_end();
     assert!(range.end <= plan.length());
     Ok(WireBody {
-        system: plan.system_range().map(|r| Encoding {
-            range: r,
-            digest: sd,
-        }),
-        tools: plan.tools_range().map(|r| Encoding {
-            range: r,
-            digest: td,
-        }),
+        system: plan.system_range().map(|r| Encoding { range: r, digest: sd }),
+        tools: plan.tools_range().map(|r| Encoding { range: r, digest: td }),
         body: WireBytes::Plan(Arc::new(plan)),
         messages: range,
         digests: Some(conv),
@@ -4121,10 +3624,7 @@ fn cache_marker(json: &str) -> Option<(&str, &str)> {
         let end = val + json[val..].find('}')? + 1;
         match json.as_bytes()[..at].last() {
             Some(b',') => return Some((&json[..at - 1], &json[end..])),
-            Some(b'{') => {
-                let after = &json[end..];
-                return Some((&json[..at], after.strip_prefix(',').unwrap_or(after)));
-            }
+            Some(b'{') => return Some((&json[..at], (&json[end..]).strip_prefix(',').unwrap_or(&json[end..]))),
             _ => from = val,
         }
     }
@@ -4139,11 +3639,8 @@ pub type ClaudeStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ClaudeErro
 pub trait ToolFuture: Future + nanocode_platform::MaybeSend {}
 impl<T: Future + nanocode_platform::MaybeSend> ToolFuture for T {}
 
-fn scrub_credentials(mut text: String, credentials: &[String]) -> String {
-    for credential in credentials {
-        text = text.replace(credential, "[redacted]");
-    }
-    text
+fn scrub_credentials(text: String, credentials: &[String]) -> String {
+    credentials.iter().fold(text, |t, c| t.replace(c.as_str(), "[redacted]"))
 }
 
 fn redact_error(error: ClaudeError, credentials: &[String]) -> ClaudeError {
@@ -4178,8 +3675,7 @@ trait EventDecoder {
         ClaudeError::IncompleteStream
     }
 
-    fn decode(&mut self, sse: &SseState, frame: &Frame)
-    -> Result<Option<StreamEvent>, ClaudeError>;
+    fn decode(&mut self, sse: &SseState, frame: &Frame) -> Result<Option<StreamEvent>, ClaudeError>;
 }
 
 struct MessagesDecoder {
@@ -4205,11 +3701,7 @@ impl MessagesDecoder {
 }
 
 impl EventDecoder for MessagesDecoder {
-    fn decode(
-        &mut self,
-        sse: &SseState,
-        frame: &Frame,
-    ) -> Result<Option<StreamEvent>, ClaudeError> {
+    fn decode(&mut self, sse: &SseState, frame: &Frame) -> Result<Option<StreamEvent>, ClaudeError> {
         let mut event = match sse.decode(frame)? {
             StreamEvent::Other | StreamEvent::Ping => return Ok(None),
             StreamEvent::Error { error } => {
@@ -4221,9 +3713,7 @@ impl EventDecoder for MessagesDecoder {
             event => event,
         };
         match &mut event {
-            StreamEvent::ContentBlockStart { content_block, .. } => {
-                self.decode_block(content_block)
-            }
+            StreamEvent::ContentBlockStart { content_block, .. } => self.decode_block(content_block),
             StreamEvent::MessageStart { message } => self.decode_message(message),
             _ => {}
         }
@@ -4272,18 +3762,14 @@ impl SseState {
         Box::pin(stream::unfold(Some((self, decoder)), |state| async move {
             let (mut sse, mut decoder) = state?;
             let event = match sse.next_event(&mut decoder).await {
-                Err(ClaudeError::IncompleteStream) if matches!(sse.input, SseInput::Empty) => {
-                    Err(D::empty_error())
-                }
+                Err(ClaudeError::IncompleteStream) if matches!(sse.input, SseInput::Empty) => Err(D::empty_error()),
                 Err(e) => Err(redact_error(e, &sse.credentials)),
                 ok => ok,
             };
             let next = match &event {
                 Ok(StreamEvent::MessageStop) => {
                     let mut body = sse.response;
-                    nanocode_platform::spawn(async move {
-                        while let Some(Ok(_)) = body.next().await {}
-                    });
+                    nanocode_platform::spawn(async move { while let Some(Ok(_)) = body.next().await {} });
                     None
                 }
                 Err(_) => None,
@@ -4293,10 +3779,7 @@ impl SseState {
         }))
     }
 
-    async fn next_event<D: EventDecoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<StreamEvent, ClaudeError> {
+    async fn next_event<D: EventDecoder>(&mut self, decoder: &mut D) -> Result<StreamEvent, ClaudeError> {
         loop {
             if let Some(event) = decoder.pending() {
                 return Ok(event);
@@ -4329,11 +3812,7 @@ impl SseState {
         }
     }
 
-    fn new(
-        response: transport::HttpBody,
-        credentials: Vec<String>,
-        events: Option<Box<dyn layer::EventHook>>,
-    ) -> Self {
+    fn new(response: transport::HttpBody, credentials: Vec<String>, events: Option<Box<dyn layer::EventHook>>) -> Self {
         Self {
             credentials,
             response,
@@ -4351,18 +3830,11 @@ impl SseState {
             FrameData::Joined(s) => Ok(s),
         }
     }
-    fn handled_event(
-        &mut self,
-        frame: &Frame,
-    ) -> Result<Option<layer::BoxFuture<'static, Result<(), layer::Error>>>, ClaudeError> {
+    fn handled_event(&mut self, frame: &Frame) -> Result<Option<layer::BoxFuture<'static, Result<(), layer::Error>>>, ClaudeError> {
         let Some(events) = self.events.as_mut() else {
             return Ok(None);
         };
-        let name = frame
-            .event_name
-            .clone()
-            .map(|r| sse_utf8(&self.buf.bytes, r))
-            .transpose()?;
+        let name = frame.event_name.clone().map(|r| sse_utf8(&self.buf.bytes, r)).transpose()?;
         let data = match &frame.data {
             FrameData::Line(r) => sse_utf8(&self.buf.bytes, r.clone())?,
             FrameData::Joined(s) => s,
@@ -4391,8 +3863,7 @@ impl SseState {
                 }
                 b.skip_lf = false;
             }
-            let delim =
-                memchr::memchr2(b'\n', b'\r', &b.bytes[b.scan_start..]).map(|o| b.scan_start + o);
+            let delim = memchr::memchr2(b'\n', b'\r', &b.bytes[b.scan_start..]).map(|o| b.scan_start + o);
             let pending = delim.map_or(b.bytes.len(), |i| i + 1) - b.cursor;
             if pending + b.frame_bytes > MAX_SSE_FRAME_BYTES {
                 return Err(proto("SSE frame exceeds 32 MiB"));
@@ -4434,17 +3905,10 @@ impl SseState {
                 b"data" => match &mut b.data {
                     None => b.data = Some(FrameData::Line(val)),
                     Some(FrameData::Line(first)) => {
-                        let joined = format!(
-                            "{}\n{}",
-                            sse_utf8(&b.bytes, first.clone())?,
-                            sse_utf8(&b.bytes, val)?
-                        );
+                        let joined = format!("{}\n{}", sse_utf8(&b.bytes, first.clone())?, sse_utf8(&b.bytes, val)?);
                         b.data = Some(FrameData::Joined(joined));
                     }
-                    Some(FrameData::Joined(joined)) => {
-                        joined.push('\n');
-                        joined.push_str(sse_utf8(&b.bytes, val)?);
-                    }
+                    Some(FrameData::Joined(joined)) => joined.push_str(&format!("\n{}", sse_utf8(&b.bytes, val)?)),
                 },
                 _ => {}
             }
@@ -4485,26 +3949,10 @@ impl ToolKind {
             Self::Mcp(_) => "mcp_tool_use",
         }
     }
-    fn into_block(
-        self,
-        id: String,
-        name: String,
-        input: RawInput,
-        extra: BTreeMap<String, Value>,
-    ) -> ContentBlock {
+    fn into_block(self, id: String, name: String, input: RawInput, extra: BTreeMap<String, Value>) -> ContentBlock {
         match self {
-            Self::Client => ContentBlock::ToolUse {
-                id,
-                name,
-                input,
-                extra,
-            },
-            Self::Server => ContentBlock::ServerToolUse {
-                id,
-                name,
-                input,
-                extra,
-            },
+            Self::Client => ContentBlock::ToolUse { id, name, input, extra },
+            Self::Server => ContentBlock::ServerToolUse { id, name, input, extra },
             Self::Mcp(server_name) => ContentBlock::McpToolUse {
                 id,
                 name,
@@ -4546,9 +3994,20 @@ impl BlockAccumulator {
             Self::Other(b) => b.kind_str(),
         }
     }
-    fn canonical_object(
-        fragments: String,
-    ) -> Result<RawInput, (String, Option<serde_json::Error>)> {
+    fn raw_tool(kind: ToolKind, id: String, name: String, initial: RawInput, fragments: String, extra: BTreeMap<String, Value>) -> Self {
+        Self::Tool {
+            kind,
+            id,
+            name,
+            initial,
+            fragments,
+            extra,
+        }
+    }
+    fn new_tool(kind: ToolKind, id: String, name: String, initial: RawInput, extra: BTreeMap<String, Value>) -> Self {
+        Self::raw_tool(kind, id, name, initial, String::new(), extra)
+    }
+    fn canonical_object(fragments: String) -> Result<RawInput, (String, Option<serde_json::Error>)> {
         match serde_json::from_str::<Value>(&fragments) {
             Ok(v) if v.is_object() => {
                 drop(fragments);
@@ -4573,11 +4032,7 @@ impl BlockAccumulator {
             } => {
                 thinking.shrink_to_fit();
                 signature.shrink_to_fit();
-                Self::Thinking {
-                    thinking,
-                    signature,
-                    extra,
-                }
+                Self::Thinking { thinking, signature, extra }
             }
             Self::Tool {
                 kind,
@@ -4590,25 +4045,11 @@ impl BlockAccumulator {
                 fragments.shrink_to_fit();
                 assert_eq!(fragments.capacity(), fragments.len());
                 if fragments.is_empty() {
-                    return Self::Tool {
-                        kind,
-                        id,
-                        name,
-                        initial,
-                        fragments,
-                        extra,
-                    };
+                    return Self::raw_tool(kind, id, name, initial, fragments, extra);
                 }
                 match Self::canonical_object(fragments) {
                     Ok(input) => Self::Other(kind.into_block(id, name, input, extra)),
-                    Err((fragments, _)) => Self::Tool {
-                        kind,
-                        id,
-                        name,
-                        initial,
-                        fragments,
-                        extra,
-                    },
+                    Err((fragments, _)) => Self::raw_tool(kind, id, name, initial, fragments, extra),
                 }
             }
             other => other,
@@ -4617,15 +4058,7 @@ impl BlockAccumulator {
     fn finish(self) -> Result<ContentBlock, ClaudeError> {
         Ok(match self {
             Self::Text { text, extra } => ContentBlock::Text { text, extra },
-            Self::Thinking {
-                thinking,
-                signature,
-                extra,
-            } => ContentBlock::Thinking {
-                thinking,
-                signature,
-                extra,
-            },
+            Self::Thinking { thinking, signature, extra } => ContentBlock::Thinking { thinking, signature, extra },
             Self::Tool {
                 kind,
                 id,
@@ -4653,12 +4086,8 @@ impl BlockAccumulator {
                             }))
                         }
                         (Err((_, Some(e))), _) => return Err(e.into()),
-                        (Err((_, None)), ToolKind::Server) => {
-                            return Err(proto("server tool input must be a JSON object"));
-                        }
-                        (Err((_, None)), ToolKind::Mcp(_)) => {
-                            return Err(proto("MCP tool input must be a JSON object"));
-                        }
+                        (Err((_, None)), ToolKind::Server) => return Err(proto("server tool input must be a JSON object")),
+                        (Err((_, None)), ToolKind::Mcp(_)) => return Err(proto("MCP tool input must be a JSON object")),
                     }
                 };
                 kind.into_block(id, name, input, extra)
@@ -4668,10 +4097,7 @@ impl BlockAccumulator {
     }
 }
 
-pub async fn collect_stream<S>(
-    first: StreamEvent,
-    mut events: S,
-) -> Result<MessageResponse, ClaudeError>
+pub async fn collect_stream<S>(first: StreamEvent, mut events: S) -> Result<MessageResponse, ClaudeError>
 where
     S: Stream<Item = Result<StreamEvent, ClaudeError>> + Unpin,
 {
@@ -4704,112 +4130,40 @@ impl MessageAccumulator {
     }
     pub fn push(&mut self, event: StreamEvent) -> Result<bool, ClaudeError> {
         match event {
-            StreamEvent::ContentBlockStart {
-                index,
-                content_block,
-            } => {
+            StreamEvent::ContentBlockStart { index, content_block } => {
                 if self.active.contains_key(&index) || self.completed.contains_key(&index) {
                     return Err(proto(format!("duplicate content block {index}")));
                 }
                 let blk = match content_block {
                     ContentBlock::Text { text, extra } => BlockAccumulator::Text { text, extra },
-                    ContentBlock::Thinking {
-                        thinking,
-                        signature,
-                        extra,
-                    } => BlockAccumulator::Thinking {
-                        thinking,
-                        signature,
-                        extra,
-                    },
-                    ContentBlock::ToolUse {
-                        id,
-                        name,
-                        input,
-                        extra,
-                    } => BlockAccumulator::Tool {
-                        kind: ToolKind::Client,
-                        id,
-                        name,
-                        initial: input,
-                        fragments: String::new(),
-                        extra,
-                    },
-                    ContentBlock::ServerToolUse {
-                        id,
-                        name,
-                        input,
-                        extra,
-                    } => BlockAccumulator::Tool {
-                        kind: ToolKind::Server,
-                        id,
-                        name,
-                        initial: input,
-                        fragments: String::new(),
-                        extra,
-                    },
+                    ContentBlock::Thinking { thinking, signature, extra } => BlockAccumulator::Thinking { thinking, signature, extra },
+                    ContentBlock::ToolUse { id, name, input, extra } => BlockAccumulator::new_tool(ToolKind::Client, id, name, input, extra),
+                    ContentBlock::ServerToolUse { id, name, input, extra } => BlockAccumulator::new_tool(ToolKind::Server, id, name, input, extra),
                     ContentBlock::McpToolUse {
                         id,
                         name,
                         server_name,
                         input,
                         extra,
-                    } => BlockAccumulator::Tool {
-                        kind: ToolKind::Mcp(server_name),
-                        id,
-                        name,
-                        initial: input,
-                        fragments: String::new(),
-                        extra,
-                    },
+                    } => BlockAccumulator::new_tool(ToolKind::Mcp(server_name), id, name, input, extra),
                     other => BlockAccumulator::Other(other),
                 };
                 self.active.insert(index, blk);
             }
-            StreamEvent::ContentBlockDelta { index, delta } => {
-                match (self.active.get_mut(&index), delta) {
-                    (
-                        Some(BlockAccumulator::Text { text, .. }),
-                        ContentDelta::TextDelta { text: c },
-                    ) => text.push_str(&c),
-                    (
-                        Some(BlockAccumulator::Text { extra, .. }),
-                        ContentDelta::CitationsDelta { citation },
-                    ) => {
-                        match extra
-                            .entry("citations".to_owned())
-                            .or_insert_with(|| Value::Array(Vec::new()))
-                        {
-                            Value::Array(cs) => cs.push(citation),
-                            _ => return Err(proto("text citations must be an array")),
-                        }
+            StreamEvent::ContentBlockDelta { index, delta } => match (self.active.get_mut(&index), delta) {
+                (Some(BlockAccumulator::Text { text, .. }), ContentDelta::TextDelta { text: c }) => text.push_str(&c),
+                (Some(BlockAccumulator::Text { extra, .. }), ContentDelta::CitationsDelta { citation }) => {
+                    match extra.entry("citations".to_owned()).or_insert_with(|| Value::Array(Vec::new())) {
+                        Value::Array(cs) => cs.push(citation),
+                        _ => return Err(proto("text citations must be an array")),
                     }
-                    (
-                        Some(BlockAccumulator::Tool { fragments, .. }),
-                        ContentDelta::InputJsonDelta { partial_json },
-                    ) => {
-                        fragments.push_str(&partial_json);
-                    }
-                    (
-                        Some(BlockAccumulator::Thinking { thinking, .. }),
-                        ContentDelta::ThinkingDelta { thinking: c },
-                    ) => {
-                        thinking.push_str(&c);
-                    }
-                    (
-                        Some(BlockAccumulator::Thinking { signature, .. }),
-                        ContentDelta::SignatureDelta { signature: c },
-                    ) => {
-                        signature.push_str(&c);
-                    }
-                    (Some(_), ContentDelta::Other) => {
-                        return Err(proto(format!(
-                            "unsupported delta for content block {index}"
-                        )));
-                    }
-                    _ => return Err(proto(format!("unexpected delta for content block {index}"))),
                 }
-            }
+                (Some(BlockAccumulator::Tool { fragments, .. }), ContentDelta::InputJsonDelta { partial_json }) => fragments.push_str(&partial_json),
+                (Some(BlockAccumulator::Thinking { thinking, .. }), ContentDelta::ThinkingDelta { thinking: c }) => thinking.push_str(&c),
+                (Some(BlockAccumulator::Thinking { signature, .. }), ContentDelta::SignatureDelta { signature: c }) => signature.push_str(&c),
+                (Some(_), ContentDelta::Other) => return Err(proto(format!("unsupported delta for content block {index}"))),
+                _ => return Err(proto(format!("unexpected delta for content block {index}"))),
+            },
             StreamEvent::ContentBlockStop { index } => {
                 let blk = self
                     .active
@@ -4823,16 +4177,10 @@ impl MessageAccumulator {
                 self.message.stop_details = delta.stop_details.or(self.message.stop_details.take());
                 let u = &mut self.message.usage;
                 u.input_tokens = usage.input_tokens.unwrap_or(u.input_tokens);
-                u.cache_read_input_tokens = usage
-                    .cache_read_input_tokens
-                    .unwrap_or(u.cache_read_input_tokens);
-                u.cache_creation_input_tokens = usage
-                    .cache_creation_input_tokens
-                    .unwrap_or(u.cache_creation_input_tokens);
+                u.cache_read_input_tokens = usage.cache_read_input_tokens.unwrap_or(u.cache_read_input_tokens);
+                u.cache_creation_input_tokens = usage.cache_creation_input_tokens.unwrap_or(u.cache_creation_input_tokens);
                 u.output_tokens = usage.output_tokens.unwrap_or(u.output_tokens);
-                u.reasoning_output_tokens = usage
-                    .reasoning_output_tokens
-                    .unwrap_or(u.reasoning_output_tokens);
+                u.reasoning_output_tokens = usage.reasoning_output_tokens.unwrap_or(u.reasoning_output_tokens);
                 u.cost = usage.cost.or(u.cost);
                 u.speed = usage.speed.or(u.speed);
                 u.iterations = usage.iterations;
@@ -4870,10 +4218,7 @@ impl MessageAccumulator {
                 proto("missing final stop_reason")
             });
         };
-        let truncated = matches!(
-            stop_reason,
-            StopReason::MaxTokens | StopReason::ModelContextWindowExceeded
-        );
+        let truncated = matches!(stop_reason, StopReason::MaxTokens | StopReason::ModelContextWindowExceeded);
         for (index, blk) in active {
             if stop_reason == StopReason::Refusal {
                 continue;
@@ -4881,12 +4226,7 @@ impl MessageAccumulator {
             let ok = truncated
                 && matches!(
                     blk,
-                    BlockAccumulator::Text { .. }
-                        | BlockAccumulator::Thinking { .. }
-                        | BlockAccumulator::Tool {
-                            kind: ToolKind::Client,
-                            ..
-                        }
+                    BlockAccumulator::Text { .. } | BlockAccumulator::Thinking { .. } | BlockAccumulator::Tool { kind: ToolKind::Client, .. }
                 );
             if !ok {
                 return Err(proto(format!(
@@ -4900,10 +4240,7 @@ impl MessageAccumulator {
         if completed.keys().copied().ne(0..completed.len()) {
             return Err(proto("non-contiguous content block indices"));
         }
-        message.content = completed
-            .into_values()
-            .map(BlockAccumulator::finish)
-            .collect::<Result<Vec<_>, _>>()?;
+        message.content = completed.into_values().map(BlockAccumulator::finish).collect::<Result<Vec<_>, _>>()?;
         Ok(message)
     }
 }
@@ -4925,11 +4262,7 @@ impl CompactedHistory {
         }
     }
 }
-pub fn compact_history(
-    history: &[Message],
-    keep_recent: usize,
-    summary: impl Into<String>,
-) -> CompactedHistory {
+pub fn compact_history(history: &[Message], keep_recent: usize, summary: impl Into<String>) -> CompactedHistory {
     let mut start = history.len().saturating_sub(keep_recent);
     if start < history.len() {
         while start > 0 && !is_user_turn_start(&history[start]) {
@@ -4950,20 +4283,12 @@ pub fn compact_history(
 #[doc(hidden)]
 pub fn strip_thinking(messages: &mut Vec<Message>) {
     messages.retain_mut(|m| {
-        m.content.retain(|b| {
-            !matches!(
-                b,
-                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-            )
-        });
+        m.content
+            .retain(|b| !matches!(b, ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }));
         !m.content.is_empty()
     });
 }
 #[doc(hidden)]
 pub fn is_user_turn_start(message: &Message) -> bool {
-    message.role == Role::User
-        && !message
-            .content
-            .iter()
-            .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+    message.role == Role::User && !message.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. }))
 }

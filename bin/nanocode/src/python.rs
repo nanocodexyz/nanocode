@@ -1,3 +1,5 @@
+use nanocode_compression::xz::{Action, Status, Stream};
+use psh_engine::util::{BlockingOptions, LocalBoxFuture, Mode, SyncCtx, UtilCtx, UtilEntry};
 #[cfg(unix)]
 use std::os::unix::{
     ffi::OsStrExt,
@@ -14,17 +16,12 @@ use std::{
     thread,
     time::Duration,
 };
-
-use nanocode_compression::xz::{Action, Status, Stream};
-use psh_engine::util::{BlockingOptions, LocalBoxFuture, Mode, SyncCtx, UtilCtx, UtilEntry};
-
 pub const UTILITY: UtilEntry = UtilEntry {
     names: &["python3", "python"],
     mode: Mode::SandboxOnly,
     destructive: false,
     run: utility,
 };
-
 const PROGRAM: &str = "nanocode-python";
 const DIGEST: Option<&str> = option_env!("NANOCODE_PYTHON_SHA256");
 const RELEASE: &str = "https://github.com/nanocodexyz/nanocode/releases/download/nanocode-cli";
@@ -32,11 +29,9 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 const UNPACK_CHUNK: usize = 1 << 20;
 const PIPE_CAPACITY: usize = 1 << 16;
-
 fn utility<'a>(ctx: &'a mut UtilCtx<'_>, argv: &'a [Vec<u8>]) -> LocalBoxFuture<'a, i32> {
     Box::pin(ctx.run_blocking(BlockingOptions { stdin: true }, argv.to_vec(), body))
 }
-
 fn body(ctx: &mut SyncCtx, argv: Vec<Vec<u8>>) -> i32 {
     ctx.no_replay();
     let Some(native) = ctx.files().native() else {
@@ -80,11 +75,7 @@ fn body(ctx: &mut SyncCtx, argv: Vec<Vec<u8>>) -> i32 {
     let stdout = forward(child.stdout.take(), ctx.writer(1));
     let stderr = forward(child.stderr.take(), ctx.writer(2));
     let stop = ctx.canceller();
-    let status = if feed(ctx, &mut child, &*stop) {
-        None
-    } else {
-        wait(&mut child, &*stop)
-    };
+    let status = if feed(ctx, &mut child, &*stop) { None } else { wait(&mut child, &*stop) };
     let Some(status) = status else {
         drop(child.kill());
         drop(child.wait());
@@ -100,23 +91,18 @@ fn body(ctx: &mut SyncCtx, argv: Vec<Vec<u8>>) -> i32 {
         }
     }
 }
-
 fn os(bytes: &[u8]) -> OsString {
     #[cfg(unix)]
     return std::ffi::OsStr::from_bytes(bytes).to_owned();
     #[cfg(not(unix))]
     String::from_utf8_lossy(bytes).into_owned().into()
 }
-
 fn exit_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
-    return status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
+    return status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
     #[cfg(not(unix))]
     status.code().unwrap_or(1)
 }
-
 fn executable(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     return fs::set_permissions(path, fs::Permissions::from_mode(0o755));
@@ -126,11 +112,7 @@ fn executable(path: &Path) -> std::io::Result<()> {
         Ok(())
     }
 }
-
-fn forward(
-    pipe: Option<impl Read + Send + 'static>,
-    mut writer: psh_engine::util::SyncWriter,
-) -> thread::JoinHandle<()> {
+fn forward(pipe: Option<impl Read + Send + 'static>, mut writer: psh_engine::util::SyncWriter) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let Some(mut pipe) = pipe else { return };
         let mut buf = vec![0; PIPE_CAPACITY];
@@ -145,7 +127,6 @@ fn forward(
         }
     })
 }
-
 fn feed(ctx: &mut SyncCtx, child: &mut Child, stop: &dyn Fn() -> bool) -> bool {
     let Some(mut pipe) = child.stdin.take() else {
         return false;
@@ -193,7 +174,6 @@ fn feed(ctx: &mut SyncCtx, child: &mut Child, stop: &dyn Fn() -> bool) -> bool {
         }
     }
 }
-
 fn wait(child: &mut Child, stop: &dyn Fn() -> bool) -> Option<std::io::Result<ExitStatus>> {
     loop {
         match child.try_wait() {
@@ -207,16 +187,16 @@ fn wait(child: &mut Child, stop: &dyn Fn() -> bool) -> Option<std::io::Result<Ex
         thread::sleep(CANCEL_POLL);
     }
 }
-
 fn program() -> Result<PathBuf, String> {
     let suffix = std::env::consts::EXE_SUFFIX;
     let Some(digest) = DIGEST else {
         let beside = std::env::current_exe()
             .map_err(|e| e.to_string())?
             .with_file_name(format!("{PROGRAM}{suffix}"));
-        return beside.is_file().then_some(beside).ok_or_else(|| {
-            format!("this build of nanocode has no Python: build {PROGRAM} beside it (cargo build -p nanocode-python-cli)")
-        });
+        return beside
+            .is_file()
+            .then_some(beside)
+            .ok_or_else(|| format!("this build of nanocode has no Python: build {PROGRAM} beside it (cargo build -p nanocode-python-cli)"));
     };
     let dir = nanocode_home::AgentHome::from_env()
         .map_err(|e| e.to_string())?
@@ -242,7 +222,6 @@ fn program() -> Result<PathBuf, String> {
     }
     Ok(path)
 }
-
 fn fetch(url: &str, digest: &str) -> Result<Vec<u8>, String> {
     let resp = nanocode_http::blocking::Client::builder()
         .timeout(DOWNLOAD_TIMEOUT)
@@ -252,19 +231,13 @@ fn fetch(url: &str, digest: &str) -> Result<Vec<u8>, String> {
         .and_then(nanocode_http::blocking::Response::bytes)
         .map_err(|e| e.to_string())?;
     let bytes = unpack(&resp).map_err(|e| format!("it is not an xz stream ({e:?})"))?;
-    let found: String = nanocode_tempo::sha256(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let found: String = nanocode_tempo::sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     if found == digest {
         Ok(bytes)
     } else {
-        Err(format!(
-            "its SHA-256 is {found}, not the {digest} this nanocode was built with"
-        ))
+        Err(format!("its SHA-256 is {found}, not the {digest} this nanocode was built with"))
     }
 }
-
 fn unpack(mut packed: &[u8]) -> Result<Vec<u8>, nanocode_compression::xz::Error> {
     let mut stream = Stream::stream_decoder(u64::MAX);
     let mut bytes = Vec::new();

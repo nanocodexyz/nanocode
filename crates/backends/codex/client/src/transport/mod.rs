@@ -24,15 +24,10 @@ pub(crate) use wire::OutgoingRequest;
 
 use std::{fmt, str::FromStr};
 
-pub use crate::client::tower::attempt::{
-    TransportStats, TransportStatsDelta, TransportStatsSnapshot,
-};
+pub use crate::client::tower::attempt::{TransportStats, TransportStatsDelta, TransportStatsSnapshot};
 #[doc(hidden)]
 pub use chat::translate_for_sim;
-pub use chat::{
-    ChatGateway, DEFAULT_STALL_TIMEOUT, OPENCODE_GO_API_BASE_URL, OPENCODE_SESSION,
-    OPENROUTER_API_BASE_URL,
-};
+pub use chat::{ChatGateway, DEFAULT_STALL_TIMEOUT, OPENCODE_GO_API_BASE_URL, OPENCODE_SESSION, OPENROUTER_API_BASE_URL};
 pub use endpoint::{ApiFormat, EndpointError, models_endpoint};
 pub(crate) use error::RetryReceipt;
 pub use error::{ResponsesError, RetryAdvice, RetryAfter};
@@ -56,15 +51,9 @@ pub(crate) mod idle {
     pub(crate) struct IdleTimer(Option<nanocode_platform::Sleep>);
 
     impl IdleTimer {
-        pub(crate) async fn within<T>(
-            &mut self,
-            timeout: Duration,
-            read: impl Future<Output = T>,
-        ) -> Option<T> {
+        pub(crate) async fn within<T>(&mut self, timeout: Duration, read: impl Future<Output = T>) -> Option<T> {
             let deadline = nanocode_platform::now() + timeout;
-            let sleep = self
-                .0
-                .get_or_insert_with(|| nanocode_platform::Sleep::until(deadline));
+            let sleep = self.0.get_or_insert_with(|| nanocode_platform::Sleep::until(deadline));
             let mut read = std::pin::pin!(read);
             loop {
                 nanocode_sync::select! {
@@ -120,9 +109,7 @@ impl FromStr for ResponsesTransport {
         match value {
             "websocket" | "ws" => Ok(Self::WebSocket),
             "https" | "http" => Ok(Self::Https),
-            _ => Err(format!(
-                "invalid Responses transport {value:?}; expected websocket or https"
-            )),
+            _ => Err(format!("invalid Responses transport {value:?}; expected websocket or https")),
         }
     }
 }
@@ -150,9 +137,7 @@ impl FromStr for ResponsesHistory {
         match value {
             "incremental" => Ok(Self::Incremental),
             "full-replay" | "replay" => Ok(Self::FullReplay),
-            _ => Err(format!(
-                "invalid Responses history policy {value:?}; expected incremental or full-replay"
-            )),
+            _ => Err(format!("invalid Responses history policy {value:?}; expected incremental or full-replay")),
         }
     }
 }

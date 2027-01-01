@@ -57,8 +57,7 @@ pub fn lend() -> Option<Lent> {
 static HOST: OnceLock<&'static dyn Host> = OnceLock::new();
 
 pub fn install(host: &'static dyn Host) -> std::io::Result<()> {
-    HOST.set(host)
-        .map_err(|_| std::io::Error::other("a platform host is already installed"))
+    HOST.set(host).map_err(|_| std::io::Error::other("a platform host is already installed"))
 }
 
 pub fn host() -> Option<&'static dyn Host> {
@@ -79,11 +78,7 @@ pub fn build() -> Option<String> {
 
 pub fn executable_build() -> Option<String> {
     let executable = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
-    let modified = executable
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
+    let modified = executable.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(format!("{}-{}", executable.len(), modified.as_nanos()))
 }
 
@@ -120,9 +115,7 @@ impl<F: Future> Timed<F> {
                     if let Poll::Ready(output) = future.as_mut().poll(context) {
                         return Poll::Ready(Ok(output));
                     }
-                    Pin::new(&mut delay)
-                        .poll(context)
-                        .map(|()| Err(crate::Elapsed))
+                    Pin::new(&mut delay).poll(context).map(|()| Err(crate::Elapsed))
                 })
                 .await
             }
@@ -140,10 +133,7 @@ impl<F: Future> Timed<F> {
     }
 }
 
-pub fn timeout<F: Future>(
-    duration: Duration,
-    future: F,
-) -> impl Future<Output = Result<F::Output, crate::Elapsed>> {
+pub fn timeout<F: Future>(duration: Duration, future: F) -> impl Future<Output = Result<F::Output, crate::Elapsed>> {
     let timed = match host() {
         Some(host) => Timed::Host(future, host.sleep(duration)),
         None => Timed::Executor(future, nanocode_executor::sleep(duration)),
@@ -163,15 +153,9 @@ pub fn sleep_until(deadline: Instant) -> impl Future<Output = ()> + Send + 'stat
     }
 }
 
-pub fn timeout_at<F: Future>(
-    deadline: Instant,
-    future: F,
-) -> impl Future<Output = Result<F::Output, crate::Elapsed>> {
+pub fn timeout_at<F: Future>(deadline: Instant, future: F) -> impl Future<Output = Result<F::Output, crate::Elapsed>> {
     let timed = match host() {
-        Some(host) => Timed::Host(
-            future,
-            host.sleep(deadline.saturating_duration_since(host.now())),
-        ),
+        Some(host) => Timed::Host(future, host.sleep(deadline.saturating_duration_since(host.now()))),
         None => Timed::Executor(future, nanocode_executor::sleep_until(deadline)),
     };
     timed.run()
@@ -229,9 +213,7 @@ pub struct TryCurrentError;
 
 impl std::fmt::Display for TryCurrentError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(
-            "there is no reactor running, must be called from the context of a nanocode runtime",
-        )
+        formatter.write_str("there is no reactor running, must be called from the context of a nanocode runtime")
     }
 }
 
@@ -248,9 +230,7 @@ impl Handle {
         if let Some(host) = host() {
             return Ok(Self::Host(host));
         }
-        nanocode_executor::Handle::try_current()
-            .map(Self::Executor)
-            .map_err(|_| TryCurrentError)
+        nanocode_executor::Handle::try_current().map(Self::Executor).map_err(|_| TryCurrentError)
     }
 
     pub fn enter(&self) -> Option<nanocode_executor::EnterGuard<'_>> {
@@ -281,9 +261,7 @@ pub fn spawn(future: impl Future<Output = ()> + Send + 'static) {
 
 #[inline]
 #[track_caller]
-pub fn spawn_task<T: Send + 'static>(
-    future: impl Future<Output = T> + Send + 'static,
-) -> nanocode_executor::JoinHandle<T> {
+pub fn spawn_task<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static) -> nanocode_executor::JoinHandle<T> {
     let future = future.pinned();
     match host() {
         Some(host) => nanocode_executor::spawn_with(future, |driven| host.spawn(driven)),
@@ -321,9 +299,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     nanocode_executor::block_on_io(future)
 }
 
-pub fn spawn_blocking<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> nanocode_executor::JoinHandle<T> {
+pub fn spawn_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> nanocode_executor::JoinHandle<T> {
     let work: Box<dyn FnOnce() -> T + Send + 'static> = Box::new(work);
     match host().filter(|host| host.drives_blocking()) {
         Some(host) => nanocode_executor::spawn_with(async move { work() }.pinned(), |driven| {

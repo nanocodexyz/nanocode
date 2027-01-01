@@ -3,16 +3,13 @@ use crate::ui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-
 const TOP_K: usize = 256;
-
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     start: u32,
     len: u32,
     name_start: u32,
 }
-
 #[derive(Clone, Debug, Default)]
 pub struct FileFinder {
     files: Vec<String>,
@@ -27,13 +24,11 @@ pub struct FileFinder {
     selected: usize,
     listing: bool,
 }
-
 impl FileFinder {
     #[must_use]
     pub fn new(files: Vec<String>) -> Self {
         Self::with_choices(files, Vec::new())
     }
-
     #[must_use]
     pub fn with_choices(mut files: Vec<String>, mut choices: Vec<String>) -> Self {
         files.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
@@ -84,22 +79,18 @@ impl FileFinder {
         finder.refresh("", false);
         finder
     }
-
     #[must_use]
     pub const fn len(&self) -> usize {
         self.files.len()
     }
-
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
-
     #[must_use]
     pub fn query(&self) -> &str {
         &self.query
     }
-
     pub fn set_query(&mut self, query: &str) {
         if self.query == query {
             return;
@@ -109,44 +100,34 @@ impl FileFinder {
         } else {
             query.to_lowercase()
         };
-        let narrowed =
-            !self.normalized_query.is_empty() && normalized.starts_with(&self.normalized_query);
+        let narrowed = !self.normalized_query.is_empty() && normalized.starts_with(&self.normalized_query);
         query.clone_into(&mut self.query);
         self.normalized_query = normalized;
         let q = self.normalized_query.clone();
         self.refresh(&q, narrowed);
     }
-
     #[must_use]
     pub const fn matches(&self) -> usize {
         self.matches.len()
     }
-
     #[must_use]
     pub fn selected(&self) -> Option<&str> {
         Some(self.path_at(*self.matches.get(self.selected)?))
     }
-
     #[must_use]
     pub fn selected_choice(&self) -> Option<usize> {
-        self.matches
-            .get(self.selected)
-            .copied()
-            .filter(|&i| i < self.choice_count)
+        self.matches.get(self.selected).copied().filter(|&i| i < self.choice_count)
     }
-
     pub const fn select_next(&mut self) {
         if !self.matches.is_empty() {
             self.selected = (self.selected + 1) % self.matches.len();
         }
     }
-
     pub const fn select_previous(&mut self) {
         if !self.matches.is_empty() {
             self.selected = (self.selected + self.matches.len() - 1) % self.matches.len();
         }
     }
-
     fn path_at(&self, index: usize) -> &str {
         if index < self.files.len() {
             &self.files[index]
@@ -154,21 +135,14 @@ impl FileFinder {
             &self.folder_entries[index - self.files.len()]
         }
     }
-
     fn entry_str(&self, index: usize) -> (&str, usize) {
         let e = self.entries[index];
         let start = e.start as usize;
         let text = std::str::from_utf8(&self.arena[start..start + e.len as usize]).unwrap_or("");
         (text, e.name_start as usize)
     }
-
     fn refresh(&mut self, query: &str, narrowed: bool) {
-        let _span = nanocode_trace::info_span!(
-            "tui.finder.filter",
-            files = self.files.len(),
-            query.bytes = self.query.len()
-        )
-        .entered();
+        let _span = nanocode_trace::info_span!("tui.finder.filter", files = self.files.len(), query.bytes = self.query.len()).entered();
         if query.is_empty() {
             self.folder_entries.clear();
             self.matches.clear();
@@ -214,7 +188,6 @@ impl FileFinder {
         self.matches.extend(scored.into_iter().map(|(_, i)| i));
         self.selected = 0;
     }
-
     fn list_folder(&mut self, query: &str) -> bool {
         if !query.ends_with('/') {
             return false;
@@ -254,7 +227,6 @@ impl FileFinder {
         self.listing = true;
         true
     }
-
     #[must_use]
     pub fn lines(&self, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
         let offset = (self.selected + 1).saturating_sub(rows);
@@ -269,45 +241,29 @@ impl FileFinder {
                 let folder = path.strip_suffix('/');
                 let trimmed = folder.unwrap_or(path);
                 let (dir, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
-                let name = if folder.is_some() {
-                    format!("{name}/")
-                } else {
-                    name.to_owned()
-                };
+                let name = if folder.is_some() { format!("{name}/") } else { name.to_owned() };
                 let selected = position == self.selected;
                 let name_style = if selected {
-                    Style::default()
-                        .fg(theme.accent())
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(theme.accent()).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.text())
                 };
                 let mut spans = vec![
-                    Span::styled(
-                        if selected { "› " } else { "  " },
-                        Style::default().fg(theme.accent()),
-                    ),
+                    Span::styled(if selected { "› " } else { "  " }, Style::default().fg(theme.accent())),
                     Span::styled(name, name_style),
                 ];
                 if !dir.is_empty() {
-                    spans.push(Span::styled(
-                        format!("  {dir}/"),
-                        Style::default().fg(theme.muted()),
-                    ));
+                    spans.push(Span::styled(format!("  {dir}/"), Style::default().fg(theme.muted())));
                 }
                 Line::from(spans)
             })
             .collect();
         if lines.is_empty() {
-            lines.push(Line::styled(
-                "  no matching files",
-                Style::default().fg(theme.muted()),
-            ));
+            lines.push(Line::styled("  no matching files", Style::default().fg(theme.muted())));
         }
         lines
     }
 }
-
 #[inline]
 const fn byte_bit(byte: u8) -> u64 {
     let shift = match byte {
@@ -328,7 +284,6 @@ const fn byte_bit(byte: u8) -> u64 {
     };
     1_u64 << shift
 }
-
 fn score(path: &str, name_start: usize, query: &str) -> Option<i64> {
     if query.is_empty() {
         return Some(0);
@@ -341,19 +296,14 @@ fn score(path: &str, name_start: usize, query: &str) -> Option<i64> {
         } else {
             path[pos..].find(ch)?
         } + pos;
-        total +=
-            1 + if prev == Some(found.wrapping_sub(1)) && found > 0 {
-                5
+        total += 1
+            + if prev == Some(found.wrapping_sub(1)) && found > 0 { 5 } else { 0 }
+            + if found >= name_start { 3 } else { 0 }
+            + if found == name_start || found > 0 && matches!(bytes[found - 1], b'/' | b'_' | b'-' | b'.') {
+                4
             } else {
                 0
-            } + if found >= name_start { 3 } else { 0 }
-                + if found == name_start
-                    || found > 0 && matches!(bytes[found - 1], b'/' | b'_' | b'-' | b'.')
-                {
-                    4
-                } else {
-                    0
-                };
+            };
         prev = Some(found);
         pos = found + ch.len_utf8();
     }

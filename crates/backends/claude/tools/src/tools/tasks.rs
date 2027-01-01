@@ -58,8 +58,7 @@ impl ClaudeTasks {
     }
 
     pub fn restore(&self, checkpoint: Value) -> Result<(), String> {
-        let cp: Checkpoint = serde_json::from_value(checkpoint)
-            .map_err(|e| format!("invalid task checkpoint: {e}"))?;
+        let cp: Checkpoint = serde_json::from_value(checkpoint).map_err(|e| format!("invalid task checkpoint: {e}"))?;
         if cp.version != 1 {
             return Err("unsupported task checkpoint version".into());
         }
@@ -134,10 +133,7 @@ impl ClaudeTasks {
             if state.tasks.len() >= MAX_TASKS {
                 return Err("session task limit reached".into());
             }
-            let next_id = state
-                .next_id
-                .checked_add(1)
-                .ok_or("task ID limit reached")?;
+            let next_id = state.next_id.checked_add(1).ok_or("task ID limit reached")?;
             let id = next_id.to_string();
             let result = json!({"task": {"id": id, "subject": subject}});
             ensure_output(&result)?;
@@ -170,15 +166,10 @@ impl ClaudeTasks {
             opt_text(fields, "owner")?,
             opt_text(fields, "status")?,
         );
-        if status.is_some_and(|v| !matches!(v, "pending" | "in_progress" | "completed" | "deleted"))
-        {
+        if status.is_some_and(|v| !matches!(v, "pending" | "in_progress" | "completed" | "deleted")) {
             return Err("invalid status".into());
         }
-        let (blocks, blocked_by, changes) = (
-            id_list(fields, "addBlocks")?,
-            id_list(fields, "addBlockedBy")?,
-            parse_meta(fields)?,
-        );
+        let (blocks, blocked_by, changes) = (id_list(fields, "addBlocks")?, id_list(fields, "addBlockedBy")?, parse_meta(fields)?);
         self.state.modify(|state| {
             let original = state.tasks.get(&id).ok_or("task not found")?;
             let old_status = original.status.clone();
@@ -262,10 +253,7 @@ impl ClaudeTasks {
     }
 
     fn todo_write(&self, fields: &Map<String, Value>) -> Result<Value, String> {
-        let todos = fields
-            .get("todos")
-            .and_then(Value::as_array)
-            .ok_or("missing or invalid todos")?;
+        let todos = fields.get("todos").and_then(Value::as_array).ok_or("missing or invalid todos")?;
         validate_todos(todos)?;
         self.state.modify(|state| {
             let res = json!({"oldTodos": state.todos, "newTodos": todos});
@@ -277,10 +265,8 @@ impl ClaudeTasks {
 }
 
 fn check_bytes(value: &impl Serialize, max: usize, err: &str) -> Result<(), String> {
-    if serde_json::to_vec(value).map_err(|e| e.to_string())?.len() > max {
-        return Err(err.into());
-    }
-    Ok(())
+    let v = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    (v.len() <= max).then_some(()).ok_or_else(|| err.into())
 }
 
 fn ensure_output(value: &Value) -> Result<(), String> {
@@ -292,9 +278,7 @@ fn validate_state(state: &State) -> Result<(), String> {
         return Err("session task limit reached".into());
     }
     for (id, task) in &state.tasks {
-        let n = id
-            .parse::<u64>()
-            .map_err(|_| "invalid checkpoint task ID")?;
+        let n = id.parse::<u64>().map_err(|_| "invalid checkpoint task ID")?;
         if n == 0 || n > state.next_id || n.to_string() != *id || task.id != *id {
             return Err("invalid checkpoint task ID watermark or identity".into());
         }
@@ -306,23 +290,18 @@ fn validate_state(state: &State) -> Result<(), String> {
         {
             return Err("checkpoint task text exceeds 8 KiB".into());
         }
-        if !matches!(
-            task.status.as_str(),
-            "pending" | "in_progress" | "completed"
-        ) {
+        if !matches!(task.status.as_str(), "pending" | "in_progress" | "completed") {
             return Err("invalid checkpoint task status".into());
         }
         check_bytes(&task.metadata, MAX_METADATA, "metadata exceeds 16 KiB")?;
-        let bad = task.blocks.iter().any(|t| {
-            t == id
-                || !state
-                    .tasks
-                    .get(t)
-                    .is_some_and(|o| o.blocked_by.contains(id))
-        }) || task
-            .blocked_by
+        let bad = task
+            .blocks
             .iter()
-            .any(|s| s == id || !state.tasks.get(s).is_some_and(|o| o.blocks.contains(id)));
+            .any(|t| t == id || !state.tasks.get(t).is_some_and(|o| o.blocked_by.contains(id)))
+            || task
+                .blocked_by
+                .iter()
+                .any(|s| s == id || !state.tasks.get(s).is_some_and(|o| o.blocks.contains(id)));
         if bad {
             return Err("invalid checkpoint dependency".into());
         }
@@ -341,19 +320,12 @@ fn validate_todos(todos: &[Value]) -> Result<(), String> {
     }
     for todo in todos {
         let obj = todo.as_object().ok_or("todo must be an object")?;
-        if obj.len() != 3
-            || obj
-                .keys()
-                .any(|k| !matches!(k.as_str(), "content" | "status" | "activeForm"))
-        {
+        if obj.len() != 3 || obj.keys().any(|k| !matches!(k.as_str(), "content" | "status" | "activeForm")) {
             return Err("todo must contain only content, status, activeForm".into());
         }
         req_text(obj, "content")?;
         req_text(obj, "activeForm")?;
-        if !matches!(
-            req_text(obj, "status")?,
-            "pending" | "in_progress" | "completed"
-        ) {
+        if !matches!(req_text(obj, "status")?, "pending" | "in_progress" | "completed") {
             return Err("invalid todo status".into());
         }
     }
@@ -365,22 +337,20 @@ fn task_result(task: Option<&Task>) -> Value {
 }
 
 fn list_result(tasks: &BTreeMap<String, Task>) -> Value {
-    let list: Vec<Value> = tasks.values().map(|t| {
-        let mut item = json!({"id": t.id, "subject": t.subject, "status": t.status, "blockedBy": t.blocked_by});
-        if let Some(owner) = &t.owner {
-            item["owner"] = json!(owner);
-        }
-        item
-    }).collect();
+    let list: Vec<Value> = tasks
+        .values()
+        .map(|t| {
+            let mut item = json!({"id": t.id, "subject": t.subject, "status": t.status, "blockedBy": t.blocked_by});
+            t.owner.as_ref().map(|owner| item["owner"] = json!(owner));
+            item
+        })
+        .collect();
     json!({"tasks": list})
 }
 
 fn ensure_readable(tasks: &BTreeMap<String, Task>) -> Result<(), String> {
     ensure_output(&list_result(tasks))?;
-    for task in tasks.values() {
-        ensure_output(&task_result(Some(task)))?;
-    }
-    Ok(())
+    tasks.values().try_for_each(|t| ensure_output(&task_result(Some(t))))
 }
 
 fn req_text<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
@@ -388,18 +358,11 @@ fn req_text<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<&'a str, St
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing or invalid {key}"))?;
-    if val.len() > MAX_TEXT {
-        return Err(format!("{key} exceeds 8 KiB"));
-    }
-    Ok(val)
+    (val.len() <= MAX_TEXT).then_some(val).ok_or_else(|| format!("{key} exceeds 8 KiB"))
 }
 
 fn opt_text<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
-    if fields.contains_key(key) {
-        req_text(fields, key).map(Some)
-    } else {
-        Ok(None)
-    }
+    fields.contains_key(key).then(|| req_text(fields, key)).transpose()
 }
 
 fn parse_meta(fields: &Map<String, Value>) -> Result<Option<Map<String, Value>>, String> {
@@ -415,9 +378,7 @@ fn id_list(fields: &Map<String, Value>, key: &str) -> Result<Vec<String>, String
     let Some(val) = fields.get(key) else {
         return Ok(Vec::new());
     };
-    let list = val
-        .as_array()
-        .ok_or_else(|| format!("{key} must be an array"))?;
+    let list = val.as_array().ok_or_else(|| format!("{key} must be an array"))?;
     if list.len() > MAX_TASKS {
         return Err(format!("{key} exceeds task limit"));
     }
@@ -432,27 +393,19 @@ fn id_list(fields: &Map<String, Value>, key: &str) -> Result<Vec<String>, String
 }
 
 fn has_cycle(tasks: &BTreeMap<String, Task>, extra: &[(String, String)]) -> bool {
-    fn visit<'a>(
-        id: &'a str,
-        tasks: &'a BTreeMap<String, Task>,
-        extra: &'a [(String, String)],
-        marks: &mut BTreeMap<&'a str, u8>,
-    ) -> bool {
+    fn visit<'a>(id: &'a str, tasks: &'a BTreeMap<String, Task>, extra: &'a [(String, String)], marks: &mut BTreeMap<&'a str, u8>) -> bool {
         match marks.get(id) {
             Some(1) => return true,
             Some(2) => return false,
             _ => {}
         }
         marks.insert(id, 1);
-        let stored = tasks
+        let chain = tasks
             .get(id)
             .into_iter()
-            .flat_map(|t| t.blocks.iter().map(String::as_str));
-        let added = extra
-            .iter()
-            .filter(|(s, _)| s == id)
-            .map(|(_, t)| t.as_str());
-        for target in stored.chain(added) {
+            .flat_map(|t| t.blocks.iter().map(String::as_str))
+            .chain(extra.iter().filter(|(s, _)| s == id).map(|(_, t)| t.as_str()));
+        for target in chain {
             if visit(target, tasks, extra, marks) {
                 return true;
             }

@@ -4,22 +4,24 @@ mod host;
 mod pool;
 mod protocol;
 pub(crate) mod routing;
-
+use crate::{
+    Tools,
+    prepared::{PreparedToolError, PreparedToolRuntime, PreparedTools},
+};
 pub(crate) use driver::{INITIAL_TRANSPORT_BACKOFF, MAX_TRANSPORT_BACKOFF};
 pub use host::{RemoteRunner, RemoteTool, RemoteTools, RunnerConnection, RunnerHost};
-pub use nanocode_tool_host::attachment::{
-    AttachmentCallOutcome, AttachmentError, ProcessRouteStore, RemoteMode, RunnerRouting,
-};
+use nanocode_http::types::{HeaderMap, HeaderValue, Request, header};
+use nanocode_sync::{Stream, future, mpsc, watch};
+use nanocode_tls::install_default_rustls_crypto_provider;
+pub use nanocode_tool_host::attachment::{AttachmentCallOutcome, AttachmentError, ProcessRouteStore, RemoteMode, RunnerRouting};
+use nanocode_url::{Host, Url};
+use nanocode_websocket::{IntoClientRequest, Message, WebSocketStream};
 #[cfg(not(target_family = "wasm"))]
 pub use pool::{
-    Runner, RunnerEvent, RunnerHandle, RunnerInfo, RunnerPool, RunnerProtocol, RunnerServer,
-    RunnerServerConfig, RunnerSpec, RunnerStatus, Started,
+    Runner, RunnerEvent, RunnerHandle, RunnerInfo, RunnerPool, RunnerProtocol, RunnerServer, RunnerServerConfig, RunnerSpec, RunnerStatus, Started,
 };
 pub(crate) use protocol::HEARTBEAT_INTERVAL;
-pub use protocol::{
-    AttachmentCall, CommandStatus, DiagnosticStage, EndpointFrame, ReceiptTiming, RunnerFrame,
-};
-
+pub use protocol::{AttachmentCall, CommandStatus, DiagnosticStage, EndpointFrame, ReceiptTiming, RunnerFrame};
 use std::{
     collections::HashSet,
     fmt,
@@ -27,126 +29,77 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-use nanocode_http::types::{HeaderMap, HeaderValue, Request, header};
-use nanocode_sync::{Stream, future, mpsc, watch};
-use nanocode_tls::install_default_rustls_crypto_provider;
-use nanocode_url::{Host, Url};
-use nanocode_websocket::{IntoClientRequest, Message, WebSocketStream};
-
-use crate::{
-    Tools,
-    prepared::{PreparedToolError, PreparedToolRuntime, PreparedTools},
-};
-
-pub(crate) const PATCH_PREFIXES: [&str; 4] = [
-    "*** Add File: ",
-    "*** Update File: ",
-    "*** Delete File: ",
-    "*** Move to: ",
-];
-
+pub(crate) const PATCH_PREFIXES: [&str; 4] = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "];
 const MAX_ATTACHMENT_ID_BYTES: usize = 123;
 const MAX_MACHINE_NAME_BYTES: usize = 128;
 const MAX_MACHINE_WORKSPACE_BYTES: usize = 1024;
 const MAX_MACHINE_CAPABILITIES: usize = 64;
 const MAX_MACHINE_CAPABILITY_BYTES: usize = 64;
-
 pub(crate) fn reconnect_delay(backoff: &mut Duration) -> Duration {
     driver::Failure::Transport.delay(backoff, None)
 }
-
 pub(super) fn transport_err(e: impl fmt::Display) -> AttachmentError {
     AttachmentError::Transport(e.to_string().into())
 }
-
 pub(super) fn catalog_err(e: impl fmt::Display) -> AttachmentError {
     AttachmentError::Catalog(e.to_string().into())
 }
-
 pub(super) fn websocket_upgrade_error(failure: impl fmt::Display) -> AttachmentError {
     AttachmentError::Transport(format!("runner WebSocket upgrade: {failure}").into())
 }
-
 pub(super) fn dial_upgrade_error(failure: nanocode_websocket::Error) -> AttachmentError {
     match &failure {
         nanocode_websocket::Error::Http(r) if matches!(r.status().as_u16(), 401 | 403) => {
-            AttachmentError::Authentication(
-                format!("runner rejected the bearer credential: {failure}").into(),
-            )
+            AttachmentError::Authentication(format!("runner rejected the bearer credential: {failure}").into())
         }
         _ => websocket_upgrade_error(failure),
     }
 }
-
 pub(super) fn catalog_wait_error(failure: impl fmt::Display) -> AttachmentError {
     AttachmentError::Transport(format!("waiting for runner catalog: {failure}").into())
 }
-
 pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
-
 pub(crate) fn extract_bearer_auth(headers: &HeaderMap) -> (Option<&str>, Option<&str>) {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    let protocol = headers
-        .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            let mut vals = v.split(',').map(str::trim);
-            (vals.next() == Some("bearer"))
-                .then(|| vals.next())
-                .flatten()
-        });
+    let protocol = headers.get(header::SEC_WEBSOCKET_PROTOCOL).and_then(|v| v.to_str().ok()).and_then(|v| {
+        let mut vals = v.split(',').map(str::trim);
+        (vals.next() == Some("bearer")).then(|| vals.next()).flatten()
+    });
     (bearer, protocol)
 }
-
-pub(super) fn build_ws_request(
-    endpoint: &str,
-    bearer: &str,
-    zstd: bool,
-) -> Result<Request<()>, AttachmentError> {
-    let mut req = endpoint
-        .into_client_request()
-        .map_err(websocket_upgrade_error)?;
-    let mut auth = HeaderValue::from_str(&format!("Bearer {bearer}"))
-        .map_err(|e| transport_err(format!("encoding runner bearer credential: {e}")))?;
+pub(super) fn build_ws_request(endpoint: &str, bearer: &str, zstd: bool) -> Result<Request<()>, AttachmentError> {
+    let mut req = endpoint.into_client_request().map_err(websocket_upgrade_error)?;
+    let mut auth =
+        HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|e| transport_err(format!("encoding runner bearer credential: {e}")))?;
     auth.set_sensitive(true);
     req.headers_mut().insert(header::AUTHORIZATION, auth);
     if zstd {
-        req.headers_mut().insert(
-            crate::remote::WIRE_HEADER,
-            HeaderValue::from_static(crate::remote::WIRE_ZSTD_STREAM),
-        );
+        req.headers_mut()
+            .insert(crate::remote::WIRE_HEADER, HeaderValue::from_static(crate::remote::WIRE_ZSTD_STREAM));
     }
     Ok(req)
 }
-
 pub(super) struct TextFrames<S>(pub WebSocketStream<S>);
-
 impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Stream for TextFrames<S> {
     type Item = Result<String, nanocode_websocket::Error>;
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
         loop {
             match std::pin::Pin::new(&mut self.0).poll_next(cx) {
                 std::task::Poll::Ready(Some(Ok(Message::Text(t)))) => {
                     return std::task::Poll::Ready(Some(Ok(t.to_string())));
                 }
                 std::task::Poll::Ready(Some(Ok(Message::Binary(_)))) => {
-                    return std::task::Poll::Ready(Some(Err(nanocode_websocket::Error::Io(
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "runner sent a binary frame",
-                        ),
-                    ))));
+                    return std::task::Poll::Ready(Some(Err(nanocode_websocket::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "runner sent a binary frame",
+                    )))));
                 }
                 std::task::Poll::Ready(Some(Ok(_))) => continue,
                 std::task::Poll::Ready(Some(Err(e))) => {
@@ -158,45 +111,26 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Stream for Tex
         }
     }
 }
-
-impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> nanocode_sync::Sink<String>
-    for TextFrames<S>
-{
+impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> nanocode_sync::Sink<String> for TextFrames<S> {
     type Error = nanocode_websocket::Error;
-    fn poll_ready(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
+    fn poll_ready(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
         std::pin::Pin::new(&mut self.0).poll_ready(cx)
     }
     fn start_send(mut self: std::pin::Pin<&mut Self>, item: String) -> Result<(), Self::Error> {
         std::pin::Pin::new(&mut self.0).start_send(Message::text(item))
     }
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
         std::pin::Pin::new(&mut self.0).poll_flush(cx)
     }
-    fn poll_close(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
+    fn poll_close(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
         std::pin::Pin::new(&mut self.0).poll_close(cx)
     }
 }
-
 pub(super) fn valid_safe_identifier(value: &str, max_bytes: usize) -> bool {
     value.len() <= max_bytes
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        && value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
-
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "MachineWire")]
 pub struct AttachmentMachine {
@@ -207,63 +141,38 @@ pub struct AttachmentMachine {
     #[serde(skip_serializing_if = "Option::is_none")]
     resources: Option<AttachmentResourceObservation>,
 }
-
 impl AttachmentMachine {
-    pub fn new<I, S>(
-        id: impl Into<String>,
-        name: impl Into<String>,
-        workspace: impl Into<String>,
-        capabilities: I,
-    ) -> Result<Self, AttachmentError>
+    pub fn new<I, S>(id: impl Into<String>, name: impl Into<String>, workspace: impl Into<String>, capabilities: I) -> Result<Self, AttachmentError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         let id = id.into();
         if !valid_safe_identifier(&id, MAX_ATTACHMENT_ID_BYTES) {
-            return Err(catalog_err(
-                "attachment machine id must be a safe ASCII identifier of at most 123 bytes",
-            ));
+            return Err(catalog_err("attachment machine id must be a safe ASCII identifier of at most 123 bytes"));
         }
         let name = name.into();
         let name = name.trim();
         if name.is_empty() || name.len() > MAX_MACHINE_NAME_BYTES {
-            return Err(catalog_err(
-                "attachment machine name must be 1-128 UTF-8 bytes",
-            ));
+            return Err(catalog_err("attachment machine name must be 1-128 UTF-8 bytes"));
         }
         let workspace = workspace.into();
-        if workspace.trim().is_empty()
-            || workspace.len() > MAX_MACHINE_WORKSPACE_BYTES
-            || workspace.contains('\0')
-        {
-            return Err(catalog_err(
-                "attachment machine workspace must be 1-1024 UTF-8 bytes without NUL",
-            ));
+        if workspace.trim().is_empty() || workspace.len() > MAX_MACHINE_WORKSPACE_BYTES || workspace.contains('\0') {
+            return Err(catalog_err("attachment machine workspace must be 1-1024 UTF-8 bytes without NUL"));
         }
         let caps: Vec<String> = capabilities.into_iter().map(Into::into).collect();
         if caps.len() > MAX_MACHINE_CAPABILITIES {
-            return Err(catalog_err(
-                "attachment machines support at most 64 capabilities",
-            ));
+            return Err(catalog_err("attachment machines support at most 64 capabilities"));
         }
         let mut unique = HashSet::with_capacity(caps.len());
         let cap_ok = |v: &str| {
             v.len() <= MAX_MACHINE_CAPABILITY_BYTES
                 && v.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                && v.bytes().all(|b| {
-                    b.is_ascii_lowercase()
-                        || b.is_ascii_digit()
-                        || matches!(b, b'.' | b'_' | b':' | b'-')
-                })
+                && v.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'-'))
         };
-        if caps
-            .iter()
-            .any(|c| !cap_ok(c) || !unique.insert(c.as_str()))
-        {
-            return Err(catalog_err(
-                "attachment machine capabilities must be unique safe ASCII identifiers",
-            ));
+        if caps.iter().any(|c| !cap_ok(c) || !unique.insert(c.as_str())) {
+            return Err(catalog_err("attachment machine capabilities must be unique safe ASCII identifiers"));
         }
         Ok(Self {
             id: id.into(),
@@ -273,7 +182,6 @@ impl AttachmentMachine {
             capabilities: caps.into_iter().map(String::into_boxed_str).collect(),
         })
     }
-
     #[must_use]
     pub const fn resources(&self) -> Option<&AttachmentResourceObservation> {
         self.resources.as_ref()
@@ -300,7 +208,6 @@ impl AttachmentMachine {
         &self.capabilities
     }
 }
-
 #[derive(serde::Deserialize)]
 struct MachineWire {
     id: String,
@@ -310,7 +217,6 @@ struct MachineWire {
     #[serde(default)]
     resources: Option<AttachmentResourceObservation>,
 }
-
 impl TryFrom<MachineWire> for AttachmentMachine {
     type Error = AttachmentError;
     fn try_from(w: MachineWire) -> Result<Self, Self::Error> {
@@ -318,7 +224,6 @@ impl TryFrom<MachineWire> for AttachmentMachine {
         Ok(w.resources.map_or(m.clone(), |r| m.with_resources(r)))
     }
 }
-
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AttachmentResourceObservation {
     pub observed_at_ms: u64,
@@ -333,20 +238,16 @@ pub struct AttachmentResourceObservation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_available_bytes: Option<u64>,
 }
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttachmentMetadata {
     attachment_id: Box<str>,
     machine: Option<AttachmentMachine>,
 }
-
 impl AttachmentMetadata {
     pub fn named(attachment_id: impl Into<String>) -> Result<Self, AttachmentError> {
         let id = attachment_id.into();
         if !valid_safe_identifier(&id, MAX_ATTACHMENT_ID_BYTES) {
-            return Err(catalog_err(
-                "attachment id must be a safe ASCII identifier of at most 123 bytes",
-            ));
+            return Err(catalog_err("attachment id must be a safe ASCII identifier of at most 123 bytes"));
         }
         Ok(Self {
             attachment_id: id.into(),
@@ -369,18 +270,13 @@ impl AttachmentMetadata {
         self.machine.as_ref()
     }
 }
-
 #[derive(Clone, Eq, PartialEq)]
 pub struct AttachmentTarget {
     endpoint: Url,
     bearer: Arc<str>,
 }
-
 impl AttachmentTarget {
-    pub fn new(
-        endpoint: impl AsRef<str>,
-        bearer: impl Into<String>,
-    ) -> Result<Self, AttachmentError> {
+    pub fn new(endpoint: impl AsRef<str>, bearer: impl Into<String>) -> Result<Self, AttachmentError> {
         let endpoint = Url::parse(endpoint.as_ref()).map_err(transport_err)?;
         if !matches!(endpoint.scheme(), "ws" | "wss")
             || endpoint.host_str().is_none()
@@ -405,9 +301,7 @@ impl AttachmentTarget {
         }
         let bearer = bearer.into();
         if bearer.trim().is_empty() {
-            return Err(AttachmentError::Authentication(
-                "bearer credential must not be empty".into(),
-            ));
+            return Err(AttachmentError::Authentication("bearer credential must not be empty".into()));
         }
         Ok(Self {
             endpoint,
@@ -423,7 +317,6 @@ impl AttachmentTarget {
         &self.bearer
     }
 }
-
 impl fmt::Debug for AttachmentTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AttachmentTarget")
@@ -432,13 +325,11 @@ impl fmt::Debug for AttachmentTarget {
             .finish()
     }
 }
-
 pub struct AttachmentConnector {
     tools: Tools,
     target: AttachmentTarget,
     metadata: Option<AttachmentMetadata>,
 }
-
 impl nanocode_tool_host::AttachTarget for AttachmentTarget {
     type Connector = AttachmentConnector;
     fn connect_tools(self, tools: Tools) -> AttachmentConnector {
@@ -449,14 +340,12 @@ impl nanocode_tool_host::AttachTarget for AttachmentTarget {
         }
     }
 }
-
 impl AttachmentConnector {
     #[must_use]
     pub fn metadata(mut self, metadata: AttachmentMetadata) -> Self {
         self.metadata = Some(metadata);
         self
     }
-
     pub fn start(self) -> Result<(Attachment, AttachmentEvents), AttachmentError> {
         install_default_rustls_crypto_provider();
         let prepared = PreparedTools::prepare(&self.tools)?;
@@ -483,10 +372,7 @@ impl AttachmentConnector {
             AttachmentEvents { events: event_rx },
         ))
     }
-
-    pub fn connect(
-        self,
-    ) -> future::BoxFuture<'static, Result<(Attachment, AttachmentEvents), AttachmentError>> {
+    pub fn connect(self) -> future::BoxFuture<'static, Result<(Attachment, AttachmentEvents), AttachmentError>> {
         Box::pin(async move {
             let (attachment, events) = self.start()?;
             attachment.wait_until_ready().await?;
@@ -494,7 +380,6 @@ impl AttachmentConnector {
         })
     }
 }
-
 async fn initialize_and_run(
     prepared: PreparedTools,
     target: AttachmentTarget,
@@ -528,10 +413,7 @@ async fn initialize_and_run(
             .and_then(|entries| {
                 entries
                     .iter()
-                    .map(|e| {
-                        e.pointer("/definition/name")
-                            .and_then(serde_json::Value::as_str)
-                    })
+                    .map(|e| e.pointer("/definition/name").and_then(serde_json::Value::as_str))
                     .collect::<Option<Vec<_>>>()
             })
             .ok_or_else(|| catalog_err("catalog tool name is missing"))?;
@@ -561,7 +443,6 @@ async fn initialize_and_run(
     );
     driver::run(config, runtime, command_rx, event_tx, status_tx, closed_tx).await;
 }
-
 struct HandleRefs {
     command_tx: mpsc::Sender<driver::Command>,
 }
@@ -570,22 +451,17 @@ impl Drop for HandleRefs {
         let _ = self.command_tx.try_send(driver::Command::Detach);
     }
 }
-
 #[derive(Clone)]
 pub struct Attachment {
     refs: Arc<HandleRefs>,
     status: watch::Receiver<AttachmentStatus>,
     closed: watch::Receiver<Option<Result<(), AttachmentError>>>,
 }
-
 impl fmt::Debug for Attachment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Attachment")
-            .field("status", &self.status())
-            .finish_non_exhaustive()
+        f.debug_struct("Attachment").field("status", &self.status()).finish_non_exhaustive()
     }
 }
-
 impl Attachment {
     #[must_use]
     pub fn status(&self) -> AttachmentStatus {
@@ -605,10 +481,7 @@ impl Attachment {
                     return res;
                 }
                 if closed.changed().await.is_err() {
-                    return closed
-                        .borrow()
-                        .clone()
-                        .unwrap_or(Err(AttachmentError::Closed));
+                    return closed.borrow().clone().unwrap_or(Err(AttachmentError::Closed));
                 }
             }
         })
@@ -628,7 +501,6 @@ impl Attachment {
         }
     }
 }
-
 pub struct AttachmentEvents {
     events: mpsc::Receiver<AttachmentEvent>,
 }
@@ -642,7 +514,6 @@ impl AttachmentEvents {
         Box::pin(async move { self.events.recv().await })
     }
 }
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum AttachmentStatus {
@@ -651,69 +522,40 @@ pub enum AttachmentStatus {
     Disconnected,
     Fenced,
 }
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum AttachmentEvent {
     Connecting,
-    Retrying {
-        reason: Box<str>,
-        delay_ms: u64,
-    },
+    Retrying { reason: Box<str>, delay_ms: u64 },
     Attached,
-    CatalogPublished {
-        tool_count: usize,
-    },
-    CallStarted {
-        call_id: Box<str>,
-        name: Box<str>,
-    },
-    CallCompleted {
-        call_id: Box<str>,
-        outcome: AttachmentCallOutcome,
-    },
-    Detached {
-        reason: Box<str>,
-    },
-    Fenced {
-        reason: Box<str>,
-    },
+    CatalogPublished { tool_count: usize },
+    CallStarted { call_id: Box<str>, name: Box<str> },
+    CallCompleted { call_id: Box<str>, outcome: AttachmentCallOutcome },
+    Detached { reason: Box<str> },
+    Fenced { reason: Box<str> },
 }
-
 impl From<PreparedToolError> for AttachmentError {
     fn from(error: PreparedToolError) -> Self {
         catalog_err(error)
     }
 }
-
 pub enum RunnerEndpoint {
     Listen(std::net::SocketAddr),
     Connect(String),
 }
-
 pub struct RunnerConfig {
     pub endpoint: RunnerEndpoint,
     pub token: String,
     pub workspace: PathBuf,
     pub name: String,
 }
-
-pub fn run_runner(
-    config: RunnerConfig,
-    tools: Tools,
-) -> future::BoxFuture<'static, Result<(), AttachmentError>> {
+pub fn run_runner(config: RunnerConfig, tools: Tools) -> future::BoxFuture<'static, Result<(), AttachmentError>> {
     run_runner_with_tools(config, tools)
 }
-
-pub fn run_runner_with_tools(
-    config: RunnerConfig,
-    tools: Tools,
-) -> future::BoxFuture<'static, Result<(), AttachmentError>> {
+pub fn run_runner_with_tools(config: RunnerConfig, tools: Tools) -> future::BoxFuture<'static, Result<(), AttachmentError>> {
     Box::pin(async move {
         RemoteRunner::new(config.name.clone())?;
-        let ws = nanocode_executor::fs::canonicalize(&config.workspace)
-            .await
-            .map_err(transport_err)?;
+        let ws = nanocode_executor::fs::canonicalize(&config.workspace).await.map_err(transport_err)?;
         let metadata = AttachmentMetadata::machine(AttachmentMachine::new(
             config.name.clone(),
             config.name,
@@ -722,10 +564,7 @@ pub fn run_runner_with_tools(
         )?);
         match config.endpoint {
             RunnerEndpoint::Connect(endpoint) => {
-                let (attachment, mut events) = tools
-                    .attach(AttachmentTarget::new(endpoint, config.token)?)
-                    .metadata(metadata)
-                    .start()?;
+                let (attachment, mut events) = tools.attach(AttachmentTarget::new(endpoint, config.token)?).metadata(metadata).start()?;
                 nanocode_sync::select! {
                     res = attachment.closed() => res,
                     _ = async { while let Some(ev) = events.recv().await { log_runner_event(&ev); } } => attachment.closed().await,
@@ -739,12 +578,8 @@ pub fn run_runner_with_tools(
                     ));
                 }
                 let target = AttachmentTarget::new(format!("ws://{address}/"), config.token)?;
-                let listener = nanocode_executor::TcpListener::bind(address)
-                    .await
-                    .map_err(transport_err)?;
-                let rt = Arc::new(
-                    PreparedToolRuntime::initialize(PreparedTools::prepare(&tools)?).await?,
-                );
+                let listener = nanocode_executor::TcpListener::bind(address).await.map_err(transport_err)?;
+                let rt = Arc::new(PreparedToolRuntime::initialize(PreparedTools::prepare(&tools)?).await?);
                 let catalog = rt.catalog()?;
                 let (cmds, cmd_rx) = mpsc::channel(1);
                 let (ev_tx, mut ev_rx) = mpsc::channel(128);
@@ -773,15 +608,11 @@ pub fn run_runner_with_tools(
                         running.await;
                     }
                 }
-                closed_rx
-                    .borrow()
-                    .clone()
-                    .unwrap_or(Err(AttachmentError::Closed))
+                closed_rx.borrow().clone().unwrap_or(Err(AttachmentError::Closed))
             }
         }
     })
 }
-
 fn log_runner_event(event: &AttachmentEvent) {
     match event {
         AttachmentEvent::Connecting => eprintln!("runner: connecting"),

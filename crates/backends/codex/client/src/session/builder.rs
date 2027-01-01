@@ -4,8 +4,8 @@ use nanocode_platform::MaybeSend;
 use nanocode_sync::mpsc;
 
 use crate::client::{
-    EventSink, Model, ModelConfig, ResponseItem, ResponsesAttempt, ResponsesClient,
-    ResponsesServiceResponse, Thinking, ToolDefinition, TransportStats,
+    EventSink, Model, ModelConfig, ResponseItem, ResponsesAttempt, ResponsesClient, ResponsesServiceResponse, Thinking, ToolDefinition,
+    TransportStats,
     call::Service,
     openai::{ResponsesServiceFactory, StandardServiceFactory},
     pricing::ServiceTier,
@@ -14,9 +14,7 @@ use crate::client::{
 
 use super::{
     context::shared_request_prefix,
-    response::{
-        CompletedCompaction, Response, ResponseError, ResponseInput, run_compact, run_create,
-    },
+    response::{CompletedCompaction, Response, ResponseError, ResponseInput, run_compact, run_create},
     state::{ManagedSessionState, SessionId},
 };
 
@@ -72,8 +70,7 @@ impl<F: ResponsesServiceFactory> SessionBuilder<F> {
         if key.trim().is_empty() {
             return Err(SessionBuildError::EmptyPromptCacheKey);
         }
-        let prefix = shared_request_prefix(&key, self.tools, &self.instructions)
-            .map_err(SessionBuildError::SerializePromptPrefix)?;
+        let prefix = shared_request_prefix(&key, self.tools, &self.instructions).map_err(SessionBuildError::SerializePromptPrefix)?;
         let profile = RequestProfile::new(id.to_string(), key, prefix);
         let config = self.config;
         let service = self.factory.make(Arc::new(config.clone()));

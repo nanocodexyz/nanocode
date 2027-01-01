@@ -21,14 +21,8 @@ pub struct WebFetchRequest {
 }
 
 pub trait ApprovedWebProvider: Send + Sync {
-    fn search(
-        &self,
-        request: WebSearchRequest,
-    ) -> impl Future<Output = Result<String, String>> + Send;
-    fn fetch(
-        &self,
-        request: WebFetchRequest,
-    ) -> impl Future<Output = Result<String, String>> + Send;
+    fn search(&self, request: WebSearchRequest) -> impl Future<Output = Result<String, String>> + Send;
+    fn fetch(&self, request: WebFetchRequest) -> impl Future<Output = Result<String, String>> + Send;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,10 +34,7 @@ pub struct ApprovedPage {
 }
 
 pub trait ApprovedWebFetchSource: Send + Sync {
-    fn fetch_source(
-        &self,
-        request: WebFetchRequest,
-    ) -> impl Future<Output = Result<ApprovedPage, String>> + Send;
+    fn fetch_source(&self, request: WebFetchRequest) -> impl Future<Output = Result<ApprovedPage, String>> + Send;
 }
 
 pub struct ClaudeWeb<P: ApprovedWebProvider> {
@@ -57,10 +48,7 @@ impl<P: ApprovedWebProvider> ClaudeWeb<P> {
 
     #[must_use]
     pub fn definitions() -> Vec<Value> {
-        ["WebSearch", "WebFetch"]
-            .into_iter()
-            .map(crate::upstream::tool_value)
-            .collect()
+        ["WebSearch", "WebFetch"].into_iter().map(crate::upstream::tool_value).collect()
     }
 
     pub async fn execute(&self, name: &str, input: Value) -> Result<String, String> {
@@ -125,27 +113,14 @@ impl<P: ApprovedWebProvider> ClaudeWeb<P> {
                     text
                 } else {
                     let capped = &text[..text.floor_char_boundary(MAX_WEB_OUTPUT_BYTES)];
-                    format!(
-                        "{capped}\n\n[web output truncated at {} of {} bytes]",
-                        capped.len(),
-                        text.len()
-                    )
+                    format!("{capped}\n\n[web output truncated at {} of {} bytes]", capped.len(), text.len())
                 }
             })
-            .map_err(|e| {
-                format!(
-                    "approved web provider: {}",
-                    &e[..e.floor_char_boundary(1024)]
-                )
-            })
+            .map_err(|e| format!("approved web provider: {}", &e[..e.floor_char_boundary(1024)]))
     }
 }
 
-fn required_text<'a>(
-    fields: &'a Map<String, Value>,
-    key: &str,
-    max: usize,
-) -> Result<&'a str, String> {
+fn required_text<'a>(fields: &'a Map<String, Value>, key: &str, max: usize) -> Result<&'a str, String> {
     let val = fields
         .get(key)
         .and_then(Value::as_str)
@@ -176,12 +151,7 @@ fn domains(value: Option<&Value>) -> Result<Vec<String>, String> {
         .map(|v| {
             let s = v.as_str().ok_or("invalid domain filter")?;
             let (host, path) = s.split_once('/').unwrap_or((s, ""));
-            if s.len() > 256
-                || !valid_host(host)
-                || path
-                    .bytes()
-                    .any(|b| !b.is_ascii_graphic() || matches!(b, b'\\' | b'?' | b'#'))
-            {
+            if s.len() > 256 || !valid_host(host) || path.bytes().any(|b| !b.is_ascii_graphic() || matches!(b, b'\\' | b'?' | b'#')) {
                 return Err("domain filters must be bare DNS domains with an optional path".into());
             }
             Ok(s.to_owned())
@@ -194,11 +164,7 @@ fn validate_url(url: &str) -> Result<(), String> {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .ok_or("web fetch URL must be HTTP(S)")?;
-    if !url.is_ascii()
-        || url
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\\')
-    {
+    if !url.is_ascii() || url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\\') {
         return Err("invalid web fetch URL".into());
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -206,9 +172,7 @@ fn validate_url(url: &str) -> Result<(), String> {
         return Err("web fetch URL must not contain credentials".into());
     }
     let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
-    let bad_port = !port.is_empty()
-        && (port.parse::<u16>().ok().filter(|&n| n > 0).is_none()
-            || !port.bytes().all(|b| b.is_ascii_digit()));
+    let bad_port = !port.is_empty() && (port.parse::<u16>().ok().filter(|&n| n > 0).is_none() || !port.bytes().all(|b| b.is_ascii_digit()));
     if !valid_host(host) || bad_port || authority.ends_with(':') {
         return Err("invalid web fetch host".into());
     }

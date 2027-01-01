@@ -17,10 +17,7 @@ pub(super) struct RecordedModelResult {
 }
 
 impl Serialize for RecordedModelResult {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Resp<'a> {
             id: &'a str,
@@ -80,8 +77,7 @@ async fn send_generation(
     span: &nanocode_trace::Span,
     build: impl FnOnce(&RequestHistory) -> ResponsesAttempt,
 ) -> Result<std::result::Result<ResponsesServiceResponse, ResponseError>> {
-    let request =
-        build(&inline_images(images, history.clone()).await?).with_input_trace(trace.clone());
+    let request = build(&inline_images(images, history.clone()).await?).with_input_trace(trace.clone());
     Ok(client.execute(request).instrument(span.clone()).await)
 }
 
@@ -118,18 +114,12 @@ impl ModelRun {
         set_opt(
             &mut started,
             "prompt_cache_key",
-            self.config
-                .chat_gateway
-                .is_none()
-                .then(|| factory.profile().prompt_cache_key()),
+            self.config.chat_gateway.is_none().then(|| factory.profile().prompt_cache_key()),
         );
-        self.events
-            .emit(AgentEventKind::ModelCallStarted, started)?;
-        let effort = conversation.reasoning.request_effort(
-            model,
-            thinking,
-            self.config.supports_reasoning_effort_updates(model),
-        );
+        self.events.emit(AgentEventKind::ModelCallStarted, started)?;
+        let effort = conversation
+            .reasoning
+            .request_effort(model, thinking, self.config.supports_reasoning_effort_updates(model));
         let host_recovery = self.execution_steps.is_some();
         let build = |history: &RequestHistory| {
             factory
@@ -152,10 +142,7 @@ impl ModelRun {
         if let Some(facts) = facts.filter(|f| !f.replays()) {
             super::facts::sync_model_call(
                 facts,
-                execution_steps
-                    .as_ref()
-                    .map(|s| s.operation_id().to_owned())
-                    .unwrap_or_default(),
+                execution_steps.as_ref().map(|s| s.operation_id().to_owned()).unwrap_or_default(),
                 &self.config,
                 model,
                 effort,
@@ -170,15 +157,7 @@ impl ModelRun {
         }
         let recovered = match (&execution_steps, admitted) {
             (Some(_), Some(step)) => resolve_non_tool_step(step)?,
-            (steps, None) => {
-                begin_non_tool_step::<_, RecordedModelResult>(
-                    steps.as_ref(),
-                    &step_id,
-                    "model_call",
-                    &(),
-                )
-                .await?
-            }
+            (steps, None) => begin_non_tool_step::<_, RecordedModelResult>(steps.as_ref(), &step_id, "model_call", &()).await?,
             (None, Some(_)) => None,
         }
         .map(|mut output| {
@@ -187,40 +166,21 @@ impl ModelRun {
         });
         let replayed = recovered.is_some();
         let mut images_omitted = false;
-        let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) =
-            recovered
-        {
-            let continues = self.config.store_responses
-                && facts.is_some_and(crate::durability::CodexFacts::keeps_only_facts);
+        let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) = recovered {
+            let continues = self.config.store_responses && facts.is_some_and(crate::durability::CodexFacts::keeps_only_facts);
             (output, continues, intact_tool_results(&sent))
         } else {
             let mut current = sent.clone();
-            let request = build(&inline_images(&self.x.images, current.clone()).await?)
-                .with_input_trace(trace.clone());
+            let request = build(&inline_images(&self.x.images, current.clone()).await?).with_input_trace(trace.clone());
             let preparation_ns = elapsed_ns(started_at);
             let mut outcome = self.client.execute(request).instrument(span.clone()).await;
             let mut empty_retries = 0_u32;
             let max_empty_retries = STREAM_MAX_RETRIES.min(2);
             while let Err(error) = &outcome
-                && error
-                    .responses_error()
-                    .is_some_and(ResponsesError::is_empty_incomplete)
-                && advance_empty_incomplete_retry(
-                    &mut current,
-                    &mut empty_retries,
-                    max_empty_retries,
-                    &mut images_omitted,
-                )
+                && error.responses_error().is_some_and(ResponsesError::is_empty_incomplete)
+                && advance_empty_incomplete_retry(&mut current, &mut empty_retries, max_empty_retries, &mut images_omitted)
             {
-                outcome = send_generation(
-                    &mut self.client,
-                    &self.x.images,
-                    &current,
-                    &trace,
-                    &span,
-                    build,
-                )
-                .await?;
+                outcome = send_generation(&mut self.client, &self.x.images, &current, &trace, &span, build).await?;
             }
             let (mut cut, mut cuts) = (Vec::new(), 0);
             while cuts < STREAM_MAX_RETRIES
@@ -229,22 +189,13 @@ impl ModelRun {
             {
                 cuts += 1;
                 append_cut_output(&mut current, &mut cut, items);
-                outcome = send_generation(
-                    &mut self.client,
-                    &self.x.images,
-                    &current,
-                    &trace,
-                    &span,
-                    build,
-                )
-                .await?;
+                outcome = send_generation(&mut self.client, &self.x.images, &current, &trace, &span, build).await?;
             }
             if self.config.headless_tuning()
                 && !*refusal_nudged
-                && outcome.as_ref().is_err_and(|e| {
-                    e.responses_error()
-                        .is_some_and(ResponsesError::is_content_filter)
-                })
+                && outcome
+                    .as_ref()
+                    .is_err_and(|e| e.responses_error().is_some_and(ResponsesError::is_content_filter))
             {
                 *refusal_nudged = true;
                 info!(
@@ -253,18 +204,8 @@ impl ModelRun {
                     "headless model call ended with content_filter in an authorized sandbox; continuing once"
                 );
                 current.clear_continuation();
-                current.push(context_notice(
-                    nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE,
-                ));
-                outcome = send_generation(
-                    &mut self.client,
-                    &self.x.images,
-                    &current,
-                    &trace,
-                    &span,
-                    build,
-                )
-                .await?;
+                current.push(context_notice(nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE));
+                outcome = send_generation(&mut self.client, &self.x.images, &current, &trace, &span, build).await?;
             }
             images_omitted &= outcome.is_ok();
             let success = match outcome {
@@ -286,11 +227,8 @@ impl ModelRun {
                     return Err(error);
                 }
             };
-            let (attempt, connection_generation, server_reasoning_included) = (
-                success.attempt(),
-                success.connection_generation(),
-                success.server_reasoning_included(),
-            );
+            let (attempt, connection_generation, server_reasoning_included) =
+                (success.attempt(), success.connection_generation(), success.server_reasoning_included());
             let ResponsesOutput::Generation(mut response) = success.into_output() else {
                 span.record("status", "failed");
                 span.record("otel.status_code", "ERROR");
@@ -331,16 +269,7 @@ impl ModelRun {
             service_tier.served(response.service_tier)
         };
         if let (Some(facts), Some(steps)) = (facts, &execution_steps) {
-            super::facts::fact_model(
-                facts,
-                steps.operation_id(),
-                model.as_str(),
-                &response,
-                replayed,
-                duration_ns,
-                attempt,
-            )
-            .await?;
+            super::facts::fact_model(facts, steps.operation_id(), model.as_str(), &response, replayed, duration_ns, attempt).await?;
         }
         record_model_response(&span, &response);
         record_span_status(&span, true, duration_ns);
@@ -357,10 +286,7 @@ impl ModelRun {
                     ..Usage::default()
                 };
                 cost = cost.merge(self.stats.usage.add(&duplicate, model, served));
-                self.stats.hedge_input_tokens = self
-                    .stats
-                    .hedge_input_tokens
-                    .saturating_add(usage.input_tokens);
+                self.stats.hedge_input_tokens = self.stats.hedge_input_tokens.saturating_add(usage.input_tokens);
             }
         }
         self.stats.last_response_id = transport_continuation_valid.then(|| response.id.clone());
@@ -388,10 +314,10 @@ impl ModelRun {
         set_opt(
             &mut completed,
             "reported_model",
-            response.reported_model.as_deref().filter(|name| {
-                !name.trim().is_empty()
-                    && !crate::sim::mutated(crate::sim::Mutation::ReportedModelDropped)
-            }),
+            response
+                .reported_model
+                .as_deref()
+                .filter(|name| !name.trim().is_empty() && !crate::sim::mutated(crate::sim::Mutation::ReportedModelDropped)),
         );
         if !response.hedge.unneeded() {
             completed["hedge"] = json!(response.hedge);
@@ -399,14 +325,12 @@ impl ModelRun {
         set_opt(
             &mut completed,
             "billing",
-            (!replayed || crate::sim::mutated(crate::sim::Mutation::CallBillingReplayed))
-                .then(|| cost.billing(served.effective_for_model(model))),
+            (!replayed || crate::sim::mutated(crate::sim::Mutation::CallBillingReplayed)).then(|| cost.billing(served.effective_for_model(model))),
         );
         if !carried_results.is_empty() {
             completed["tool_results"] = json!(&carried_results);
         }
-        self.events
-            .emit(AgentEventKind::ModelCallCompleted, completed)?;
+        self.events.emit(AgentEventKind::ModelCallCompleted, completed)?;
         Ok(ModelCallOutcome {
             request: request_history,
             response,
@@ -432,9 +356,7 @@ pub(super) fn validate_provider_response_id(response_id: &str) -> Result<()> {
 
 pub(super) fn unsupported_tool_message(tools: &ToolRuntime, call: &CodeCall) -> Option<String> {
     let qualified = qualified_tool_name(call);
-    if (call.namespace.is_none() && matches!(call.name.as_str(), "exec" | "wait"))
-        || tools.contains(&qualified)
-    {
+    if (call.namespace.is_none() && matches!(call.name.as_str(), "exec" | "wait")) || tools.contains(&qualified) {
         return None;
     }
     match &call.kind {
@@ -453,9 +375,7 @@ pub(super) fn trace_content_enabled() -> bool {
 }
 
 pub(super) fn serialize_trace_content<T: Serialize + ?Sized>(value: &T) -> Option<String> {
-    trace_content_enabled()
-        .then(|| serde_json::to_string(value).ok())
-        .flatten()
+    trace_content_enabled().then(|| serde_json::to_string(value).ok()).flatten()
 }
 
 pub(super) fn record_span_status(span: &nanocode_trace::Span, ok: bool, duration_ns: u64) {
@@ -479,11 +399,7 @@ pub(super) fn record_tool_span_terminal(
     span.record("duration_ns", duration_ns);
 }
 
-pub(super) fn model_tool_span(
-    session_id: &str,
-    call: &CodeCall,
-    call_index: u32,
-) -> nanocode_trace::Span {
+pub(super) fn model_tool_span(session_id: &str, call: &CodeCall, call_index: u32) -> nanocode_trace::Span {
     let qualified_name = qualified_tool_name(call);
     info_span!(
         target: "nanocode",
@@ -578,11 +494,7 @@ pub(super) fn warmup_span(config: &ModelConfig, model: Model) -> nanocode_trace:
     )
 }
 
-pub(super) fn compaction_span(
-    after_model_call_index: u32,
-    input_item_count: usize,
-    effort: Thinking,
-) -> nanocode_trace::Span {
+pub(super) fn compaction_span(after_model_call_index: u32, input_item_count: usize, effort: Thinking) -> nanocode_trace::Span {
     info_span!(
         target: "nanocode",
         "model.compaction",
@@ -606,20 +518,12 @@ pub(super) fn compaction_span(
     )
 }
 
-pub(super) fn record_usage(
-    span: &nanocode_trace::Span,
-    usage: &Usage,
-    model: Model,
-    service_tier: ServiceTier,
-) {
+pub(super) fn record_usage(span: &nanocode_trace::Span, usage: &Usage, model: Model, service_tier: ServiceTier) {
     let (cached, write) = usage
         .input_tokens_details
         .as_ref()
         .map_or((0, 0), |d| (d.cached_tokens, d.cache_write_tokens));
-    let reasoning = usage
-        .output_tokens_details
-        .as_ref()
-        .map_or(0, |d| d.reasoning_tokens);
+    let reasoning = usage.output_tokens_details.as_ref().map_or(0, |d| d.reasoning_tokens);
     span.record("input_tokens", usage.input_tokens);
     span.record("cached_input_tokens", cached);
     span.record("cache_write_input_tokens", write);
@@ -635,15 +539,9 @@ pub(super) fn record_usage(
 pub(super) fn record_turn_usage(span: &nanocode_trace::Span, usage: &TurnUsage) {
     span.record("usage.input_tokens", usage.input_tokens());
     span.record("usage.cached_input_tokens", usage.cached_input_tokens());
-    span.record(
-        "usage.cache_write_input_tokens",
-        usage.cache_write_input_tokens(),
-    );
+    span.record("usage.cache_write_input_tokens", usage.cache_write_input_tokens());
     span.record("usage.output_tokens", usage.output_tokens());
-    span.record(
-        "usage.reasoning_output_tokens",
-        usage.reasoning_output_tokens(),
-    );
+    span.record("usage.reasoning_output_tokens", usage.reasoning_output_tokens());
     span.record("usage.total_tokens", usage.total_tokens());
     span.record("cost.status", usage.cost_status().as_str());
     if let Some(cost) = usage.estimated_cost() {
@@ -700,23 +598,13 @@ pub(super) fn record_model_response(span: &nanocode_trace::Span, response: &Turn
     span.record("stream.display_delta.count", p.display_delta_count);
     span.record("stream.display_delta.bytes", p.display_delta_bytes);
     span.record("stream.inter_delta_gap.max_ns", p.inter_delta_gap_max_ns);
-    span.record(
-        "stream.inter_delta_stall_100ms.count",
-        p.inter_delta_stall_100ms_count,
-    );
+    span.record("stream.inter_delta_stall_100ms.count", p.inter_delta_stall_100ms_count);
 }
 
-pub(super) fn sent_history(
-    history: &RequestHistory,
-    model: Model,
-    config: &ModelConfig,
-) -> RequestHistory {
+pub(super) fn sent_history(history: &RequestHistory, model: Model, config: &ModelConfig) -> RequestHistory {
     let sent = evict_images(history, model);
     if !(config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)))
-        || !sent
-            .full()
-            .iter_from(0)
-            .any(|item| matches!(item, ResponseItem::Reasoning { .. }))
+        || !sent.full().iter_from(0).any(|item| matches!(item, ResponseItem::Reasoning { .. }))
     {
         return sent;
     }
@@ -731,28 +619,14 @@ pub(super) fn sent_history(
     out
 }
 
-pub(super) fn model_tools(
-    tools: &ToolRuntime,
-    config: &ModelConfig,
-    model: Model,
-    session_id: &str,
-) -> Vec<ToolDefinition> {
+pub(super) fn model_tools(tools: &ToolRuntime, config: &ModelConfig, model: Model, session_id: &str) -> Vec<ToolDefinition> {
     let (mut specs, _) = model_tool_contract(tools, session_id);
     append_web_search(tools, config, model, &mut specs);
     specs
 }
 
-fn append_web_search(
-    tools: &ToolRuntime,
-    config: &ModelConfig,
-    model: Model,
-    specs: &mut Vec<ToolDefinition>,
-) {
-    if tools.web_search_enabled()
-        && !model.uses_responses_lite()
-        && config.responses_gateway.is_none()
-        && config.chat_gateway.is_none()
-    {
+fn append_web_search(tools: &ToolRuntime, config: &ModelConfig, model: Model, specs: &mut Vec<ToolDefinition>) {
+    if tools.web_search_enabled() && !model.uses_responses_lite() && config.responses_gateway.is_none() && config.chat_gateway.is_none() {
         specs.push(ToolDefinition::web_search(true));
     }
 }
@@ -767,8 +641,7 @@ pub fn prefix_key_for_sim(
 ) -> Result<(String, Vec<ResponseItem>)> {
     let cache = ModelPromptCache::new(None, Arc::from("sim-seed"), None);
     let key = cache.key(model, &tool_specs, system_prompt)?;
-    let prefix = shared_request_prefix(&key, tool_specs, system_prompt)
-        .map_err(NanocodeError::SerializePromptPrefix)?;
+    let prefix = shared_request_prefix(&key, tool_specs, system_prompt).map_err(NanocodeError::SerializePromptPrefix)?;
     Ok((key.to_string(), prefix.to_vec()))
 }
 
@@ -778,8 +651,7 @@ pub(super) fn request_profile(
     tool_specs: Vec<ToolDefinition>,
     system_prompt: &str,
 ) -> Result<RequestProfile> {
-    let prefix = shared_request_prefix(prompt_cache_key, tool_specs, system_prompt)
-        .map_err(NanocodeError::SerializePromptPrefix)?;
+    let prefix = shared_request_prefix(prompt_cache_key, tool_specs, system_prompt).map_err(NanocodeError::SerializePromptPrefix)?;
     Ok(RequestProfile::new(session_id, prompt_cache_key, prefix))
 }
 
@@ -793,17 +665,11 @@ pub(super) fn attempt_factory(
     config: &ModelConfig,
 ) -> Result<ResponsesAttemptFactory> {
     let system_prompt = config.base_system_prompt();
-    let (mut specs, _) = try_model_tool_contract(tools, events.request_id())
-        .map_err(NanocodeError::InvalidRequest)?;
+    let (mut specs, _) = try_model_tool_contract(tools, events.request_id()).map_err(NanocodeError::InvalidRequest)?;
     append_web_search(tools, config, model, &mut specs);
     let key = prompt_cache.key(model, &specs, &system_prompt)?;
-    let profile = request_profile(provider_session_id, &key, specs, &system_prompt)?
-        .with_thread_id(events.request_id());
-    Ok(ResponsesAttemptFactory::new(
-        profile,
-        events.clone(),
-        Arc::clone(transport_stats),
-    ))
+    let profile = request_profile(provider_session_id, &key, specs, &system_prompt)?.with_thread_id(events.request_id());
+    Ok(ResponsesAttemptFactory::new(profile, events.clone(), Arc::clone(transport_stats)))
 }
 
 pub(super) const fn status(success: bool) -> &'static str {
@@ -848,24 +714,14 @@ fn intact_tool_results(history: &RequestHistory) -> Vec<String> {
 fn intact_output_call_id(item: &ResponseItem) -> Option<&str> {
     let trimmed = nanocode_backend_codex_client::session::CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE;
     match item {
-        ResponseItem::FunctionCallOutput {
-            call_id, output, ..
-        }
-        | ResponseItem::CustomToolCallOutput {
-            call_id, output, ..
-        } if !matches!(output, FunctionOutputBody::Text(text) if text.as_ref() == trimmed) => {
+        ResponseItem::FunctionCallOutput { call_id, output, .. } | ResponseItem::CustomToolCallOutput { call_id, output, .. } if !matches!(output, FunctionOutputBody::Text(text) if text.as_ref() == trimmed) => {
             Some(call_id.as_ref())
         }
         _ => None,
     }
 }
 
-fn advance_empty_incomplete_retry(
-    current: &mut RequestHistory,
-    empty_retries: &mut u32,
-    max_empty_retries: u32,
-    images_omitted: &mut bool,
-) -> bool {
+fn advance_empty_incomplete_retry(current: &mut RequestHistory, empty_retries: &mut u32, max_empty_retries: u32, images_omitted: &mut bool) -> bool {
     if *empty_retries > 0
         && !*images_omitted
         && let Some(omitted) = omit_images(current)
@@ -882,15 +738,9 @@ fn advance_empty_incomplete_retry(
     false
 }
 
-fn append_cut_output(
-    current: &mut RequestHistory,
-    cut: &mut Vec<ResponseItem>,
-    items: Vec<ResponseItem>,
-) {
+fn append_cut_output(current: &mut RequestHistory, cut: &mut Vec<ResponseItem>, items: Vec<ResponseItem>) {
     current.clear_continuation();
-    let answered = items
-        .iter()
-        .any(|i| !matches!(i, ResponseItem::Reasoning { .. }));
+    let answered = items.iter().any(|i| !matches!(i, ResponseItem::Reasoning { .. }));
     for item in items {
         if answered {
             cut.push(item.clone());

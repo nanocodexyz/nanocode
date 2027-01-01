@@ -42,12 +42,7 @@ pub(super) struct ModelCall {
     abort: AbortHandle,
 }
 impl ModelCall {
-    pub(super) fn start(
-        client: ClaudeClient,
-        wire: PreparedWire,
-        key: Key,
-        span: nanocode_trace::Span,
-    ) -> Arc<Self> {
+    pub(super) fn start(client: ClaudeClient, wire: PreparedWire, key: Key, span: nanocode_trace::Span) -> Arc<Self> {
         let (abort, reg) = AbortHandle::new_pair();
         let call = Arc::new(Self {
             key,
@@ -105,25 +100,22 @@ impl ModelCall {
     }
     pub(super) fn stream(self: &Arc<Self>) -> ClaudeStream {
         let init = (Arc::clone(self), 0_usize);
-        Box::pin(nanocode_sync::stream::unfold(
-            init,
-            |(call, read)| async move {
-                let next = wait_on(&call.changed, || {
-                    let phase = call.phase.load(SeqCst);
-                    if let Some(ev) = call.events.read(|es| es.get(read).cloned()) {
-                        return Some(Some(Ok(ev)));
-                    }
-                    match phase {
-                        ENDED => Some(None),
-                        FAILED => Some(Some(Err(call.take_err()))),
-                        _ => None,
-                    }
-                })
-                .await?;
-                let r = read + usize::from(next.is_ok());
-                Some((next, (call, r)))
-            },
-        ))
+        Box::pin(nanocode_sync::stream::unfold(init, |(call, read)| async move {
+            let next = wait_on(&call.changed, || {
+                let phase = call.phase.load(SeqCst);
+                if let Some(ev) = call.events.read(|es| es.get(read).cloned()) {
+                    return Some(Some(Ok(ev)));
+                }
+                match phase {
+                    ENDED => Some(None),
+                    FAILED => Some(Some(Err(call.take_err()))),
+                    _ => None,
+                }
+            })
+            .await?;
+            let r = read + usize::from(next.is_ok());
+            Some((next, (call, r)))
+        }))
     }
 }
 pub(super) struct Flight(pub(super) Arc<ModelCall>);
@@ -163,9 +155,7 @@ impl Drop for Parked<'_> {
 }
 impl Parking {
     fn cas(&self, from: u8, to: u8) -> bool {
-        self.state
-            .compare_exchange(from, to, SeqCst, SeqCst)
-            .is_ok()
+        self.state.compare_exchange(from, to, SeqCst, SeqCst).is_ok()
     }
     pub(super) fn set(&self, enabled: bool) {
         self.enabled.store(enabled, SeqCst);
@@ -173,11 +163,7 @@ impl Parking {
     pub(super) fn enabled(&self) -> bool {
         self.enabled.load(SeqCst)
     }
-    pub(super) fn enter(
-        &self,
-        key: Key,
-        start: impl FnOnce(Key) -> Arc<ModelCall>,
-    ) -> Option<(Arc<ModelCall>, Parked<'_>)> {
+    pub(super) fn enter(&self, key: Key, start: impl FnOnce(Key) -> Arc<ModelCall>) -> Option<(Arc<ModelCall>, Parked<'_>)> {
         let flight = match self.adopted.take() {
             Some(f) if f.0.key == key => f,
             Some(_) => {
@@ -200,9 +186,7 @@ impl Parking {
         self.state.load(SeqCst) != CLAIMED
     }
     pub(super) fn claim(&self) -> Option<Arc<Flight>> {
-        self.cas(PARKED, CLAIMED)
-            .then(|| self.flight.take())
-            .flatten()
+        self.cas(PARKED, CLAIMED).then(|| self.flight.take()).flatten()
     }
     pub(super) fn adopt(&self, call: Arc<dyn ParkedCall>) {
         if let Ok(flight) = call.into_any().downcast::<Flight>() {

@@ -15,19 +15,11 @@ pub type BoardAgents = BTreeMap<AgentId, Option<AgentStatus>>;
 pub trait Coordination: Send + Sync {
     fn observe(&self, root_session_id: &str, update: &AgentUpdate);
     fn changes(&self) -> watch::Receiver<u64>;
-    fn agents<'a>(
-        &'a self,
-        root_session_id: &'a str,
-    ) -> ReadFuture<'a, Result<BoardAgents, String>>;
+    fn agents<'a>(&'a self, root_session_id: &'a str) -> ReadFuture<'a, Result<BoardAgents, String>>;
     fn brief<'a>(&'a self, _session: &'a str) -> ReadFuture<'a, Result<Option<String>, String>> {
         Box::pin(std::future::ready(Ok(None)))
     }
-    fn reconcile(
-        &self,
-        _root_session_id: &str,
-        _finished: Vec<(AgentId, AgentStatus, Option<u64>)>,
-    ) {
-    }
+    fn reconcile(&self, _: &str, _: Vec<(AgentId, AgentStatus, Option<u64>)>) {}
     fn steers<'a>(&'a self, _session: &'a str) -> ReadFuture<'a, Result<Vec<String>, String>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
     }

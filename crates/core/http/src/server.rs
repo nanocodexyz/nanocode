@@ -61,11 +61,7 @@ impl Incoming {
     #[must_use]
     pub fn into_stream(self) -> BodyStream {
         nanocode_sync::stream::unfold(self, |mut body| async move {
-            body.chunk()
-                .await
-                .map_err(BoxError::from)
-                .transpose()
-                .map(|chunk| (chunk, body))
+            body.chunk().await.map_err(BoxError::from).transpose().map(|chunk| (chunk, body))
         })
         .boxed()
     }
@@ -88,11 +84,7 @@ pub struct Upgraded {
 }
 
 impl AsyncRead for Upgraded {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if self.unread.is_empty() {
             return Pin::new(&mut self.io).poll_read(cx, buf);
         }
@@ -104,11 +96,7 @@ impl AsyncRead for Upgraded {
 }
 
 impl AsyncWrite for Upgraded {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.io).poll_write(cx, bytes)
     }
 
@@ -225,8 +213,7 @@ where
         let read_all = reader.is_done();
         connection = reader.into_connection();
         let upgrading = upgrades(&method, reply.status);
-        let keep =
-            respond(&mut connection, &method, version, reply).await? && keeps_alive && read_all;
+        let keep = respond(&mut connection, &method, version, reply).await? && keeps_alive && read_all;
         if upgrading {
             if let Some(upgrade) = upgrade {
                 let (io, unread) = connection.into_parts();
@@ -241,11 +228,7 @@ where
     }
 }
 
-async fn pump<F: Future<Output = Reply>>(
-    reader: &mut BodyReader,
-    sender: mpsc::Sender<Result<Bytes, WireError>>,
-    reply: F,
-) -> Reply {
+async fn pump<F: Future<Output = Reply>>(reader: &mut BodyReader, sender: mpsc::Sender<Result<Bytes, WireError>>, reply: F) -> Reply {
     let mut reply = pin!(reply);
     if reader.is_done() {
         drop(sender);
@@ -271,12 +254,7 @@ async fn pump<F: Future<Output = Reply>>(
     }
 }
 
-async fn respond(
-    connection: &mut Connection,
-    method: &Method,
-    version: Version,
-    reply: Reply,
-) -> Result<bool, WireError> {
+async fn respond(connection: &mut Connection, method: &Method, version: Version, reply: Reply) -> Result<bool, WireError> {
     let Reply {
         status,
         reason,
@@ -298,16 +276,12 @@ async fn respond(
             false
         }
         Outgoing::Empty => {
-            headers
-                .entry(CONTENT_LENGTH)
-                .or_insert(HeaderValue::from_static("0"));
+            headers.entry(CONTENT_LENGTH).or_insert(HeaderValue::from_static("0"));
             false
         }
         Outgoing::Full(bytes) => {
             if !headers.contains_key(TRANSFER_ENCODING) {
-                headers
-                    .entry(CONTENT_LENGTH)
-                    .or_insert_with(|| HeaderValue::from(bytes.len()));
+                headers.entry(CONTENT_LENGTH).or_insert_with(|| HeaderValue::from(bytes.len()));
             }
             headers.contains_key(TRANSFER_ENCODING)
         }
@@ -325,9 +299,7 @@ async fn respond(
             false
         }
     };
-    connection
-        .write_all(&wire::response_head(status, reason.as_deref(), &headers))
-        .await?;
+    connection.write_all(&wire::response_head(status, reason.as_deref(), &headers)).await?;
     if !no_body {
         match body {
             Outgoing::Empty => {}
@@ -348,11 +320,9 @@ async fn respond(
                     if chunked {
                         connection.write_all(&wire::chunk(&chunk)).await?;
                     } else if let Some(left) = bounded {
-                        let take =
-                            usize::try_from(left).map_or(chunk.len(), |l| l.min(chunk.len()));
+                        let take = usize::try_from(left).map_or(chunk.len(), |l| l.min(chunk.len()));
                         connection.write_all(&chunk[..take]).await?;
-                        bounded =
-                            Some(left - u64::try_from(take).expect("a chunk length fits in u64"));
+                        bounded = Some(left - u64::try_from(take).expect("a chunk length fits in u64"));
                         if take < chunk.len() {
                             connection.flush().await?;
                             return Ok(false);
@@ -401,16 +371,11 @@ pub async fn send(
             true
         }
     };
-    connection
-        .write_all(&wire::request_head(method, target, &headers))
-        .await?;
+    connection.write_all(&wire::request_head(method, target, &headers)).await?;
     let written = write_body(&mut connection, &mut body, chunked).await?;
     let head = loop {
         match connection.response_head().await {
-            Ok(head)
-                if !head.status.is_informational()
-                    || head.status == StatusCode::SWITCHING_PROTOCOLS =>
-            {
+            Ok(head) if !head.status.is_informational() || head.status == StatusCode::SWITCHING_PROTOCOLS => {
                 break head;
             }
             Ok(_) => {}
@@ -428,11 +393,7 @@ pub async fn send(
     })
 }
 
-async fn write_body(
-    connection: &mut Connection,
-    body: &mut Incoming,
-    chunked: bool,
-) -> Result<io::Result<()>, WireError> {
+async fn write_body(connection: &mut Connection, body: &mut Incoming, chunked: bool) -> Result<io::Result<()>, WireError> {
     while let Some(chunk) = body.chunk().await? {
         let res = if chunked {
             connection.write_all(&wire::chunk(&chunk)).await

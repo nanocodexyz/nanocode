@@ -43,16 +43,12 @@ struct LocalType {
 
 impl LocalType {
     fn new(offset: i64, dst: bool, name: Option<&[u8]>) -> Option<Self> {
-        let offset = i32::try_from(offset)
-            .ok()
-            .filter(|offset| *offset != i32::MIN)?;
+        let offset = i32::try_from(offset).ok().filter(|offset| *offset != i32::MIN)?;
         let name = match name {
             None => None,
             Some(name) => {
                 if !(NAME_BYTES_MIN..=NAME_BYTES_MAX).contains(&name.len())
-                    || !name
-                        .iter()
-                        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'-')
+                    || !name.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'-')
                 {
                     return None;
                 }
@@ -108,11 +104,7 @@ impl Zone {
 
     pub(crate) fn offset(&self, unix: i64) -> Option<i32> {
         let Some(last) = self.transitions.last() else {
-            return Some(
-                self.rule
-                    .map_or(Some(self.types[0]), |rule| rule.find(unix))?
-                    .offset,
-            );
+            return Some(self.rule.map_or(Some(self.types[0]), |rule| rule.find(unix))?.offset);
         };
         let leap = self.unix_to_leap(unix)?;
         if leap >= last.0 {
@@ -121,18 +113,11 @@ impl Zone {
                 None => self.types[last.1].offset,
             });
         }
-        let index = match self
-            .transitions
-            .binary_search_by_key(&leap, |transition| transition.0)
-        {
+        let index = match self.transitions.binary_search_by_key(&leap, |transition| transition.0) {
             Ok(index) => index + 1,
             Err(index) => index,
         };
-        let kind = if index > 0 {
-            self.transitions[index - 1].1
-        } else {
-            0
-        };
+        let kind = if index > 0 { self.transitions[index - 1].1 } else { 0 };
         Some(self.types[kind].offset)
     }
 
@@ -151,18 +136,11 @@ impl Zone {
         if leap == i64::MIN {
             return None;
         }
-        let index = match self
-            .leaps
-            .binary_search_by_key(&(leap - 1), |entry| entry.0)
-        {
+        let index = match self.leaps.binary_search_by_key(&(leap - 1), |entry| entry.0) {
             Ok(index) => index + 1,
             Err(index) => index,
         };
-        let correction = if index > 0 {
-            self.leaps[index - 1].1
-        } else {
-            0
-        };
+        let correction = if index > 0 { self.leaps[index - 1].1 } else { 0 };
         leap.checked_sub(correction)
     }
 
@@ -174,11 +152,7 @@ impl Zone {
             if transition.1 >= self.types.len() {
                 return None;
             }
-            if self
-                .transitions
-                .get(index + 1)
-                .is_some_and(|next| transition.0 >= next.0)
-            {
+            if self.transitions.get(index + 1).is_some_and(|next| transition.0 >= next.0) {
                 return None;
             }
         }
@@ -188,9 +162,7 @@ impl Zone {
             return None;
         }
         for pair in self.leaps.windows(2) {
-            if pair[1].0.saturating_sub(pair[0].0) < LEAP_SECOND_INTERVAL_MIN
-                || pair[1].1.saturating_sub(pair[0].1).saturating_abs() != 1
-            {
+            if pair[1].0.saturating_sub(pair[0].0) < LEAP_SECOND_INTERVAL_MIN || pair[1].1.saturating_sub(pair[0].1).saturating_abs() != 1 {
                 return None;
             }
         }
@@ -216,9 +188,7 @@ impl Rule {
             end_time,
         } = *self
         else {
-            let Self::Fixed(kind) = *self else {
-                unreachable!()
-            };
+            let Self::Fixed(kind) = *self else { unreachable!() };
             return Some(kind);
         };
         let start_utc = start_time - i64::from(std.offset);
@@ -256,24 +226,16 @@ impl RuleDay {
     fn unix(self, year: i64, time: i64) -> i64 {
         let first = super::days_from_civil(year, 1, 1);
         let day = match self {
-            Self::Julian1(day) => {
-                first + day - 1 + i64::from(leap_year(year) && day >= LEAP_DAY_JULIAN)
-            }
+            Self::Julian1(day) => first + day - 1 + i64::from(leap_year(year) && day >= LEAP_DAY_JULIAN),
             Self::Julian0(day) => first + day,
-            Self::MonthWeekday {
-                month,
-                week,
-                weekday,
-            } => {
+            Self::MonthWeekday { month, week, weekday } => {
                 let month_first = super::days_from_civil(year, month, 1);
                 let mut length = DAYS_IN_MONTHS[(month - 1) as usize];
                 if month == 2 && leap_year(year) {
                     length += 1;
                 }
                 let first_weekday = (EPOCH_WEEKDAY + month_first).rem_euclid(DAYS_PER_WEEK);
-                let mut day = 1
-                    + (weekday - first_weekday).rem_euclid(DAYS_PER_WEEK)
-                    + (week - 1) * DAYS_PER_WEEK;
+                let mut day = 1 + (weekday - first_weekday).rem_euclid(DAYS_PER_WEEK) + (week - 1) * DAYS_PER_WEEK;
                 if day > length {
                     day -= DAYS_PER_WEEK;
                 }
@@ -314,11 +276,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn take_while(&mut self, keep: impl Fn(u8) -> bool) -> &'a [u8] {
-        let end = self
-            .0
-            .iter()
-            .position(|byte| !keep(*byte))
-            .unwrap_or(self.0.len());
+        let end = self.0.iter().position(|byte| !keep(*byte)).unwrap_or(self.0.len());
         let (head, tail) = self.0.split_at(end);
         self.0 = tail;
         head
@@ -329,9 +287,9 @@ impl<'a> Cursor<'a> {
         if digits.is_empty() {
             return None;
         }
-        digits.iter().try_fold(0_i64, |value, digit| {
-            value.checked_mul(10)?.checked_add(i64::from(digit - b'0'))
-        })
+        digits
+            .iter()
+            .try_fold(0_i64, |value, digit| value.checked_mul(10)?.checked_add(i64::from(digit - b'0')))
     }
 }
 
@@ -363,11 +321,7 @@ impl<'a> Block<'a> {
         let transitions = cursor.count()?;
         let types = cursor.count()?;
         let names = cursor.count()?;
-        if types == 0
-            || names == 0
-            || (universal != 0 && universal != types)
-            || (standard != 0 && standard != types)
-        {
+        if types == 0 || names == 0 || (universal != 0 && universal != types) || (standard != 0 && standard != types) {
             return None;
         }
         Some(Self {
@@ -385,9 +339,7 @@ impl<'a> Block<'a> {
 
     fn time(&self, bytes: &[u8]) -> Option<i64> {
         if self.version == VERSION_1 {
-            return Some(i64::from(i32::from_be_bytes(
-                bytes.get(..V1_TIME_BYTES)?.try_into().ok()?,
-            )));
+            return Some(i64::from(i32::from_be_bytes(bytes.get(..V1_TIME_BYTES)?.try_into().ok()?)));
         }
         Some(i64::from_be_bytes(bytes.try_into().ok()?))
     }
@@ -419,23 +371,12 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Zone> {
         let start = usize::from(entry[COUNT_BYTES + 1]);
         let rest = block.names.get(start..)?;
         let name = &rest[..rest.iter().position(|byte| *byte == 0)?];
-        types.push(LocalType::new(
-            i64::from(offset),
-            dst,
-            (!name.is_empty()).then_some(name),
-        )?);
+        types.push(LocalType::new(i64::from(offset), dst, (!name.is_empty()).then_some(name))?);
     }
-    let mut leaps =
-        Vec::with_capacity(block.leaps.len() / (block.time_bytes + LEAP_CORRECTION_BYTES));
-    for entry in block
-        .leaps
-        .chunks_exact(block.time_bytes + LEAP_CORRECTION_BYTES)
-    {
+    let mut leaps = Vec::with_capacity(block.leaps.len() / (block.time_bytes + LEAP_CORRECTION_BYTES));
+    for entry in block.leaps.chunks_exact(block.time_bytes + LEAP_CORRECTION_BYTES) {
         let correction = i32::from_be_bytes(entry[block.time_bytes..].try_into().ok()?);
-        leaps.push((
-            block.time(&entry[..block.time_bytes])?,
-            i64::from(correction),
-        ));
+        leaps.push((block.time(&entry[..block.time_bytes])?, i64::from(correction)));
     }
     let wall = |index: usize| block.standard.get(index).copied().unwrap_or(0);
     let local = |index: usize| block.universal.get(index).copied().unwrap_or(0);
@@ -480,9 +421,7 @@ fn find_file(path: &str, directories: &[&str]) -> Option<File> {
     if path.is_absolute() {
         return File::open(path).ok();
     }
-    directories
-        .iter()
-        .find_map(|directory| File::open(Path::new(directory).join(path)).ok())
+    directories.iter().find_map(|directory| File::open(Path::new(directory).join(path)).ok())
 }
 
 fn read_found(file: Option<File>) -> Option<Option<Zone>> {
@@ -503,12 +442,7 @@ pub(crate) fn from_environment(value: &str, localtime: &str, directories: &[&str
     if let Some(found) = find_file(value, directories) {
         return read_found(Some(found)).flatten();
     }
-    let rule = parse_rule(
-        value
-            .trim_matches(|character: char| character.is_ascii_whitespace())
-            .as_bytes(),
-        true,
-    )?;
+    let rule = parse_rule(value.trim_matches(|character: char| character.is_ascii_whitespace()).as_bytes(), true)?;
     let types = match rule {
         Rule::Fixed(kind) => vec![kind],
         Rule::Alternate { std, dst, .. } => vec![std, dst],
@@ -572,17 +506,10 @@ fn parse_day(cursor: &mut Cursor, extended: bool) -> Option<(RuleDay, i64)> {
             return None;
         }
         let weekday = cursor.number()?;
-        if !(1..=MONTHS).contains(&month)
-            || !(1..=WEEKS_MAX).contains(&week)
-            || weekday > WEEKDAY_MAX
-        {
+        if !(1..=MONTHS).contains(&month) || !(1..=WEEKS_MAX).contains(&week) || weekday > WEEKDAY_MAX {
             return None;
         }
-        RuleDay::MonthWeekday {
-            month,
-            week,
-            weekday,
-        }
+        RuleDay::MonthWeekday { month, week, weekday }
     } else if cursor.tag(b'J') {
         let day = cursor.number()?;
         if !(1..=JULIAN_DAYS_MAX).contains(&day) {

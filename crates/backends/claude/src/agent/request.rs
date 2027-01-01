@@ -1,13 +1,11 @@
 use super::{
-    AgentEventKind as EK, ClaudeError as CE, ContentBlock as CB, ContentDelta as CD,
-    HedgeOutcome as HO, HistoryMessage as HM, MessagesRequest as MReq, NanocodeError as NE,
-    ResponseFailure as RF, ResponseOutcome as RO, ServerRecovery as SRec, StreamEvent as SE,
+    AgentEventKind as EK, ClaudeError as CE, ContentBlock as CB, ContentDelta as CD, HedgeOutcome as HO, HistoryMessage as HM,
+    MessagesRequest as MReq, NanocodeError as NE, ResponseFailure as RF, ResponseOutcome as RO, ServerRecovery as SRec, StreamEvent as SE,
     telemetry::{AttemptTiming, CallPipeline, CallTiming, ModelCallTiming},
     *,
 };
 use crate::{
-    FrozenWireProfile, MessageResponse as MR, PreparedWire, Speed, WireCache, WireProfile,
-    WireStamp,
+    FrozenWireProfile, MessageResponse as MR, PreparedWire, Speed, WireCache, WireProfile, WireStamp,
     openai_responses::is_openai_model,
     sim::{Mutation as M, mutated},
     transport::HttpError as HE,
@@ -69,15 +67,9 @@ impl CallCtx<'_> {
             (None, None) => ModelCallCost::Unpriced,
         };
         let input_tokens = input_tokens(u);
-        let tool_calls = res
-            .content
-            .iter()
-            .filter(|b| matches!(b, CB::ToolUse { .. }))
-            .count();
+        let tool_calls = res.content.iter().filter(|b| matches!(b, CB::ToolUse { .. })).count();
         let reasoning = u.reasoning_output_tokens;
-        let output_tokens_details = (reasoning > 0).then_some(event::OutputTokensDetails {
-            reasoning_tokens: reasoning,
-        });
+        let output_tokens_details = (reasoning > 0).then_some(event::OutputTokensDetails { reasoning_tokens: reasoning });
         let billing = (!timing.replayed).then(|| ModelCallBilling {
             service_tier: ServiceTier::from_fast_mode(u.served_fast(speed)),
             cost,
@@ -110,11 +102,7 @@ impl CallCtx<'_> {
             tool_calls,
             usage,
             billing,
-            speed: if matches!(speed, Some(Speed::Fast)) {
-                "fast"
-            } else {
-                "standard"
-            },
+            speed: if matches!(speed, Some(Speed::Fast)) { "fast" } else { "standard" },
             timing,
             message_thread,
             hedge,
@@ -122,24 +110,14 @@ impl CallCtx<'_> {
         };
         self.st.emit(events, EK::ModelCallCompleted, ev);
     }
-    fn replay(
-        &self,
-        v: Value,
-        sent: &[HM],
-        upgrade: Option<durable::CodeOnlyUpgrade>,
-    ) -> StdResult<RO, RF> {
+    fn replay(&self, v: Value, sent: &[HM], upgrade: Option<durable::CodeOnlyUpgrade>) -> StdResult<RO, RF> {
         let mut message = serde_json::from_value(v).map_err(durable::recovery_error)?;
         let carried = intact_tool_results(sent);
         let timing = CallTiming {
             replayed: true,
             ..Default::default()
         };
-        self.complete(
-            &mut message,
-            timing,
-            (0, None, HO::Unneeded, None),
-            &carried,
-        );
+        self.complete(&mut message, timing, (0, None, HO::Unneeded, None), &carried);
         Ok(RO {
             message,
             record: None,
@@ -179,8 +157,7 @@ impl StreamState {
         };
         let p = &mut self.pipeline;
         p.event_count = p.event_count.saturating_add(1);
-        self.first_event
-            .get_or_insert_with(|| elapsed_ns(ctx.started));
+        self.first_event.get_or_insert_with(|| elapsed_ns(ctx.started));
         if let Some(r) = recovery.as_mut() {
             r.observe(&event);
         }
@@ -211,9 +188,7 @@ impl StreamState {
             SE::ContentBlockDelta {
                 index: b,
                 delta: CD::InputJsonDelta { partial_json: t },
-            } if !t.is_empty() && self.tool_blocks.contains_key(b) => {
-                Some((EK::ToolInputDelta, *b, t))
-            }
+            } if !t.is_empty() && self.tool_blocks.contains_key(b) => Some((EK::ToolInputDelta, *b, t)),
             _ => None,
         };
         if let Some((kind, block, text)) = delta {
@@ -226,9 +201,7 @@ impl StreamState {
                 {
                     self.thinking_item = Some((block, format!("{id}:thinking:{block}")));
                 }
-                let tool = (kind == EK::ToolInputDelta)
-                    .then(|| self.tool_blocks.get(&block))
-                    .flatten();
+                let tool = (kind == EK::ToolInputDelta).then(|| self.tool_blocks.get(&block)).flatten();
                 let item_id = match (kind, self.thinking_item.as_ref()) {
                     (EK::ToolInputDelta, _) => None,
                     (EK::ReasoningSummaryDelta, Some((_, item))) => Some(item.as_str()),
@@ -263,10 +236,7 @@ impl StreamState {
             Ok(true) => {
                 self.completed_ns = Some(elapsed_ns(ctx.started));
                 let t0 = now();
-                let res = self
-                    .acc
-                    .take()
-                    .map_or(Err(CE::IncompleteStream), MessageAccumulator::finish);
+                let res = self.acc.take().map_or(Err(CE::IncompleteStream), MessageAccumulator::finish);
                 p.collect_ns = elapsed_ns(t0);
                 Some(res)
             }
@@ -283,9 +253,7 @@ pub(super) fn request_response<'a>(
     index: u32,
     context: ResponseContext<'a>,
 ) -> AgentFuture<'a, StdResult<RO, RF>> {
-    Box::pin(request_response_inner(
-        state, messages, tools, cancel, events, index, context,
-    ))
+    Box::pin(request_response_inner(state, messages, tools, cancel, events, index, context))
 }
 async fn request_response_inner(
     state: &State,
@@ -320,10 +288,7 @@ async fn request_response_inner(
     if let Some(tools) = tools {
         request.tools = tools;
     }
-    let has_srv = request
-        .tools
-        .iter()
-        .any(|t| matches!(t, ClaudeToolSpec::Server(_)));
+    let has_srv = request.tools.iter().any(|t| matches!(t, ClaudeToolSpec::Server(_)));
     let mut recovery = (!context.disable_tools && has_srv).then(SRec::default);
     let mut suffix: Vec<HM> = Vec::new();
     request.container = context.container.map(str::to_owned);
@@ -332,28 +297,14 @@ async fn request_response_inner(
     }
     request.tool_choice = context.force_text.then(|| json!({"type": "none"}));
     let cleared = state
-        .wire_cleared(
-            messages,
-            context.stamp,
-            &suffix,
-            request.effort_updates,
-            request.cache_control.as_ref(),
-        )
+        .wire_cleared(messages, context.stamp, &suffix, request.effort_updates, request.cache_control.as_ref())
         .await?;
     images::hydrate_blob_sizes(&state.images, &cleared.sent, &state.blob_sizes).await?;
-    let profile = context
-        .wire_profile
-        .map_or_else(|| client.wire_profile(), FrozenWireProfile::view);
+    let profile = context.wire_profile.map_or_else(|| client.wire_profile(), FrozenWireProfile::view);
     let render = state.render(&request.model, profile);
     let (mut sent, mut wire, mut imaged) = render.wire(&mut request, cleared, true)?;
     state.sync_wire_lineage(&sent);
-    telemetry::record_prompt(
-        &Span::current(),
-        &request,
-        &sent,
-        client.uses_subscription(),
-        &state.wire_cache,
-    );
+    telemetry::record_prompt(&Span::current(), &request, &sent, client.uses_subscription(), &state.wire_cache);
     if cancel.is_cancelled() && context.effect.is_none() {
         return Err(NE::TurnCancelled.into());
     }
@@ -361,13 +312,8 @@ async fn request_response_inner(
     let (mut journal, mut preempt) = (context.journal, context.preempt);
     let admitted = match &context.effect {
         Some(effect) => {
-            let writes = journal
-                .as_deref_mut()
-                .map(Journal::take)
-                .unwrap_or_default();
-            let adv = writes
-                .iter()
-                .any(|w| matches!(w, crate::execution::JournalWrite::Advance(_)));
+            let writes = journal.as_deref_mut().map(Journal::take).unwrap_or_default();
+            let adv = writes.iter().any(|w| matches!(w, crate::execution::JournalWrite::Advance(_)));
             let admitted = effect.begin_model(&wire, writes).await?;
             if adv {
                 state.persistence_ready.notify_waiters();
@@ -378,45 +324,32 @@ async fn request_response_inner(
     };
     let upgrade = match admitted {
         Step::Interrupted => {
-            return Err(durable::recovery_error(
-                "model step was admitted with an interrupted tool outcome",
-            )
-            .into());
+            return Err(durable::recovery_error("model step was admitted with an interrupted tool outcome").into());
         }
         Step::Replay(v) if v.get("refused").is_some() => {
             let msg = v["refused"].as_str().unwrap_or_default().to_owned();
             return Err(NE::Response(BackendError(Box::new(CE::Protocol(msg)))).into());
         }
-        Step::Replay(v) if v.get("code_only_tools").is_some() => Some(
-            serde_json::from_value::<durable::CodeOnlyUpgrade>(v)
-                .map_err(durable::recovery_error)?,
-        ),
+        Step::Replay(v) if v.get("code_only_tools").is_some() => {
+            Some(serde_json::from_value::<durable::CodeOnlyUpgrade>(v).map_err(durable::recovery_error)?)
+        }
         Step::Replay(v) => return ctx.replay(v, &sent, None),
         Step::Execute if needs_upgrade => {
             let up = durable::CodeOnlyUpgrade::new(state.code_only_tools(), context.disable_tools);
             if let Some(e) = &context.effect {
-                e.complete(serde_json::to_value(&up).map_err(provider_error)?)
-                    .await?;
+                e.complete(serde_json::to_value(&up).map_err(provider_error)?).await?;
             }
             Some(up)
         }
         Step::Execute => None,
     };
-    let rep_eff = upgrade
-        .as_ref()
-        .and_then(|_| context.effect.as_ref().map(|e| e.scoped("code-only")));
+    let rep_eff = upgrade.as_ref().and_then(|_| context.effect.as_ref().map(|e| e.scoped("code-only")));
     let active_effect = rep_eff.as_ref().or(context.effect.as_ref());
     if let Some(up) = &upgrade {
         request.tools = up.code_only_tools.clone();
         suffix.push(Message::text(Role::User, &up.notice).into());
         let cleared = state
-            .wire_cleared(
-                messages,
-                None,
-                &suffix,
-                request.effort_updates,
-                request.cache_control.as_ref(),
-            )
+            .wire_cleared(messages, None, &suffix, request.effort_updates, request.cache_control.as_ref())
             .await?;
         (sent, wire, imaged) = render.wire(&mut request, cleared, false)?;
         state.sync_wire_lineage(&sent);
@@ -440,30 +373,18 @@ async fn request_response_inner(
     }
     if crate::sim::request_bodies_verified() {
         let out = inlined.as_deref().unwrap_or(&sent);
-        let a = render
-            .body_fresh(&request, out)?
-            .resolved()
-            .await
-            .map_err(provider_error)?;
+        let a = render.body_fresh(&request, out)?.resolved().await.map_err(provider_error)?;
         let w = wire.resolved().await.map_err(provider_error)?;
         if w.body() != a.body() {
-            return Err(
-                provider_error("a planned request body differs from the assembled bytes").into(),
-            );
+            return Err(provider_error("a planned request body differs from the assembled bytes").into());
         }
         let wd = w.durable_input().map_err(provider_error)?;
         let ad = a.durable_input().map_err(provider_error)?;
         if wd.get() != ad.get() {
-            return Err(provider_error(
-                "a planned request body durable input differs from the assembled input",
-            )
-            .into());
+            return Err(provider_error("a planned request body durable input differs from the assembled input").into());
         }
         if w.wire_digests() != a.wire_digests() {
-            return Err(provider_error(
-                "a planned request body digests differ from the assembled digests",
-            )
-            .into());
+            return Err(provider_error("a planned request body digests differ from the assembled digests").into());
         }
     }
     if mutated(M::BufferRequestBody) {
@@ -472,18 +393,16 @@ async fn request_response_inner(
     let (request, sent) = (Arc::new(request), Arc::new(sent));
     state.recycle_wire(&sent);
     let outgoing = inlined.as_deref().unwrap_or(&sent);
-    let thread = state.message_thread.as_ref().filter(|_| {
-        context.threaded && !client.uses_subscription() && !is_openai_model(&request.model)
-    });
+    let thread = state
+        .message_thread
+        .as_ref()
+        .filter(|_| context.threaded && !client.uses_subscription() && !is_openai_model(&request.model));
     let max_attempts = if context.disable_tools { 3 } else { 11 };
     let (mut attempt, mut waited, mut stalled) = (0_u32, Duration::ZERO, false);
     let (mut dispatched, mut shown): (Option<u64>, Option<String>) = (None, None);
     loop {
         if cancel.is_cancelled() {
-            return Err(fail(
-                NE::TurnCancelled,
-                upgrade.is_some().then_some(recovery).flatten(),
-            ));
+            return Err(fail(NE::TurnCancelled, upgrade.is_some().then_some(recovery).flatten()));
         }
         attempt += 1;
         let span = telemetry::attempt_span(index.saturating_add(1), attempt, max_attempts);
@@ -492,20 +411,12 @@ async fn request_response_inner(
         let mut ss = StreamState::default();
         let turn = match thread {
             Some(t) => {
-                let turn = t
-                    .read(|t| t.plan(&request, outgoing, now()))
-                    .map_err(provider_error)?;
+                let turn = t.read(|t| t.plan(&request, outgoing, now())).map_err(provider_error)?;
                 let loaded = match turn.mode() {
                     ThreadMode::Continue => state.load_stored(turn.new_messages(outgoing)).await?,
                     _ => Vec::new(),
                 };
-                let attached = client.attach_thread(
-                    &mut wire,
-                    &request,
-                    outgoing,
-                    &turn,
-                    Some(&state.wire_cache),
-                );
+                let attached = client.attach_thread(&mut wire, &request, outgoing, &turn, Some(&state.wire_cache));
                 State::unload_stored(loaded);
                 attached.map_err(provider_error)?;
                 if let ThreadMode::Create(r) = turn.mode() {
@@ -532,9 +443,9 @@ async fn request_response_inner(
                     step: step.into(),
                     request: req.get().into(),
                 };
-                state.parking.enter(key, |k| {
-                    parked::ModelCall::start(client.clone(), wire.clone(), k, span.clone())
-                })
+                state
+                    .parking
+                    .enter(key, |k| parked::ModelCall::start(client.clone(), wire.clone(), k, span.clone()))
             });
         let hedging = state.hedging.as_deref().filter(|_| turn.is_none());
         let opening = async {
@@ -543,11 +454,9 @@ async fn request_response_inner(
                 (None, Some(h)) => {
                     let permit = client.admit().await;
                     let r = h
-                        .race_when(
-                            &request.model,
-                            client.stream_admitted(&wire, permit),
-                            || client.try_admit().map(|p| client.stream_hedge(&wire, p)),
-                        )
+                        .race_when(&request.model, client.stream_admitted(&wire, permit), || {
+                            client.try_admit().map(|p| client.stream_hedge(&wire, p))
+                        })
                         .await;
                     (r.outcome, r.result)
                 }
@@ -570,9 +479,7 @@ async fn request_response_inner(
             keep_reach = Some(reach);
             state.kept.set(None);
             state.requested.set(Some(attempt_started));
-            state
-                .requested_at
-                .store(unix_millis() / 1000, Ordering::SeqCst);
+            state.requested_at.store(unix_millis() / 1000, Ordering::SeqCst);
         }
         let result = match opened {
             Err(error) => Err(error),
@@ -662,23 +569,17 @@ async fn request_response_inner(
                 }
                 if let (Some(t), Some(turn)) = (thread, &turn) {
                     let at = now();
-                    t.modify(|t| t.complete(turn, &response, at))
-                        .map_err(provider_error)?;
+                    t.modify(|t| t.complete(turn, &response, at)).map_err(provider_error)?;
                 }
                 if let Some(id) = shown.take() {
                     response.id = id;
                 }
-                state
-                    .client
-                    .clone()
-                    .for_session(&state.session_id)
-                    .clear_root_region();
+                state.client.clone().for_session(&state.session_id).clear_root_region();
                 let mut record = None;
                 if let Some(effect) = active_effect
                     && !effect.hold(&response)
                 {
-                    let (comp, owner) =
-                        effect.model_completion(&mut response, state.pages_messages())?;
+                    let (comp, owner) = effect.model_completion(&mut response, state.pages_messages())?;
                     record = owner;
                     match journal.as_deref_mut() {
                         Some(j) => j.complete(comp),
@@ -697,12 +598,7 @@ async fn request_response_inner(
                     total_ns: 0,
                     pipeline: Some(ss.pipeline),
                 };
-                let meta = (
-                    attempt,
-                    turn.as_ref().map(ThreadTurn::mode),
-                    hedge,
-                    request.speed,
-                );
+                let meta = (attempt, turn.as_ref().map(ThreadTurn::mode), hedge, request.speed);
                 let intact = intact_tool_results(outgoing);
                 ctx.complete(&mut response, timing, meta, &intact);
                 return Ok(RO {
@@ -736,9 +632,8 @@ async fn request_response_inner(
             attempt -= 1;
             continue;
         }
-        let patient = !accepted
-            && !context.disable_tools
-            && matches!(&error, CE::Http { status, body, .. } if retry::patient_status_with_body(*status, body));
+        let patient =
+            !accepted && !context.disable_tools && matches!(&error, CE::Http { status, body, .. } if retry::patient_status_with_body(*status, body));
         let uncertain = !patient
             && (accepted
                 || matches!(&error, CE::Transport(e) if !e.is_unsent())
@@ -748,19 +643,12 @@ async fn request_response_inner(
             CE::Http { retry_after, .. } => *retry_after,
             _ => None,
         };
-        let jitter =
-            100 + (u64::from(index) * 31 + u64::from(attempt) * 17) % (RETRY_JITTER_PERCENT + 1);
-        let cap = RETRY_BASE_MS
-            .saturating_mul(2_u64.saturating_pow(attempt - 1))
-            .min(RETRY_CAP_MS);
+        let jitter = 100 + (u64::from(index) * 31 + u64::from(attempt) * 17) % (RETRY_JITTER_PERCENT + 1);
+        let cap = RETRY_BASE_MS.saturating_mul(2_u64.saturating_pow(attempt - 1)).min(RETRY_CAP_MS);
         let backoff = Duration::from_millis(cap * jitter / 100);
         let base_delay = retry_after.map_or(backoff, |d| d.max(backoff));
         let throttled = error.is_throttled() && !context.disable_tools;
-        let attempts = if throttled {
-            THROTTLED_ATTEMPTS
-        } else {
-            max_attempts
-        };
+        let attempts = if throttled { THROTTLED_ATTEMPTS } else { max_attempts };
         let stall = accepted
             && (matches!(
                 &error,
@@ -780,22 +668,17 @@ async fn request_response_inner(
         let exhausted = if patient {
             attempt >= attempts || waited + delay > retry::PATIENCE
         } else {
-            attempt >= attempts
-                || delay > Duration::from_secs(60)
-                || (throttled && waited + delay > THROTTLED_WAIT)
-                || stalled_again
+            attempt >= attempts || delay > Duration::from_secs(60) || (throttled && waited + delay > THROTTLED_WAIT) || stalled_again
         };
         if exhausted || !error.is_transient() || (uncertain && recovery.is_some()) {
             telemetry::fail_attempt(&span, &error, None, retry_after.is_some());
             let error = match error {
-                CE::Transport(HE::Transport { detail, unsent, .. }) if stalled_again => {
-                    CE::Transport(HE::Transport {
-                        detail: format!("{detail}, twice in a row"),
-                        retryable: false,
-                        timeout: false,
-                        unsent,
-                    })
-                }
+                CE::Transport(HE::Transport { detail, unsent, .. }) if stalled_again => CE::Transport(HE::Transport {
+                    detail: format!("{detail}, twice in a row"),
+                    retryable: false,
+                    timeout: false,
+                    unsent,
+                }),
                 e => e,
             };
             let error = NE::Response(BackendError(Box::new(error)));
@@ -803,21 +686,12 @@ async fn request_response_inner(
                 || refused_thinking_binding(&error)
                 || request_too_large(&error)
                 || refused_pdf(&error)
-                || (refused_summary(&error)
-                    && (request.compaction.is_some() || error.to_string().contains("compaction")))
-                || (refused_tool_changes(&error)
-                    && sent
-                        .iter()
-                        .any(|m| m.mentions("tool_") && m.any_block(tool_change)));
+                || (refused_summary(&error) && (request.compaction.is_some() || error.to_string().contains("compaction")))
+                || (refused_tool_changes(&error) && sent.iter().any(|m| m.mentions("tool_") && m.any_block(tool_change)));
             if refusable && let Some(effect) = active_effect {
                 effect.refuse(&error).await?;
             }
-            return Err(fail(
-                error,
-                (uncertain || upgrade.is_some())
-                    .then_some(recovery)
-                    .flatten(),
-            ));
+            return Err(fail(error, (uncertain || upgrade.is_some()).then_some(recovery).flatten()));
         }
         let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
         telemetry::fail_attempt(&span, &error, Some(delay_ns), retry_after.is_some());
@@ -868,13 +742,7 @@ impl RenderPolicy {
         if self.thinking == ThinkingRetention::Turn {
             history::strip_closed_thinking(&mut messages);
         }
-        if self.omit_custom_model_thinking
-            && self
-                .model
-                .parse::<nanocode_agent_core::ClaudeModel>()
-                .is_err()
-            && !is_openai_model(&self.model)
-        {
+        if self.omit_custom_model_thinking && self.model.parse::<nanocode_agent_core::ClaudeModel>().is_err() && !is_openai_model(&self.model) {
             history::strip_thinking(&mut messages);
         }
         messages
@@ -888,32 +756,15 @@ impl RenderPolicy {
         }
     }
 }
-pub(crate) fn rendered_body(
-    policy: &RenderPolicy,
-    profile: &FrozenWireProfile,
-    request: MReq,
-    messages: Vec<Message>,
-) -> Result<String> {
+pub(crate) fn rendered_body(policy: &RenderPolicy, profile: &FrozenWireProfile, request: MReq, messages: Vec<Message>) -> Result<String> {
     rendered_wire(policy, profile, request, messages).map(|w| w.body().to_owned())
 }
-pub(crate) fn rendered_wire(
-    policy: &RenderPolicy,
-    profile: &FrozenWireProfile,
-    mut request: MReq,
-    messages: Vec<Message>,
-) -> Result<PreparedWire> {
+pub(crate) fn rendered_wire(policy: &RenderPolicy, profile: &FrozenWireProfile, mut request: MReq, messages: Vec<Message>) -> Result<PreparedWire> {
     let msgs: Vec<_> = messages.into_iter().map(HM::from).collect();
     let cache = WireCache::default();
-    let cleared = policy.prepared(history::History::from(wire_messages(
-        &msgs,
-        &[],
-        request.effort_updates,
-    )));
+    let cleared = policy.prepared(history::History::from(wire_messages(&msgs, &[], request.effort_updates)));
     let r = policy.render(&cache, profile.view());
-    Ok(
-        r.wire(&mut request, WireScratch::from_history(cleared), true)?
-            .1,
-    )
+    Ok(r.wire(&mut request, WireScratch::from_history(cleared), true)?.1)
 }
 pub(super) struct Render<'a> {
     images: ImageWindow,
@@ -932,21 +783,11 @@ impl State {
     }
 }
 impl Render<'_> {
-    pub(super) fn wire(
-        &self,
-        request: &mut MReq,
-        mut cleared: WireScratch,
-        prefix: bool,
-    ) -> Result<(WireScratch, PreparedWire, bool)> {
+    pub(super) fn wire(&self, request: &mut MReq, mut cleared: WireScratch, prefix: bool) -> Result<(WireScratch, PreparedWire, bool)> {
         let openai = is_openai_model(&request.model);
         let sub = self.profile.uses_subscription() && !openai;
         let sizes = self.blob_sizes.map(|s| s.read(Clone::clone));
-        let (sent, kept, total, evicted) = images::evict_images_cached_with(
-            self.images,
-            cleared.sent,
-            Some(self.cache),
-            sizes.as_ref(),
-        );
+        let (sent, kept, total, evicted) = images::evict_images_cached_with(self.images, cleared.sent, Some(self.cache), sizes.as_ref());
         cleared.sent = sent;
         if evicted > 0 {
             cleared.mark_dirty();
@@ -962,65 +803,43 @@ impl Render<'_> {
         if kept.iter().any(Option::is_some) {
             let l = layout(&cleared.sent);
             let sys0 = request.system.as_ref().map(Arc::as_ptr);
-            let (fe, first, marked) = (
-                Cell::new(false),
-                Cell::new(usize::MAX),
-                RefCell::new(Vec::new()),
-            );
+            let (fe, first, marked) = (Cell::new(false), Cell::new(usize::MAX), RefCell::new(Vec::new()));
             cleared
                 .sent
                 .edit_in_place_tracked(|msgs, changed| {
                     let base = msgs.as_ptr() as usize;
-                    let res =
-                        request.cache_floors_editing(l, msgs, kept, sub, |msg: &mut HM, edit| {
-                            fe.set(true);
-                            let idx = (std::ptr::from_ref(msg) as usize - base)
-                                / std::mem::size_of::<HM>();
-                            first.set(first.get().min(idx));
-                            let mut ed = msg.make_mut();
-                            let before: Vec<_> =
-                                ed.content.iter().map(CB::has_cache_control).collect();
-                            let res = edit(&mut ed);
-                            if res.is_ok() {
-                                for (bi, b) in ed.content.iter().enumerate() {
-                                    if b.has_cache_control()
-                                        && !before.get(bi).copied().unwrap_or(false)
-                                    {
-                                        marked.borrow_mut().push((idx, bi));
-                                    }
+                    let res = request.cache_floors_editing(l, msgs, kept, sub, |msg: &mut HM, edit| {
+                        fe.set(true);
+                        let idx = (std::ptr::from_ref(msg) as usize - base) / std::mem::size_of::<HM>();
+                        first.set(first.get().min(idx));
+                        let mut ed = msg.make_mut();
+                        let before: Vec<_> = ed.content.iter().map(CB::has_cache_control).collect();
+                        let res = edit(&mut ed);
+                        if res.is_ok() {
+                            for (bi, b) in ed.content.iter().enumerate() {
+                                if b.has_cache_control() && !before.get(bi).copied().unwrap_or(false) {
+                                    marked.borrow_mut().push((idx, bi));
                                 }
                             }
-                            res
-                        });
+                        }
+                        res
+                    });
                     *changed = fe.get();
                     (res, first.get())
                 })
                 .map_err(provider_error)?;
             if fe.get() {
                 let rel = request.system.as_ref().map(Arc::as_ptr) != sys0;
-                cleared.record_floor_edit(
-                    request.cache_control.as_ref(),
-                    rel,
-                    true,
-                    first.get(),
-                    marked.into_inner(),
-                );
+                cleared.record_floor_edit(request.cache_control.as_ref(), rel, true, first.get(), marked.into_inner());
             }
         }
         if prefix {
-            request
-                .cache_prefix_with(layout(&cleared.sent), sub)
-                .map_err(provider_error)?;
+            request.cache_prefix_with(layout(&cleared.sent), sub).map_err(provider_error)?;
         }
         let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
         Ok((cleared, wire, total > 0))
     }
-    pub(super) fn body(
-        &self,
-        req: &MReq,
-        sent: &[HM],
-        stamp: Option<WireStamp>,
-    ) -> Result<PreparedWire> {
+    pub(super) fn body(&self, req: &MReq, sent: &[HM], stamp: Option<WireStamp>) -> Result<PreparedWire> {
         self.profile
             .prepare_cached_wire_stamped(req, sent, true, Some(self.cache), stamp)
             .map_err(provider_error)
@@ -1055,9 +874,7 @@ fn intact_tool_results(messages: &[HM]) -> Vec<String> {
                 && *is_error != Some(true)
                 && !match content {
                     ToolResultContent::Text(t) => t == clearing::CLEARED,
-                    ToolResultContent::Blocks(b) => {
-                        b.len() == 1 && b[0]["text"].as_str() == Some(clearing::CLEARED)
-                    }
+                    ToolResultContent::Blocks(b) => b.len() == 1 && b[0]["text"].as_str() == Some(clearing::CLEARED),
                 }
             {
                 ids.push(tool_use_id.clone());

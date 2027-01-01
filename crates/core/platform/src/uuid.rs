@@ -108,9 +108,7 @@ impl Uuid {
         let bytes = input.as_bytes();
         let hyphenated = match bytes.len() {
             SIMPLE_BYTES => {
-                return decode_hex(bytes.iter().copied())
-                    .map(Self)
-                    .ok_or_else(|| diagnose(bytes, Requested::Any));
+                return decode_hex(bytes.iter().copied()).map(Self).ok_or_else(|| diagnose(bytes, Requested::Any));
             }
             HYPHENATED_BYTES => bytes,
             BRACED_BYTES => match bytes {
@@ -123,10 +121,7 @@ impl Uuid {
             },
             _ => return Err(diagnose(bytes, Requested::Any)),
         };
-        if HYPHEN_INDEXES
-            .iter()
-            .any(|&index| hyphenated[index] != b'-')
-        {
+        if HYPHEN_INDEXES.iter().any(|&index| hyphenated[index] != b'-') {
             return Err(diagnose(hyphenated, Requested::Hyphenated));
         }
         let digits = hyphenated
@@ -134,9 +129,7 @@ impl Uuid {
             .enumerate()
             .filter(|(index, _)| !HYPHEN_INDEXES.contains(index))
             .map(|(_, &byte)| byte);
-        decode_hex(digits)
-            .map(Self)
-            .ok_or_else(|| diagnose(hyphenated, Requested::Hyphenated))
+        decode_hex(digits).map(Self).ok_or_else(|| diagnose(hyphenated, Requested::Hyphenated))
     }
 
     pub const fn simple(self) -> Simple {
@@ -157,10 +150,7 @@ impl Uuid {
 }
 
 const fn hex_pair(byte: u8) -> [u8; 2] {
-    [
-        HEX_DIGITS[(byte >> 4) as usize],
-        HEX_DIGITS[(byte & 0x0f) as usize],
-    ]
+    [HEX_DIGITS[(byte >> 4) as usize], HEX_DIGITS[(byte & 0x0f) as usize]]
 }
 
 const fn hex_value(byte: u8) -> Option<u8> {
@@ -233,41 +223,22 @@ impl fmt::Debug for Simple {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UuidError {
-    Character {
-        character: char,
-        index: usize,
-    },
-    ByteLength {
-        bytes: usize,
-    },
-    GroupCount {
-        count: usize,
-    },
-    GroupLength {
-        group: usize,
-        digits: usize,
-        index: usize,
-    },
+    Character { character: char, index: usize },
+    ByteLength { bytes: usize },
+    GroupCount { count: usize },
+    GroupLength { group: usize, digits: usize, index: usize },
     InvalidUtf8,
-    Length {
-        bytes: usize,
-    },
+    Length { bytes: usize },
 }
 
 impl fmt::Display for UuidError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Character { character, index } => {
-                write!(
-                    formatter,
-                    "invalid character: found `{character}` at {index}"
-                )
+                write!(formatter, "invalid character: found `{character}` at {index}")
             }
             Self::ByteLength { bytes } => {
-                write!(
-                    formatter,
-                    "invalid length: expected 16 bytes, found {bytes}"
-                )
+                write!(formatter, "invalid length: expected 16 bytes, found {bytes}")
             }
             Self::GroupCount { count } => {
                 write!(formatter, "invalid group count: expected 5, found {count}")
@@ -302,9 +273,7 @@ fn diagnose(input: &[u8], requested: Requested) -> UuidError {
     };
     let (bounds, mut format) = match input {
         [b'{', .., b'}'] if requested == Requested::Any => (1..input.len() - 1, Requested::Braced),
-        _ if requested == Requested::Any && input.starts_with(URN_PREFIX) => {
-            (URN_PREFIX.len()..input.len(), Requested::Urn)
-        }
+        _ if requested == Requested::Any && input.starts_with(URN_PREFIX) => (URN_PREFIX.len()..input.len(), Requested::Urn),
         _ => (0..input.len(), requested),
     };
     let mut hyphens = 0;
@@ -356,9 +325,7 @@ impl serde::Serialize for Uuid {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
             let text = self.hyphenated_bytes();
-            serializer.serialize_str(
-                core::str::from_utf8(&text).expect("hex digits and hyphens are ASCII"),
-            )
+            serializer.serialize_str(core::str::from_utf8(&text).expect("hex digits and hyphens are ASCII"))
         } else {
             serializer.serialize_bytes(&self.0)
         }
@@ -385,9 +352,7 @@ impl<'de> serde::de::Visitor<'de> for ReadableVisitor {
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Uuid, A::Error> {
         let mut bytes = [0u8; UUID_BYTES];
         for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte = sequence
-                .next_element()?
-                .ok_or_else(|| serde::de::Error::invalid_length(index, &self))?;
+            *byte = sequence.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(index, &self))?;
         }
         Ok(Uuid(bytes))
     }

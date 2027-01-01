@@ -1,75 +1,46 @@
+use super::{
+    ExecutorOptions, HandActivity, HandCapabilities,
+    native::{
+        Dial, DialStages, Role, Served, SocketPolicy, dial_staged, error, hand_core, request_headers, serve, serve_tracked_stream, serving,
+        validate_policy,
+    },
+    pricing::{HandPricing, Meter, Priced},
+};
+use crate::embedded::{CodeModeHostError, HostFuture};
+use nanocode_code_mode::remote::{HandCore, HandEnvironment, HandHostInfo, HostInfoLimits, HostInfoSource};
+use nanocode_executor::TcpListener;
+use nanocode_sync::{future::BoxFuture, mpsc};
 use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
-
-use nanocode_code_mode::remote::{
-    HandCore, HandEnvironment, HandHostInfo, HostInfoLimits, HostInfoSource,
-};
-use nanocode_executor::TcpListener;
-use nanocode_sync::{future::BoxFuture, mpsc};
-
-use super::{
-    ExecutorOptions, HandActivity, HandCapabilities,
-    native::{
-        Dial, DialStages, Role, Served, SocketPolicy, dial_staged, error, hand_core,
-        request_headers, serve, serve_tracked_stream, serving, validate_policy,
-    },
-    pricing::{HandPricing, Meter, Priced},
-};
-use crate::embedded::{CodeModeHostError, HostFuture};
-
 const MAX_NAME_BYTES: usize = 48;
 const POLICY_CLOSE: u16 = 1008;
 const RESTART_CLOSE: u16 = 1012;
 const FRESH_CONNECTION: Duration = Duration::from_secs(10);
-
 #[derive(Clone, Debug)]
 pub enum HandEndpoint {
     Connect(String),
     Listen(SocketAddr),
 }
-
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum HandEvent {
-    Connecting {
-        endpoint: String,
-    },
-    Connected {
-        endpoint: String,
-        dialed: DialStages,
-    },
-    Moving {
-        endpoint: String,
-    },
-    Listening {
-        endpoint: String,
-    },
-    BrainConnected {
-        peer: SocketAddr,
-    },
-    Disconnected {
-        reason: String,
-    },
-    Retrying {
-        delay: Duration,
-    },
+    Connecting { endpoint: String },
+    Connected { endpoint: String, dialed: DialStages },
+    Moving { endpoint: String },
+    Listening { endpoint: String },
+    BrainConnected { peer: SocketAddr },
+    Disconnected { reason: String },
+    Retrying { delay: Duration },
     Revoked,
     Replaced,
-    Rejected {
-        status: u16,
-    },
-    Unconfirmed {
-        status: u16,
-        retry: Duration,
-    },
+    Rejected { status: u16 },
+    Unconfirmed { status: u16, retry: Duration },
 }
-
 pub type ConfirmRefusal = Arc<dyn Fn(u16) -> BoxFuture<'static, bool> + Send + Sync>;
-
 pub struct Hand {
     endpoint: HandEndpoint,
     token: String,
@@ -90,7 +61,6 @@ pub struct Hand {
     runtime: Option<String>,
     version: Option<String>,
 }
-
 impl Hand {
     pub fn connect(url: impl Into<String>, token: impl Into<String>, tools: crate::Tools) -> Self {
         Self::new(HandEndpoint::Connect(url.into()), token.into(), tools)
@@ -201,16 +171,11 @@ impl Hand {
     pub fn activity(&self) -> HandActivity {
         self.activity.clone()
     }
-
     pub fn machine_name() -> Result<String, CodeModeHostError> {
         let host = host_name()?;
         let mut name = String::new();
         for ch in host.trim().chars().flat_map(char::to_lowercase) {
-            let next = if ch.is_ascii_alphanumeric() || ch == '-' {
-                ch
-            } else {
-                '-'
-            };
+            let next = if ch.is_ascii_alphanumeric() || ch == '-' { ch } else { '-' };
             if !(next == '-' && name.ends_with('-')) {
                 name.push(next);
             }
@@ -221,19 +186,11 @@ impl Hand {
         } else {
             format!("hand-{trimmed}")
         };
-        let name = name
-            .get(..MAX_NAME_BYTES)
-            .unwrap_or(&name)
-            .trim_end_matches('-')
-            .to_owned();
+        let name = name.get(..MAX_NAME_BYTES).unwrap_or(&name).trim_end_matches('-').to_owned();
         crate::attachment::RemoteRunner::new(&name).map_err(error)?;
         Ok(name)
     }
-
-    pub fn run<F: FnMut(HandEvent) + Send + 'static>(
-        self,
-        mut events: F,
-    ) -> BoxFuture<'static, Result<(), CodeModeHostError>> {
+    pub fn run<F: FnMut(HandEvent) + Send + 'static>(self, mut events: F) -> BoxFuture<'static, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             validate_policy(self.policy)?;
             let _ = nanocode_process::raise_open_file_limit();
@@ -241,9 +198,7 @@ impl Hand {
                 Some(d) => d,
                 None => std::env::current_dir().map_err(error)?,
             };
-            let dir = nanocode_executor::fs::canonicalize(&dir)
-                .await
-                .map_err(error)?;
+            let dir = nanocode_executor::fs::canonicalize(&dir).await.map_err(error)?;
             let name = match self.name {
                 Some(n) => n,
                 None => Self::machine_name()?,
@@ -260,10 +215,7 @@ impl Hand {
             let mut resumed = self.runtime.is_some();
             let mut options = ExecutorOptions {
                 name: Some(name),
-                runtime_id: Some(
-                    self.runtime
-                        .unwrap_or_else(|| nanocode_platform::uuid_v4().to_string()),
-                ),
+                runtime_id: Some(self.runtime.unwrap_or_else(|| nanocode_platform::uuid_v4().to_string())),
                 callback_timeout: None,
                 callback_hold: self.callback_hold,
                 device,
@@ -275,39 +227,26 @@ impl Hand {
                     let limits = self.host_info_limits;
                     Arc::new(move || {
                         let fut = src();
-                        Box::pin(async move { fut.await.limited(limits) })
-                            as HostFuture<'static, HandHostInfo>
+                        Box::pin(async move { fut.await.limited(limits) }) as HostFuture<'static, HandHostInfo>
                     }) as HostInfoSource
                 }),
             };
             let policy = self.policy;
             match self.endpoint {
                 HandEndpoint::Connect(endpoint) => {
-                    let target = crate::attachment::AttachmentTarget::new(endpoint, self.token)
-                        .map_err(error)?;
+                    let target = crate::attachment::AttachmentTarget::new(endpoint, self.token).map_err(error)?;
                     let headers = request_headers(&self.headers)?;
                     let mut backoff = crate::attachment::INITIAL_TRANSPORT_BACKOFF;
                     options.moves = true;
-                    let renew = |opts: &ExecutorOptions| {
-                        hand_core(
-                            dir.clone(),
-                            self.tools.clone(),
-                            opts.clone(),
-                            self.activity.clone(),
-                        )
-                    };
+                    let renew = |opts: &ExecutorOptions| hand_core(dir.clone(), self.tools.clone(), opts.clone(), self.activity.clone());
                     let mut core = renew(&options);
                     let mut leaving: Option<Serving> = None;
                     loop {
                         let ep = target.endpoint().to_string();
                         events(if leaving.is_some() {
-                            HandEvent::Moving {
-                                endpoint: ep.clone(),
-                            }
+                            HandEvent::Moving { endpoint: ep.clone() }
                         } else {
-                            HandEvent::Connecting {
-                                endpoint: ep.clone(),
-                            }
+                            HandEvent::Connecting { endpoint: ep.clone() }
                         });
                         let mut offered = headers.clone();
                         if let Ok(d) = core.catalog_digest().await
@@ -329,20 +268,8 @@ impl Hand {
                         match dialed {
                             Ok((socket, dialed, held, zstd)) => {
                                 let started = Instant::now();
-                                let role = if leaving.is_some() {
-                                    Role::Standby
-                                } else {
-                                    Role::Current
-                                };
-                                let mut link = Serving::spawn(
-                                    socket,
-                                    &core,
-                                    policy,
-                                    meter.clone(),
-                                    role,
-                                    held,
-                                    zstd,
-                                );
+                                let role = if leaving.is_some() { Role::Standby } else { Role::Current };
+                                let mut link = Serving::spawn(socket, &core, policy, meter.clone(), role, held, zstd);
                                 let ended = loop {
                                     nanocode_sync::select! {
                                         s = ended(&mut link.task) => break Phase::Ended(s),
@@ -369,39 +296,25 @@ impl Hand {
                                     Phase::Fenced => {
                                         drop(link);
                                         backoff = crate::attachment::MAX_TRANSPORT_BACKOFF;
-                                        let delay =
-                                            crate::attachment::reconnect_delay(&mut backoff);
+                                        let delay = crate::attachment::reconnect_delay(&mut backoff);
                                         events(HandEvent::Retrying { delay });
                                         nanocode_platform::sleep(delay).await;
                                         continue;
                                     }
                                 };
                                 drop(link);
-                                if std::mem::take(&mut resumed)
-                                    && served
-                                        .result
-                                        .as_ref()
-                                        .is_err_and(|e| e.message() == super::HAND_REPLACED)
-                                {
+                                if std::mem::take(&mut resumed) && served.result.as_ref().is_err_and(|e| e.message() == super::HAND_REPLACED) {
                                     reset_runtime(&mut core, &mut options, &renew).await;
-                                    events(HandEvent::Disconnected { reason: "the brain retired the resumed runtime; reconnecting as a new runtime".into() });
+                                    events(HandEvent::Disconnected {
+                                        reason: "the brain retired the resumed runtime; reconnecting as a new runtime".into(),
+                                    });
                                     continue;
                                 }
-                                fresh = (served.heard && served.close_code == Some(RESTART_CLOSE))
-                                    || started.elapsed() >= FRESH_CONNECTION;
+                                fresh = (served.heard && served.close_code == Some(RESTART_CLOSE)) || started.elapsed() >= FRESH_CONNECTION;
                                 if fresh {
                                     backoff = crate::attachment::INITIAL_TRANSPORT_BACKOFF;
                                 }
-                                match settle(
-                                    served,
-                                    false,
-                                    &mut core,
-                                    &mut options,
-                                    &renew,
-                                    &mut events,
-                                )
-                                .await
-                                {
+                                match settle(served, false, &mut core, &mut options, &renew, &mut events).await {
                                     Next::Stop => return Ok(()),
                                     Next::Redial { fenced: true } => {
                                         leaving = None;
@@ -414,17 +327,12 @@ impl Hand {
                             Err(Dial::Rejected(issue, status)) => {
                                 drop(leaving.take());
                                 core.reset().await;
-                                if let (Some(status @ (401 | 403)), Some((confirm, retry))) =
-                                    (status, &self.confirm)
+                                if let (Some(status @ (401 | 403)), Some((confirm, retry))) = (status, &self.confirm)
                                     && !confirm(status).await
                                 {
-                                    options.runtime_id =
-                                        Some(nanocode_platform::uuid_v4().to_string());
+                                    options.runtime_id = Some(nanocode_platform::uuid_v4().to_string());
                                     core = renew(&options);
-                                    events(HandEvent::Unconfirmed {
-                                        status,
-                                        retry: *retry,
-                                    });
+                                    events(HandEvent::Unconfirmed { status, retry: *retry });
                                     nanocode_platform::sleep(*retry).await;
                                     continue;
                                 }
@@ -433,9 +341,7 @@ impl Hand {
                                 }
                                 return Err(issue);
                             }
-                            Err(Dial::Failed(issue)) => events(HandEvent::Disconnected {
-                                reason: issue.to_string(),
-                            }),
+                            Err(Dial::Failed(issue)) => events(HandEvent::Disconnected { reason: issue.to_string() }),
                         }
                         let delay = if fresh {
                             Duration::ZERO
@@ -493,17 +399,11 @@ impl Hand {
         })
     }
 }
-
-async fn reset_runtime(
-    core: &mut HandCore,
-    options: &mut ExecutorOptions,
-    renew: &impl Fn(&ExecutorOptions) -> HandCore,
-) {
+async fn reset_runtime(core: &mut HandCore, options: &mut ExecutorOptions, renew: &impl Fn(&ExecutorOptions) -> HandCore) {
     core.reset().await;
     options.runtime_id = Some(nanocode_platform::uuid_v4().to_string());
     *core = renew(options);
 }
-
 struct Serving {
     task: nanocode_executor::JoinHandle<Served>,
     notes: mpsc::UnboundedReceiver<Note>,
@@ -547,7 +447,6 @@ impl Drop for Serving {
         self.task.abort();
     }
 }
-
 async fn ended(task: &mut nanocode_executor::JoinHandle<Served>) -> Served {
     task.await.unwrap_or_else(|e| Served {
         result: Err(error(e)),
@@ -561,7 +460,6 @@ async fn left(leaving: &mut Option<Serving>) -> Served {
         None => std::future::pending().await,
     }
 }
-
 enum Phase {
     Ended(Served),
     Moved,
@@ -571,7 +469,6 @@ enum Next {
     Stop,
     Redial { fenced: bool },
 }
-
 async fn settle<F: FnMut(HandEvent)>(
     served: Served,
     is_left: bool,
@@ -593,13 +490,9 @@ async fn settle<F: FnMut(HandEvent)>(
         }
         res if served.close_code == Some(POLICY_CLOSE) => {
             reset_runtime(core, options, renew).await;
-            let reason = res
-                .err()
-                .map_or_else(|| "no reason".to_owned(), |e| e.message().to_owned());
+            let reason = res.err().map_or_else(|| "no reason".to_owned(), |e| e.message().to_owned());
             events(HandEvent::Disconnected {
-                reason: format!(
-                    "the brain fenced this runtime with a policy close (1008): {reason}; reconnecting as a new runtime"
-                ),
+                reason: format!("the brain fenced this runtime with a policy close (1008): {reason}; reconnecting as a new runtime"),
             });
             Next::Redial { fenced: true }
         }
@@ -611,14 +504,11 @@ async fn settle<F: FnMut(HandEvent)>(
             Next::Redial { fenced: false }
         }
         Err(e) => {
-            events(HandEvent::Disconnected {
-                reason: e.to_string(),
-            });
+            events(HandEvent::Disconnected { reason: e.to_string() });
             Next::Redial { fenced: false }
         }
     }
 }
-
 #[cfg(unix)]
 fn host_name() -> Result<String, CodeModeHostError> {
     nanocode_platform::unix::host_name()
@@ -626,7 +516,6 @@ fn host_name() -> Result<String, CodeModeHostError> {
         .into_string()
         .map_err(|_| error("the host name is not valid UTF-8"))
 }
-
 #[cfg(windows)]
 fn host_name() -> Result<String, CodeModeHostError> {
     std::env::var("COMPUTERNAME").map_err(error)

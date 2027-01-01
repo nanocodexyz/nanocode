@@ -15,9 +15,7 @@ pub struct InvalidMethod {
     _private: (),
 }
 
-const STANDARD: &[&str] = &[
-    "OPTIONS", "GET", "POST", "PUT", "DELETE", "HEAD", "TRACE", "CONNECT", "PATCH",
-];
+const STANDARD: &[&str] = &["OPTIONS", "GET", "POST", "PUT", "DELETE", "HEAD", "TRACE", "CONNECT", "PATCH"];
 
 impl Method {
     pub const GET: Self = Self(Repr::Static("GET"));

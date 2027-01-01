@@ -17,8 +17,7 @@ pub(super) const USER_AGENT: &str = concat!("nanocode/", env!("CARGO_PKG_VERSION
 pub(crate) const EXCLUDE_HEADER: &str = "x-codex-exclude";
 pub(crate) const EXCLUDED_FIELDS: &str = "tools,usage.attribution";
 pub(crate) const EXCLUDE_STREAM_FIELDS_HEADER: &str = "x-codex-exclude-stream-fields";
-pub(crate) const EXCLUDED_STREAM_FIELDS: &str =
-    "delta.sequence_number,reasoning.added.encrypted_content";
+pub(crate) const EXCLUDED_STREAM_FIELDS: &str = "delta.sequence_number,reasoning.added.encrypted_content";
 pub(crate) const BETA_FEATURES_HEADER: &str = "x-codex-beta-features";
 pub(crate) const REMOTE_COMPACTION_V2_FEATURE: &str = "remote_compaction_v2";
 pub(super) const CHAT_COMPACTION_PREFIX: &str = "nanocode-chat-compaction-v1:";
@@ -52,20 +51,11 @@ pub(super) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 pub(super) fn set_sse_headers(headers: &mut HeaderMap) {
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    headers.insert(
-        header::ACCEPT,
-        HeaderValue::from_static("text/event-stream"),
-    );
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(header::ACCEPT, HeaderValue::from_static("text/event-stream"));
 }
 
-pub(super) fn write_common_headers(
-    headers: &mut HeaderMap,
-    cfg: &CommonHeaders<'_>,
-) -> Result<(), (HeaderErr, InvalidHeaderValue)> {
+pub(super) fn write_common_headers(headers: &mut HeaderMap, cfg: &CommonHeaders<'_>) -> Result<(), (HeaderErr, InvalidHeaderValue)> {
     let hv = |s: &str, err: HeaderErr| HeaderValue::from_str(s).map_err(|e| (err, e));
     if let Some(token) = cfg.bearer {
         let mut val = hv(&format!("Bearer {token}"), HeaderErr::Auth("authorization"))?;
@@ -73,25 +63,16 @@ pub(super) fn write_common_headers(
         headers.insert(header::AUTHORIZATION, val);
     }
     if let Some(id) = cfg.account_id {
-        headers.insert(
-            "chatgpt-account-id",
-            hv(id, HeaderErr::Auth("chatgpt-account-id"))?,
-        );
+        headers.insert("chatgpt-account-id", hv(id, HeaderErr::Auth("chatgpt-account-id"))?);
     }
     if cfg.fedramp {
         headers.insert("x-openai-fedramp", HeaderValue::from_static("true"));
     }
     if cfg.responses_lite {
         headers.insert(RESPONSES_LITE_HEADER, HeaderValue::from_static("true"));
-        headers.insert(
-            BETA_FEATURES_HEADER,
-            HeaderValue::from_static(REMOTE_COMPACTION_V2_FEATURE),
-        );
+        headers.insert(BETA_FEATURES_HEADER, HeaderValue::from_static(REMOTE_COMPACTION_V2_FEATURE));
     }
-    headers.insert(
-        "session-id",
-        hv(cfg.session_id, HeaderErr::Session("session-id"))?,
-    );
+    headers.insert("session-id", hv(cfg.session_id, HeaderErr::Session("session-id"))?);
     let thread = hv(cfg.thread_id, HeaderErr::Session("thread-id"))?;
     headers.insert("thread-id", thread.clone());
     headers.insert("x-client-request-id", thread);
@@ -99,10 +80,7 @@ pub(super) fn write_common_headers(
         headers.insert(TURN_STATE_HEADER, state);
     }
     headers.insert(EXCLUDE_HEADER, HeaderValue::from_static(EXCLUDED_FIELDS));
-    headers.insert(
-        EXCLUDE_STREAM_FIELDS_HEADER,
-        HeaderValue::from_static(EXCLUDED_STREAM_FIELDS),
-    );
+    headers.insert(EXCLUDE_STREAM_FIELDS_HEADER, HeaderValue::from_static(EXCLUDED_STREAM_FIELDS));
     headers.insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
     Ok(())
 }
@@ -110,10 +88,7 @@ pub(super) fn write_common_headers(
 pub struct EncodedRequest {
     json: Arc<String>,
     responses_lite: bool,
-    #[expect(
-        dead_code,
-        reason = "a WebSocket message holds its budget reservation until it is sent"
-    )]
+    #[expect(dead_code, reason = "a WebSocket message holds its budget reservation until it is sent")]
     reservation: Option<nanocode_sync::Reservation>,
 }
 
@@ -134,9 +109,7 @@ impl EncodedRequest {
         })
     }
 
-    pub(crate) fn create(
-        request: &crate::client::responses::ResponseCreate<'_>,
-    ) -> Result<Self, ResponsesError> {
+    pub(crate) fn create(request: &crate::client::responses::ResponseCreate<'_>) -> Result<Self, ResponsesError> {
         let json = request.encode().map_err(ResponsesError::EncodeRequest)?;
         Ok(Self {
             json: Arc::new(json),
@@ -174,9 +147,7 @@ pub(crate) enum OutgoingRequest {
 }
 
 impl OutgoingRequest {
-    pub(crate) fn planned(
-        request: &crate::client::responses::ResponseCreate<'_>,
-    ) -> Result<Self, ResponsesError> {
+    pub(crate) fn planned(request: &crate::client::responses::ResponseCreate<'_>) -> Result<Self, ResponsesError> {
         match request.plan().map_err(ResponsesError::EncodeRequest)? {
             Some(plan) => Ok(Self::Plan {
                 plan: Arc::new(plan),
@@ -186,19 +157,10 @@ impl OutgoingRequest {
         }
     }
 
-    pub(crate) fn into_encoded(
-        self,
-        reservation: nanocode_sync::Reservation,
-    ) -> Result<EncodedRequest, ResponsesError> {
+    pub(crate) fn into_encoded(self, reservation: nanocode_sync::Reservation) -> Result<EncodedRequest, ResponsesError> {
         let (json, responses_lite) = match self {
             Self::Text(e) => (e.json, e.responses_lite),
-            Self::Plan {
-                plan,
-                responses_lite,
-            } => (
-                Arc::new(plan.materialize().map_err(ResponsesError::EncodeRequest)?),
-                responses_lite,
-            ),
+            Self::Plan { plan, responses_lite } => (Arc::new(plan.materialize().map_err(ResponsesError::EncodeRequest)?), responses_lite),
         };
         Ok(EncodedRequest {
             json,
@@ -224,10 +186,7 @@ impl OutgoingRequest {
     pub(crate) fn text(&self) -> Result<Cow<'_, str>, ResponsesError> {
         match self {
             Self::Text(e) => Ok(Cow::Borrowed(e.json())),
-            Self::Plan { plan, .. } => plan
-                .materialize()
-                .map(Cow::Owned)
-                .map_err(ResponsesError::EncodeRequest),
+            Self::Plan { plan, .. } => plan.materialize().map(Cow::Owned).map_err(ResponsesError::EncodeRequest),
         }
     }
 
@@ -241,19 +200,14 @@ impl OutgoingRequest {
     pub(crate) fn input_text(&self) -> Result<Option<Cow<'_, str>>, ResponsesError> {
         match self {
             Self::Text(e) => Ok(crate::client::attempt::encoded_input(e.json()).map(Cow::Borrowed)),
-            Self::Plan { plan, .. } => plan
-                .input_json()
-                .map(|s| Some(Cow::Owned(s)))
-                .map_err(ResponsesError::EncodeRequest),
+            Self::Plan { plan, .. } => plan.input_json().map(|s| Some(Cow::Owned(s))).map_err(ResponsesError::EncodeRequest),
         }
     }
 
     pub(crate) fn request_body(&self) -> nanocode_http::layer::RequestBody {
         match self {
             Self::Text(e) => e.request_body(),
-            Self::Plan { plan, .. } => nanocode_http::layer::RequestBody::source(
-                crate::client::responses::PlanSource(Arc::clone(plan)),
-            ),
+            Self::Plan { plan, .. } => nanocode_http::layer::RequestBody::source(crate::client::responses::PlanSource(Arc::clone(plan))),
         }
     }
 }
@@ -279,9 +233,7 @@ pub(crate) struct DecodedEvent<'a, T> {
     pub(crate) decoded: Result<T, ResponsesError>,
 }
 
-pub(crate) fn decode_event<T: DeserializeOwned>(
-    text: &str,
-) -> Result<DecodedEvent<'_, T>, ResponsesError> {
+pub(crate) fn decode_event<T: DeserializeOwned>(text: &str) -> Result<DecodedEvent<'_, T>, ResponsesError> {
     let raw = text.trim_matches([' ', '\t', '\n', '\r']);
     let decoded = match serde_json::from_str(raw) {
         Ok(event) => Ok(event),
@@ -341,10 +293,7 @@ pub(super) fn reject_request(code: &'static str, msg: impl Into<String>) -> Resp
     }
 }
 
-pub(super) fn parse_input_history(
-    body: &Map<String, Value>,
-    err_msg: &'static str,
-) -> Result<(Vec<Value>, bool), ResponsesError> {
+pub(super) fn parse_input_history(body: &Map<String, Value>, err_msg: &'static str) -> Result<(Vec<Value>, bool), ResponsesError> {
     let mut items = match body.get("input") {
         Some(Value::String(text)) => {
             vec![json!({ "type": "message", "role": "user", "content": text })]
@@ -360,21 +309,11 @@ pub(super) fn parse_input_history(
     Ok((items, compact))
 }
 
-pub(super) fn declared_tools<'a>(
-    body: &'a Map<String, Value>,
-    history: &'a [Value],
-) -> Vec<&'a Value> {
-    let mut tools: Vec<&Value> = body
-        .get("tools")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .collect();
+pub(super) fn declared_tools<'a>(body: &'a Map<String, Value>, history: &'a [Value]) -> Vec<&'a Value> {
+    let mut tools: Vec<&Value> = body.get("tools").and_then(Value::as_array).into_iter().flatten().collect();
     for item in history {
-        if matches!(
-            str_of(item, "type"),
-            Some("additional_tools" | "tool_search_output")
-        ) && let Some(extra) = item.get("tools").and_then(Value::as_array)
+        if matches!(str_of(item, "type"), Some("additional_tools" | "tool_search_output"))
+            && let Some(extra) = item.get("tools").and_then(Value::as_array)
         {
             tools.extend(extra.iter());
         }
@@ -383,25 +322,18 @@ pub(super) fn declared_tools<'a>(
 }
 
 pub(super) fn agent_envelope(item: &Value, message: String) -> String {
-    json!({ "author": item.get("author"), "recipient": item.get("recipient"), "message": message })
-        .to_string()
+    json!({ "author": item.get("author"), "recipient": item.get("recipient"), "message": message }).to_string()
 }
 
 pub(super) fn parse_data_image(url: &str) -> Option<(String, &str)> {
-    let rest = url
-        .get(..5)
-        .filter(|p| p.eq_ignore_ascii_case("data:"))
-        .map(|_| &url[5..])?;
+    let rest = url.get(..5).filter(|p| p.eq_ignore_ascii_case("data:")).map(|_| &url[5..])?;
     let (header, data) = rest.split_once(',')?;
     if data.is_empty() {
         return None;
     }
     let mut params = header.split(';');
     let mime = params.next()?.trim().to_ascii_lowercase();
-    let ok = matches!(
-        mime.as_str(),
-        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
-    );
+    let ok = matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif");
     (ok && params.any(|p| p.trim().eq_ignore_ascii_case("base64"))).then_some((mime, data))
 }
 
@@ -416,14 +348,7 @@ pub(super) fn extract_message_text(output: &[Value]) -> String {
         .join("\n")
 }
 
-pub(super) fn usage_json(
-    input: u64,
-    output: u64,
-    total: u64,
-    cached: u64,
-    write: u64,
-    reasoning: u64,
-) -> Value {
+pub(super) fn usage_json(input: u64, output: u64, total: u64, cached: u64, write: u64, reasoning: u64) -> Value {
     json!({
         "input_tokens": input,
         "output_tokens": output,
@@ -453,8 +378,5 @@ pub(super) fn response_json(
 }
 
 pub(super) fn fields<const N: usize>(entries: [(&str, Value); N]) -> Map<String, Value> {
-    entries
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v))
-        .collect()
+    entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
 }

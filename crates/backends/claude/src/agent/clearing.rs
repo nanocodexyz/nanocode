@@ -22,6 +22,5 @@ pub(super) fn result_tokens(block: &ContentBlock) -> Option<u64> {
     }
 }
 pub(crate) fn text_result_tokens(text: &str) -> Option<u64> {
-    (text.len() >= MIN * 4 || text.chars().nth(MIN - 1).is_some())
-        .then(|| super::estimate_text_tokens(text))
+    (text.len() >= MIN * 4 || text.chars().nth(MIN - 1).is_some()).then(|| super::estimate_text_tokens(text))
 }

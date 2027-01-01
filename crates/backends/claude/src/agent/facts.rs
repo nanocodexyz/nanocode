@@ -1,10 +1,7 @@
 use super::*;
 use crate::{
     FrozenWireProfile, MessageDigests, MessageResponse, MessageView,
-    durability::{
-        ClaudeCourse, ClaudeDecision as D, ClaudeFacts, ClaudeFold, Referenced, Rendering,
-        content_ref, tool_output_raw,
-    },
+    durability::{ClaudeCourse, ClaudeDecision as D, ClaudeFacts, ClaudeFold, Referenced, Rendering, content_ref, tool_output_raw},
     durability_rt::{
         EncodedPayload,
         facts::{Decision, Digest, EffectResult, Fact, ModelOut},
@@ -46,12 +43,7 @@ fn owned(view: MessageView<'_>) -> Message {
     }
 }
 
-fn changed_runs(
-    folded: &[Option<Digest>],
-    live: &[Digest],
-    prefix: usize,
-    suffix: usize,
-) -> Vec<(Range<usize>, Range<usize>)> {
+fn changed_runs(folded: &[Option<Digest>], live: &[Digest], prefix: usize, suffix: usize) -> Vec<(Range<usize>, Range<usize>)> {
     let (fe, le) = (folded.len() - suffix, live.len() - suffix);
     if fe - prefix != le - prefix {
         return vec![(prefix..fe, prefix..le)];
@@ -66,10 +58,7 @@ fn changed_runs(
             _ => runs.push((at..at + 1, at..at + 1)),
         }
     }
-    assert!(
-        runs.iter().all(|(f, l)| f == l),
-        "an aligned run replaces the same positions"
-    );
+    assert!(runs.iter().all(|(f, l)| f == l), "an aligned run replaces the same positions");
     runs
 }
 
@@ -96,10 +85,7 @@ fn result_of(id: &str) -> impl FnOnce(&ClaudeFold) -> Option<ContentBlock> + Sen
     move |f| f.result(&id)
 }
 
-fn plain_model_out(
-    turn: &str,
-    response: &MessageResponse,
-) -> Result<Fact<Box<serde_json::value::RawValue>, D>> {
+fn plain_model_out(turn: &str, response: &MessageResponse) -> Result<Fact<Box<serde_json::value::RawValue>, D>> {
     Ok(Fact::ModelOut(ModelOut {
         turn: turn.to_owned(),
         response: raw(response)?,
@@ -114,23 +100,14 @@ fn plain_model_out(
 
 async fn call_open(facts: &ClaudeFacts, id: &str) -> Result<bool> {
     let id = id.to_owned();
-    facts
-        .read(move |f| f.open_call(&id).is_some_and(|c| c.intended && !c.output))
-        .await
+    facts.read(move |f| f.open_call(&id).is_some_and(|c| c.intended && !c.output)).await
 }
 
-async fn append_facts(
-    turn: &str,
-    facts: &ClaudeFacts,
-    msgs: impl IntoIterator<Item = Message>,
-    indexed: bool,
-) -> Result<()> {
+async fn append_facts(turn: &str, facts: &ClaudeFacts, msgs: impl IntoIterator<Item = Message>, indexed: bool) -> Result<()> {
     let admits = facts.facts_only();
     for msg in msgs {
         if admits && !mutated(Mutation::FactsAdmittedStale) {
-            facts
-                .decide_with(turn, move |f| admission(f.admits(&msg), msg).map(Some))
-                .await?;
+            facts.decide_with(turn, move |f| admission(f.admits(&msg), msg).map(Some)).await?;
             continue;
         }
         let (queued, msg) = facts
@@ -138,9 +115,7 @@ async fn append_facts(
                 let q = if admits && !indexed {
                     f.admits(&msg)
                 } else {
-                    f.queued()
-                        .position(|q| *q == msg)
-                        .map(|i| (i, 0..msg.content.len()))
+                    f.queued().position(|q| *q == msg).map(|i| (i, 0..msg.content.len()))
                 };
                 (q, msg)
             })
@@ -159,11 +134,7 @@ impl State {
         self.facts().is_none_or(|f| !f.facts_only())
     }
 
-    async fn with_loaded<R>(
-        &self,
-        msgs: &[HistoryMessage],
-        f: impl FnOnce(&[HistoryMessage]) -> R,
-    ) -> Result<R> {
+    async fn with_loaded<R>(&self, msgs: &[HistoryMessage], f: impl FnOnce(&[HistoryMessage]) -> R) -> Result<R> {
         let loaded = if msgs.iter().any(HistoryMessage::is_unloaded) {
             self.load_stored(msgs).await?
         } else {
@@ -192,25 +163,17 @@ impl State {
             let standing_in = if facts_only {
                 #[cfg(not(nanocode_gates_only))]
                 if conversation.code_call_pages.is_some() {
-                    return Err(provider_error(
-                        "a facts-only Claude session keeps every code round in memory",
-                    ));
+                    return Err(provider_error("a facts-only Claude session keeps every code round in memory"));
                 }
                 Some((self.course(conversation), self.standing_tasks()?))
             } else {
                 None
             };
-            let tokens = self
-                .rounds
-                .tool_result_tokens
-                .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
+            let tokens = self.rounds.tool_result_tokens.map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
             let policy = self.render_policy();
             let generation = facts.generation();
             let cached = self.facts_head.take();
-            let plain_tpl = tpl.messages.is_empty()
-                && tpl.container.is_none()
-                && tpl.tool_choice.is_none()
-                && tpl.diagnostics.is_none();
+            let plain_tpl = tpl.messages.is_empty() && tpl.container.is_none() && tpl.tool_choice.is_none() && tpl.diagnostics.is_none();
             let head_ok = plain_tpl
                 && cached.as_ref().is_some_and(|h| {
                     h.generation == generation
@@ -228,10 +191,7 @@ impl State {
                 let rendering = if facts_only {
                     let msg = "a facts-only Claude session renders from a frozen wire profile";
                     let wire_profile = wp.cloned().ok_or_else(|| provider_error(msg))?;
-                    Some(Rendering {
-                        policy,
-                        wire_profile,
-                    })
+                    Some(Rendering { policy, wire_profile })
                 } else {
                     None
                 };
@@ -241,39 +201,30 @@ impl State {
             let diagnosed = tpl.diagnostics.is_some();
             let owned_carried = (container.map(str::to_owned), prev_id.map(str::to_owned));
             let stamp = messages.wire_stamp();
-            let ((stale, uncarried, checked_head, indexed, unrendered, at, standing_out), stamped) =
-                facts
-                    .sync_probe(stamp, messages.len(), move |fold| {
-                        let (c, p) = owned_carried;
-                        let stale = check_head.as_ref().is_some_and(|(t, r)| {
-                            fold.template() != Some((t, tokens)) || fold.rendering() != r.as_ref()
-                        });
-                        let standing = standing_in.map(|(course, tasks)| {
-                            let tasks = tasks.and_then(|(fresh, t)| {
-                                fold.tasks().map_or(!fresh, |k| *k != t).then_some(t)
-                            });
-                            (
-                                (*fold.course() != course).then_some(course),
-                                tasks,
-                                fold.code_rounds_total(),
-                            )
-                        });
-                        let c_diff = fold.container() != c.as_deref();
-                        let p_diff = diagnosed && fold.previous_message_id() != p.as_deref();
-                        (
-                            stale,
-                            c_diff || p_diff,
-                            check_head,
-                            fold.indexed(),
-                            fold.unrendered(),
-                            fold.messages_len(),
-                            standing,
-                        )
-                    })
-                    .await?;
-            let indexes = !facts_only
-                && self.memory_budget.is_some()
-                && crate::formats::writes(crate::formats::INDEXED_FOLD);
+            let ((stale, uncarried, checked_head, indexed, unrendered, at, standing_out), stamped) = facts
+                .sync_probe(stamp, messages.len(), move |fold| {
+                    let (c, p) = owned_carried;
+                    let stale = check_head
+                        .as_ref()
+                        .is_some_and(|(t, r)| fold.template() != Some((t, tokens)) || fold.rendering() != r.as_ref());
+                    let standing = standing_in.map(|(course, tasks)| {
+                        let tasks = tasks.and_then(|(fresh, t)| fold.tasks().map_or(!fresh, |k| *k != t).then_some(t));
+                        ((*fold.course() != course).then_some(course), tasks, fold.code_rounds_total())
+                    });
+                    let c_diff = fold.container() != c.as_deref();
+                    let p_diff = diagnosed && fold.previous_message_id() != p.as_deref();
+                    (
+                        stale,
+                        c_diff || p_diff,
+                        check_head,
+                        fold.indexed(),
+                        fold.unrendered(),
+                        fold.messages_len(),
+                        standing,
+                    )
+                })
+                .await?;
+            let indexes = !facts_only && self.memory_budget.is_some() && crate::formats::writes(crate::formats::INDEXED_FOLD);
             let mut changed = false;
             if indexes && !indexed {
                 facts.decide(turn, D::Indexed).await?;
@@ -316,17 +267,11 @@ impl State {
                 changed = true;
             }
             if let Some((course, tasks, written)) = standing_out {
-                for d in [course.map(D::Course), tasks.map(D::Tasks)]
-                    .into_iter()
-                    .flatten()
-                {
+                for d in [course.map(D::Course), tasks.map(D::Tasks)].into_iter().flatten() {
                     facts.decide(turn, d).await?;
                     changed = true;
                 }
-                let (held, omitted) = (
-                    conversation.code_calls.len(),
-                    conversation.code_calls_omitted_rounds,
-                );
+                let (held, omitted) = (conversation.code_calls.len(), conversation.code_calls_omitted_rounds);
                 let total = omitted + held as u64;
                 if total != written {
                     let added = total
@@ -339,26 +284,11 @@ impl State {
                         .map(serde_json::to_value)
                         .collect::<serde_json::Result<Vec<_>>>()
                         .map_err(provider_error)?;
-                    facts
-                        .decide(
-                            turn,
-                            D::CodeCalls {
-                                total,
-                                omitted,
-                                rounds,
-                            },
-                        )
-                        .await?;
+                    facts.decide(turn, D::CodeCalls { total, omitted, rounds }).await?;
                     changed = true;
                 }
             }
-            self.render_facts(
-                turn,
-                facts,
-                messages,
-                (!changed).then_some((unrendered, at)),
-            )
-            .await?;
+            self.render_facts(turn, facts, messages, (!changed).then_some((unrendered, at))).await?;
             let stamped = if changed {
                 facts.synced_known(stamp, messages.len()).await?
             } else {
@@ -375,13 +305,10 @@ impl State {
             };
             let is_indexed = indexes || indexed;
             if is_indexed {
-                self.splice_indexed(turn, facts, known, &messages[known..])
-                    .await?;
+                self.splice_indexed(turn, facts, known, &messages[known..]).await?;
             } else {
                 let live = self
-                    .with_loaded(&messages[known..], |ms| {
-                        ms.iter().map(HistoryMessage::view).collect()
-                    })
+                    .with_loaded(&messages[known..], |ms| ms.iter().map(HistoryMessage::view).collect())
                     .await?;
                 self.splice_facts(turn, facts, known, live).await?;
             }
@@ -402,10 +329,7 @@ impl State {
                         u.or((!h).then_some(start + i))
                     })
                     .unwrap_or(messages.len());
-                assert!(
-                    held >= start && held <= messages.len(),
-                    "settled holds lie within history"
-                );
+                assert!(held >= start && held <= messages.len(), "settled holds lie within history");
                 self.facts_held.store(held, Ordering::Release);
             }
             Ok(())
@@ -426,13 +350,7 @@ impl State {
         }
     }
 
-    async fn render_facts(
-        &self,
-        turn: &str,
-        facts: &ClaudeFacts,
-        messages: &[HistoryMessage],
-        known: Option<(Vec<String>, usize)>,
-    ) -> Result<()> {
+    async fn render_facts(&self, turn: &str, facts: &ClaudeFacts, messages: &[HistoryMessage], known: Option<(Vec<String>, usize)>) -> Result<()> {
         let (unrendered, at) = match known {
             Some(pair) => pair,
             None => facts.read(|f| (f.unrendered(), f.messages_len())).await?,
@@ -443,13 +361,12 @@ impl State {
         let Some(msg) = messages.get(at) else {
             return Ok(());
         };
-        let res = self
-            .with_loaded(std::slice::from_ref(msg), |ms| ms[0].view())
-            .await?;
+        let res = self.with_loaded(std::slice::from_ref(msg), |ms| ms[0].view()).await?;
         for id in unrendered {
-            let found = res.content.iter().find(
-                |b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == &id),
-            );
+            let found = res
+                .content
+                .iter()
+                .find(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == &id));
             if let Some(block) = found {
                 facts.decide(turn, D::Rendered(block.clone())).await?;
             }
@@ -457,13 +374,7 @@ impl State {
         Ok(())
     }
 
-    async fn splice_facts(
-        &self,
-        turn: &str,
-        facts: &ClaudeFacts,
-        known: usize,
-        live: Vec<MessageView<'static>>,
-    ) -> Result<()> {
+    async fn splice_facts(&self, turn: &str, facts: &ClaudeFacts, known: usize, live: Vec<MessageView<'static>>) -> Result<()> {
         let (prefix, suffix, folded, open, mut live) = facts
             .read(move |fold| {
                 let views: Vec<&Message> = live.iter().map(|v| &**v).collect();
@@ -472,8 +383,7 @@ impl State {
             })
             .await?;
         if prefix == folded && !open {
-            return append_facts(turn, facts, live.into_iter().skip(prefix).map(owned), false)
-                .await;
+            return append_facts(turn, facts, live.into_iter().skip(prefix).map(owned), false).await;
         }
         live.truncate(live.len() - suffix);
         let d = D::Splice {
@@ -486,17 +396,9 @@ impl State {
 
     pub(super) async fn typed_messages(&self, messages: &[HistoryMessage]) -> Result<Vec<Message>> {
         let typed = self
-            .with_loaded(messages, |ms| {
-                ms.iter()
-                    .map(|m| m.clone().into_message())
-                    .collect::<Vec<_>>()
-            })
+            .with_loaded(messages, |ms| ms.iter().map(|m| m.clone().into_message()).collect::<Vec<_>>())
             .await?;
-        assert_eq!(
-            typed.len(),
-            messages.len(),
-            "every message has its typed form"
-        );
+        assert_eq!(typed.len(), messages.len(), "every message has its typed form");
         Ok(typed)
     }
 
@@ -511,45 +413,28 @@ impl State {
             };
             live.push(Digest::from_bytes(*d.sent().as_bytes()));
         }
-        assert_eq!(
-            live.len(),
-            messages.len(),
-            "every live message has its sent digest"
-        );
+        assert_eq!(live.len(), messages.len(), "every live message has its sent digest");
         Ok(live)
     }
 
     async fn original_digests(&self, message: &HistoryMessage) -> Result<MessageDigests> {
-        let policy = self.policy.as_deref().ok_or_else(|| {
-            NanocodeError::InvalidRequest(
-                "a paged message needs its session's execution policy".into(),
-            )
-        })?;
-        let orig = message
-            .paged_original()
-            .expect("a message that reaches the wire uncleared is paged");
+        let policy = self
+            .policy
+            .as_deref()
+            .ok_or_else(|| NanocodeError::InvalidRequest("a paged message needs its session's execution policy".into()))?;
+        let orig = message.paged_original().expect("a message that reaches the wire uncleared is paged");
         match durable::paged_record(policy, EncodedPayload::from_key(&orig)).await? {
             Some(rec) => Ok(MessageDigests::of(rec.json().map_err(provider_error)?)),
             None => {
-                let (_, cleared) = message
-                    .paged_parts()
-                    .expect("a paged message holds its cleared form");
+                let (_, cleared) = message.paged_parts().expect("a paged message holds its cleared form");
                 Ok(MessageDigests::of(&cleared))
             }
         }
     }
 
-    async fn splice_indexed(
-        &self,
-        turn: &str,
-        facts: &ClaudeFacts,
-        known: usize,
-        messages: &[HistoryMessage],
-    ) -> Result<()> {
+    async fn splice_indexed(&self, turn: &str, facts: &ClaudeFacts, known: usize, messages: &[HistoryMessage]) -> Result<()> {
         let live = self.sent_digests(messages).await?;
-        let (folded, open) = facts
-            .read(move |f| (f.digests_from(known), !f.unrendered().is_empty()))
-            .await?;
+        let (folded, open) = facts.read(move |f| (f.digests_from(known), !f.unrendered().is_empty())).await?;
         let (fl, ll) = (folded.len(), live.len());
         let lim = fl.min(ll);
         let mut prefix = 0;
@@ -557,9 +442,7 @@ impl State {
             prefix += 1;
         }
         let mut suffix = 0;
-        while prefix + suffix < lim
-            && folded[fl - 1 - suffix].as_ref() == Some(&live[ll - 1 - suffix])
-        {
+        while prefix + suffix < lim && folded[fl - 1 - suffix].as_ref() == Some(&live[ll - 1 - suffix]) {
             suffix += 1;
         }
         if prefix == fl && !open {
@@ -567,10 +450,7 @@ impl State {
             return append_facts(turn, facts, msgs, true).await;
         }
         let runs = changed_runs(&folded, &live, prefix, suffix);
-        assert!(
-            !runs.is_empty(),
-            "a changed conversation splices at least once"
-        );
+        assert!(!runs.is_empty(), "a changed conversation splices at least once");
         for (f_rng, l_rng) in runs {
             let d = D::Splice {
                 from: conv_idx(known + f_rng.start)?,
@@ -601,18 +481,12 @@ impl State {
             };
             if replayed {
                 let id = response.id.clone();
-                if facts
-                    .read(move |f| f.previous_message_id() == Some(id.as_str()))
-                    .await?
-                {
+                if facts.read(move |f| f.previous_message_id() == Some(id.as_str())).await? {
                     return Ok(());
                 }
             }
             let (resp, content) = match record {
-                Some(r) if facts.refers().await? => (
-                    raw(&Referenced::of(response))?,
-                    Some(content_ref(r).map_err(provider_error)?),
-                ),
+                Some(r) if facts.refers().await? => (raw(&Referenced::of(response))?, Some(content_ref(r).map_err(provider_error)?)),
                 _ => (raw(response)?, None),
             };
             let out = ModelOut {
@@ -638,32 +512,18 @@ impl State {
 
     pub(super) async fn fact_route(&self, model: &str) -> Result<()> {
         match self.facts().filter(|f| f.facts_only()) {
-            Some(f) => f
-                .commit(Fact::Decision(Decision::Route {
-                    model: model.into(),
-                }))
-                .await
-                .map(drop),
+            Some(f) => f.commit(Fact::Decision(Decision::Route { model: model.into() })).await.map(drop),
             None => Ok(()),
         }
     }
 
-    pub(super) async fn fact_compaction(
-        &self,
-        turn: &str,
-        retained: usize,
-        response: &MessageResponse,
-    ) -> Result<()> {
+    pub(super) async fn fact_compaction(&self, turn: &str, retained: usize, response: &MessageResponse) -> Result<()> {
         let Some(facts) = self.facts().filter(|f| !f.facts_only()) else {
             return Ok(());
         };
-        let retained =
-            u32::try_from(retained).map_err(|_| provider_error("a compaction outgrows u32"))?;
+        let retained = u32::try_from(retained).map_err(|_| provider_error("a compaction outgrows u32"))?;
         facts.decide(turn, D::Compacting { retained }).await?;
-        facts
-            .commit(plain_model_out(turn, response)?)
-            .await
-            .map(drop)
+        facts.commit(plain_model_out(turn, response)?).await.map(drop)
     }
 
     pub(super) async fn fact_compacted(
@@ -698,10 +558,7 @@ impl State {
             return facts.read(result_of(id)).await;
         }
         let settled = match &self.abandon {
-            Some(a) => a(id.to_owned())
-                .await
-                .map_err(durable::recovery_error)?
-                .is_some(),
+            Some(a) => a(id.to_owned()).await.map_err(durable::recovery_error)?.is_some(),
             None => false,
         };
         facts.refresh().await?;
@@ -718,9 +575,7 @@ impl State {
         let Some(f) = self.facts().filter(|f| {
             !mutated(Mutation::FactsRedispatches)
                 && f.facts_only()
-                && (!f.reconciles()
-                    || nanocode_gates::cells::replayed(tool)
-                    || mutated(Mutation::FactsReconcileIgnored))
+                && (!f.reconciles() || nanocode_gates::cells::replayed(tool) || mutated(Mutation::FactsReconcileIgnored))
         }) else {
             return Ok(false);
         };
@@ -739,15 +594,10 @@ impl State {
             return Ok(());
         };
         let key = id.to_owned();
-        match facts
-            .read(move |f| f.open_call(&key).map(|c| (c.intended, c.output)))
-            .await?
-        {
+        match facts.read(move |f| f.open_call(&key).map(|c| (c.intended, c.output))).await? {
             Some((true, false)) if facts.facts_only() => Ok(()),
             Some((false, _)) => facts.intend(turn, id, cell).await,
-            _ => Err(durable::recovery_error(
-                "the Claude fact log holds no open call for a tool about to run",
-            )),
+            _ => Err(durable::recovery_error("the Claude fact log holds no open call for a tool about to run")),
         }
     }
 
@@ -764,24 +614,12 @@ impl State {
         tool_structured_result: Option<&'a Value>,
     ) -> AgentFuture<'a, Result<()>> {
         let st = if is_error { "failed" } else { "completed" };
-        let meta = (
-            is_error,
-            metadata,
-            st,
-            tool_duration_ns,
-            tool_structured_result,
-        );
+        let meta = (is_error, metadata, st, tool_duration_ns, tool_structured_result);
         Box::pin(self.commit_result(id, content, tool_name, meta))
     }
 
-    pub(super) async fn fact_result_unknown(
-        &self,
-        id: &str,
-        content: &ToolResultContent,
-        tool_name: Option<&str>,
-    ) -> Result<()> {
-        self.commit_result(id, content, tool_name, (true, None, "unknown", None, None))
-            .await
+    pub(super) async fn fact_result_unknown(&self, id: &str, content: &ToolResultContent, tool_name: Option<&str>) -> Result<()> {
+        self.commit_result(id, content, tool_name, (true, None, "unknown", None, None)).await
     }
 
     async fn commit_result(

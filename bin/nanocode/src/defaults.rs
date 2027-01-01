@@ -1,11 +1,8 @@
-use std::{fmt::Write as _, io::Write as _};
-
 use super::*;
-
+use std::{fmt::Write as _, io::Write as _};
 const FILE: &str = "defaults.json";
 const KEYS: &str = "harness, model, thinking, tier";
 const TIER_NAMES: &str = "standard, fast, ultrafast";
-
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Defaults {
@@ -18,61 +15,43 @@ pub struct Defaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
 }
-
 impl Defaults {
     pub fn harness(&self) -> Result<Option<HarnessArg>> {
         self.harness
             .as_deref()
-            .map(|v| {
-                HarnessArg::named(v)
-                    .ok_or_else(|| format!("saved default harness {v:?} is unknown").into())
-            })
+            .map(|v| HarnessArg::named(v).ok_or_else(|| format!("saved default harness {v:?} is unknown").into()))
             .transpose()
     }
-
     pub fn thinking(&self) -> Result<Option<Thinking>> {
-        self.thinking
-            .as_deref()
-            .map(host::parse_thinking)
-            .transpose()
+        self.thinking.as_deref().map(host::parse_thinking).transpose()
     }
-
     pub fn tier(&self) -> Result<Option<ServiceTier>> {
         self.tier.as_deref().map(host::parse_tier).transpose()
     }
 }
-
 pub fn path(home: &Path) -> PathBuf {
     home.join(FILE)
 }
-
 pub async fn load(home: &Path) -> Result<Defaults> {
     let path = path(home);
     nanocode_platform::spawn_blocking(move || read(&path)).await?
 }
-
 fn read(path: &Path) -> Result<Defaults> {
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-            format!("{}: {e}; fix it or run 'nc default reset'", path.display()).into()
-        }),
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}; fix it or run 'nc default reset'", path.display()).into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Defaults::default()),
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
 }
-
 async fn save(home: &Path, defaults: Defaults) -> Result<()> {
     let home = home.to_path_buf();
     nanocode_platform::spawn_blocking(move || write(&home, &defaults)).await?
 }
-
 fn write(home: &Path, defaults: &Defaults) -> Result<()> {
     let path = path(home);
     if *defaults == Defaults::default() {
         return match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("{}: {e}", path.display()).into())
-            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display()).into()),
             _ => Ok(()),
         };
     }
@@ -87,7 +66,6 @@ fn write(home: &Path, defaults: &Defaults) -> Result<()> {
     })();
     res.map_err(|e| format!("{}: {e}", path.display()).into())
 }
-
 pub fn show_local(home: &Path, clients: &ModelClients) -> Result<Option<String>> {
     let current = read(&path(home))?;
     if effective_model(&current, clients).is_err() {
@@ -97,12 +75,10 @@ pub fn show_local(home: &Path, clients: &ModelClients) -> Result<Option<String>>
     show(&current, clients, home, &mut report)?;
     Ok(Some(report))
 }
-
 pub async fn command(words: Vec<String>, clients: ModelClients, home: PathBuf) -> Result<()> {
     print!("{}", run(&words, &clients, &home).await?);
     Ok(())
 }
-
 pub async fn run(words: &[String], clients: &ModelClients, home: &Path) -> Result<String> {
     clients.listed().await?;
     let mut report = String::new();
@@ -123,7 +99,6 @@ pub async fn run(words: &[String], clients: &ModelClients, home: &Path) -> Resul
     show(&shown, clients, home, &mut report)?;
     Ok(report)
 }
-
 pub(crate) async fn save_selection(
     model: &ModelSelection,
     route: host::Route,
@@ -146,7 +121,6 @@ pub(crate) async fn save_selection(
     save(home, defaults).await?;
     Ok(report)
 }
-
 #[derive(Default)]
 struct Update {
     harness: Option<HarnessArg>,
@@ -154,12 +128,7 @@ struct Update {
     thinking: Option<Thinking>,
     tier: Option<ServiceTier>,
 }
-
-fn edit(
-    words: &[&str],
-    current: &Defaults,
-    clients: &ModelClients,
-) -> Result<(Defaults, Vec<String>)> {
+fn edit(words: &[&str], current: &Defaults, clients: &ModelClients) -> Result<(Defaults, Vec<String>)> {
     let Some((first, rest)) = words.split_first() else {
         return Ok((current.clone(), Vec::new()));
     };
@@ -203,22 +172,15 @@ fn edit(
     }
     merge(update, current, clients)
 }
-
 fn tier(value: &str) -> Result<ServiceTier> {
-    host::parse_tier(&value.to_ascii_lowercase())
-        .map_err(|_| format!("unknown service tier {value:?}; expected one of {TIER_NAMES}").into())
+    host::parse_tier(&value.to_ascii_lowercase()).map_err(|_| format!("unknown service tier {value:?}; expected one of {TIER_NAMES}").into())
 }
-
 fn model(value: &str, clients: &ModelClients) -> Result<(host::Route, ModelSelection)> {
     if value.to_ascii_lowercase().starts_with("gemini-") {
-        return Ok((
-            host::Route::Native,
-            nanocode::antigravity::AntigravityHarness::selection(value),
-        ));
+        return Ok((host::Route::Native, nanocode::antigravity::AntigravityHarness::selection(value)));
     }
     clients.resolve(value)
 }
-
 fn classify(update: &mut Update, word: &str, clients: &ModelClients) -> Result<()> {
     fn once<T>(slot: &mut Option<T>, value: T, kind: &str, word: &str) -> Result<()> {
         if slot.is_some() {
@@ -244,17 +206,10 @@ fn classify(update: &mut Update, word: &str, clients: &ModelClients) -> Result<(
         }
     }
 }
-
-fn merge(
-    update: Update,
-    current: &Defaults,
-    clients: &ModelClients,
-) -> Result<(Defaults, Vec<String>)> {
+fn merge(update: Update, current: &Defaults, clients: &ModelClients) -> Result<(Defaults, Vec<String>)> {
     let mut next = current.clone();
     let chosen = match (update.model, update.harness) {
-        (Some((r, m)), Some(h)) if host::follows_harness(clients, r, &m, &family(h)) => {
-            Some((r, host::on_harness(&m, &family(h))))
-        }
+        (Some((r, m)), Some(h)) if host::follows_harness(clients, r, &m, &family(h)) => Some((r, host::on_harness(&m, &family(h)))),
         (m, _) => m,
     };
     match (chosen, update.harness) {
@@ -317,7 +272,6 @@ fn merge(
     }
     Ok((next, dropped))
 }
-
 fn harness_of(family: &nanocode::HarnessFamily) -> HarnessArg {
     if *family == nanocode::HarnessFamily::Claude {
         HarnessArg::Claude
@@ -331,7 +285,6 @@ fn harness_of(family: &nanocode::HarnessFamily) -> HarnessArg {
         HarnessArg::Codex
     }
 }
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Source {
     Saved,
@@ -339,7 +292,6 @@ enum Source {
     Listed,
     BuiltIn,
 }
-
 impl Source {
     const fn label(self) -> &'static str {
         match self {
@@ -350,17 +302,11 @@ impl Source {
         }
     }
 }
-
-fn effective_model(
-    defaults: &Defaults,
-    clients: &ModelClients,
-) -> Result<(Source, ModelSelection)> {
+fn effective_model(defaults: &Defaults, clients: &ModelClients) -> Result<(Source, ModelSelection)> {
     if let Some(saved) = &defaults.model {
         let (route, resolved) = model(saved, clients)?;
         let resolved = match defaults.harness()? {
-            Some(h) if host::follows_harness(clients, route, &resolved, &family(h)) => {
-                host::on_harness(&resolved, &family(h))
-            }
+            Some(h) if host::follows_harness(clients, route, &resolved, &family(h)) => host::on_harness(&resolved, &family(h)),
             _ => resolved,
         };
         return Ok((Source::Saved, resolved));
@@ -368,34 +314,20 @@ fn effective_model(
     let (source, model) = match defaults.harness()? {
         Some(HarnessArg::Antigravity) => (
             Source::Harness,
-            nanocode::antigravity::AntigravityHarness::selection(
-                nanocode::antigravity::DEFAULT_MODEL,
-            ),
+            nanocode::antigravity::AntigravityHarness::selection(nanocode::antigravity::DEFAULT_MODEL),
         ),
-        Some(HarnessArg::Pi) => (
-            Source::Harness,
-            nanocode::pi::PiHarness::selection(nanocode::pi::DEFAULT_MODEL),
-        ),
+        Some(HarnessArg::Pi) => (Source::Harness, nanocode::pi::PiHarness::selection(nanocode::pi::DEFAULT_MODEL)),
         Some(h) => (Source::Harness, clients.default_model(Some(&family(h)))?),
         None => (Source::BuiltIn, clients.default_model(None)?),
     };
-    let source = if model.family() == nanocode::HarnessFamily::Codex
-        && !clients.has_native_openai()
-        && clients.codex_listing_url().is_some()
-    {
+    let source = if model.family() == nanocode::HarnessFamily::Codex && !clients.has_native_openai() && clients.codex_listing_url().is_some() {
         Source::Listed
     } else {
         source
     };
     Ok((source, model))
 }
-
-fn show(
-    defaults: &Defaults,
-    clients: &ModelClients,
-    home: &Path,
-    report: &mut String,
-) -> Result<()> {
+fn show(defaults: &Defaults, clients: &ModelClients, home: &Path, report: &mut String) -> Result<()> {
     let (source, model) = effective_model(defaults, clients)?;
     let caps = model.capabilities(nanocode::ModelTransport::Native);
     let harness = match defaults.harness()? {
@@ -405,9 +337,7 @@ fn show(
     let label = defaults.model.clone().unwrap_or_else(|| model.to_string());
     let thinking = match defaults.thinking()? {
         Some(t) => (t, Source::Saved),
-        None if source == Source::BuiltIn && caps.supports_thinking(Thinking::Xhigh) => {
-            (Thinking::Xhigh, Source::BuiltIn)
-        }
+        None if source == Source::BuiltIn && caps.supports_thinking(Thinking::Xhigh) => (Thinking::Xhigh, Source::BuiltIn),
         None => (model.default_thinking(), Source::BuiltIn),
     };
     let tier = match defaults.tier()? {
@@ -424,17 +354,10 @@ fn show(
     for (k, v, s) in rows {
         writeln!(report, "{k:<9}{v:<width$}  {}", s.label())?;
     }
-    let state = if *defaults == Defaults::default() {
-        " (nothing saved)"
-    } else {
-        ""
-    };
+    let state = if *defaults == Defaults::default() { " (nothing saved)" } else { "" };
     writeln!(report, "file     {}{state}", path(home).display())?;
     if let Some(m) = crate::custom_endpoint::env("NANOCODE_MODEL") {
-        writeln!(
-            report,
-            "NANOCODE_MODEL={m} overrides the saved harness and model"
-        )?;
+        writeln!(report, "NANOCODE_MODEL={m} overrides the saved harness and model")?;
     }
     Ok(())
 }

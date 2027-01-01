@@ -14,9 +14,8 @@ use nanocode_trace::{Instrument, info_span};
 use nanocode_types::events::{RunFailure, RunFailureKind};
 
 use crate::client::{
-    ContentItem, CostStatus, EstimatedUsdCost, EventSink, MessageRole, Model, ResponseEvent,
-    ResponseItem, ResponsesAttempt, ResponsesAttemptFactory, ResponsesError, ResponsesOutput,
-    ResponsesServiceError, ResponsesServiceResponse, Usage,
+    ContentItem, CostStatus, EstimatedUsdCost, EventSink, MessageRole, Model, ResponseEvent, ResponseItem, ResponsesAttempt, ResponsesAttemptFactory,
+    ResponsesError, ResponsesOutput, ResponsesServiceError, ResponsesServiceResponse, Usage,
     call::{BoxError, Service},
     pricing::ServiceTier,
 };
@@ -43,10 +42,7 @@ impl ResponseInput {
 
     #[must_use]
     pub fn estimated_tokens(&self) -> u64 {
-        self.items
-            .iter()
-            .map(compaction::estimate_item_tokens)
-            .fold(0, u64::saturating_add)
+        self.items.iter().map(compaction::estimate_item_tokens).fold(0, u64::saturating_add)
     }
 
     #[must_use]
@@ -59,9 +55,7 @@ impl ResponseInput {
 
 impl From<String> for ResponseInput {
     fn from(text: String) -> Self {
-        Self::content([ContentItem::InputText {
-            text: text.into_boxed_str(),
-        }])
+        Self::content([ContentItem::InputText { text: text.into_boxed_str() }])
     }
 }
 
@@ -166,11 +160,9 @@ impl CompletedCompaction {
 }
 
 #[cfg(not(target_family = "wasm"))]
-type ResponseFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<CompletedResponse, ResponseError>> + Send + 'a>>;
+type ResponseFuture<'a> = Pin<Box<dyn Future<Output = Result<CompletedResponse, ResponseError>> + Send + 'a>>;
 #[cfg(target_family = "wasm")]
-type ResponseFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<CompletedResponse, ResponseError>> + 'a>>;
+type ResponseFuture<'a> = Pin<Box<dyn Future<Output = Result<CompletedResponse, ResponseError>> + 'a>>;
 
 #[must_use = "a response does no work unless it is streamed or awaited"]
 pub struct Response<'a> {
@@ -180,17 +172,9 @@ pub struct Response<'a> {
 }
 
 enum Progress {
-    Running {
-        completed: bool,
-    },
-    Succeeded {
-        result: CompletedResponse,
-        completed: bool,
-    },
-    Failed {
-        error: ResponseError,
-        reported: bool,
-    },
+    Running { completed: bool },
+    Succeeded { result: CompletedResponse, completed: bool },
+    Failed { error: ResponseError, reported: bool },
 }
 
 impl<'a> Response<'a> {
@@ -211,8 +195,7 @@ impl Stream for Response<'_> {
         loop {
             if let Poll::Ready(Some(event)) = this.events.poll_recv(cx) {
                 if matches!(event, ResponseEvent::Completed { .. })
-                    && let Progress::Running { completed } | Progress::Succeeded { completed, .. } =
-                        &mut this.progress
+                    && let Progress::Running { completed } | Progress::Succeeded { completed, .. } = &mut this.progress
                 {
                     *completed = true;
                 }
@@ -228,10 +211,7 @@ impl Stream for Response<'_> {
                         continue;
                     }
                     Poll::Ready(Err(error)) => {
-                        this.progress = Progress::Failed {
-                            error,
-                            reported: false,
-                        };
+                        this.progress = Progress::Failed { error, reported: false };
                         continue;
                     }
                     Poll::Pending => Poll::Pending,
@@ -265,16 +245,11 @@ impl<'a> IntoFuture for Response<'a> {
 
     fn into_future(mut self) -> Self::IntoFuture {
         Box::pin(async move {
-            while poll_fn(|cx| Pin::new(&mut self).poll_next(cx))
-                .await
-                .is_some()
-            {}
+            while poll_fn(|cx| Pin::new(&mut self).poll_next(cx)).await.is_some() {}
             match self.progress {
                 Progress::Succeeded { result, .. } => Ok(result),
                 Progress::Failed { error, .. } => Err(error),
-                Progress::Running { .. } => Err(ResponseError::protocol(
-                    "response stream ended without a terminal service result",
-                )),
+                Progress::Running { .. } => Err(ResponseError::protocol("response stream ended without a terminal service result")),
             }
         })
     }
@@ -303,9 +278,7 @@ enum ResponseErrorInner {
 
 impl ResponseError {
     fn from_arc(error: Arc<dyn Error + Send + Sync>) -> Self {
-        let kind = if error_chain_responses_error(error.as_ref())
-            .is_some_and(ResponsesError::is_context_window_exceeded)
-        {
+        let kind = if error_chain_responses_error(error.as_ref()).is_some_and(ResponsesError::is_context_window_exceeded) {
             ResponseErrorKind::ContextWindowExceeded
         } else {
             ResponseErrorKind::Service
@@ -382,31 +355,19 @@ impl nanocode_agent_types::BackendFailure for ResponseError {
         };
         let advice = src.retry_advice();
         let (kind, reset) = src.failure();
-        RunFailure::provider(
-            kind,
-            advice.is_some(),
-            advice
-                .and_then(|a| a.server_delay)
-                .map(|d| d.remaining_delay()),
-        )
-        .limit_resets_after(reset)
+        RunFailure::provider(kind, advice.is_some(), advice.and_then(|a| a.server_delay).map(|d| d.remaining_delay())).limit_resets_after(reset)
     }
 
     fn requires_image_repair(&self) -> bool {
-        matches!(
-            self.responses_error(),
-            Some(ResponsesError::InvalidImageRequest { .. })
-        )
+        matches!(self.responses_error(), Some(ResponsesError::InvalidImageRequest { .. }))
     }
 
     fn retryable(&self) -> bool {
-        self.responses_error()
-            .is_some_and(|s| s.retry_advice().is_some())
+        self.responses_error().is_some_and(|s| s.retry_advice().is_some())
     }
 
     fn rejected(&self) -> bool {
-        self.responses_error().is_some_and(ResponsesError::rejected)
-            && !crate::sim::mutated(crate::sim::Mutation::RejectedRetried)
+        self.responses_error().is_some_and(ResponsesError::rejected) && !crate::sim::mutated(crate::sim::Mutation::RejectedRetried)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -444,9 +405,7 @@ impl Error for ResponseError {
     }
 }
 
-fn error_chain_responses_error<'a>(
-    mut error: &'a (dyn Error + 'static),
-) -> Option<&'a ResponsesError> {
+fn error_chain_responses_error<'a>(mut error: &'a (dyn Error + 'static)) -> Option<&'a ResponsesError> {
     loop {
         if let Some(svc) = error.downcast_ref::<ResponsesServiceError>()
             && let Some(err) = svc.responses_error()
@@ -474,10 +433,8 @@ impl Drop for SpanCancel {
         self.span.record("error.class", "cancelled");
         self.span.record("status", "cancelled");
         self.span.record("otel.status_code", "ERROR");
-        self.span.record(
-            "duration_ns",
-            u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-        );
+        self.span
+            .record("duration_ns", u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX));
         nanocode_trace::warn!(
             target: "nanocode_codex",
             parent: &self.span,
@@ -486,12 +443,7 @@ impl Drop for SpanCancel {
     }
 }
 
-fn call_span<S>(
-    session: &Session<S>,
-    logical_turn: u64,
-    method: &'static str,
-    input_items: usize,
-) -> nanocode_trace::Span {
+fn call_span<S>(session: &Session<S>, logical_turn: u64, method: &'static str, input_items: usize) -> nanocode_trace::Span {
     info_span!(
         target: "nanocode_codex",
         "responses.call",
@@ -557,22 +509,16 @@ async fn traced_call<T>(
             span.record("usage.input_tokens", u.input_tokens);
             span.record(
                 "usage.cached_input_tokens",
-                u.input_tokens_details
-                    .as_ref()
-                    .map_or(0, |d| d.cached_tokens),
+                u.input_tokens_details.as_ref().map_or(0, |d| d.cached_tokens),
             );
             span.record(
                 "usage.cache_write_input_tokens",
-                u.input_tokens_details
-                    .as_ref()
-                    .map_or(0, |d| d.cache_write_tokens),
+                u.input_tokens_details.as_ref().map_or(0, |d| d.cache_write_tokens),
             );
             span.record("usage.output_tokens", u.output_tokens);
             span.record(
                 "usage.reasoning_output_tokens",
-                u.output_tokens_details
-                    .as_ref()
-                    .map_or(0, |d| d.reasoning_tokens),
+                u.output_tokens_details.as_ref().map_or(0, |d| d.reasoning_tokens),
             );
             span.record("usage.total_tokens", u.total_tokens);
         }
@@ -582,10 +528,7 @@ async fn traced_call<T>(
             span.record("cost.service_tier", c.service_tier().as_str());
         }
     }
-    span.record(
-        "duration_ns",
-        u64::try_from(guard.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-    );
+    span.record("duration_ns", u64::try_from(guard.started.elapsed().as_nanos()).unwrap_or(u64::MAX));
     if let Err(error) = &result {
         let error_class = match error.kind() {
             ResponseErrorKind::ContextWindowExceeded => "context_window_exceeded",
@@ -619,54 +562,30 @@ where
     S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
     S::Error: Into<ResponseError>,
 {
-    let span = call_span(
-        turn.session,
-        turn.logical_turn,
-        "response.create",
-        input.items.len(),
-    );
+    let span = call_span(turn.session, turn.logical_turn, "response.create", input.items.len());
     let call = async {
         if input.items.is_empty() {
-            return Err(ResponseError::protocol(
-                "response.create input must contain at least one item",
-            ));
+            return Err(ResponseError::protocol("response.create input must contain at least one item"));
         }
         let session = &mut *turn.session;
         let call_index = session.next_call_index;
         session.next_call_index = session.next_call_index.saturating_add(1);
         assign_missing_response_item_ids(&mut input.items);
-        let observed: Vec<_> = input
-            .items
-            .iter()
-            .filter(|i| is_canonical_context_item(i))
-            .cloned()
-            .collect();
+        let observed: Vec<_> = input.items.iter().filter(|i| is_canonical_context_item(i)).cloned().collect();
         let mut candidate = session.state.clone();
         if session.canonical_context_reinjection_pending && observed.is_empty() {
             candidate.append(session.canonical_context.iter().cloned());
         }
         candidate.append_client(input.items);
         let req_history = candidate.generation_request();
-        let req = ResponsesAttemptFactory::new(
-            session.profile.clone(),
-            sink,
-            Arc::clone(&session.transport_stats),
-        )
-        .with_response_events(response_events)
-        .for_logical_turn(turn.logical_turn)
-        .generation(
-            call_index,
-            &req_history,
-            session.model,
-            session.thinking,
-            session.service_tier,
-        );
+        let req = ResponsesAttemptFactory::new(session.profile.clone(), sink, Arc::clone(&session.transport_stats))
+            .with_response_events(response_events)
+            .for_logical_turn(turn.logical_turn)
+            .generation(call_index, &req_history, session.model, session.thinking, session.service_tier);
         let success = execute(session, req).await?;
         let server_reasoning = success.server_reasoning_included();
         let ResponsesOutput::Generation(resp) = success.into_output() else {
-            return Err(ResponseError::protocol(
-                "response.create returned a non-generation output",
-            ));
+            return Err(ResponseError::protocol("response.create returned a non-generation output"));
         };
         candidate
             .complete_generation(
@@ -684,15 +603,8 @@ where
         }
         session.canonical_context_reinjection_pending = false;
         let output: Arc<[ResponseItem]> = resp.output_items.into();
-        let output_text = resp
-            .final_message
-            .unwrap_or_else(|| output_text(&output))
-            .into();
-        let (estimated_cost, cost_status) = estimate_cost(
-            resp.usage.as_ref(),
-            session.model,
-            session.service_tier.served(resp.service_tier),
-        );
+        let output_text = resp.final_message.unwrap_or_else(|| output_text(&output)).into();
+        let (estimated_cost, cost_status) = estimate_cost(resp.usage.as_ref(), session.model, session.service_tier.served(resp.service_tier));
         turn.completed_generation = true;
         Ok(CompletedResponse {
             output,
@@ -714,19 +626,12 @@ where
     .await
 }
 
-pub(super) async fn run_compact<S>(
-    turn: &mut ResponseTurn<'_, S>,
-) -> Result<CompletedCompaction, ResponseError>
+pub(super) async fn run_compact<S>(turn: &mut ResponseTurn<'_, S>) -> Result<CompletedCompaction, ResponseError>
 where
     S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
     S::Error: Into<ResponseError>,
 {
-    let span = call_span(
-        turn.session,
-        turn.logical_turn,
-        "response.compact",
-        turn.session.history_len(),
-    );
+    let span = call_span(turn.session, turn.logical_turn, "response.compact", turn.session.history_len());
     let call = async {
         let session = &mut *turn.session;
         let call_index = session.next_call_index;
@@ -735,43 +640,29 @@ where
         drop(events);
         let mut req_history = session.state.compaction_request();
         req_history.fit_context_window(session.profile.prefix(), session.context_window_tokens);
-        let req = ResponsesAttemptFactory::new(
-            session.profile.clone(),
-            sink,
-            Arc::clone(&session.transport_stats),
-        )
-        .for_logical_turn(turn.logical_turn)
-        .compaction(
-            call_index,
-            &req_history,
-            compaction::trigger_for(session.model.as_str()),
-            session.model,
-            session.thinking,
-            session.service_tier,
-        );
+        let req = ResponsesAttemptFactory::new(session.profile.clone(), sink, Arc::clone(&session.transport_stats))
+            .for_logical_turn(turn.logical_turn)
+            .compaction(
+                call_index,
+                &req_history,
+                compaction::trigger_for(session.model.as_str()),
+                session.model,
+                session.thinking,
+                session.service_tier,
+            );
         let success = execute(session, req).await?;
         let server_reasoning = success.server_reasoning_included();
         let ResponsesOutput::Compaction(resp) = success.into_output() else {
-            return Err(ResponseError::protocol(
-                "response.compact returned a non-compaction output",
-            ));
+            return Err(ResponseError::protocol("response.compact returned a non-compaction output"));
         };
         let mut candidate = session.state.clone();
         candidate.observe_server_reasoning(server_reasoning);
         let mid_turn = turn.completed_generation;
-        let ctx = if mid_turn {
-            session.canonical_context.clone()
-        } else {
-            Vec::new()
-        };
+        let ctx = if mid_turn { session.canonical_context.clone() } else { Vec::new() };
         candidate.install_compaction(resp.item, ctx, session.profile.prefix());
         session.state = candidate;
         session.canonical_context_reinjection_pending = !mid_turn;
-        let (estimated_cost, cost_status) = estimate_cost(
-            resp.usage.as_ref(),
-            session.model,
-            session.service_tier.served(resp.service_tier),
-        );
+        let (estimated_cost, cost_status) = estimate_cost(resp.usage.as_ref(), session.model, session.service_tier.served(resp.service_tier));
         Ok(CompletedCompaction {
             usage: resp.usage,
             estimated_cost,
@@ -788,10 +679,7 @@ where
     .await
 }
 
-async fn execute<S>(
-    session: &mut Session<S>,
-    request: ResponsesAttempt,
-) -> Result<ResponsesServiceResponse, ResponseError>
+async fn execute<S>(session: &mut Session<S>, request: ResponsesAttempt) -> Result<ResponsesServiceResponse, ResponseError>
 where
     S: Service<ResponsesAttempt, Response = ResponsesServiceResponse>,
     S::Error: Into<ResponseError>,
@@ -801,23 +689,16 @@ where
         Err(err) => err.into(),
     };
     if let Some(src) = error.responses_error() {
-        session
-            .state
-            .repair_rejected_request(RejectedRequestRepair::for_error(src));
+        session.state.repair_rejected_request(RejectedRequestRepair::for_error(src));
     }
     Err(error)
 }
 
-pub(super) fn estimate_cost(
-    usage: Option<&Usage>,
-    model: Model,
-    service_tier: ServiceTier,
-) -> (Option<EstimatedUsdCost>, CostStatus) {
+pub(super) fn estimate_cost(usage: Option<&Usage>, model: Model, service_tier: ServiceTier) -> (Option<EstimatedUsdCost>, CostStatus) {
     let Some(usage) = usage else {
         return (None, CostStatus::UsageNotReported);
     };
-    let Some(cost) = crate::client::pricing::try_estimate_for_model(usage, model, service_tier)
-    else {
+    let Some(cost) = crate::client::pricing::try_estimate_for_model(usage, model, service_tier) else {
         return (None, CostStatus::Unpriced);
     };
     let status = if usage.provider_cost().is_some() {
@@ -833,9 +714,7 @@ pub(super) fn output_text(items: &[ResponseItem]) -> String {
         .iter()
         .filter_map(|item| match item {
             ResponseItem::Message { content, .. } => Some(content.iter().filter_map(|p| match p {
-                ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
-                    Some(text.as_ref())
-                }
+                ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => Some(text.as_ref()),
                 _ => None,
             })),
             _ => None,

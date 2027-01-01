@@ -1,4 +1,5 @@
 mod agent;
+pub mod backend_common;
 mod error;
 mod harness;
 pub use nanocode_hedge as hedge;
@@ -7,29 +8,16 @@ pub mod session;
 pub mod title;
 pub mod usage;
 pub use agent::{
-    Agent, AgentHandle, AgentSessionContext, BuilderBackend, PromptRequest, PromptRoute,
-    SessionTitle, SideAnswer, SpawnOptions, SteerReceiptStatus, Turn, TurnControl, TurnResult,
-    WeakAgent,
+    Agent, AgentHandle, AgentSessionContext, BuilderBackend, PromptRequest, PromptRoute, SessionTitle, SideAnswer, SpawnOptions, SteerReceiptStatus,
+    Turn, TurnControl, TurnResult, WeakAgent,
 };
-pub use error::{
-    BackendError, BackendFailure, CompactionRecovery, ExecutionPolicyDisposition, NanocodeError,
-    Result,
-};
-pub use harness::{
-    ClaudeModel, HarnessFamily, ModelCapabilities, ModelInfo, ModelSelection, ModelTransport,
-    model_catalog,
-};
+pub use error::{BackendError, BackendFailure, CompactionRecovery, ExecutionPolicyDisposition, NanocodeError, Result};
+pub use harness::{ClaudeModel, HarnessFamily, ModelCapabilities, ModelInfo, ModelSelection, ModelTransport, model_catalog};
 pub use nanocode_agent_types::{ClaudeTokens, GeminiTokens, estimate_gemini_cost};
 pub use nanocode_types::pricing::estimate_tokens;
 pub use nanocode_types::{CustomModel, Model, ReasoningMode, Thinking, events::AgentEvents};
-pub use session::{
-    Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin, Persistence,
-    SessionCheckpoint, SessionInfo,
-};
-pub use usage::{
-    AgentUsage, CostStatus, EstimatedUsdCost, ReportedCost, ReportedTurnUsage, ServiceTier,
-    TurnUsage, UsageRecord, UsdAmount,
-};
+pub use session::{Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin, Persistence, SessionCheckpoint, SessionInfo};
+pub use usage::{AgentUsage, CostStatus, EstimatedUsdCost, ReportedCost, ReportedTurnUsage, ServiceTier, TurnUsage, UsageRecord, UsdAmount};
 
 pub mod backend {
     pub use crate::agent::backend::*;
@@ -71,10 +59,7 @@ pub trait BackendRegistration: Send + Sync {
 
     fn validate_model(&self, model: &str) -> Result<()>;
 
-    fn build(
-        &self,
-        request: BackendRequest,
-    ) -> backend::BackendFuture<Result<(Agent, AgentEvents)>>;
+    fn build(&self, request: BackendRequest) -> backend::BackendFuture<Result<(Agent, AgentEvents)>>;
 }
 
 impl BackendRequest {
@@ -84,13 +69,8 @@ impl BackendRequest {
     }
 
     #[must_use]
-    pub fn agent_handle_with(
-        &self,
-        session_id: impl Into<std::sync::Arc<str>>,
-        native: std::sync::Arc<dyn backend::AgentFactory>,
-    ) -> AgentHandle {
-        AgentHandle::new(session_id, self.model.clone(), native)
-            .with_spawn_factory(std::sync::Arc::clone(&self.spawn_factory))
+    pub fn agent_handle_with(&self, session_id: impl Into<std::sync::Arc<str>>, native: std::sync::Arc<dyn backend::AgentFactory>) -> AgentHandle {
+        AgentHandle::new(session_id, self.model.clone(), native).with_spawn_factory(std::sync::Arc::clone(&self.spawn_factory))
     }
 }
 

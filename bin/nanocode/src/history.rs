@@ -1,15 +1,10 @@
 use std::{fs::OpenOptions, io::Write, path::Path};
-
 pub fn recordable(entry: &str) -> bool {
     !matches!(
-        entry
-            .trim_start()
-            .strip_prefix('/')
-            .and_then(|command| command.split_whitespace().next()),
+        entry.trim_start().strip_prefix('/').and_then(|command| command.split_whitespace().next()),
         Some("login" | "provider")
     )
 }
-
 pub fn load(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .map(|contents| {
@@ -21,7 +16,6 @@ pub fn load(path: &Path) -> Vec<String> {
         })
         .unwrap_or_default()
 }
-
 pub fn append(path: &Path, entry: &str) {
     if !recordable(entry) {
         return;

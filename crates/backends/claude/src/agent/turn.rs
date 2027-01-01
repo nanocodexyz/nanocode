@@ -1,8 +1,5 @@
 use super::*;
-use super::{
-    AgentEventKind as EK, CompactionMode as CM, ContentBlock as CB, StartedToolCall as STC,
-    ToolResultContent as TRC,
-};
+use super::{AgentEventKind as EK, CompactionMode as CM, ContentBlock as CB, StartedToolCall as STC, ToolResultContent as TRC};
 use crate::sim::{Mutation as M, mutated};
 use crate::{ClaudeLifecycleDecision as Dec, ClaudeLifecycleEvent as Ev, Effort, OutputConfig};
 use nanocode_platform::elapsed;
@@ -68,9 +65,7 @@ pub(super) fn call_tool<'a>(
         };
         let is_code = matches!(name, "exec" | "wait");
         if recovered.is_none() {
-            state
-                .fact_intent(cursor.operation.as_deref(), id, cell)
-                .await?;
+            state.fact_intent(cursor.operation.as_deref(), id, cell).await?;
         }
         let mut stopped = false;
         let outcome = if let Some(reply) = recovered {
@@ -122,9 +117,7 @@ pub(super) fn call_tool<'a>(
                     on_upd(u);
                 }
                 unknown |= !live.open.is_empty();
-                let base = unknown
-                    .then_some(STC::STOPPED_UNKNOWN)
-                    .unwrap_or(STC::STOPPED);
+                let base = unknown.then_some(STC::STOPPED_UNKNOWN).unwrap_or(STC::STOPPED);
                 let mut text = base.to_owned();
                 if let Some((_, out)) = partial
                     .iter()
@@ -144,34 +137,19 @@ pub(super) fn call_tool<'a>(
             Err(r) => {
                 live.settle_unknown();
                 if r == ClaudeTools::HOST_INTERRUPTED {
-                    return Err(durable::recovery_error(
-                        "Claude tool host execution interrupted",
-                    ));
+                    return Err(durable::recovery_error("Claude tool host execution interrupted"));
                 }
                 (TRC::Text(r), true, None, None)
             }
         };
-        if stopped
-            && let Some(CB::ToolResult {
-                content: c,
-                is_error: e,
-                ..
-            }) = state.abandoned(id).await?
-        {
+        if stopped && let Some(CB::ToolResult { content: c, is_error: e, .. }) = state.abandoned(id).await? {
             content = c;
             err = e.unwrap_or(false);
         }
         let dur = u64::try_from(elapsed(began).as_nanos()).ok();
         let res = crate::prompt::ImageResolution::of(&cursor.template.model);
-        images::prepare_tool_images_tracking(
-            &mut content,
-            res,
-            &state.images,
-            Some(&state.blob_sizes),
-        )
-        .await?;
-        let sr =
-            sr.filter(|v| !matches!((&content, v), (TRC::Text(t), Value::String(s)) if t == s));
+        images::prepare_tool_images_tracking(&mut content, res, &state.images, Some(&state.blob_sizes)).await?;
+        let sr = sr.filter(|v| !matches!((&content, v), (TRC::Text(t), Value::String(s)) if t == s));
         if is_code
             && let Some(calls) = metadata
                 .as_mut()
@@ -179,10 +157,10 @@ pub(super) fn call_tool<'a>(
                 .and_then(Value::as_array_mut)
         {
             for c in calls.iter_mut().filter_map(Value::as_object_mut) {
-                let dup = c.get("output").and_then(Value::as_str).is_some_and(|t| {
-                    c.get("structured_result")
-                        .is_some_and(|r| r.is_object() && t == r.to_string())
-                });
+                let dup = c
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| c.get("structured_result").is_some_and(|r| r.is_object() && t == r.to_string()));
                 if dup {
                     c.remove("output");
                     c.insert("output_from_structured".into(), true.into());
@@ -190,9 +168,7 @@ pub(super) fn call_tool<'a>(
             }
         }
         let (meta, sr_ref) = (metadata.as_ref(), sr.as_ref());
-        state
-            .fact_result(id, &content, err, meta, Some(name), dur, sr_ref)
-            .await?;
+        state.fact_result(id, &content, err, meta, Some(name), dur, sr_ref).await?;
         started.open = false;
         let err = err || stopped;
         let cm = meta.and_then(|v| v.get("_nanocode_code"));
@@ -200,10 +176,7 @@ pub(super) fn call_tool<'a>(
         if is_code && let (Some(code), Some(calls)) = (cm, cc) {
             let parent = json!(code.get("origin_call_id"));
             for c in calls {
-                if !c["call_id"]
-                    .as_str()
-                    .is_some_and(|k| live.completed.contains(k))
-                {
+                if !c["call_id"].as_str().is_some_and(|k| live.completed.contains(k)) {
                     state.publish_nested_receipt(events, idx, c, &parent);
                 }
             }
@@ -213,11 +186,7 @@ pub(super) fn call_tool<'a>(
         }
         live.settle_unknown();
         if is_code {
-            let mut cs: Vec<_> = cc
-                .into_iter()
-                .flatten()
-                .filter_map(nested_call_summary)
-                .collect();
+            let mut cs: Vec<_> = cc.into_iter().flatten().filter_map(nested_call_summary).collect();
             cs.append(&mut live.unknown);
             if !cs.is_empty() {
                 state.code_call_summaries.update(|s| {
@@ -225,10 +194,7 @@ pub(super) fn call_tool<'a>(
                 });
             }
         }
-        let lim = state
-            .rounds
-            .tool_result_tokens
-            .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
+        let lim = state.rounds.tool_result_tokens.map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
         let (content, orig) = match name {
             "Read" => (content, None),
             "exec" | "wait" => bound_tool_result(content, lim),
@@ -277,17 +243,9 @@ impl std::io::Write for Utf16Counter {
     }
 }
 
-pub(super) fn packed_tokens(
-    system: Option<&Arc<Value>>,
-    tools: &[ClaudeToolSpec],
-    messages: &[HistoryMessage],
-) -> u64 {
+pub(super) fn packed_tokens(system: Option<&Arc<Value>>, tools: &[ClaudeToolSpec], messages: &[HistoryMessage]) -> u64 {
     let mut counter = Utf16Counter(0);
-    let packed = Packed {
-        messages,
-        system,
-        tools,
-    };
+    let packed = Packed { messages, system, tools };
     serde_json::to_writer(&mut counter, &packed).expect("a packed context encodes");
     counter.0.div_ceil(4)
 }
@@ -316,12 +274,7 @@ pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<u
     best
 }
 
-fn server_compaction_history(
-    block: ContentBlock,
-    mut retained: Vec<HistoryMessage>,
-    resume: bool,
-    unfinished: bool,
-) -> Vec<HistoryMessage> {
+fn server_compaction_history(block: ContentBlock, mut retained: Vec<HistoryMessage>, resume: bool, unfinished: bool) -> Vec<HistoryMessage> {
     let um = |content| {
         HistoryMessage::from(Message {
             role: Role::User,
@@ -343,9 +296,7 @@ fn server_compaction_history(
     if resume {
         content.insert(0, CB::text(COMPACT_RESUME));
     }
-    let at = mutated(M::CompactionPrependsResume)
-        .then_some(1)
-        .unwrap_or(kept.len());
+    let at = mutated(M::CompactionPrependsResume).then_some(1).unwrap_or(kept.len());
     kept.insert(at, um(content));
     kept
 }
@@ -380,19 +331,12 @@ pub(super) fn summarize_locked<'a>(
             trigger: trigger.into(),
             custom_instructions: instr.unwrap_or_default().to_owned(),
         };
-        let pre = state
-            .lifecycle(cursor, cancel, &format!("{step}-pre"), ev)
-            .await?;
+        let pre = state.lifecycle(cursor, cancel, &format!("{step}-pre"), ev).await?;
         State::hook_context(ctx, &pre);
         if let Dec::Block(r) | Dec::Stop(r) = pre.decision {
-            return Err(unsupported(&format!(
-                "PreCompact hook blocked compaction: {r}"
-            )));
+            return Err(unsupported(&format!("PreCompact hook blocked compaction: {r}")));
         }
-        let unfinished = ctx
-            .pending_continuation
-            .then(|| unfinished_server_turn_start(&msgs))
-            .flatten();
+        let unfinished = ctx.pending_continuation.then(|| unfinished_server_turn_start(&msgs)).flatten();
         let mut retained = if ctx.pending_continuation {
             let start = unfinished
                 .or_else(|| current_server_turn_start(&msgs))
@@ -418,10 +362,7 @@ pub(super) fn summarize_locked<'a>(
             tpl.effort_updates = false;
             let (thinking, low) = match recovery_thinking(&tpl.model) {
                 RecoveryThinking::Disabled => (json!({"type":"disabled"}), false),
-                RecoveryThinking::AdaptiveLow => (
-                    json!({"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}),
-                    true,
-                ),
+                RecoveryThinking::AdaptiveLow => (json!({"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}), true),
                 RecoveryThinking::BetweenTools => (json!({"type":"between_tools"}), true),
             };
             tpl.thinking = Some(thinking);
@@ -441,8 +382,7 @@ pub(super) fn summarize_locked<'a>(
                 cfg.effort = Some(Effort::Low);
             }
         }
-        let prompt =
-            instr.map(|t| format!("{COMPACTION_INSTRUCTIONS}\n\n## Compact Instructions\n{t}"));
+        let prompt = instr.map(|t| format!("{COMPACTION_INSTRUCTIONS}\n\n## Compact Instructions\n{t}"));
         let parsed: Option<ModelSelection> = tpl.model.parse().ok();
         let can_server = !matches!(mode, CM::ContextRecovery)
             && !state.summary_refused.load(Ordering::SeqCst)
@@ -450,9 +390,7 @@ pub(super) fn summarize_locked<'a>(
             && parsed.and_then(|m| m.as_claude()).is_some();
         let served = if can_server {
             let p = prompt.as_deref();
-            state
-                .summarized_by_server(ctx, &msgs, &tools, cancel, cursor, step, &tpl, p)
-                .await?
+            state.summarized_by_server(ctx, &msgs, &tools, cancel, cursor, step, &tpl, p).await?
         } else {
             None
         };
@@ -475,9 +413,7 @@ pub(super) fn summarize_locked<'a>(
             if inline_low {
                 msgs.push(Message::effort(Effort::Low).into());
             }
-            msgs.push(user_text(
-                prompt.as_deref().unwrap_or(COMPACTION_INSTRUCTIONS),
-            ));
+            msgs.push(user_text(prompt.as_deref().unwrap_or(COMPACTION_INSTRUCTIONS)));
             let forced = format!("{step}-text");
             let mut response = None;
             let (mut no_think, mut no_bind) = (false, false);
@@ -508,10 +444,7 @@ pub(super) fn summarize_locked<'a>(
                         preempt: None,
                         stamp: None,
                     };
-                    match state
-                        .response(&msgs, Some(tools.clone()), cancel, None, 0, rc)
-                        .await
-                    {
+                    match state.response(&msgs, Some(tools.clone()), cancel, None, 0, rc).await {
                         Err(f) if !no_think && unsigned_thinking(&f.error) => {
                             history::strip_thinking(&mut msgs);
                             let mut held = history::History::from(std::mem::take(&mut retained));
@@ -520,11 +453,7 @@ pub(super) fn summarize_locked<'a>(
                             history::strip_thinking(&mut ctx.messages);
                             no_think = true;
                         }
-                        Err(f)
-                            if !no_bind
-                                && refused_thinking_binding(&f.error)
-                                && strip_thinking_binding(&mut tpl.thinking) =>
-                        {
+                        Err(f) if !no_bind && refused_thinking_binding(&f.error) && strip_thinking_binding(&mut tpl.thinking) => {
                             no_bind = true;
                         }
                         res => break res.map_err(|f| f.error)?,
@@ -541,8 +470,7 @@ pub(super) fn summarize_locked<'a>(
                 }
             }
             let response = response.ok_or_else(|| provider_error("compaction made no request"))?;
-            if response.stop_reason != Some(StopReason::EndTurn) || response.role != Role::Assistant
-            {
+            if response.stop_reason != Some(StopReason::EndTurn) || response.role != Role::Assistant {
                 return Err(provider_error("compaction summary did not end normally"));
             }
             let mut summary = String::new();
@@ -557,32 +485,22 @@ pub(super) fn summarize_locked<'a>(
                 return Err(provider_error("compaction returned empty summary"));
             }
             state.fact_compaction(op, retained.len(), &response).await?;
-            let r = (!manual)
-                .then(|| format!("\n{COMPACT_RESUME}"))
-                .unwrap_or_default();
-            let k = (!retained.is_empty())
-                .then(|| format!("\n\n{COMPACT_KEPT}"))
-                .unwrap_or_default();
+            let r = (!manual).then(|| format!("\n{COMPACT_RESUME}")).unwrap_or_default();
+            let k = (!retained.is_empty()).then(|| format!("\n\n{COMPACT_KEPT}")).unwrap_or_default();
             let (used, body) = (tools_used(&msgs), compact_summary(&summary));
-            let continued =
-                format!("{COMPACT_TOOLS_OPEN}{used}{COMPACT_TOOLS_CLOSE}\n{body}{r}{k}");
+            let continued = format!("{COMPACT_TOOLS_OPEN}{used}{COMPACT_TOOLS_CLOSE}\n{body}{r}{k}");
             (response, retained, continued, summary)
         };
         if cursor.tool_search {
             let refs = client_discovered_tools(&kept);
-            state
-                .discovered
-                .update(|d| d.retain(|n| refs.contains(n.as_str())));
+            state.discovered.update(|d| d.retain(|n| refs.contains(n.as_str())));
         }
         state.kept.set(None);
         state.kept_changed.notify_waiters();
         let replaced = std::mem::replace(&mut ctx.messages, kept.into());
         if state.archives_compacted() {
             let dropped = replaced.len().saturating_sub(ret_count);
-            let old = replaced
-                .into_iter()
-                .take(dropped)
-                .filter(|m| !summary_message(m));
+            let old = replaced.into_iter().take(dropped).filter(|m| !summary_message(m));
             ctx.compacted.extend(old);
         } else {
             ctx.admitted_tool_ids = ctx.admitted_tool_ids.listed(&ctx.messages);
@@ -591,9 +509,7 @@ pub(super) fn summarize_locked<'a>(
         ctx.summary = continued;
         ctx.recovery_notices.drain(..notices);
         ctx.rapid_compactions = match mode {
-            CM::Automatic if ctx.rounds_since_compaction < 3 => {
-                ctx.rapid_compactions.saturating_add(1)
-            }
+            CM::Automatic if ctx.rounds_since_compaction < 3 => ctx.rapid_compactions.saturating_add(1),
             CM::Automatic | CM::ContextRecovery => 1,
             CM::Manual(_) => 0,
         };
@@ -607,18 +523,13 @@ pub(super) fn summarize_locked<'a>(
             trigger: trigger.into(),
             compact_summary: summary,
         };
-        let mut outcome = state
-            .lifecycle(cursor, cancel, &format!("{step}-post"), ev)
-            .await;
+        let mut outcome = state.lifecycle(cursor, cancel, &format!("{step}-post"), ev).await;
         if let Ok(out) = &mut outcome
             && !out.additional_context.is_empty()
             && !mutated(M::PostCompactContextDropped)
         {
-            let before = unfinished_server_turn_start(&ctx.messages).is_some()
-                || mutated(M::PostCompactContextBeforeRetained);
-            let at = before
-                .then(|| usize::from(ctx.summary.is_empty()))
-                .unwrap_or(ctx.messages.len());
+            let before = unfinished_server_turn_start(&ctx.messages).is_some() || mutated(M::PostCompactContextBeforeRetained);
+            let at = before.then(|| usize::from(ctx.summary.is_empty())).unwrap_or(ctx.messages.len());
             let added = out.additional_context.drain(..).map(user_text);
             ctx.messages.vec_mut().splice(at..at, added);
         }
@@ -629,22 +540,13 @@ pub(super) fn summarize_locked<'a>(
     })
 }
 
-fn enqueue_steer(
-    state: &State,
-    turn: &mut TurnSteering,
-    raw: String,
-    prompt: Prompt,
-    id: Option<String>,
-    (index, after, durable): (u32, u32, bool),
-) {
+fn enqueue_steer(state: &State, turn: &mut TurnSteering, raw: String, prompt: Prompt, id: Option<String>, (index, after, durable): (u32, u32, bool)) {
     if let Some(id) = &id {
         turn.receipts.insert(id.clone(), (raw, false));
     }
     let evs = &turn.events;
     let tid = evs.turn_id().unwrap_or(evs.request_id()).to_owned();
-    let item = id
-        .clone()
-        .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
+    let item = id.clone().unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
     let ev = event::InputAccepted {
         session_id: &state.session_id,
         turn_id: &tid,
@@ -684,9 +586,7 @@ pub(super) fn carry_steers<'a>(
             steers.push((id.clone(), raw, j));
             frozen.push(p);
         }
-        let accepted = policy
-            .carry_steers(operation.to_owned(), steers.clone())
-            .await?;
+        let accepted = policy.carry_steers(operation.to_owned(), steers.clone()).await?;
         assert_eq!(accepted.len(), n, "the store answers every carried steer");
         for (((id, raw, _), p), acc) in steers.into_iter().zip(frozen).zip(accepted) {
             if let Some((i, a)) = acc {
@@ -698,12 +598,7 @@ pub(super) fn carry_steers<'a>(
     })
 }
 
-pub(super) fn accept_steer<'a>(
-    state: &'a State,
-    turn: &'a mut TurnSteering,
-    id: Option<String>,
-    prompt: Prompt,
-) -> AgentFuture<'a, Result<bool>> {
+pub(super) fn accept_steer<'a>(state: &'a State, turn: &'a mut TurnSteering, id: Option<String>, prompt: Prompt) -> AgentFuture<'a, Result<bool>> {
     Box::pin(async move {
         if id.as_ref().is_some_and(String::is_empty) {
             return Err(inv_req("steer identity must not be empty"));
@@ -714,9 +609,7 @@ pub(super) fn accept_steer<'a>(
             && let Some((input, withdrawn)) = turn.receipts.get(id)
         {
             if input != &raw {
-                return Err(inv_req(format!(
-                    "steering message `{id}` already has different input"
-                )));
+                return Err(inv_req(format!("steering message `{id}` already has different input")));
             }
             if *withdrawn {
                 return Err(inv_req(format!("steering message `{id}` was withdrawn")));
@@ -732,18 +625,13 @@ pub(super) fn accept_steer<'a>(
         {
             let j = serde_json::to_string(&p).map_err(provider_error)?;
             let mci = turn.model_call_index;
-            let Some(i) = pol
-                .accept_steer(op.clone(), id.clone(), mci, raw.clone(), j)
-                .await?
-            else {
+            let Some(i) = pol.accept_steer(op.clone(), id.clone(), mci, raw.clone(), j).await? else {
                 return Ok(false);
             };
             (i, true)
         } else {
             if state.policy.is_some() && id.is_some() {
-                return Err(inv_req(
-                    "Claude execution policy does not support identified steering receipts",
-                ));
+                return Err(inv_req("Claude execution policy does not support identified steering receipts"));
             }
             let next = turn
                 .next_index

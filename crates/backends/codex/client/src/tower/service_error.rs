@@ -17,13 +17,7 @@ pub struct ResponsesServiceError {
 }
 
 impl ResponsesServiceError {
-    const fn new(
-        source: Src,
-        phase: FailurePhase,
-        class: &'static str,
-        retry_advice: Option<RetryAdvice>,
-        connection_generation: u32,
-    ) -> Self {
+    const fn new(source: Src, phase: FailurePhase, class: &'static str, retry_advice: Option<RetryAdvice>, connection_generation: u32) -> Self {
         Self {
             source,
             phase,
@@ -37,10 +31,7 @@ impl ResponsesServiceError {
 
     pub(crate) fn with_connection_renewal(mut self, first_event: bool) -> Self {
         self.first_event = first_event;
-        self.connection_renewal = first_event
-            && self
-                .responses_error()
-                .is_some_and(ResponsesError::is_connection_expired);
+        self.connection_renewal = first_event && self.responses_error().is_some_and(ResponsesError::is_connection_expired);
         self
     }
 
@@ -64,28 +55,12 @@ impl ResponsesServiceError {
         Self::new(Src::Event(source), phase, "output", None, g)
     }
 
-    pub(crate) const fn invalid_attempt_state(
-        detail: &'static str,
-        phase: FailurePhase,
-        g: u32,
-    ) -> Self {
-        Self::new(
-            Src::InvalidAttemptState { detail },
-            phase,
-            "protocol",
-            None,
-            g,
-        )
+    pub(crate) const fn invalid_attempt_state(detail: &'static str, phase: FailurePhase, g: u32) -> Self {
+        Self::new(Src::InvalidAttemptState { detail }, phase, "protocol", None, g)
     }
 
     pub(crate) const fn invalid_compaction(count: usize) -> Self {
-        Self::new(
-            Src::InvalidCompactionOutput { count },
-            FailurePhase::Completion,
-            "protocol",
-            None,
-            0,
-        )
+        Self::new(Src::InvalidCompactionOutput { count }, FailurePhase::Completion, "protocol", None, 0)
     }
 
     pub(crate) const fn with_connection_generation(mut self, connection_generation: u32) -> Self {
@@ -102,13 +77,7 @@ impl ResponsesServiceError {
         let advice = (!matches!(source, ResponsesError::InvalidToolSchema { .. }))
             .then_some(self.retry_advice)
             .flatten();
-        Self::new(
-            Src::Responses(source),
-            self.phase,
-            class,
-            advice,
-            self.connection_generation,
-        )
+        Self::new(Src::Responses(source), self.phase, class, advice, self.connection_generation)
     }
 
     pub(crate) fn stalled_again(&mut self) {
@@ -137,21 +106,17 @@ impl ResponsesServiceError {
 
     #[must_use]
     pub fn is_checkpoint_missing(&self) -> bool {
-        self.responses_error()
-            .is_some_and(ResponsesError::is_checkpoint_missing)
+        self.responses_error().is_some_and(ResponsesError::is_checkpoint_missing)
     }
 
     #[must_use]
     pub fn is_context_window_exceeded(&self) -> bool {
-        self.responses_error()
-            .is_some_and(ResponsesError::is_context_window_exceeded)
+        self.responses_error().is_some_and(ResponsesError::is_context_window_exceeded)
     }
 
     #[must_use]
     pub fn server_retry_after(&self) -> Option<Duration> {
-        self.retry_advice?
-            .server_delay
-            .map(RetryAfter::remaining_delay)
+        self.retry_advice?.server_delay.map(RetryAfter::remaining_delay)
     }
 
     #[must_use]
@@ -221,10 +186,7 @@ impl fmt::Display for ResponsesServiceErrorSource {
             Self::InvalidAttemptState { detail } => {
                 write!(f, "invalid Responses attempt state: {detail}")
             }
-            Self::InvalidCompactionOutput { count } => write!(
-                f,
-                "remote compaction returned {count} compaction items; expected exactly one"
-            ),
+            Self::InvalidCompactionOutput { count } => write!(f, "remote compaction returned {count} compaction items; expected exactly one"),
         }
     }
 }

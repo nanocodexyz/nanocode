@@ -1,7 +1,4 @@
-use super::model::{
-    AgentId, AgentMessage, AgentThread, MessageDisposition, MessageId, MessagePriority,
-    MessagePurpose, MessageSender, ThreadId,
-};
+use super::model::{AgentId, AgentMessage, AgentThread, MessageDisposition, MessageId, MessagePriority, MessagePurpose, MessageSender, ThreadId};
 use std::collections::HashMap;
 
 pub(super) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -20,11 +17,7 @@ pub(super) struct SendMessageTask {
 }
 
 impl SendMessageTask {
-    pub(super) fn coordinate(
-        agent_id: AgentId,
-        priority: MessagePriority,
-        message: String,
-    ) -> Self {
+    pub(super) fn coordinate(agent_id: AgentId, priority: MessagePriority, message: String) -> Self {
         Self {
             agent_id,
             priority,
@@ -66,23 +59,13 @@ pub(super) struct MessageLog {
 }
 
 impl MessageThreads {
-    pub(super) fn snapshot(
-        &self,
-        cache: &super::durable::JournalCache,
-    ) -> (
-        u64,
-        super::durable::MessagesSnapshot,
-        MessageLog,
-        Vec<MessageId>,
-    ) {
+    pub(super) fn snapshot(&self, cache: &super::durable::JournalCache) -> (u64, super::durable::MessagesSnapshot, MessageLog, Vec<MessageId>) {
         let logged = MessageLog {
             len: self.log.len(),
             revision: self.log_revision,
         };
         let (kept, from) = match cache.logged() {
-            Some(saved) if saved.revision == self.log_revision && saved.len <= self.log.len() => {
-                (None, saved.len)
-            }
+            Some(saved) if saved.revision == self.log_revision && saved.len <= self.log.len() => (None, saved.len),
             _ => {
                 let shared = self
                     .log
@@ -97,10 +80,7 @@ impl MessageThreads {
         };
         let messages = super::durable::MessagesSnapshot {
             kept,
-            messages: self.log[from..]
-                .iter()
-                .filter_map(|id| self.message(*id))
-                .collect(),
+            messages: self.log[from..].iter().filter_map(|id| self.message(*id)).collect(),
         };
         let mut pending = self.pending.keys().copied().collect::<Vec<_>>();
         pending.sort_unstable();
@@ -114,11 +94,7 @@ impl MessageThreads {
         })
     }
 
-    pub(super) fn restore(
-        next_message_id: u64,
-        messages: Vec<AgentMessage>,
-        pending: Vec<MessageId>,
-    ) -> std::io::Result<Self> {
+    pub(super) fn restore(next_message_id: u64, messages: Vec<AgentMessage>, pending: Vec<MessageId>) -> std::io::Result<Self> {
         let mut restored = Self {
             next_message_id,
             ..Self::default()
@@ -126,19 +102,11 @@ impl MessageThreads {
         for message in messages {
             validate_body(&message.body)?;
             validate_reply(message.purpose, message.in_reply_to)?;
-            if message.id.value() == 0
-                || message.id.value() > next_message_id
-                || restored.thread_by_message.contains_key(&message.id)
-            {
+            if message.id.value() == 0 || message.id.value() > next_message_id || restored.thread_by_message.contains_key(&message.id) {
                 return Err(std::io::Error::other("invalid persisted message identity"));
             }
             let expected = match message.in_reply_to {
-                Some(previous) => restored.reference_thread(
-                    previous,
-                    message.from,
-                    message.to,
-                    message.purpose,
-                )?,
+                Some(p) => restored.reference_thread(p, message.from, message.to, message.purpose)?,
                 None => ThreadId::for_message(message.id),
             };
             if expected != message.thread_id {
@@ -151,9 +119,7 @@ impl MessageThreads {
         for id in pending {
             let to = restored
                 .message(id)
-                .ok_or_else(|| {
-                    std::io::Error::other("pending message is absent from the persisted thread")
-                })?
+                .ok_or_else(|| std::io::Error::other("pending message is absent from the persisted thread"))?
                 .to;
             restored.add_pending(id, to);
         }
@@ -187,11 +153,7 @@ impl MessageThreads {
     }
 
     pub(super) fn pending_messages(&self) -> Vec<AgentMessage> {
-        let mut pending = self
-            .pending
-            .keys()
-            .filter_map(|id| self.message(*id))
-            .collect::<Vec<_>>();
+        let mut pending = self.pending.keys().filter_map(|id| self.message(*id)).collect::<Vec<_>>();
         pending.sort_by_key(|message| message.id);
         pending
     }
@@ -200,12 +162,7 @@ impl MessageThreads {
         self.next_message_id = self.next_message_id.max(used);
     }
 
-    pub(super) fn prepare(
-        &mut self,
-        from: MessageSender,
-        task: SendMessageTask,
-        minted: Option<MessageId>,
-    ) -> std::io::Result<AgentMessage> {
+    pub(super) fn prepare(&mut self, from: MessageSender, task: SendMessageTask, minted: Option<MessageId>) -> std::io::Result<AgentMessage> {
         validate_body(&task.message)?;
         validate_reply(task.purpose, task.in_reply_to)?;
         let id = match minted {
@@ -216,28 +173,18 @@ impl MessageThreads {
             None => MessageId::next(&mut self.next_message_id),
         };
         let thread_id = match task.in_reply_to {
-            Some(previous_id) => {
-                self.reference_thread(previous_id, from, task.agent_id, task.purpose)?
-            }
+            Some(previous_id) => self.reference_thread(previous_id, from, task.agent_id, task.purpose)?,
             None => ThreadId::for_message(id),
         };
         Ok(task.addressed(from, id, thread_id))
     }
 
     pub(super) fn commit(&mut self, message: AgentMessage) -> AgentThread {
-        let thread = self
-            .threads
-            .entry(message.thread_id)
-            .or_insert_with(|| AgentThread {
-                id: message.thread_id,
-                participants: [
-                    message.from,
-                    MessageSender::Agent {
-                        agent_id: message.to,
-                    },
-                ],
-                messages: Vec::new(),
-            });
+        let thread = self.threads.entry(message.thread_id).or_insert_with(|| AgentThread {
+            id: message.thread_id,
+            participants: [message.from, MessageSender::Agent { agent_id: message.to }],
+            messages: Vec::new(),
+        });
         self.thread_by_message.insert(message.id, message.thread_id);
         let (id, to) = (message.id, message.to);
         match self.log.last() {
@@ -265,42 +212,25 @@ impl MessageThreads {
         self.remove_pending(id);
     }
 
-    pub(super) fn restore_fact_message(
-        &mut self,
-        id: MessageId,
-        thread_id: Option<ThreadId>,
-        from: MessageSender,
-        task: SendMessageTask,
-    ) {
+    pub(super) fn restore_fact_message(&mut self, id: MessageId, thread_id: Option<ThreadId>, from: MessageSender, task: SendMessageTask) {
         self.reserve(id.value());
         if self.thread_by_message.contains_key(&id) {
             return;
         }
         let thread_id = thread_id
-            .or_else(|| {
-                task.in_reply_to
-                    .and_then(|previous| self.thread_by_message.get(&previous).copied())
-            })
+            .or_else(|| task.in_reply_to.and_then(|previous| self.thread_by_message.get(&previous).copied()))
             .unwrap_or_else(|| ThreadId::for_message(id));
         let _ = self.commit(task.addressed(from, id, thread_id));
         self.mark_terminal(id);
     }
 
     pub(super) fn thread_for_message(&self, id: MessageId) -> Option<AgentThread> {
-        self.thread_by_message
-            .get(&id)
-            .and_then(|thread_id| self.threads.get(thread_id))
-            .cloned()
+        self.thread_by_message.get(&id).and_then(|thread_id| self.threads.get(thread_id)).cloned()
     }
 
     pub(super) fn message(&self, id: MessageId) -> Option<AgentMessage> {
         let thread_id = self.thread_by_message.get(&id)?;
-        self.threads
-            .get(thread_id)?
-            .messages
-            .iter()
-            .find(|message| message.id == id)
-            .cloned()
+        self.threads.get(thread_id)?.messages.iter().find(|message| message.id == id).cloned()
     }
 
     pub(super) fn rollback(&mut self, id: MessageId) {
@@ -308,30 +238,19 @@ impl MessageThreads {
         self.remove_message(id);
     }
 
-    fn reference_thread(
-        &self,
-        previous_id: MessageId,
-        from: MessageSender,
-        to: AgentId,
-        purpose: MessagePurpose,
-    ) -> std::io::Result<ThreadId> {
-        let thread_id = self.thread_by_message.get(&previous_id).ok_or_else(|| {
-            std::io::Error::other(format!("unknown in_reply_to message {previous_id}"))
-        })?;
-        let thread = self
-            .threads
-            .get(thread_id)
-            .expect("message index should reference an existing thread");
+    fn reference_thread(&self, previous_id: MessageId, from: MessageSender, to: AgentId, purpose: MessagePurpose) -> std::io::Result<ThreadId> {
+        let thread_id = self
+            .thread_by_message
+            .get(&previous_id)
+            .ok_or_else(|| std::io::Error::other(format!("unknown in_reply_to message {previous_id}")))?;
+        let thread = self.threads.get(thread_id).expect("message index should reference an existing thread");
         let previous = thread
             .messages
             .iter()
             .find(|message| message.id == previous_id)
             .expect("message index should reference an existing message");
         let same_direction = from == previous.from && to == previous.to;
-        let reverse_direction =
-            from == (MessageSender::Agent {
-                agent_id: previous.to,
-            }) && previous.from == (MessageSender::Agent { agent_id: to });
+        let reverse_direction = from == (MessageSender::Agent { agent_id: previous.to }) && previous.from == (MessageSender::Agent { agent_id: to });
         if purpose == MessagePurpose::Reply {
             if !reverse_direction {
                 return Err(std::io::Error::other(format!(
@@ -367,9 +286,7 @@ impl MessageThreads {
 
 fn validate_reply(purpose: MessagePurpose, in_reply_to: Option<MessageId>) -> std::io::Result<()> {
     match (purpose, in_reply_to) {
-        (MessagePurpose::Reply, None) => Err(std::io::Error::other(
-            "reply messages require an in_reply_to message ID",
-        )),
+        (MessagePurpose::Reply, None) => Err(std::io::Error::other("reply messages require an in_reply_to message ID")),
         _ => Ok(()),
     }
 }
@@ -379,9 +296,7 @@ fn validate_body(body: &str) -> std::io::Result<()> {
         return Err(std::io::Error::other("message must not be empty"));
     }
     if body.len() > MAX_MESSAGE_BYTES {
-        return Err(std::io::Error::other(format!(
-            "message exceeds the {MAX_MESSAGE_BYTES}-byte limit"
-        )));
+        return Err(std::io::Error::other(format!("message exceeds the {MAX_MESSAGE_BYTES}-byte limit")));
     }
     Ok(())
 }

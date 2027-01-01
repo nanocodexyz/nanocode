@@ -1,12 +1,9 @@
-use std::collections::BTreeSet;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
+use std::collections::BTreeSet;
 pub const JSONRPC_VERSION: &str = "2.0";
 pub const SUPPORTED_PROTOCOL_VERSION: u32 = 1;
 pub const AGENT_NAME: &str = "nanocode";
-
 pub const PARSE_ERROR: i32 = -32700;
 pub const INVALID_REQUEST: i32 = -32600;
 pub const METHOD_NOT_FOUND: i32 = -32601;
@@ -15,14 +12,12 @@ pub const INTERNAL_ERROR: i32 = -32603;
 pub const REQUEST_CANCELLED: i32 = -32800;
 pub const AUTH_REQUIRED: i32 = -32000;
 pub const RESOURCE_NOT_FOUND: i32 = -32002;
-
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RequestId {
     Number(i64),
     String(String),
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: i32,
@@ -30,7 +25,6 @@ pub struct RpcError {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
-
 impl RpcError {
     #[must_use]
     pub fn new(code: i32, message: impl Into<String>) -> Self {
@@ -40,38 +34,31 @@ impl RpcError {
             data: None,
         }
     }
-
     #[must_use]
     pub fn with_data(mut self, data: Value) -> Self {
         self.data = Some(data);
         self
     }
-
     #[must_use]
     pub fn parse(message: impl Into<String>) -> Self {
         Self::new(PARSE_ERROR, message)
     }
-
     #[must_use]
     pub fn invalid_request(message: impl Into<String>) -> Self {
         Self::new(INVALID_REQUEST, message)
     }
-
     #[must_use]
     pub fn method_not_found(method: &str) -> Self {
         Self::new(METHOD_NOT_FOUND, format!("method not found: {method}"))
     }
-
     #[must_use]
     pub fn invalid_params(message: impl Into<String>) -> Self {
         Self::new(INVALID_PARAMS, message)
     }
-
     #[must_use]
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(INTERNAL_ERROR, message)
     }
-
     #[must_use]
     pub fn session_not_found(session_id: &str) -> Self {
         let code = if crate::sim::mutated(crate::sim::Mutation::AcpDropsUnknownSessionCode) {
@@ -79,11 +66,9 @@ impl RpcError {
         } else {
             RESOURCE_NOT_FOUND
         };
-        Self::new(code, format!("session not found: {session_id}"))
-            .with_data(serde_json::json!({ "sessionId": session_id }))
+        Self::new(code, format!("session not found: {session_id}")).with_data(serde_json::json!({ "sessionId": session_id }))
     }
 }
-
 #[derive(Clone, Debug, Serialize)]
 pub struct RpcResponse {
     pub jsonrpc: &'static str,
@@ -93,7 +78,6 @@ pub struct RpcResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
 }
-
 impl RpcResponse {
     #[must_use]
     pub fn ok(id: &RequestId, result: Value) -> Self {
@@ -104,27 +88,22 @@ impl RpcResponse {
             error: None,
         }
     }
-
     #[must_use]
     pub fn err(id: Option<&RequestId>, error: RpcError) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION,
-            id: id
-                .and_then(|v| serde_json::to_value(v).ok())
-                .unwrap_or(Value::Null),
+            id: id.and_then(|v| serde_json::to_value(v).ok()).unwrap_or(Value::Null),
             result: None,
             error: Some(error),
         }
     }
 }
-
 #[derive(Clone, Debug, Serialize)]
 pub struct RpcNotification {
     pub jsonrpc: &'static str,
     pub method: &'static str,
     pub params: Value,
 }
-
 impl RpcNotification {
     #[must_use]
     pub const fn new(method: &'static str, params: Value) -> Self {
@@ -135,24 +114,12 @@ impl RpcNotification {
         }
     }
 }
-
 #[derive(Debug)]
 pub enum InboundMessage {
-    Request {
-        id: RequestId,
-        method: String,
-        params: Value,
-    },
-    Notification {
-        method: String,
-        params: Value,
-    },
-    Invalid {
-        id: Option<RequestId>,
-        error: RpcError,
-    },
+    Request { id: RequestId, method: String, params: Value },
+    Notification { method: String, params: Value },
+    Invalid { id: Option<RequestId>, error: RpcError },
 }
-
 #[must_use]
 pub fn parse_inbound(line: &str) -> InboundMessage {
     let parsed: Value = match serde_json::from_str(line) {
@@ -186,10 +153,7 @@ pub fn parse_inbound(line: &str) -> InboundMessage {
             error: RpcError::invalid_request("missing string method field"),
         };
     };
-    let params = object
-        .get("params")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let params = object.get("params").cloned().unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     match id {
         Some(id) => InboundMessage::Request {
             id,
@@ -202,19 +166,16 @@ pub fn parse_inbound(line: &str) -> InboundMessage {
         },
     }
 }
-
 fn parse_request_id(value: &Value) -> Result<RequestId, RpcError> {
     match value {
-        Value::Number(n) => n.as_i64().map(RequestId::Number).ok_or_else(|| {
-            RpcError::invalid_request("request id must be a 64-bit integer or string")
-        }),
+        Value::Number(n) => n
+            .as_i64()
+            .map(RequestId::Number)
+            .ok_or_else(|| RpcError::invalid_request("request id must be a 64-bit integer or string")),
         Value::String(text) => Ok(RequestId::String(text.clone())),
-        _ => Err(RpcError::invalid_request(
-            "request id must be an integer or string",
-        )),
+        _ => Err(RpcError::invalid_request("request id must be an integer or string")),
     }
 }
-
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientCapabilities {
@@ -227,18 +188,12 @@ pub struct ClientCapabilities {
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
-
 impl ClientCapabilities {
     #[must_use]
     pub fn supports_terminal_output(&self) -> bool {
-        self.meta
-            .as_ref()
-            .and_then(|m| m.get("terminal_output"))
-            .and_then(Value::as_bool)
-            == Some(true)
+        self.meta.as_ref().and_then(|m| m.get("terminal_output")).and_then(Value::as_bool) == Some(true)
     }
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeParams {
@@ -248,7 +203,6 @@ pub struct InitializeParams {
     #[serde(default)]
     pub client_info: Option<Value>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInfo {
@@ -256,7 +210,6 @@ pub struct AgentInfo {
     pub title: String,
     pub version: String,
 }
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptCapabilities {
@@ -264,18 +217,15 @@ pub struct PromptCapabilities {
     pub audio: bool,
     pub embedded_context: bool,
 }
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpCapabilities {
     pub http: bool,
     pub sse: bool,
 }
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmptyCapability {}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCapabilities {
@@ -286,7 +236,6 @@ pub struct SessionCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<EmptyCapability>,
 }
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCapabilities {
@@ -295,7 +244,6 @@ pub struct AgentCapabilities {
     pub mcp_capabilities: McpCapabilities,
     pub session_capabilities: SessionCapabilities,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResult {
@@ -304,21 +252,18 @@ pub struct InitializeResult {
     pub agent_info: AgentInfo,
     pub auth_methods: Vec<Value>,
 }
-
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvVariable {
     pub name: String,
     pub value: String,
 }
-
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpHeader {
     pub name: String,
     pub value: String,
 }
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum McpServerConfig {
     Stdio {
@@ -338,7 +283,6 @@ pub enum McpServerConfig {
         headers: Vec<HttpHeader>,
     },
 }
-
 impl McpServerConfig {
     #[must_use]
     pub fn name(&self) -> &str {
@@ -347,7 +291,6 @@ impl McpServerConfig {
         }
     }
 }
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawMcpServer {
@@ -363,39 +306,23 @@ struct RawMcpServer {
     #[serde(default)]
     headers: Option<Vec<HttpHeader>>,
 }
-
-fn require_field(
-    val: Option<String>,
-    kind: &str,
-    name: &str,
-    field: &str,
-) -> Result<String, RpcError> {
-    let v = val.ok_or_else(|| {
-        RpcError::invalid_params(format!("{kind} MCP server {name} requires {field}"))
-    })?;
+fn require_field(val: Option<String>, kind: &str, name: &str, field: &str) -> Result<String, RpcError> {
+    let v = val.ok_or_else(|| RpcError::invalid_params(format!("{kind} MCP server {name} requires {field}")))?;
     if v.trim().is_empty() {
-        return Err(RpcError::invalid_params(format!(
-            "{kind} MCP server {name} {field} must not be empty"
-        )));
+        return Err(RpcError::invalid_params(format!("{kind} MCP server {name} {field} must not be empty")));
     }
     Ok(v)
 }
-
 pub fn parse_mcp_servers(raw: &[Value]) -> Result<Vec<McpServerConfig>, RpcError> {
     let (mut parsed, mut names) = (Vec::with_capacity(raw.len()), BTreeSet::new());
     for entry in raw {
-        let s: RawMcpServer = serde_json::from_value(entry.clone())
-            .map_err(|e| RpcError::invalid_params(format!("invalid mcpServers entry: {e}")))?;
+        let s: RawMcpServer =
+            serde_json::from_value(entry.clone()).map_err(|e| RpcError::invalid_params(format!("invalid mcpServers entry: {e}")))?;
         if s.name.trim().is_empty() {
-            return Err(RpcError::invalid_params(
-                "mcpServers entry name must not be empty",
-            ));
+            return Err(RpcError::invalid_params("mcpServers entry name must not be empty"));
         }
         if !names.insert(s.name.clone()) {
-            return Err(RpcError::invalid_params(format!(
-                "duplicate MCP server name: {}",
-                s.name
-            )));
+            return Err(RpcError::invalid_params(format!("duplicate MCP server name: {}", s.name)));
         }
         let cfg = match s.kind.as_deref().unwrap_or("stdio") {
             "stdio" => McpServerConfig::Stdio {
@@ -415,28 +342,23 @@ pub fn parse_mcp_servers(raw: &[Value]) -> Result<Vec<McpServerConfig>, RpcError
                 headers: s.headers.unwrap_or_default(),
             },
             other => {
-                return Err(RpcError::invalid_params(format!(
-                    "unsupported MCP server transport: {other}"
-                )));
+                return Err(RpcError::invalid_params(format!("unsupported MCP server transport: {other}")));
             }
         };
         parsed.push(cfg);
     }
     Ok(parsed)
 }
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConfigOptionValue {
     Select(String),
     Boolean(bool),
 }
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InitialConfigOption {
     pub config_id: String,
     pub value: ConfigOptionValue,
 }
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawInitialConfigOption {
@@ -445,17 +367,14 @@ struct RawInitialConfigOption {
     kind: Option<String>,
     value: Value,
 }
-
-pub fn parse_initial_config_options(
-    raw: Option<&[Value]>,
-) -> Result<Vec<InitialConfigOption>, RpcError> {
+pub fn parse_initial_config_options(raw: Option<&[Value]>) -> Result<Vec<InitialConfigOption>, RpcError> {
     let Some(entries) = raw else {
         return Ok(Vec::new());
     };
     let (mut parsed, mut seen) = (Vec::with_capacity(entries.len()), BTreeSet::new());
     for entry in entries {
-        let item: RawInitialConfigOption = serde_json::from_value(entry.clone())
-            .map_err(|e| RpcError::invalid_params(format!("invalid configOptions entry: {e}")))?;
+        let item: RawInitialConfigOption =
+            serde_json::from_value(entry.clone()).map_err(|e| RpcError::invalid_params(format!("invalid configOptions entry: {e}")))?;
         if item.config_id.trim().is_empty() {
             return Err(RpcError::invalid_params("configId must not be empty"));
         }
@@ -472,25 +391,18 @@ pub fn parse_initial_config_options(
     }
     Ok(parsed)
 }
-
-pub fn parse_config_value(
-    kind: Option<&str>,
-    value: &Value,
-) -> Result<ConfigOptionValue, RpcError> {
+pub fn parse_config_value(kind: Option<&str>, value: &Value) -> Result<ConfigOptionValue, RpcError> {
     match kind {
         Some("boolean") => value
             .as_bool()
             .map(ConfigOptionValue::Boolean)
-            .ok_or_else(|| {
-                RpcError::invalid_params("boolean config option requires boolean value")
-            }),
+            .ok_or_else(|| RpcError::invalid_params("boolean config option requires boolean value")),
         _ => value
             .as_str()
             .map(|t| ConfigOptionValue::Select(t.to_owned()))
             .ok_or_else(|| RpcError::invalid_params("select config option requires string value")),
     }
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewSessionParams {
@@ -500,7 +412,6 @@ pub struct NewSessionParams {
     #[serde(default)]
     pub config_options: Option<Vec<Value>>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewSessionResult {
@@ -508,7 +419,6 @@ pub struct NewSessionResult {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub config_options: Vec<ConfigOption>,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadSessionParams {
@@ -519,14 +429,12 @@ pub struct LoadSessionParams {
     #[serde(default)]
     pub config_options: Option<Vec<Value>>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadSessionResult {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub config_options: Vec<ConfigOption>,
 }
-
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListSessionsParams {
@@ -535,7 +443,6 @@ pub struct ListSessionsParams {
     #[serde(default)]
     pub cursor: Option<String>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -546,7 +453,6 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListSessionsResult {
@@ -554,13 +460,11 @@ pub struct ListSessionsResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCloseParams {
     pub session_id: String,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionOptionsParams {
@@ -568,13 +472,11 @@ pub struct SessionOptionsParams {
     #[serde(default)]
     pub session_id: Option<String>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionOptionsResult {
     pub config_options: Vec<ConfigOption>,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetConfigOptionParams {
@@ -584,13 +486,11 @@ pub struct SetConfigOptionParams {
     pub kind: Option<String>,
     pub value: Value,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetConfigOptionResult {
     pub config_options: Vec<ConfigOption>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectOption {
@@ -599,7 +499,6 @@ pub struct SelectOption {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigOption {
@@ -614,26 +513,22 @@ pub struct ConfigOption {
     pub current_value: String,
     pub options: Vec<SelectOption>,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptParams {
     pub session_id: String,
     pub prompt: Vec<ContentBlock>,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCancelParams {
     pub session_id: String,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelRequestParams {
     pub request_id: RequestId,
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -643,7 +538,6 @@ pub enum StopReason {
     Refusal,
     Cancelled,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptResponse {
@@ -651,7 +545,6 @@ pub struct PromptResponse {
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
@@ -684,7 +577,6 @@ pub enum ContentBlock {
         description: Option<String>,
     },
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbeddedResource {
@@ -694,14 +586,12 @@ pub struct EmbeddedResource {
     #[serde(flatten)]
     pub body: EmbeddedResourceBody,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum EmbeddedResourceBody {
     Text { text: String },
     Blob { blob: String },
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolKind {
@@ -716,7 +606,6 @@ pub enum ToolKind {
     SwitchMode,
     Other,
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallStatus {
@@ -725,7 +614,6 @@ pub enum ToolCallStatus {
     Completed,
     Failed,
 }
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallLocation {
@@ -733,7 +621,6 @@ pub struct ToolCallLocation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolCallContent {
@@ -752,7 +639,6 @@ pub enum ToolCallContent {
         terminal_id: String,
     },
 }
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallUpdate {
@@ -776,14 +662,12 @@ pub struct ToolCallUpdate {
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cost {
     pub amount: f64,
     pub currency: String,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageUpdate {
@@ -792,7 +676,6 @@ pub struct UsageUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 pub enum SessionUpdate {
@@ -831,7 +714,6 @@ pub enum SessionUpdate {
         usage: UsageUpdate,
     },
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUpdateNotification {

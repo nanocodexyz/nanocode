@@ -1,35 +1,23 @@
-use crate::theme::ColorScheme;
-
 use super::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MediaKeyCode,
-    ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MediaKeyCode, ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
 };
-
+use crate::theme::ColorScheme;
 #[derive(Debug)]
 pub(crate) struct Invalid;
-
 pub(crate) enum Parsed {
     Event(Event),
     Reply,
 }
-
 type Outcome = Result<Option<Parsed>, Invalid>;
-
 const ESCAPE: u8 = 0x1b;
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
-
 fn key(code: KeyCode) -> Outcome {
     Ok(Some(Parsed::Event(Event::Key(KeyEvent::from(code)))))
 }
-
 const fn control(ch: char) -> Outcome {
-    Ok(Some(Parsed::Event(Event::Key(KeyEvent::new(
-        KeyCode::Char(ch),
-        KeyModifiers::CONTROL,
-    )))))
+    Ok(Some(Parsed::Event(Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)))))
 }
-
 const fn cursor_or_fn(byte: u8) -> Option<KeyCode> {
     Some(match byte {
         b'A' => KeyCode::Up,
@@ -45,7 +33,6 @@ const fn cursor_or_fn(byte: u8) -> Option<KeyCode> {
         _ => return None,
     })
 }
-
 pub(crate) fn parse_event(buffer: &[u8], more: bool) -> Outcome {
     let Some(&first) = buffer.first() else {
         return Ok(None);
@@ -80,17 +67,12 @@ pub(crate) fn parse_event(buffer: &[u8], more: bool) -> Outcome {
         0 => control(' '),
         _ => parse_utf8_char(buffer).map(|ch| {
             ch.map(|ch| {
-                let mods = if ch.is_uppercase() {
-                    KeyModifiers::SHIFT
-                } else {
-                    KeyModifiers::empty()
-                };
+                let mods = if ch.is_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::empty() };
                 Parsed::Event(Event::Key(KeyEvent::new(KeyCode::Char(ch), mods)))
             })
         }),
     }
 }
-
 fn parse_csi(buffer: &[u8]) -> Outcome {
     assert!(buffer.starts_with(b"\x1b["));
     let Some(&third) = buffer.get(2) else {
@@ -103,10 +85,7 @@ fn parse_csi(buffer: &[u8]) -> Outcome {
             Some(&v @ b'A'..=b'E') => Some(Event::Key(KeyCode::F(1 + v - b'A').into())),
             Some(_) => return Err(Invalid),
         },
-        b'Z' => Some(Event::Key(KeyEvent::new(
-            KeyCode::BackTab,
-            KeyModifiers::SHIFT,
-        ))),
+        b'Z' => Some(Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))),
         b'M' => return parse_normal_mouse(buffer),
         b'<' => return parse_sgr_mouse(buffer),
         b'I' => Some(Event::FocusGained),
@@ -133,14 +112,11 @@ fn parse_csi(buffer: &[u8]) -> Outcome {
                 };
             }
         }
-        b if b != b'R' && cursor_or_fn(b).is_some() => {
-            Some(Event::Key(cursor_or_fn(b).expect("checked").into()))
-        }
+        b if b != b'R' && cursor_or_fn(b).is_some() => Some(Event::Key(cursor_or_fn(b).expect("checked").into())),
         _ => return Err(Invalid),
     };
     Ok(event.map(Parsed::Event))
 }
-
 fn parse_osc(buffer: &[u8]) -> Outcome {
     let body = if let Some(body) = buffer.strip_suffix(b"\x07") {
         body
@@ -160,18 +136,12 @@ fn parse_osc(buffer: &[u8]) -> Outcome {
         return Ok(Some(Parsed::Reply));
     }
     match body[2..].strip_prefix(b"11;") {
-        Some(color) => {
-            parse_background(color).map(|scheme| Some(Parsed::Event(Event::ColorScheme(scheme))))
-        }
+        Some(color) => parse_background(color).map(|scheme| Some(Parsed::Event(Event::ColorScheme(scheme)))),
         None => Ok(Some(Parsed::Reply)),
     }
 }
-
 fn parse_background(color: &[u8]) -> Result<ColorScheme, Invalid> {
-    let channels = std::str::from_utf8(color)
-        .map_err(|_| Invalid)?
-        .strip_prefix("rgb:")
-        .ok_or(Invalid)?;
+    let channels = std::str::from_utf8(color).map_err(|_| Invalid)?.strip_prefix("rgb:").ok_or(Invalid)?;
     let (mut luminance, mut count) = (0.0, 0);
     for (channel, weight) in channels.split('/').zip([0.2126, 0.7152, 0.0722]) {
         let digits = u32::try_from(channel.len()).map_err(|_| Invalid)?;
@@ -185,13 +155,8 @@ fn parse_background(color: &[u8]) -> Result<ColorScheme, Invalid> {
     if count != 3 {
         return Err(Invalid);
     }
-    Ok(if luminance > 0.5 {
-        ColorScheme::Light
-    } else {
-        ColorScheme::Dark
-    })
+    Ok(if luminance > 0.5 { ColorScheme::Light } else { ColorScheme::Dark })
 }
-
 fn parse_color_scheme_report(buffer: &[u8]) -> Outcome {
     let scheme = match parameters(buffer, 3)? {
         "997;1" => ColorScheme::Dark,
@@ -200,34 +165,25 @@ fn parse_color_scheme_report(buffer: &[u8]) -> Outcome {
     };
     Ok(Some(Parsed::Event(Event::ColorScheme(scheme))))
 }
-
 fn parameters(buffer: &[u8], start: usize) -> Result<&str, Invalid> {
     std::str::from_utf8(&buffer[start..buffer.len() - 1]).map_err(|_| Invalid)
 }
-
 fn next_parsed<T: std::str::FromStr>(fields: &mut dyn Iterator<Item = &str>) -> Result<T, Invalid> {
     fields.next().ok_or(Invalid)?.parse().map_err(|_| Invalid)
 }
-
 fn coordinate(fields: &mut dyn Iterator<Item = &str>) -> Result<u16, Invalid> {
     Ok(next_parsed::<u16>(fields)?.wrapping_sub(1))
 }
-
 fn modifier_and_kind(fields: &mut dyn Iterator<Item = &str>) -> Result<(u8, u8), Invalid> {
     let mut parts = fields.next().ok_or(Invalid)?.split(':');
-    Ok((
-        next_parsed::<u8>(&mut parts)?,
-        next_parsed::<u8>(&mut parts).unwrap_or(1),
-    ))
+    Ok((next_parsed::<u8>(&mut parts)?, next_parsed::<u8>(&mut parts).unwrap_or(1)))
 }
-
 fn parse_cursor_position(buffer: &[u8]) -> Outcome {
     let mut fields = parameters(buffer, 2)?.split(';');
     next_parsed::<u16>(&mut fields)?;
     next_parsed::<u16>(&mut fields)?;
     Ok(Some(Parsed::Reply))
 }
-
 fn modifiers_of(mask: u8) -> KeyModifiers {
     let m = mask.saturating_sub(1);
     let mut out = KeyModifiers::empty();
@@ -245,7 +201,6 @@ fn modifiers_of(mask: u8) -> KeyModifiers {
     }
     out
 }
-
 fn state_of(mask: u8) -> KeyEventState {
     let m = mask.saturating_sub(1);
     let mut s = KeyEventState::NONE;
@@ -257,7 +212,6 @@ fn state_of(mask: u8) -> KeyEventState {
     }
     s
 }
-
 const fn kind_of(kind: u8) -> KeyEventKind {
     match kind {
         2 => KeyEventKind::Repeat,
@@ -265,26 +219,20 @@ const fn kind_of(kind: u8) -> KeyEventKind {
         _ => KeyEventKind::Press,
     }
 }
-
 fn parse_modifier_key_code(buffer: &[u8]) -> Outcome {
     let mut fields = parameters(buffer, 2)?.split(';');
     fields.next();
     let (modifiers, kind) = if let Ok((mask, kind)) = modifier_and_kind(&mut fields) {
         (modifiers_of(mask), kind_of(kind))
     } else if buffer.len() > 3 {
-        let d = char::from(buffer[buffer.len() - 2])
-            .to_digit(10)
-            .ok_or(Invalid)?;
+        let d = char::from(buffer[buffer.len() - 2]).to_digit(10).ok_or(Invalid)?;
         (modifiers_of(d as u8), KeyEventKind::Press)
     } else {
         (KeyModifiers::NONE, KeyEventKind::Press)
     };
     let code = cursor_or_fn(buffer[buffer.len() - 1]).ok_or(Invalid)?;
-    Ok(Some(Parsed::Event(Event::Key(KeyEvent::new_with_kind(
-        code, modifiers, kind,
-    )))))
+    Ok(Some(Parsed::Event(Event::Key(KeyEvent::new_with_kind(code, modifiers, kind)))))
 }
-
 const KEYPAD_CODES: [KeyCode; 29] = [
     KeyCode::Char('0'),
     KeyCode::Char('1'),
@@ -316,7 +264,6 @@ const KEYPAD_CODES: [KeyCode; 29] = [
     KeyCode::Delete,
     KeyCode::KeypadBegin,
 ];
-
 const MEDIA_CODES: [MediaKeyCode; 13] = [
     MediaKeyCode::Play,
     MediaKeyCode::Pause,
@@ -332,7 +279,6 @@ const MEDIA_CODES: [MediaKeyCode; 13] = [
     MediaKeyCode::RaiseVolume,
     MediaKeyCode::MuteVolume,
 ];
-
 const MODIFIER_CODES: [ModifierKeyCode; 14] = [
     ModifierKeyCode::LeftShift,
     ModifierKeyCode::LeftControl,
@@ -349,7 +295,6 @@ const MODIFIER_CODES: [ModifierKeyCode; 14] = [
     ModifierKeyCode::IsoLevel3Shift,
     ModifierKeyCode::IsoLevel5Shift,
 ];
-
 fn functional_key_code(cp: u32) -> Option<(KeyCode, KeyEventState)> {
     if (57399..=57427).contains(&cp) {
         return Some((KEYPAD_CODES[(cp - 57399) as usize], KeyEventState::KEYPAD));
@@ -368,7 +313,6 @@ fn functional_key_code(cp: u32) -> Option<(KeyCode, KeyEventState)> {
     };
     Some((code, KeyEventState::NONE))
 }
-
 fn parse_u_encoded_key_code(buffer: &[u8]) -> Outcome {
     let mut fields = parameters(buffer, 2)?.split(';');
     let mut codepoints = fields.next().ok_or(Invalid)?.split(':');
@@ -405,19 +349,18 @@ fn parse_u_encoded_key_code(buffer: &[u8]) -> Outcome {
         };
     }
     if modifiers.contains(KeyModifiers::SHIFT)
-        && let Some(shifted) = codepoints
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .and_then(char::from_u32)
+        && let Some(shifted) = codepoints.next().and_then(|s| s.parse::<u32>().ok()).and_then(char::from_u32)
     {
         code = KeyCode::Char(shifted);
         modifiers.remove(KeyModifiers::SHIFT);
     }
-    Ok(Some(Parsed::Event(Event::Key(
-        KeyEvent::new_with_kind_and_state(code, modifiers, kind, code_state | mod_state),
-    ))))
+    Ok(Some(Parsed::Event(Event::Key(KeyEvent::new_with_kind_and_state(
+        code,
+        modifiers,
+        kind,
+        code_state | mod_state,
+    )))))
 }
-
 fn parse_special_key_code(buffer: &[u8]) -> Outcome {
     let mut fields = parameters(buffer, 2)?.split(';');
     let first = next_parsed::<u8>(&mut fields)?;
@@ -439,11 +382,10 @@ fn parse_special_key_code(buffer: &[u8]) -> Outcome {
         v @ 31..=34 => KeyCode::F(v - 17),
         _ => return Err(Invalid),
     };
-    Ok(Some(Parsed::Event(Event::Key(
-        KeyEvent::new_with_kind_and_state(code, modifiers, kind, state),
-    ))))
+    Ok(Some(Parsed::Event(Event::Key(KeyEvent::new_with_kind_and_state(
+        code, modifiers, kind, state,
+    )))))
 }
-
 const fn mouse(kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers) -> Outcome {
     Ok(Some(Parsed::Event(Event::Mouse(MouseEvent {
         kind,
@@ -452,21 +394,12 @@ const fn mouse(kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifi
         modifiers,
     }))))
 }
-
 fn parse_rxvt_mouse(buffer: &[u8]) -> Outcome {
     let mut fields = parameters(buffer, 2)?.split(';');
-    let button = next_parsed::<u8>(&mut fields)?
-        .checked_sub(32)
-        .ok_or(Invalid)?;
+    let button = next_parsed::<u8>(&mut fields)?.checked_sub(32).ok_or(Invalid)?;
     let (kind, modifiers) = parse_button(button)?;
-    mouse(
-        kind,
-        coordinate(&mut fields)?,
-        coordinate(&mut fields)?,
-        modifiers,
-    )
+    mouse(kind, coordinate(&mut fields)?, coordinate(&mut fields)?, modifiers)
 }
-
 fn parse_normal_mouse(buffer: &[u8]) -> Outcome {
     if buffer.len() < 6 {
         return Ok(None);
@@ -475,7 +408,6 @@ fn parse_normal_mouse(buffer: &[u8]) -> Outcome {
     let pos = |b: u8| u16::from(b.saturating_sub(32)).wrapping_sub(1);
     mouse(kind, pos(buffer[4]), pos(buffer[5]), modifiers)
 }
-
 fn parse_sgr_mouse(buffer: &[u8]) -> Outcome {
     if !buffer.ends_with(b"m") && !buffer.ends_with(b"M") {
         return Ok(None);
@@ -490,7 +422,6 @@ fn parse_sgr_mouse(buffer: &[u8]) -> Outcome {
     }
     mouse(kind, column, row, modifiers)
 }
-
 fn parse_button(button: u8) -> Result<(MouseEventKind, KeyModifiers), Invalid> {
     let number = (button & 0b0000_0011) | ((button & 0b1100_0000) >> 4);
     let dragging = button & 0b0010_0000 != 0;
@@ -521,7 +452,6 @@ fn parse_button(button: u8) -> Result<(MouseEventKind, KeyModifiers), Invalid> {
     }
     Ok((kind, modifiers))
 }
-
 fn parse_paste(buffer: &[u8]) -> Outcome {
     if !buffer.ends_with(PASTE_END) {
         return Ok(None);
@@ -529,7 +459,6 @@ fn parse_paste(buffer: &[u8]) -> Outcome {
     let text = String::from_utf8_lossy(&buffer[PASTE_START.len()..buffer.len() - PASTE_END.len()]);
     Ok(Some(Parsed::Event(Event::Paste(text.into_owned()))))
 }
-
 fn parse_utf8_char(buffer: &[u8]) -> Result<Option<char>, Invalid> {
     if let Ok(text) = std::str::from_utf8(buffer) {
         return text.chars().next().map(Some).ok_or(Invalid);
@@ -544,19 +473,13 @@ fn parse_utf8_char(buffer: &[u8]) -> Result<Option<char>, Invalid> {
     if required > 1 && buffer[1..].iter().any(|b| b & 0xc0 != 0x80) {
         return Err(Invalid);
     }
-    if buffer.len() < required {
-        Ok(None)
-    } else {
-        Err(Invalid)
-    }
+    if buffer.len() < required { Ok(None) } else { Err(Invalid) }
 }
-
 #[derive(Default)]
 pub(crate) struct Parser {
     buffer: Vec<u8>,
     events: std::collections::VecDeque<Event>,
 }
-
 impl Parser {
     pub(crate) fn advance(&mut self, bytes: &[u8], more: bool) {
         for (index, &byte) in bytes.iter().enumerate() {
@@ -573,7 +496,6 @@ impl Parser {
             }
         }
     }
-
     pub(crate) fn next_event(&mut self) -> Option<Event> {
         self.events.pop_front()
     }

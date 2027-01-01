@@ -1,18 +1,14 @@
-use std::io::Write;
-
 use crate::ui::{
     buffer::{Buffer, Cell},
     style::{Color, Modifier},
 };
-
+use std::io::Write;
 pub(crate) fn move_to(bytes: &mut Vec<u8>, x: u16, y: u16) {
     let _ = write!(bytes, "\x1b[{};{}H", u32::from(y) + 1, u32::from(x) + 1);
 }
-
 fn attribute(bytes: &mut Vec<u8>, code: u8) {
     let _ = write!(bytes, "\x1b[{code}m");
 }
-
 fn color(bytes: &mut Vec<u8>, layer: u8, color: Color) {
     let index = match color {
         Color::Reset => {
@@ -43,7 +39,6 @@ fn color(bytes: &mut Vec<u8>, layer: u8, color: Color) {
     };
     let _ = write!(bytes, "{layer}8;5;{index}");
 }
-
 fn colors(bytes: &mut Vec<u8>, fg: Option<Color>, bg: Option<Color>, mono: bool) {
     bytes.extend_from_slice(b"\x1b[");
     if !mono && let Some(fg) = fg {
@@ -57,7 +52,6 @@ fn colors(bytes: &mut Vec<u8>, fg: Option<Color>, bg: Option<Color>, mono: bool)
     }
     bytes.push(b'm');
 }
-
 fn modifiers(bytes: &mut Vec<u8>, from: Modifier, to: Modifier) {
     let removed = from - to;
     if removed.contains(Modifier::REVERSED) {
@@ -98,20 +92,12 @@ fn modifiers(bytes: &mut Vec<u8>, from: Modifier, to: Modifier) {
         (Modifier::SLOW_BLINK, 5),
         (Modifier::RAPID_BLINK, 6),
     ] {
-        if added.contains(flag)
-            && !(reset_intensity && matches!(flag, Modifier::BOLD | Modifier::DIM))
-        {
+        if added.contains(flag) && !(reset_intensity && matches!(flag, Modifier::BOLD | Modifier::DIM)) {
             attribute(bytes, code);
         }
     }
 }
-
-pub(crate) fn draw<'a>(
-    bytes: &mut Vec<u8>,
-    screen: &Buffer,
-    cells: impl Iterator<Item = (u16, u16, &'a Cell)>,
-    monochrome: bool,
-) -> bool {
+pub(crate) fn draw<'a>(bytes: &mut Vec<u8>, screen: &Buffer, cells: impl Iterator<Item = (u16, u16, &'a Cell)>, monochrome: bool) -> bool {
     let (mut fg, mut bg, mut modifier) = (Color::Reset, Color::Reset, Modifier::empty());
     let mut last: Option<(u16, u16, bool)> = None;
     let mut rows = None;
@@ -131,12 +117,7 @@ pub(crate) fn draw<'a>(
             modifier = cell.modifier;
         }
         if cell.fg != fg || cell.bg != bg {
-            colors(
-                bytes,
-                (cell.fg != fg).then_some(cell.fg),
-                (cell.bg != bg).then_some(cell.bg),
-                monochrome,
-            );
+            colors(bytes, (cell.fg != fg).then_some(cell.fg), (cell.bg != bg).then_some(cell.bg), monochrome);
             (fg, bg) = (cell.fg, cell.bg);
         }
         bytes.extend_from_slice(cell.symbol_bytes());
@@ -146,14 +127,12 @@ pub(crate) fn draw<'a>(
     }
     rows.is_some_and(|(_, many)| many)
 }
-
 fn advance(bytes: &mut Vec<u8>, gap: &[Cell], x: u16, y: u16, style: (Color, Color, Modifier)) {
     let forward = gap.len();
     let jump = 4 + digits(u32::from(y) + 1) + digits(u32::from(x) + 1);
     let step = 3 + digits(forward as u32);
     let fill = gap.iter().try_fold(0, |len, cell| {
-        (cell.cell_width() == 1 && (cell.fg, cell.bg, cell.modifier) == style)
-            .then(|| len + cell.symbol_bytes().len())
+        (cell.cell_width() == 1 && (cell.fg, cell.bg, cell.modifier) == style).then(|| len + cell.symbol_bytes().len())
     });
     match fill {
         Some(len) if len <= jump.min(step) => {
@@ -167,21 +146,18 @@ fn advance(bytes: &mut Vec<u8>, gap: &[Cell], x: u16, y: u16, style: (Color, Col
         _ => move_to(bytes, x, y),
     }
 }
-
 const fn digits(value: u32) -> usize {
     match value.checked_ilog10() {
         Some(log) => log as usize + 1,
         None => 1,
     }
 }
-
 pub(crate) fn scroll(bytes: &mut Vec<u8>, top: u16, bottom: u16, lines: u16, up: bool) {
     let _ = write!(bytes, "\x1b[{};{}r", u32::from(top) + 1, bottom);
     move_to(bytes, 0, top);
     let op = if up { 'M' } else { 'L' };
     let _ = write!(bytes, "\x1b[{lines}{op}\x1b[r");
 }
-
 pub const BEGIN_SYNCHRONIZED_UPDATE: &str = "\x1b[?2026h";
 pub const END_SYNCHRONIZED_UPDATE: &str = "\x1b[?2026l";
 pub const ENTER_ALTERNATE_SCREEN: &str = "\x1b[?1049h";
@@ -211,7 +187,6 @@ pub const CURSOR_BAR: &str = "\x1b[6 q";
 pub const CLEAR_LINE: &str = "\x1b[2K";
 pub const CLEAR_BELOW: &str = "\x1b[J";
 pub const RESET_ATTRIBUTES: &str = "\x1b[0m";
-
 pub(crate) const fn cursor_style(style: super::CursorStyle) -> &'static str {
     match style {
         super::CursorStyle::Default => CURSOR_DEFAULT,
@@ -220,19 +195,13 @@ pub(crate) const fn cursor_style(style: super::CursorStyle) -> &'static str {
         super::CursorStyle::Bar => CURSOR_BAR,
     }
 }
-
 const PROGRAM_STATUS_TITLE_BYTES: usize = 192;
 const PROGRAM_STATUS_MESSAGE_BYTES: usize = 2048;
 const PROGRAM_STATUS_SEQUENCE_BYTES: usize = 4096;
 pub(crate) const PROGRAM_STATUS_MAX_RECORDS: usize = 256;
-
 fn status_segment(segment: &str) -> bool {
-    (1..=32).contains(&segment.len())
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
+    (1..=32).contains(&segment.len()) && segment.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
 }
-
 pub(crate) fn reportable_status_child(id: &str, report: &super::ProgramStatusRecord) -> bool {
     if id.len() > 128 || id.split('/').count() > 8 || !id.split('/').all(status_segment) {
         nanocode_trace::warn!(target: "nanocode", %id, "invalid OSC 7501 record ID");
@@ -241,7 +210,6 @@ pub(crate) fn reportable_status_child(id: &str, report: &super::ProgramStatusRec
     reportable_status_text("title", &report.title, PROGRAM_STATUS_TITLE_BYTES)
         && reportable_status_text("msg", &report.message, PROGRAM_STATUS_MESSAGE_BYTES)
 }
-
 fn reportable_status_text(key: &str, value: &str, limit: usize) -> bool {
     if value.len() <= limit {
         return true;
@@ -252,17 +220,11 @@ fn reportable_status_text(key: &str, value: &str, limit: usize) -> bool {
     );
     false
 }
-
 pub(super) enum StatusAddress<'a> {
     Root(&'a str),
     Child(&'a str),
 }
-
-pub(super) fn program_status(
-    bytes: &mut Vec<u8>,
-    address: StatusAddress<'_>,
-    report: &super::ProgramStatusRecord,
-) {
+pub(super) fn program_status(bytes: &mut Vec<u8>, address: StatusAddress<'_>, report: &super::ProgramStatusRecord) {
     use super::{Blocker, ProgramStatus};
     let state = match report.status {
         ProgramStatus::Idle => "idle",
@@ -296,26 +258,15 @@ pub(super) fn program_status(
     bytes.extend_from_slice(b"\x1b\\");
     debug_assert!(bytes.len() - start <= PROGRAM_STATUS_SEQUENCE_BYTES);
 }
-
 pub(crate) fn clear_status_child(bytes: &mut Vec<u8>, id: &str) {
     let start = bytes.len();
     let _ = write!(bytes, "\x1b]7501;state=clear:id={id}\x1b\\");
     debug_assert!(bytes.len() - start <= PROGRAM_STATUS_SEQUENCE_BYTES);
 }
-
 pub(super) fn reportable_title(title: Option<&str>) -> Option<&str> {
-    title.filter(|t| {
-        !t.is_empty() && t.len() <= PROGRAM_STATUS_TITLE_BYTES && !t.chars().any(char::is_control)
-    })
+    title.filter(|t| !t.is_empty() && t.len() <= PROGRAM_STATUS_TITLE_BYTES && !t.chars().any(char::is_control))
 }
-
-pub(crate) fn notification(
-    bytes: &mut Vec<u8>,
-    alert: super::Alert,
-    app: &str,
-    status: super::ProgramStatus,
-    title: Option<&str>,
-) {
+pub(crate) fn notification(bytes: &mut Vec<u8>, alert: super::Alert, app: &str, status: super::ProgramStatus, title: Option<&str>) {
     use super::{Alert, Blocker, ProgramStatus};
     let state = match status {
         ProgramStatus::Idle | ProgramStatus::Working => return,
@@ -334,21 +285,12 @@ pub(crate) fn notification(
         Alert::Bell => write!(bytes, "\x07"),
     };
 }
-
-pub(crate) fn program_resume(
-    bytes: &mut Vec<u8>,
-    token: &str,
-    pid: u32,
-    time: u64,
-    resume: super::ProgramResume<'_>,
-) {
+pub(crate) fn program_resume(bytes: &mut Vec<u8>, token: &str, pid: u32, time: u64, resume: super::ProgramResume<'_>) {
     let reportable = |text: &str| !text.chars().any(char::is_control);
     let command = match resume {
         super::ProgramResume::Command { argv, cwd }
             if argv.len() <= 64
-                && argv
-                    .first()
-                    .is_some_and(|p| !p.is_empty() && !p.starts_with('-'))
+                && argv.first().is_some_and(|p| !p.is_empty() && !p.starts_with('-'))
                 && argv.iter().all(|a| reportable(a))
                 && cwd.starts_with('/')
                 && reportable(cwd) =>
@@ -376,7 +318,6 @@ pub(crate) fn program_resume(
     }
     resume_report(bytes, token, pid, time, ":clear=1");
 }
-
 fn resume_report(bytes: &mut Vec<u8>, token: &str, pid: u32, time: u64, keys: &str) {
     let body = format!("pid={pid}:time={time}{keys}");
     let mut hash = nanocode_digest::Sha256::new();
@@ -389,7 +330,6 @@ fn resume_report(bytes: &mut Vec<u8>, token: &str, pid: u32, time: u64, keys: &s
     }
     bytes.extend_from_slice(b"\x1b\\");
 }
-
 pub(crate) fn copy_to_clipboard(bytes: &mut Vec<u8>, text: &str) {
     let mut encoded = String::from("\x1b]52;c;");
     nanocode_sys::base64::STANDARD.encode_string(text, &mut encoded);

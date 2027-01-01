@@ -2,23 +2,18 @@ use std::borrow::Borrow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{BitOr, BitOrAssign, Deref};
-
 mod case_fold;
 mod entities;
 mod first_pass;
 mod parse;
 mod scan;
-
 pub use parse::{OffsetIter, Parser};
-
 const INLINE_BYTES_MAX: usize = 3 * std::mem::size_of::<isize>() - 2;
-
 #[derive(Clone, Copy, Debug, Eq)]
 pub struct InlineStr {
     bytes: [u8; INLINE_BYTES_MAX],
     length: u8,
 }
-
 impl From<char> for InlineStr {
     fn from(character: char) -> Self {
         let mut bytes = [0; INLINE_BYTES_MAX];
@@ -26,29 +21,23 @@ impl From<char> for InlineStr {
         Self { bytes, length }
     }
 }
-
 impl Deref for InlineStr {
     type Target = str;
-
     fn deref(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..usize::from(self.length)])
-            .expect("inline string holds valid utf-8")
+        std::str::from_utf8(&self.bytes[..usize::from(self.length)]).expect("inline string holds valid utf-8")
     }
 }
-
 impl PartialEq for InlineStr {
     fn eq(&self, other: &Self) -> bool {
         **self == **other
     }
 }
-
 #[derive(Clone, Debug, Eq)]
 pub enum CowStr<'a> {
     Boxed(Box<str>),
     Borrowed(&'a str),
     Inlined(InlineStr),
 }
-
 impl CowStr<'_> {
     pub fn into_string(self) -> String {
         match self {
@@ -57,7 +46,6 @@ impl CowStr<'_> {
             Self::Inlined(text) => text.deref().to_owned(),
         }
     }
-
     pub fn into_static(self) -> CowStr<'static> {
         match self {
             Self::Boxed(text) => CowStr::Boxed(text),
@@ -66,10 +54,8 @@ impl CowStr<'_> {
         }
     }
 }
-
 impl Deref for CowStr<'_> {
     type Target = str;
-
     fn deref(&self) -> &str {
         match self {
             Self::Boxed(text) => text,
@@ -78,64 +64,53 @@ impl Deref for CowStr<'_> {
         }
     }
 }
-
 impl AsRef<str> for CowStr<'_> {
     fn as_ref(&self) -> &str {
         self
     }
 }
-
 impl Borrow<str> for CowStr<'_> {
     fn borrow(&self) -> &str {
         self
     }
 }
-
 impl PartialEq for CowStr<'_> {
     fn eq(&self, other: &Self) -> bool {
         **self == **other
     }
 }
-
 impl Hash for CowStr<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.deref().hash(state);
     }
 }
-
 impl<'a> From<&'a str> for CowStr<'a> {
     fn from(text: &'a str) -> Self {
         Self::Borrowed(text)
     }
 }
-
 impl From<String> for CowStr<'_> {
     fn from(text: String) -> Self {
         Self::Boxed(text.into_boxed_str())
     }
 }
-
 impl From<char> for CowStr<'_> {
     fn from(character: char) -> Self {
         Self::Inlined(character.into())
     }
 }
-
 impl From<CowStr<'_>> for String {
     fn from(text: CowStr<'_>) -> Self {
         text.into_string()
     }
 }
-
 impl fmt::Display for CowStr<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self)
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Options(u32);
-
 impl Options {
     pub const ENABLE_TABLES: Self = Self(1 << 1);
     pub const ENABLE_FOOTNOTES: Self = Self(1 << 2);
@@ -143,49 +118,39 @@ impl Options {
     pub const ENABLE_TASKLISTS: Self = Self(1 << 4);
     pub const ENABLE_SMART_PUNCTUATION: Self = Self(1 << 5);
     pub const ENABLE_GFM: Self = Self(1 << 11);
-
     pub const fn empty() -> Self {
         Self(0)
     }
-
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
-
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 }
-
 impl BitOr for Options {
     type Output = Self;
-
     fn bitor(self, other: Self) -> Self {
         self.union(other)
     }
 }
-
 impl BitOrAssign for Options {
     fn bitor_assign(&mut self, other: Self) {
         *self = self.union(other);
     }
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum CodeBlockKind<'a> {
     Indented,
     Fenced(CowStr<'a>),
 }
-
 impl CodeBlockKind<'_> {
     pub const fn is_indented(&self) -> bool {
         matches!(*self, Self::Indented)
     }
-
     pub const fn is_fenced(&self) -> bool {
         matches!(*self, Self::Fenced(_))
     }
-
     pub fn into_static(self) -> CodeBlockKind<'static> {
         match self {
             Self::Indented => CodeBlockKind::Indented,
@@ -193,7 +158,6 @@ impl CodeBlockKind<'_> {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BlockQuoteKind {
     Note,
@@ -202,7 +166,6 @@ pub enum BlockQuoteKind {
     Warning,
     Caution,
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tag<'a> {
     Paragraph,
@@ -235,7 +198,6 @@ pub enum Tag<'a> {
         id: CowStr<'a>,
     },
 }
-
 impl Tag<'_> {
     pub const fn to_end(&self) -> TagEnd {
         match self {
@@ -259,7 +221,6 @@ impl Tag<'_> {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TagEnd {
     Paragraph,
@@ -280,7 +241,6 @@ pub enum TagEnd {
     Link,
     Image,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HeadingLevel {
     H1 = 1,
@@ -290,7 +250,6 @@ pub enum HeadingLevel {
     H5,
     H6,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkType {
     Inline,
@@ -303,7 +262,6 @@ pub enum LinkType {
     Autolink,
     Email,
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event<'a> {
     Start(Tag<'a>),
@@ -318,7 +276,6 @@ pub enum Event<'a> {
     Rule,
     TaskListMarker(bool),
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alignment {
     None,

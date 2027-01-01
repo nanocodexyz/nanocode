@@ -5,32 +5,25 @@ fn quote(v: &str) -> String {
 }
 fn env_name(name: &str) -> bool {
     let mut c = name.chars();
-    c.next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    c.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 pub(super) fn repair_bash(input: Value) -> Value {
     let Value::Object(mut fields) = input else {
         return input;
     };
-    let Some(mut cmd) = fields
-        .get("command")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    else {
+    let Some(mut cmd) = fields.get("command").and_then(Value::as_str).map(str::to_owned) else {
         return Value::Object(fields);
     };
     let (mut prefix, mut stdin) = (String::new(), None);
     for key in fields.keys().cloned().collect::<Vec<_>>() {
         let remove = match key.as_str() {
             "yield_time_ms" | "max_output_tokens" | "login" | "tty" | "shell" => true,
-            "cwd" | "workdir" | "working_directory" | "dir" | "directory" => fields[&key]
-                .as_str()
-                .filter(|d| !d.trim().is_empty())
-                .is_some_and(|d| {
+            "cwd" | "workdir" | "working_directory" | "dir" | "directory" => {
+                fields[&key].as_str().filter(|d| !d.trim().is_empty()).is_some_and(|d| {
                     prefix.push_str(&format!("cd -- {} && ", quote(d)));
                     true
-                }),
+                })
+            }
             "env" => fields[&key]
                 .as_object()
                 .and_then(|env| {
@@ -87,18 +80,11 @@ fn excerpt(code: &str, message: &str) -> Option<String> {
     let at = col.saturating_sub(1).min(chars.len());
     let from = at.saturating_sub(80);
     let shown: String = chars[from..(from + 160).min(chars.len())].iter().collect();
-    Some(format!(
-        "Line {line} of your code:\n  {shown}\n  {}^",
-        " ".repeat(at - from)
-    ))
+    Some(format!("Line {line} of your code:\n  {shown}\n  {}^", " ".repeat(at - from)))
 }
 pub(super) fn script_hint(code: &str, message: &str) -> Option<String> {
     let mut notes: Vec<String> = excerpt(code, message).into_iter().collect();
-    if let Some((name, _)) = message
-        .split("ReferenceError: '")
-        .nth(1)
-        .and_then(|r| r.split_once("' is not defined"))
-    {
+    if let Some((name, _)) = message.split("ReferenceError: '").nth(1).and_then(|r| r.split_once("' is not defined")) {
         notes.push(format!(
             "`{name}` is not defined in this cell. Each exec cell runs in a fresh context: variables, constants and functions from earlier cells do not carry over. Define `{name}` again in this cell, or save it with store(\"{name}\", value) in the cell that makes it and read it back with load(\"{name}\")."
         ));

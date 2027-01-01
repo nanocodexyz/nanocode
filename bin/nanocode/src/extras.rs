@@ -1,9 +1,7 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant},
+use crate::{
+    app::{App, AppEvent, Overlay, PickerPurpose},
+    rex_mentions::{FinderPanes, Pane},
 };
-
 use nanocode::agent::input::{Prompt, UserInput};
 use nanocode_tui::{
     file_finder::FileFinder,
@@ -11,29 +9,25 @@ use nanocode_tui::{
     theme::ThemeMode,
     transcript::{CellKind, NoticeLevel, ToolBody, ToolCell, ToolStatus},
 };
-
-use crate::{
-    app::{App, AppEvent, Overlay, PickerPurpose},
-    rex_mentions::{FinderPanes, Pane},
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
-
 pub const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 const SHELL_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const SHELL_OUTPUT_BYTES: usize = 1024 * 1024;
-
 pub(crate) struct Shell {
     index: usize,
     started: Instant,
     pending: Vec<u8>,
     task: nanocode_executor::AbortHandle,
 }
-
 struct ShellSink {
     index: usize,
     tx: nanocode_sync::mpsc::UnboundedSender<AppEvent>,
     sent: AtomicUsize,
 }
-
 impl nanocode_process::OutputSink for ShellSink {
     fn write(&self, bytes: &[u8]) {
         let sent = self.sent.fetch_add(bytes.len(), Ordering::Relaxed);
@@ -46,13 +40,11 @@ impl nanocode_process::OutputSink for ShellSink {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mention {
     File,
     Skill,
 }
-
 impl Mention {
     pub const fn sigil(self) -> char {
         match self {
@@ -61,70 +53,44 @@ impl Mention {
         }
     }
 }
-
 pub struct Finder {
     pub start: usize,
     pub mention: Mention,
     pub finder: FileFinder,
 }
-
 pub fn prompt_for(text: &str, attachments: &[PathBuf]) -> Prompt {
     if attachments.is_empty() {
         return Prompt::new(text);
     }
     Prompt::content(
-        std::iter::once(UserInput::Text {
-            text: text.to_owned(),
-        })
-        .chain(attachments.iter().map(|path| UserInput::LocalImage {
+        std::iter::once(UserInput::Text { text: text.to_owned() }).chain(attachments.iter().map(|path| UserInput::LocalImage {
             path: path.clone(),
             detail: None,
         })),
     )
 }
-
-pub(crate) async fn attach_rex_prompt(
-    prompt: Prompt,
-    tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>,
-) -> Prompt {
-    crate::rex_mentions::attach_prompt(prompt, &|level, text| {
-        drop(tx.send(AppEvent::Notice(level, text)))
-    })
-    .await
+pub(crate) async fn attach_rex_prompt(prompt: Prompt, tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>) -> Prompt {
+    crate::rex_mentions::attach_prompt(prompt, &|level, text| drop(tx.send(AppEvent::Notice(level, text)))).await
 }
-
-pub(crate) async fn attach_rex_text(
-    mut text: String,
-    tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>,
-) -> String {
-    crate::rex_mentions::attach_text(&mut text, &|level, text| {
-        drop(tx.send(AppEvent::Notice(level, text)))
-    })
-    .await;
+pub(crate) async fn attach_rex_text(mut text: String, tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>) -> String {
+    crate::rex_mentions::attach_text(&mut text, &|level, text| drop(tx.send(AppEvent::Notice(level, text)))).await;
     text
 }
-
 pub fn image_path(text: &str, workspace: &Path) -> Option<PathBuf> {
     let trimmed = text.trim().trim_matches(['\'', '"']);
     if trimmed.contains('\n') || trimmed.is_empty() {
         return None;
     }
     let path = PathBuf::from(trimmed.replace("\\ ", " "));
-    let path = if path.is_absolute() {
-        path
-    } else {
-        workspace.join(path)
-    };
+    let path = if path.is_absolute() { path } else { workspace.join(path) };
     let ext = path.extension()?.to_str()?.to_lowercase();
     (IMAGE_EXTENSIONS.contains(&ext.as_str()) && path.is_file()).then_some(path)
 }
-
 pub(crate) fn over_ssh() -> bool {
     ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
         .into_iter()
         .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
 }
-
 pub fn open_url(url: &str) -> bool {
     let mut command = if cfg!(target_os = "macos") {
         nanocode_executor::process::Command::new("open")
@@ -143,7 +109,6 @@ pub fn open_url(url: &str) -> bool {
         .spawn()
         .is_ok()
 }
-
 fn workspace_files(workspace: &Path) -> Result<Vec<String>, String> {
     let output = std::process::Command::new("git")
         .args(["ls-files", "--cached", "--others", "--exclude-standard"])
@@ -151,15 +116,11 @@ fn workspace_files(workspace: &Path) -> Result<Vec<String>, String> {
         .output()
         .map_err(|error| format!("could not run git ls-files: {error}"))?;
     if output.status.success() && !output.stdout.is_empty() {
-        return Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::to_owned)
-            .collect());
+        return Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_owned).collect());
     }
     let (mut files, mut pending) = (Vec::new(), vec![workspace.to_path_buf()]);
     while let Some(dir) = pending.pop() {
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|e| format!("could not read {}: {e}", dir.display()))?;
+        let entries = std::fs::read_dir(&dir).map_err(|e| format!("could not read {}: {e}", dir.display()))?;
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
@@ -179,7 +140,6 @@ fn workspace_files(workspace: &Path) -> Result<Vec<String>, String> {
     files.sort();
     Ok(files)
 }
-
 fn clipboard_image(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -201,17 +161,13 @@ fn clipboard_image(path: &Path) -> Result<(), String> {
     {
         let attempts: [(&str, &[&str]); 2] = [
             ("wl-paste", &["--type", "image/png"]),
-            (
-                "xclip",
-                &["-selection", "clipboard", "-t", "image/png", "-o"],
-            ),
+            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]),
         ];
         let mut errors = Vec::new();
         for (program, args) in attempts {
             match std::process::Command::new(program).args(args).output() {
                 Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-                    return std::fs::write(path, out.stdout)
-                        .map_err(|e| format!("could not write {}: {e}", path.display()));
+                    return std::fs::write(path, out.stdout).map_err(|e| format!("could not write {}: {e}", path.display()));
                 }
                 Ok(_) => errors.push(format!("{program} found no image")),
                 Err(error) => errors.push(format!("{program}: {error}")),
@@ -220,7 +176,6 @@ fn clipboard_image(path: &Path) -> Result<(), String> {
         Err(errors.join("; "))
     }
 }
-
 impl App {
     pub(crate) fn action_span(&self, name: &'static str) -> impl Drop + use<> {
         nanocode_trace::info_span!(
@@ -231,15 +186,11 @@ impl App {
         )
         .entered()
     }
-
     pub(crate) fn update_finder(&mut self) {
         let _span = self.action_span("update_finder");
-        let Some((mention, start, query)) =
-            [Mention::File, Mention::Skill].into_iter().find_map(|m| {
-                self.composer
-                    .mention(m.sigil())
-                    .map(|(start, q)| (m, start, q.to_owned()))
-            })
+        let Some((mention, start, query)) = [Mention::File, Mention::Skill]
+            .into_iter()
+            .find_map(|m| self.composer.mention(m.sigil()).map(|(start, q)| (m, start, q.to_owned())))
         else {
             self.finder = None;
             self.finder_dismissed = None;
@@ -264,10 +215,7 @@ impl App {
                     start,
                     mention,
                     finder: match &self.finder_panes {
-                        FinderPanes::Listed(panes) => FileFinder::with_choices(
-                            files.clone(),
-                            panes.iter().map(|p| p.choice().to_owned()).collect(),
-                        ),
+                        FinderPanes::Listed(panes) => FileFinder::with_choices(files.clone(), panes.iter().map(|p| p.choice().to_owned()).collect()),
                         _ => FileFinder::new(files.clone()),
                     },
                 });
@@ -284,7 +232,6 @@ impl App {
             None => {}
         }
     }
-
     fn load_rex_panes(&mut self) {
         if !matches!(self.finder_panes, FinderPanes::Idle) {
             return;
@@ -296,12 +243,9 @@ impl App {
         self.finder_panes = FinderPanes::Loading;
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
-            drop(tx.send(AppEvent::RexPanes(
-                crate::rex_mentions::list(&current).await,
-            )));
+            drop(tx.send(AppEvent::RexPanes(crate::rex_mentions::list(&current).await)));
         });
     }
-
     pub(crate) fn rex_panes_loaded(&mut self, result: Result<Vec<Pane>, crate::rex::Error>) {
         self.finder_panes = match result {
             Ok(panes) => FinderPanes::Listed(panes),
@@ -311,22 +255,16 @@ impl App {
                 FinderPanes::Listed(Vec::new())
             }
         };
-        if self
-            .finder
-            .as_ref()
-            .is_some_and(|f| f.mention == Mention::File)
-        {
+        if self.finder.as_ref().is_some_and(|f| f.mention == Mention::File) {
             self.finder = None;
         }
         self.update_finder();
     }
-
     fn reset_rex_finder(&mut self) {
         if matches!(self.finder_panes, FinderPanes::Listed(_)) {
             self.finder_panes = FinderPanes::Idle;
         }
     }
-
     fn update_skill_finder(&mut self, start: usize, query: &str) {
         let skills = match &self.workspace_skills {
             Some(skills) => skills,
@@ -364,7 +302,6 @@ impl App {
             self.finder = None;
         }
     }
-
     pub(crate) fn files_loaded(&mut self, files: Result<Vec<String>, String>) {
         self.files_loading = false;
         match files {
@@ -375,7 +312,6 @@ impl App {
             Err(error) => self.notice(NoticeLevel::Error, format!("file finder: {error}")),
         }
     }
-
     pub(crate) fn accept_finder(&mut self, open: bool) -> bool {
         let _span = self.action_span("accept_finder");
         let Some(mut finder) = self.finder.take() else {
@@ -389,32 +325,27 @@ impl App {
             && let FinderPanes::Listed(panes) = &self.finder_panes
             && let Some(pane) = finder.finder.selected_choice().and_then(|i| panes.get(i))
         {
-            self.composer
-                .replace_before_cursor(finder.start, &format!("{} ", pane.token()));
+            self.composer.replace_before_cursor(finder.start, &format!("{} ", pane.token()));
             self.reset_rex_finder();
             return true;
         }
         let sigil = finder.mention.sigil();
         if open && finder.mention == Mention::File && selected.ends_with('/') {
-            self.composer
-                .replace_before_cursor(finder.start, &format!("{sigil}{selected}"));
+            self.composer.replace_before_cursor(finder.start, &format!("{sigil}{selected}"));
             finder.finder.set_query(&selected);
             self.finder = Some(finder);
             return true;
         }
-        self.composer
-            .replace_before_cursor(finder.start, &format!("{sigil}{selected} "));
+        self.composer.replace_before_cursor(finder.start, &format!("{sigil}{selected} "));
         self.reset_rex_finder();
         true
     }
-
     pub(crate) fn dismiss_finder(&mut self) {
         if let Some(finder) = self.finder.take() {
             self.finder_dismissed = Some(finder.start);
         }
         self.reset_rex_finder();
     }
-
     pub(crate) fn run_shell(&mut self, command: String) {
         let _span = self.action_span("run_shell");
         let mut cell = ToolCell::new(self.local_id_pub("shell"), "shell");
@@ -474,11 +405,9 @@ impl App {
             task: task.abort_handle(),
         });
     }
-
     pub(crate) const fn shells_running(&self) -> bool {
         !self.shells.is_empty()
     }
-
     pub(crate) fn shell_output(&mut self, index: usize, bytes: &[u8]) {
         let Some(shell) = self.shells.iter_mut().find(|s| s.index == index) else {
             return;
@@ -496,7 +425,6 @@ impl App {
             }
         });
     }
-
     fn finish_shell(&mut self, shell: Shell, status: ToolStatus, ending: Option<String>) {
         let duration = shell.started.elapsed();
         let rest = String::from_utf8_lossy(&shell.pending).into_owned();
@@ -514,7 +442,6 @@ impl App {
             }
         });
     }
-
     pub(crate) fn interrupt_shells(&mut self) {
         for shell in std::mem::take(&mut self.shells) {
             shell.task.abort();
@@ -525,7 +452,6 @@ impl App {
             self.finish_shell(shell, ToolStatus::Cancelled, Some(ending));
         }
     }
-
     pub(crate) fn shell_done(&mut self, index: usize, result: Result<(i32, bool), String>) {
         let Some(pos) = self.shells.iter().position(|s| s.index == index) else {
             return;
@@ -538,16 +464,13 @@ impl App {
             ),
             Ok((code, true)) => (
                 ToolStatus::Failed,
-                Some(format!(
-                    "output past {SHELL_OUTPUT_BYTES} bytes not shown\nexit {code}"
-                )),
+                Some(format!("output past {SHELL_OUTPUT_BYTES} bytes not shown\nexit {code}")),
             ),
             Ok((code, false)) => (ToolStatus::Failed, Some(format!("exit {code}"))),
             Err(error) => (ToolStatus::Failed, Some(error)),
         };
         self.finish_shell(shell, status, ending);
     }
-
     pub(crate) fn paste_image(&mut self) {
         let _span = self.action_span("paste_image");
         let directory = self.home.join("images");
@@ -562,13 +485,11 @@ impl App {
             drop(tx.send(AppEvent::ImagePasted(result)));
         });
     }
-
     pub(crate) fn attach(&mut self, path: PathBuf) {
         let _span = self.action_span("attach");
         self.flash(format!("attached {}", path.display()));
         self.attachments.push(path);
     }
-
     pub(crate) fn open_theme_picker(&mut self) {
         let _span = self.action_span("open_theme_picker");
         let current = self.theme.mode();
@@ -578,18 +499,13 @@ impl App {
             (ThemeMode::Light, "light palette"),
         ]
         .into_iter()
-        .map(|(mode, detail)| {
-            PickerItem::choice(theme_name(mode))
-                .detail(detail)
-                .current(mode == current)
-        })
+        .map(|(mode, detail)| PickerItem::choice(theme_name(mode)).detail(detail).current(mode == current))
         .collect();
         self.overlay = Some(Overlay::Picker(
             PickerPurpose::Theme,
             Picker::new("Theme", items).footer("enter select · esc cancel"),
         ));
     }
-
     pub(crate) fn set_theme(&mut self, name: &str) {
         let _span = self.action_span("set_theme");
         let mode = match name {
@@ -597,10 +513,7 @@ impl App {
             "dark" => ThemeMode::Dark,
             "light" => ThemeMode::Light,
             other => {
-                self.notice(
-                    NoticeLevel::Error,
-                    format!("unknown theme {other:?}; use auto, dark or light"),
-                );
+                self.notice(NoticeLevel::Error, format!("unknown theme {other:?}; use auto, dark or light"));
                 return;
             }
         };
@@ -608,7 +521,6 @@ impl App {
         self.transcript.invalidate();
         self.flash(format!("theme {name}"));
     }
-
     pub(crate) fn copy_last_reply(&mut self) {
         let _span = self.action_span("copy_last_reply");
         let transcript = if self.panes.side_active() {
@@ -616,23 +528,16 @@ impl App {
         } else {
             &mut self.transcript
         };
-        let reply = (0..transcript.len())
-            .rev()
-            .find_map(|i| match transcript.get(i) {
-                Some(CellKind::Assistant(text)) => Some(text.clone()),
-                Some(CellKind::Btw {
-                    answer, done: true, ..
-                }) => Some(answer.clone()),
-                _ => None,
-            });
+        let reply = (0..transcript.len()).rev().find_map(|i| match transcript.get(i) {
+            Some(CellKind::Assistant(text)) => Some(text.clone()),
+            Some(CellKind::Btw { answer, done: true, .. }) => Some(answer.clone()),
+            _ => None,
+        });
         match reply {
-            Some(text) => {
-                self.pending_copy = Some((text, "copied the last reply to the clipboard"))
-            }
+            Some(text) => self.pending_copy = Some((text, "copied the last reply to the clipboard")),
             None => self.flash("no assistant reply to copy"),
         }
     }
-
     pub(crate) fn context_report(&mut self) {
         let _span = self.action_span("context_report");
         let (usage, last) = (self.mapper.session_usage(), self.mapper.last_usage());
@@ -656,7 +561,6 @@ impl App {
             ),
         );
     }
-
     pub(crate) fn open_skills(&mut self) {
         let _span = self.action_span("open_skills");
         let skills = match nanocode_home::AgentHome::from_env() {
@@ -684,7 +588,6 @@ impl App {
         ));
     }
 }
-
 pub const fn theme_name(mode: ThemeMode) -> &'static str {
     match mode {
         ThemeMode::Auto => "auto",

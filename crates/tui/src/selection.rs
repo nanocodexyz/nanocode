@@ -1,11 +1,9 @@
-use std::ops::Range;
-
 use crate::ui::{
     buffer::Buffer,
     layout::{Position, Rect},
     style::Modifier,
 };
-
+use std::ops::Range;
 #[derive(Debug)]
 pub(crate) struct Selection {
     region: Rect,
@@ -13,32 +11,23 @@ pub(crate) struct Selection {
     pointer: Option<Position>,
     screen: Buffer,
 }
-
 impl Selection {
     pub(crate) fn begin(regions: &[Rect], anchor: Position, screen: Buffer) -> Option<Self> {
-        regions
-            .iter()
-            .rev()
-            .copied()
-            .find(|r| r.contains(anchor))
-            .map(|region| Self {
-                region,
-                anchor,
-                pointer: None,
-                screen,
-            })
+        regions.iter().rev().copied().find(|r| r.contains(anchor)).map(|region| Self {
+            region,
+            anchor,
+            pointer: None,
+            screen,
+        })
     }
-
     pub(crate) fn extend(&mut self, pointer: Position) -> bool {
         let previous = self.head();
         self.pointer = Some(pointer);
         self.head() != previous
     }
-
     pub(crate) const fn active(&self) -> bool {
         self.pointer.is_some()
     }
-
     pub(crate) fn paint(&self, buffer: &mut Buffer) {
         if !self.active() {
             return;
@@ -50,7 +39,6 @@ impl Selection {
         }
         self.highlight(buffer);
     }
-
     pub(crate) fn highlight(&self, buffer: &mut Buffer) {
         for (y, from, to) in self.rows() {
             for x in columns(buffer, self.region, y, from, to) {
@@ -58,7 +46,6 @@ impl Selection {
             }
         }
     }
-
     pub(crate) fn text(&self) -> String {
         let mut text = String::new();
         for (index, (y, from, to)) in self.rows().enumerate() {
@@ -76,7 +63,6 @@ impl Selection {
         }
         text.trim_matches('\n').to_owned()
     }
-
     fn head(&self) -> Option<Position> {
         let r = self.region;
         self.pointer.map(|p| {
@@ -89,7 +75,6 @@ impl Selection {
             }
         })
     }
-
     fn rows(&self) -> impl Iterator<Item = (u16, u16, u16)> + use<> {
         let (anchor, r) = (self.anchor, self.region);
         self.head().into_iter().flat_map(move |head| {
@@ -98,17 +83,10 @@ impl Selection {
             } else {
                 (head, anchor)
             };
-            (s.y..=e.y).map(move |y| {
-                (
-                    y,
-                    if y == s.y { s.x } else { r.left() },
-                    if y == e.y { e.x } else { r.right() - 1 },
-                )
-            })
+            (s.y..=e.y).map(move |y| (y, if y == s.y { s.x } else { r.left() }, if y == e.y { e.x } else { r.right() - 1 }))
         })
     }
 }
-
 fn columns(buffer: &Buffer, region: Rect, y: u16, from: u16, to: u16) -> Range<u16> {
     let mut start = region.left();
     let mut x = start;

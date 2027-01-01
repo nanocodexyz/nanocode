@@ -4,9 +4,8 @@ use crate::durability::ColdBlock;
 use crate::durability_rt::{EncodedPayload, Error as DurError};
 use crate::sim::{Mutation, mutated};
 use crate::{
-    ClaudeError, ContentBlock, Encoded, ExternalChunk, Message, MessageDigests, MessageLayout,
-    MessageView, OutputConfig, PlannedMessage, RawInput, Role, Splice, ToolResultContent,
-    WireMessage, WireStamp,
+    ClaudeError, ContentBlock, Encoded, ExternalChunk, Message, MessageDigests, MessageLayout, MessageView, OutputConfig, PlannedMessage, RawInput,
+    Role, Splice, ToolResultContent, WireMessage, WireStamp,
 };
 use memchr::memmem::Finder;
 use nanocode_sync::{SharedStr, SwapOption};
@@ -68,9 +67,7 @@ impl Messages {
         if let Self::Owned(m) = self {
             *self = Self::Shared(TipVec::from_vec(std::mem::take(m)));
         }
-        let Self::Shared(m) = self else {
-            unreachable!()
-        };
+        let Self::Shared(m) = self else { unreachable!() };
         m
     }
 }
@@ -123,13 +120,7 @@ impl History {
         }
         .filter(|&u| u <= self.len() && u <= source.len());
 
-        let same = shared.map(|u| {
-            u + self[u..]
-                .iter()
-                .zip(&source[u..])
-                .take_while(|(a, b)| a.same(b))
-                .count()
-        });
+        let same = shared.map(|u| u + self[u..].iter().zip(&source[u..]).take_while(|(a, b)| a.same(b)).count());
         if same.is_none_or(|n| n < self.len()) {
             self.stamp.edits += 1;
         }
@@ -142,9 +133,7 @@ impl History {
                 }
             }
             (_, Messages::Shared(m)) => self.messages = Messages::Shared(m.clone()),
-            (_, Messages::Owned(m)) => {
-                self.messages = Messages::Shared(TipVec::from_vec(m.clone()))
-            }
+            (_, Messages::Owned(m)) => self.messages = Messages::Shared(TipVec::from_vec(m.clone())),
         }
         self.mirrors = Some((source.stamp, source.len()));
         assert_eq!(self.len(), source.len());
@@ -183,9 +172,7 @@ impl History {
         if let Messages::Shared(m) = &mut self.messages {
             self.messages = Messages::Owned(std::mem::take(m).into_vec());
         }
-        let Messages::Owned(m) = &mut self.messages else {
-            unreachable!()
-        };
+        let Messages::Owned(m) = &mut self.messages else { unreachable!() };
         m
     }
 
@@ -204,10 +191,7 @@ impl History {
         self.record_edit_at(index);
     }
 
-    pub(super) fn edit_in_place_tracked<R>(
-        &mut self,
-        edit: impl FnOnce(&mut [HistoryMessage], &mut bool) -> (R, usize),
-    ) -> R {
+    pub(super) fn edit_in_place_tracked<R>(&mut self, edit: impl FnOnce(&mut [HistoryMessage], &mut bool) -> (R, usize)) -> R {
         let mut changed = false;
         let (result, floor) = edit(self.messages.as_mut_slice(), &mut changed);
         if changed {
@@ -434,8 +418,7 @@ const WORDS_KNOWN: u32 = 1 << 16;
 const PAGED_MARK: u32 = 1 << 17;
 const HAS_OUTPUT_MARK: u32 = 1 << 19;
 const ALL_WORDS: u32 = (1 << WORDS.len()) - 1;
-const RESIDENT_BITS: u32 =
-    (1 << 0) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
+const RESIDENT_BITS: u32 = (1 << 0) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
 
 fn word_at(text: &str) -> Option<usize> {
     WORDS.iter().position(|&w| w == text)
@@ -446,9 +429,7 @@ const fn scan_hash2(a: u8, b: u8) -> usize {
 }
 
 const SCAN_SHIFT: [u8; 2048] = {
-    let pats: [&[u8; 5]; 8] = [
-        b"<syst", b"image", b"docum", b"think", b"compa", b"tool_", b"ToolS", b"This ",
-    ];
+    let pats: [&[u8; 5]; 8] = [b"<syst", b"image", b"docum", b"think", b"compa", b"tool_", b"ToolS", b"This "];
     let (mut table, mut p) = ([4_u8; 2048], 0);
     while p < 8 {
         let mut j = 0;
@@ -507,18 +488,9 @@ fn scan_check_at(b: &[u8], i: usize, raw: &mut u32, esc: &mut u32, doc: &mut boo
         (b'l', b'_') if t.starts_with(b"tool_") => {
             let r = &t[5..];
             f = (1 << 5)
-                | if at >= 4 && &b[at - 4..at] == b"mcp_" {
-                    1 << 9
-                } else {
-                    0
-                }
+                | if at >= 4 && &b[at - 4..at] == b"mcp_" { 1 << 9 } else { 0 }
                 | if r.starts_with(b"use") {
-                    (1 << 6)
-                        | if at >= 7 && &b[at - 7..at] == b"server_" {
-                            1 << 7
-                        } else {
-                            0
-                        }
+                    (1 << 6) | if at >= 7 && &b[at - 7..at] == b"server_" { 1 << 7 } else { 0 }
                 } else if r.starts_with(b"search_tool_result") {
                     1 << 8
                 } else if r.starts_with(b"reference") {
@@ -530,9 +502,7 @@ fn scan_check_at(b: &[u8], i: usize, raw: &mut u32, esc: &mut u32, doc: &mut boo
                 };
         }
         (b'l', b'S') if *raw & (1 << 11) == 0 && t.starts_with(b"ToolSearch") => f = 1 << 11,
-        (b's', b' ')
-            if *raw & (1 << 13) == 0 && t.starts_with(super::COMPACT_CONTINUED.as_bytes()) =>
-        {
+        (b's', b' ') if *raw & (1 << 13) == 0 && t.starts_with(super::COMPACT_CONTINUED.as_bytes()) => {
             f = 1 << 13;
         }
         _ => {}
@@ -543,9 +513,7 @@ fn scan_check_at(b: &[u8], i: usize, raw: &mut u32, esc: &mut u32, doc: &mut boo
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 const TEDDY_LUTS: ([[u8; 16]; 3], [[u8; 16]; 3]) = {
-    let suf: [&[u8; 3]; 8] = [
-        b"yst", b"age", b"cum", b"ink", b"mpa", b"ol_", b"olS", b"is ",
-    ];
+    let suf: [&[u8; 3]; 8] = [b"yst", b"age", b"cum", b"ink", b"mpa", b"ol_", b"olS", b"is "];
     let (mut lo, mut hi, mut p) = ([[0_u8; 16]; 3], [[0_u8; 16]; 3], 0);
     while p < 8 {
         let mut k = 0;
@@ -576,29 +544,17 @@ pub(crate) fn scan(json: &str) -> Scan {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if bytes.len() >= 20 {
         use core::arch::wasm32::*;
-        let (lo, hi) = (
-            TEDDY_LUTS.0.map(|c| load_v128(&c)),
-            TEDDY_LUTS.1.map(|c| load_v128(&c)),
-        );
+        let (lo, hi) = (TEDDY_LUTS.0.map(|c| load_v128(&c)), TEDDY_LUTS.1.map(|c| load_v128(&c)));
         let (m0f, zero) = (u8x16_splat(0x0f), u8x16_splat(0));
-        let nib = |v, k| {
-            v128_and(
-                i8x16_swizzle(lo[k], v128_and(v, m0f)),
-                i8x16_swizzle(hi[k], u8x16_shr(v, 4)),
-            )
-        };
+        let nib = |v, k| v128_and(i8x16_swizzle(lo[k], v128_and(v, m0f)), i8x16_swizzle(hi[k], u8x16_shr(v, 4)));
         let mut pb = [0_u8; 16];
         (pb[14], pb[15]) = (bytes[2], bytes[3]);
         let mut prev = load_v128(&pb);
         let (chunks, _) = bytes[4..].as_chunks::<16>();
         for (idx, chunk) in chunks.iter().enumerate() {
             let v2 = load_v128(chunk);
-            let v1 = i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(
-                prev, v2,
-            );
-            let v0 = i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(
-                prev, v2,
-            );
+            let v1 = i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(prev, v2);
+            let v0 = i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(prev, v2);
             prev = v2;
             let hit12 = v128_and(nib(v1, 1), nib(v2, 2));
             if v128_any_true(hit12) {
@@ -637,9 +593,7 @@ pub(crate) fn json_words(json: &str) -> u32 {
 }
 
 pub(super) fn word_bits(words: &[&str]) -> u32 {
-    let bits = words
-        .iter()
-        .fold(0, |b, w| b | (1 << word_at(w).expect("indexed word")));
+    let bits = words.iter().fold(0, |b, w| b | (1 << word_at(w).expect("indexed word")));
     assert_ne!(bits, 0);
     bits
 }
@@ -673,29 +627,17 @@ impl Words {
         self.configured_runs.last().copied()
     }
 
-    fn mentioned_shared(
-        &mut self,
-        messages: &[HistoryMessage],
-        stamp: Option<WireStamp>,
-        shared: Option<usize>,
-    ) -> u32 {
+    fn mentioned_shared(&mut self, messages: &[HistoryMessage], stamp: Option<WireStamp>, shared: Option<usize>) -> u32 {
         let known = match shared {
             Some(s) => {
                 assert!(s <= self.len && s <= messages.len());
                 s
             }
-            None => self
-                .ids
-                .iter()
-                .zip(messages)
-                .take_while(|(id, m)| **id == m.1)
-                .count(),
+            None => self.ids.iter().zip(messages).take_while(|(id, m)| **id == m.1).count(),
         };
         self.ids.truncate(known);
-        self.seen_runs
-            .truncate(self.seen_runs.partition_point(|&(at, _)| at < known));
-        self.configured_runs
-            .truncate(self.configured_runs.partition_point(|&at| at < known));
+        self.seen_runs.truncate(self.seen_runs.partition_point(|&(at, _)| at < known));
+        self.configured_runs.truncate(self.configured_runs.partition_point(|&at| at < known));
         let mut seen = self.seen_runs.last().map_or(0, |&(_, bits)| bits);
         let unread = known > 0 && mutated(Mutation::WordSummaryTailUnread);
         for (at, msg) in messages.iter().enumerate().skip(known) {
@@ -793,9 +735,7 @@ fn json_mentions(json: &str, text: &str) -> bool {
 
 fn no_companions_json(json: &str) -> bool {
     !json.contains("\"tool_result\"")
-        || (!json.contains("\"tool_reference\"")
-            && !json.contains("\"is_error\":true")
-            && !json.contains("\"is_error\": true"))
+        || (!json.contains("\"tool_reference\"") && !json.contains("\"is_error\":true") && !json.contains("\"is_error\": true"))
 }
 
 impl Stored {
@@ -812,36 +752,26 @@ impl Stored {
     }
 
     fn digests(&self) -> MessageDigests {
-        **self
-            .digests
-            .get_or_init(|| Box::new(self.with_owner(MessageDigests::of)))
+        **self.digests.get_or_init(|| Box::new(self.with_owner(MessageDigests::of)))
     }
 
     fn cleared(&self) -> Option<MessageDigests> {
         self.cleared
-            .get_or_init(|| {
-                (!self.splices.is_empty()).then(|| {
-                    Box::new(
-                        self.with_owner(|o| MessageDigests::of(&crate::spliced(o, &self.splices))),
-                    )
-                })
-            })
+            .get_or_init(|| (!self.splices.is_empty()).then(|| Box::new(self.with_owner(|o| MessageDigests::of(&crate::spliced(o, &self.splices))))))
             .as_deref()
             .copied()
     }
 
     fn key(&self) -> Arc<str> {
-        Arc::clone(
-            self.key
-                .get_or_init(|| Arc::from(format!("b3:{}", self.digests().sent().to_hex()))),
-        )
+        Arc::clone(self.key.get_or_init(|| Arc::from(format!("b3:{}", self.digests().sent().to_hex()))))
     }
 
     fn paged_str(&self) -> Option<Arc<str>> {
         self.is_paged.then(|| {
-            Arc::clone(self.paged.get_or_init(|| {
-                self.with_owner(|o| Arc::<str>::from(crate::spliced(o, &self.splices)))
-            }))
+            Arc::clone(
+                self.paged
+                    .get_or_init(|| self.with_owner(|o| Arc::<str>::from(crate::spliced(o, &self.splices)))),
+            )
         })
     }
 
@@ -937,10 +867,7 @@ fn fast_result_tokens(json: &str) -> Option<Box<[(usize, u64)]>> {
 }
 
 fn result_splices(json: &str, blocks_list: &[usize]) -> Option<Arc<[Splice]>> {
-    assert_eq!(
-        serde_json::to_string(CLEARED).ok().as_deref(),
-        Some(CLEARED_JSON)
-    );
+    assert_eq!(serde_json::to_string(CLEARED).ok().as_deref(), Some(CLEARED_JSON));
     let blocks: RawMsg<'_> = serde_json::from_str(json).ok()?;
     let origin = json.as_ptr().addr();
     let mut splices = Vec::with_capacity(blocks_list.len());
@@ -1012,9 +939,7 @@ fn collect_results(typed: &Message) -> Box<[(usize, u64)]> {
 }
 
 fn ser_raw<S: Serializer>(json: &str, s: S) -> Result<S::Ok, S::Error> {
-    serde_json::from_str::<&RawValue>(json)
-        .map_err(serde::ser::Error::custom)?
-        .serialize(s)
+    serde_json::from_str::<&RawValue>(json).map_err(serde::ser::Error::custom)?.serialize(s)
 }
 
 struct HotEntry {
@@ -1060,12 +985,7 @@ impl Entry {
         }
     }
 
-    fn from_parts(
-        role: Role,
-        output: Option<OutputConfig>,
-        typed: Option<Arc<Message>>,
-        record: Option<EncodedPayload>,
-    ) -> Self {
+    fn from_parts(role: Role, output: Option<OutputConfig>, typed: Option<Arc<Message>>, record: Option<EncodedPayload>) -> Self {
         let output = output.map(Box::new);
         let marks = if output.is_some() { HAS_OUTPUT_MARK } else { 0 };
         let hot = Arc::new(HotEntry {
@@ -1090,9 +1010,7 @@ impl Entry {
     }
 
     fn set_flags_once(&self, mask: u32, bits: u32) {
-        let _ = self
-            .flags
-            .try_update(AcqRel, Acquire, |f| (f & mask == 0).then_some(f | bits));
+        let _ = self.flags.try_update(AcqRel, Acquire, |f| (f & mask == 0).then_some(f | bits));
     }
 
     fn ensure_hot(&self) -> Arc<HotEntry> {
@@ -1109,9 +1027,7 @@ impl Entry {
     }
 
     fn has_typed(&self) -> bool {
-        self.hot
-            .load_full()
-            .is_some_and(|h| h.typed.load().is_some())
+        self.hot.load_full().is_some_and(|h| h.typed.load().is_some())
     }
 
     fn cas_content(&self, current: &Option<Arc<Content>>, next: Option<Arc<Content>>) -> bool {
@@ -1145,24 +1061,14 @@ impl Entry {
         let f = self.flags.load(Acquire);
         match f & RES_MASK {
             RES_EMPTY => Some(Vec::new()),
-            RES_SINGLE => Some(vec![
-                ((f & SINGLE_BLOCK_MASK) >> SINGLE_BLOCK_SHIFT) as usize,
-            ]),
-            _ => self
-                .hot
-                .load_full()?
-                .results
-                .get()
-                .map(|r| r.iter().map(|&(b, _)| b).collect()),
+            RES_SINGLE => Some(vec![((f & SINGLE_BLOCK_MASK) >> SINGLE_BLOCK_SHIFT) as usize]),
+            _ => self.hot.load_full()?.results.get().map(|r| r.iter().map(|&(b, _)| b).collect()),
         }
     }
 
     fn try_drop_hot(&self) {
         let f = self.flags.load(Acquire);
-        if self.marks.load(Acquire) & HAS_OUTPUT_MARK != 0
-            || (f & IMG_MASK) == IMG_HOT
-            || (f & RES_MASK) == RES_HOT
-        {
+        if self.marks.load(Acquire) & HAS_OUTPUT_MARK != 0 || (f & IMG_MASK) == IMG_HOT || (f & RES_MASK) == RES_HOT {
             return;
         }
         if let Some(hot) = self.hot.load_full()
@@ -1177,10 +1083,7 @@ impl Entry {
 
     fn external_json(&self) -> Option<String> {
         let chunk = self.external_chunk.load_full()?;
-        let (s, e) = (
-            self.external_start.load(Acquire) as usize,
-            self.external_end.load(Acquire) as usize,
-        );
+        let (s, e) = (self.external_start.load(Acquire) as usize, self.external_end.load(Acquire) as usize);
         Some(chunk.read_range(s..e).expect("external wire chunk"))
     }
 
@@ -1202,15 +1105,9 @@ impl Entry {
         }
         let has_tr = typed.is_none() && json.contains("\"tool_result\"");
         if let Some(t) = typed {
-            self.flag(COMPANIONS_KNOWN, COMPANIONS, || {
-                super::has_result_companions(t)
-            });
-            self.flag(TURN_START_KNOWN, TURN_START, || {
-                crate::is_user_turn_start(t)
-            });
-            self.flag(COMPACTED_KNOWN, COMPACTED, || {
-                <Message as WireMessage>::compacted(t)
-            });
+            self.flag(COMPANIONS_KNOWN, COMPANIONS, || super::has_result_companions(t));
+            self.flag(TURN_START_KNOWN, TURN_START, || crate::is_user_turn_start(t));
+            self.flag(COMPACTED_KNOWN, COMPACTED, || <Message as WireMessage>::compacted(t));
         } else {
             if f & TURN_START_KNOWN == 0 && role == Role::User && !has_tr {
                 add |= TURN_START_KNOWN | TURN_START;
@@ -1236,9 +1133,7 @@ impl Entry {
         }
         if f & IMG_MASK == 0 {
             let imgs = match typed {
-                Some(t) => u32::try_from(message_images(t))
-                    .ok()
-                    .filter(|&n| n != IMAGES_UNKNOWN),
+                Some(t) => u32::try_from(message_images(t)).ok().filter(|&n| n != IMAGES_UNKNOWN),
                 None => (!json.contains("\"image\"")).then_some(0),
             };
             if let Some(n) = imgs {
@@ -1272,13 +1167,7 @@ impl Entry {
         }
     }
 
-    fn install_external(
-        &self,
-        chunk: Arc<ExternalChunk>,
-        start: u32,
-        end: u32,
-        current: &Option<Arc<Content>>,
-    ) {
+    fn install_external(&self, chunk: Arc<ExternalChunk>, start: u32, end: u32, current: &Option<Arc<Content>>) {
         self.external_start.store(start, Release);
         self.external_end.store(end, Release);
         self.external_chunk.store(Some(chunk));
@@ -1306,18 +1195,11 @@ impl Entry {
     ) -> Option<Stored> {
         let owner = record.shared_json().ok()?;
         let length = u32::try_from(owner.len()).ok()?;
-        let bulk = !require_bulk
-            || typed.role == Role::Assistant
-            || typed
-                .content
-                .iter()
-                .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+        let bulk = !require_bulk || typed.role == Role::Assistant || typed.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. }));
         if !bulk || message_images(typed) > 0 {
             return None;
         }
-        self.flag(COMPANIONS_KNOWN, COMPANIONS, || {
-            super::has_result_companions(typed)
-        });
+        self.flag(COMPANIONS_KNOWN, COMPANIONS, || super::has_result_companions(typed));
         let hot = self.ensure_hot();
         let results = hot.results.get_or_init(|| collect_results(typed));
         self.record_results_meta(results);
@@ -1331,10 +1213,7 @@ impl Entry {
             let written = crate::spliced(&owner, &splices);
             let pages = typed.role == Role::User
                 && results.len() == typed.content.len()
-                && typed
-                    .content
-                    .iter()
-                    .all(|b| matches!(b, ContentBlock::ToolResult { .. }));
+                && typed.content.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. }));
             (Some(digest(&written)), pages.then(|| Arc::from(written)))
         };
         let digests = digest(&owner);
@@ -1342,11 +1221,7 @@ impl Entry {
             None if record.keyed_by_whole_hash() => OnceLock::new(),
             _ => OnceLock::from(Arc::from(record.key())),
         };
-        let cleared = lock_from(
-            digests
-                .as_ref()
-                .map(|_| cleared.map(|c| Box::new(c.expect("cleared digests")))),
-        );
+        let cleared = lock_from(digests.as_ref().map(|_| cleared.map(|c| Box::new(c.expect("cleared digests")))));
         Some(Stored {
             key,
             length: OnceLock::from(length),
@@ -1413,8 +1288,7 @@ impl Entry {
             return flags & set != 0;
         }
         let value = check();
-        self.flags
-            .fetch_or(known | if value { set } else { 0 }, AcqRel);
+        self.flags.fetch_or(known | if value { set } else { 0 }, AcqRel);
         value
     }
 
@@ -1430,19 +1304,14 @@ impl Entry {
         };
         if let Some(stored) = content.stored() {
             if let Some(cleared) = stored.paged_str() {
-                swap(Content::Paged(Box::new((
-                    stored.key(),
-                    EncodedPayload::from_json(cleared),
-                ))));
+                swap(Content::Paged(Box::new((stored.key(), EncodedPayload::from_json(cleared)))));
             }
             return;
         }
         let key: Arc<str> = match &*content {
             Content::Full(f) => Arc::from(f.0.key()),
             Content::Wire(s) => Arc::from(EncodedPayload::from_slice(s.clone()).key()),
-            Content::Zstd(b) => {
-                Arc::from(EncodedPayload::from_json(Arc::from(decompress_wire(b))).key())
-            }
+            Content::Zstd(b) => Arc::from(EncodedPayload::from_json(Arc::from(decompress_wire(b))).key()),
             Content::Paged(_) | Content::Stored(_) => return,
         };
         if let Some(hot) = self.hot.load_full()
@@ -1460,10 +1329,7 @@ impl Entry {
                 *content = ToolResultContent::Text(CLEARED.to_owned());
             }
             let json = serde_json::to_string(&cleared).expect("cleared message serializes");
-            swap(Content::Paged(Box::new((
-                key,
-                EncodedPayload::from_json(json.into()),
-            ))));
+            swap(Content::Paged(Box::new((key, EncodedPayload::from_json(json.into())))));
             hot.typed.store(None);
             hot.cleared.store(None);
         }
@@ -1623,11 +1489,7 @@ impl HistoryMessage {
 
     fn word_mask(&self) -> u32 {
         let words = self.0.words().map_or(ALL_WORDS, |w| w & ALL_WORDS);
-        if self.has_cleared_bit() {
-            words | (1 << NOTICE_AT)
-        } else {
-            words
-        }
+        if self.has_cleared_bit() { words | (1 << NOTICE_AT) } else { words }
     }
 
     pub(super) fn mentions(&self, text: &str) -> bool {
@@ -1642,29 +1504,19 @@ impl HistoryMessage {
             }
             return self.0.words().is_none_or(|w| w & (1 << at) != 0);
         }
-        if let Some(m) = self
-            .0
-            .stored(|s| s.resident().is_none_or(|o| json_mentions(&o, text)))
-        {
+        if let Some(m) = self.0.stored(|s| s.resident().is_none_or(|o| json_mentions(&o, text))) {
             return m;
         }
         if self.is_cleared() || self.0.has_typed() {
             return true;
         }
-        self.0
-            .content()
-            .and_then(|c| c.json().map(|j| json_mentions(j, text)))
-            .unwrap_or(true)
+        self.0.content().and_then(|c| c.json().map(|j| json_mentions(j, text))).unwrap_or(true)
     }
 
     fn settled(message: Message) -> Self {
         match serde_json::to_string(&message) {
             Ok(json) => Self(
-                Arc::new(Entry::new(
-                    &message,
-                    None,
-                    Some(EncodedPayload::from_json(json.into())),
-                )),
+                Arc::new(Entry::new(&message, None, Some(EncodedPayload::from_json(json.into())))),
                 wire_id(),
             ),
             Err(_) => Self::from(message),
@@ -1685,13 +1537,9 @@ impl HistoryMessage {
         let Some(original) = stored.paged else {
             return Ok(Self::settled(message));
         };
-        let results = stored
-            .results
-            .ok_or("a paged message lists its cleared results")?;
+        let results = stored.results.ok_or("a paged message lists its cleared results")?;
         if !EncodedPayload::is_key(&original) {
-            return Err(format!(
-                "a paged message names {original:?}, which is not a record key"
-            ));
+            return Err(format!("a paged message names {original:?}, which is not a record key"));
         }
         let json = serde_json::to_string(&message).map_err(|e| e.to_string())?;
         let entry = Entry::new(&message, None, None);
@@ -1769,12 +1617,8 @@ impl HistoryMessage {
             let typed = self.0.hot.load_full().and_then(|h| h.typed.load_full());
             self.0.capture_meta(json, typed.as_deref(), true);
             if let Ok(end) = u32::try_from(json.len()) {
-                self.0.install_external(
-                    Arc::new(ExternalChunk::from_blob(blob)),
-                    0,
-                    end,
-                    &Some(Arc::clone(&content)),
-                );
+                self.0
+                    .install_external(Arc::new(ExternalChunk::from_blob(blob)), 0, end, &Some(Arc::clone(&content)));
                 return;
             }
         }
@@ -1782,14 +1626,8 @@ impl HistoryMessage {
             && slice.len() >= 128
         {
             let _ = self.cleared_form();
-            let compressed = Arc::from(
-                nanocode_zstd::compress(slice.as_bytes(), nanocode_gatelog::LEVEL_MIN)
-                    .expect("wire compresses"),
-            );
-            self.0.cas_content(
-                &Some(Arc::clone(&content)),
-                Some(Arc::new(Content::Zstd(compressed))),
-            );
+            let compressed = Arc::from(nanocode_zstd::compress(slice.as_bytes(), nanocode_gatelog::LEVEL_MIN).expect("wire compresses"));
+            self.0.cas_content(&Some(Arc::clone(&content)), Some(Arc::new(Content::Zstd(compressed))));
         }
     }
 
@@ -1800,13 +1638,7 @@ impl HistoryMessage {
         match self.0.flags.load(Acquire) & IMG_MASK {
             IMG_ZERO => return 0,
             IMG_HOT => {
-                if let Some(n) = self
-                    .0
-                    .hot
-                    .load_full()
-                    .map(|h| h.images.load(Acquire))
-                    .filter(|&n| n != IMAGES_UNKNOWN)
-                {
+                if let Some(n) = self.0.hot.load_full().map(|h| h.images.load(Acquire)).filter(|&n| n != IMAGES_UNKNOWN) {
                     return n as usize;
                 }
             }
@@ -1826,12 +1658,7 @@ impl HistoryMessage {
             return check(&self.typed());
         }
         self.0.flag(COMPANIONS_KNOWN, COMPANIONS, || {
-            if !self.0.has_typed()
-                && self
-                    .0
-                    .content()
-                    .is_some_and(|c| c.json().is_some_and(no_companions_json))
-            {
+            if !self.0.has_typed() && self.0.content().is_some_and(|c| c.json().is_some_and(no_companions_json)) {
                 return false;
             }
             check(&self.0.typed())
@@ -1854,9 +1681,7 @@ impl HistoryMessage {
 
     pub(super) fn record(&self) -> serde_json::Result<EncodedPayload> {
         if self.is_cleared() {
-            return Ok(EncodedPayload::from_json(
-                serde_json::to_string(&*self.typed())?.into(),
-            ));
+            return Ok(EncodedPayload::from_json(serde_json::to_string(&*self.typed())?.into()));
         }
         match self.0.content().as_deref() {
             Some(Content::Wire(s)) => return Ok(EncodedPayload::from_slice(s.clone())),
@@ -1874,11 +1699,7 @@ impl HistoryMessage {
         }
         let rec = EncodedPayload::from_json(serde_json::to_string(&*self.0.typed())?.into());
         let next = Some(Arc::new(Content::Full(Box::new((rec.clone(), None)))));
-        if self.0.cas_content(&None, next) {
-            Ok(rec)
-        } else {
-            self.record()
-        }
+        if self.0.cas_content(&None, next) { Ok(rec) } else { self.record() }
     }
 
     fn ensure_wire(&self) -> serde_json::Result<Arc<Content>> {
@@ -1934,13 +1755,7 @@ impl HistoryMessage {
         }
     }
 
-    fn install_indexed(
-        &self,
-        content: Arc<Content>,
-        record: &EncodedPayload,
-        pre: Option<Stored>,
-        keep_loaded: bool,
-    ) -> bool {
+    fn install_indexed(&self, content: Arc<Content>, record: &EncodedPayload, pre: Option<Stored>, keep_loaded: bool) -> bool {
         let Ok(owner) = record.shared_json() else {
             return false;
         };
@@ -1948,17 +1763,11 @@ impl HistoryMessage {
             return true;
         }
         let Some(mut stored) = pre.or_else(|| {
-            if !keep_loaded
-                && self.0.flags.load(Acquire) & INDEXED_AT_RECORD != 0
-                && !self.0.has_typed()
-            {
+            if !keep_loaded && self.0.flags.load(Acquire) & INDEXED_AT_RECORD != 0 && !self.0.has_typed() {
                 #[cfg(not(nanocode_gates_only))]
                 crate::sim::reparsed();
             }
-            self.0
-                .indexed_for(record, &self.0.typed(), true, scan, |j| {
-                    Some(MessageDigests::of(j))
-                })
+            self.0.indexed_for(record, &self.0.typed(), true, scan, |j| Some(MessageDigests::of(j)))
         }) else {
             return true;
         };
@@ -1971,10 +1780,7 @@ impl HistoryMessage {
         if let Some(hot) = self.0.hot.load_full() {
             hot.cleared.store(None);
         }
-        let swapped = self.0.cas_content(
-            &Some(content),
-            Some(Arc::new(Content::Stored(Box::new(stored)))),
-        );
+        let swapped = self.0.cas_content(&Some(content), Some(Arc::new(Content::Stored(Box::new(stored)))));
         if keep_loaded
             && swapped
             && let Some(hot) = self.0.hot.load_full()
@@ -1995,10 +1801,7 @@ impl HistoryMessage {
         let (record, pre) = match &*content {
             Content::Full(f) => (f.0.clone(), f.1.as_deref().cloned()),
             Content::Wire(s) => (EncodedPayload::from_slice(s.clone()), None),
-            Content::Zstd(b) => (
-                EncodedPayload::from_json(Arc::from(decompress_wire(b))),
-                None,
-            ),
+            Content::Zstd(b) => (EncodedPayload::from_json(Arc::from(decompress_wire(b))), None),
             Content::Paged(_) | Content::Stored(_) => return,
         };
         self.install_indexed(content, &record, pre, false);
@@ -2043,9 +1846,7 @@ impl HistoryMessage {
     }
 
     pub(super) fn unloaded(&self) -> Option<Arc<str>> {
-        self.0
-            .stored(|s| (!s.is_resident()).then(|| s.key()))
-            .flatten()
+        self.0.stored(|s| (!s.is_resident()).then(|| s.key())).flatten()
     }
 
     pub(super) fn load(&self, owner: Option<Arc<str>>) {
@@ -2065,10 +1866,8 @@ impl HistoryMessage {
                 loaded: owner,
                 ..stored.clone()
             };
-            self.0.cas_content(
-                &Some(Arc::clone(&content)),
-                Some(Arc::new(Content::Stored(Box::new(loaded)))),
-            );
+            self.0
+                .cas_content(&Some(Arc::clone(&content)), Some(Arc::new(Content::Stored(Box::new(loaded)))));
         }
     }
 
@@ -2076,42 +1875,28 @@ impl HistoryMessage {
         self.0.stored(|s| s.turn_start).unwrap_or_else(|| {
             self.0.role() == Role::User
                 && self.0.flag(TURN_START_KNOWN, TURN_START, || {
-                    (!self.0.has_typed()
-                        && self.0.content().is_some_and(|c| {
-                            c.json().is_some_and(|j| !j.contains("\"tool_result\""))
-                        }))
+                    (!self.0.has_typed() && self.0.content().is_some_and(|c| c.json().is_some_and(|j| !j.contains("\"tool_result\""))))
                         || crate::is_user_turn_start(&self.view())
                 })
         })
     }
 
     fn durable_key(&self) -> Option<Arc<str>> {
-        self.paged_original()
-            .or_else(|| self.record().ok().map(|r| Arc::from(r.key())))
+        self.paged_original().or_else(|| self.record().ok().map(|r| Arc::from(r.key())))
     }
 
     pub(super) fn recorded(message: Message, record: EncodedPayload) -> Self {
         assert!(record.json().is_ok());
         let typed = Arc::new(message);
-        Self(
-            Arc::new(Entry::new(&typed, Some(Arc::clone(&typed)), Some(record))),
-            wire_id(),
-        )
+        Self(Arc::new(Entry::new(&typed, Some(Arc::clone(&typed)), Some(record))), wire_id())
     }
 
-    pub(super) fn plain_chunk(
-        &self,
-        finder: &Finder<'_>,
-        bash: bool,
-    ) -> Result<(usize, SharedStr), bool> {
+    pub(super) fn plain_chunk(&self, finder: &Finder<'_>, bash: bool) -> Result<(usize, SharedStr), bool> {
         if self.is_cleared() || self.0.has_typed() {
             return Err(true);
         }
         let Some(content) = self.0.content() else {
-            return Err(self
-                .0
-                .external_json()
-                .is_none_or(|j| finder.find(j.as_bytes()).is_some()));
+            return Err(self.0.external_json().is_none_or(|j| finder.find(j.as_bytes()).is_some()));
         };
         if let Content::Wire(s) = &*content {
             return Ok((Arc::as_ptr(s.owner()) as *const () as usize, s.clone()));
@@ -2121,11 +1906,8 @@ impl HistoryMessage {
         }
         Err(match &*content {
             Content::Stored(s) => {
-                (s.loaded.is_some()
-                    || !bash
-                    || s.cold.as_ref().is_none_or(|c| c.block.may_hold_bash()))
-                    && s.resident()
-                        .is_none_or(|o| finder.find(o.as_bytes()).is_some())
+                (s.loaded.is_some() || !bash || s.cold.as_ref().is_none_or(|c| c.block.may_hold_bash()))
+                    && s.resident().is_none_or(|o| finder.find(o.as_bytes()).is_some())
             }
             Content::Zstd(b) => finder.find(decompress_wire(b).as_bytes()).is_some(),
             _ => true,
@@ -2135,19 +1917,14 @@ impl HistoryMessage {
     pub(super) fn restored(record: EncodedPayload) -> Result<Self, DurError> {
         let (role, output_config) = {
             let json = record.json()?;
-            let meta: PayloadMeta<'_> =
-                serde_json::from_str(json).map_err(DurError::InvalidPayload)?;
+            let meta: PayloadMeta<'_> = serde_json::from_str(json).map_err(DurError::InvalidPayload)?;
             if !meta.content.get().starts_with('[') || mutated(Mutation::WireTypedKept) {
-                let msg =
-                    serde_json::from_str::<Message>(json).map_err(DurError::InvalidPayload)?;
+                let msg = serde_json::from_str::<Message>(json).map_err(DurError::InvalidPayload)?;
                 return Ok(Self::recorded(msg, record));
             }
             (meta.role, meta.output_config)
         };
-        Ok(Self(
-            Arc::new(Entry::from_parts(role, output_config, None, Some(record))),
-            wire_id(),
-        ))
+        Ok(Self(Arc::new(Entry::from_parts(role, output_config, None, Some(record))), wire_id()))
     }
 
     #[cfg(not(nanocode_gates_only))]
@@ -2161,11 +1938,7 @@ impl HistoryMessage {
         Ok(message)
     }
 
-    pub(super) fn recorded_view(
-        mut message: Message,
-        record: EncodedPayload,
-        indexed: bool,
-    ) -> (Self, MessageView<'static>, Vec<ToolInput>) {
+    pub(super) fn recorded_view(mut message: Message, record: EncodedPayload, indexed: bool) -> (Self, MessageView<'static>, Vec<ToolInput>) {
         if mutated(Mutation::WireTypedKept) {
             let recorded = Self::recorded(message, record);
             let view = recorded.view();
@@ -2180,8 +1953,7 @@ impl HistoryMessage {
             if let Some(content) = entry.content()
                 && let Content::Full(f) = &*content
                 && f.1.is_none()
-                && let Some(stored) =
-                    entry.indexed_for(&f.0, &message, true, scan, |j| Some(MessageDigests::of(j)))
+                && let Some(stored) = entry.indexed_for(&f.0, &message, true, scan, |j| Some(MessageDigests::of(j)))
             {
                 let next = Content::Full(Box::new((f.0.clone(), Some(Box::new(stored)))));
                 entry.ensure_hot().content.store(Some(Arc::new(next)));
@@ -2190,11 +1962,7 @@ impl HistoryMessage {
         let mut inputs = Vec::new();
         for block in &mut message.content {
             match block {
-                ContentBlock::Thinking {
-                    thinking,
-                    signature,
-                    ..
-                } => {
+                ContentBlock::Thinking { thinking, signature, .. } => {
                     let _ = (std::mem::take(thinking), std::mem::take(signature));
                 }
                 ContentBlock::RedactedThinking { data, .. } => {
@@ -2208,11 +1976,7 @@ impl HistoryMessage {
             }
         }
         assert!(!entry.has_typed());
-        (
-            Self(Arc::new(entry), wire_id()),
-            MessageView::Shared(Arc::new(message)),
-            inputs,
-        )
+        (Self(Arc::new(entry), wire_id()), MessageView::Shared(Arc::new(message)), inputs)
     }
 
     pub(super) fn with_words(self, words: Option<u32>) -> Self {
@@ -2230,11 +1994,7 @@ impl HistoryMessage {
         assert!(json.starts_with('{'));
         let typed = Arc::new(message);
         Self(
-            Arc::new(Entry::new(
-                &typed,
-                Some(Arc::clone(&typed)),
-                Some(EncodedPayload::from_json(json)),
-            )),
+            Arc::new(Entry::new(&typed, Some(Arc::clone(&typed)), Some(EncodedPayload::from_json(json)))),
             wire_id(),
         )
     }
@@ -2247,12 +2007,7 @@ impl HistoryMessage {
         Self::unpacked_from(None, Some(cold), words, index)
     }
 
-    fn unpacked_from(
-        json: Option<Arc<str>>,
-        cold: Option<ColdSlot>,
-        words: Option<u32>,
-        index: &[u8],
-    ) -> Option<Self> {
+    fn unpacked_from(json: Option<Arc<str>>, cold: Option<ColdSlot>, words: Option<u32>, index: &[u8]) -> Option<Self> {
         if words.is_some_and(|w| w & WORDS_KNOWN == 0) {
             return None;
         }
@@ -2274,8 +2029,7 @@ impl HistoryMessage {
         };
         let layout = MessageLayout::unpacked(r.array()?)?;
         let stored_words = u16::from_le_bytes(r.array()?);
-        let (turn_start, compacted, companions, is_paged) =
-            (r.flag()?, r.flag()?, r.flag()?, r.flag()?);
+        let (turn_start, compacted, companions, is_paged) = (r.flag()?, r.flag()?, r.flag()?, r.flag()?);
         let mut prev = 0_u32;
         let splices = r.read_vec(8, |r| {
             let (start, end) = (r.u32()?, r.u32()?);
@@ -2289,12 +2043,7 @@ impl HistoryMessage {
                 with: CLEARED_JSON,
             })
         })?;
-        let results = r.read_vec(12, |r| {
-            Some((
-                usize::try_from(r.u32()?).ok()?,
-                u64::from_le_bytes(r.array()?),
-            ))
-        })?;
+        let results = r.read_vec(12, |r| Some((usize::try_from(r.u32()?).ok()?, u64::from_le_bytes(r.array()?))))?;
         let tool_uses = r.read_vec(4, |r| Some(r.text()?.to_owned()))?;
         if !r.0.is_empty() || splices.len() != results.len() || (is_paged && results.is_empty()) {
             return None;
@@ -2308,11 +2057,7 @@ impl HistoryMessage {
             turn_start,
             compacted,
             is_paged,
-            splices: if splices.is_empty() {
-                Arc::clone(&NO_SPLICES)
-            } else {
-                splices.into()
-            },
+            splices: if splices.is_empty() { Arc::clone(&NO_SPLICES) } else { splices.into() },
             cleared: OnceLock::new(),
             paged: OnceLock::new(),
             tool_uses: if tool_uses.is_empty() {
@@ -2323,17 +2068,9 @@ impl HistoryMessage {
             loaded: json,
             cold,
         };
-        let flags = encode_role(role)
-            | IMG_ZERO
-            | COMPANIONS_KNOWN
-            | HOLD_SETTLED
-            | if companions { COMPANIONS } else { 0 };
+        let flags = encode_role(role) | IMG_ZERO | COMPANIONS_KNOWN | HOLD_SETTLED | if companions { COMPANIONS } else { 0 };
         let typed = if mutated(Mutation::WireTypedKept) {
-            SwapOption::new(
-                serde_json::from_str::<Message>(&stored.resident().unwrap_or_default())
-                    .ok()
-                    .map(Arc::new),
-            )
+            SwapOption::new(serde_json::from_str::<Message>(&stored.resident().unwrap_or_default()).ok().map(Arc::new))
         } else {
             SwapOption::empty()
         };
@@ -2344,11 +2081,7 @@ impl HistoryMessage {
             images: AtomicU32::new(0),
             ..HotEntry::empty()
         });
-        let entry = Entry::from_hot(
-            Arc::clone(&hot),
-            flags,
-            words.unwrap_or(u32::from(stored_words) | WORDS_KNOWN),
-        );
+        let entry = Entry::from_hot(Arc::clone(&hot), flags, words.unwrap_or(u32::from(stored_words) | WORDS_KNOWN));
         if let Some(res) = hot.results.get() {
             entry.record_results_meta(res);
         }
@@ -2412,10 +2145,7 @@ pub(super) fn shed_inputs(json: &str, message: &mut Message) -> bool {
     shed
 }
 
-pub(super) fn restore_inputs(
-    record: &EncodedPayload,
-    message: &mut Message,
-) -> Result<(), serde_json::Error> {
+pub(super) fn restore_inputs(record: &EncodedPayload, message: &mut Message) -> Result<(), serde_json::Error> {
     use serde::de::Error as _;
     let recorded = recorded_inputs(record, message);
     let mut whole: Option<Message> = None;
@@ -2431,9 +2161,7 @@ pub(super) fn restore_inputs(
         let whole = match &mut whole {
             Some(w) => w,
             None => {
-                let json = record
-                    .json()
-                    .map_err(|e| serde_json::Error::custom(e.to_string()))?;
+                let json = record.json().map_err(|e| serde_json::Error::custom(e.to_string()))?;
                 whole.insert(serde_json::from_str(json)?)
             }
         };
@@ -2445,25 +2173,16 @@ pub(super) fn restore_inputs(
                 _ => None,
             })
             .nth(index)
-            .ok_or_else(|| {
-                serde_json::Error::custom("a recorded message holds each of its tool uses")
-            })?;
+            .ok_or_else(|| serde_json::Error::custom("a recorded message holds each of its tool uses"))?;
         *input = std::mem::take(parsed);
     }
     Ok(())
 }
 
 fn recorded_inputs(record: &EncodedPayload, message: &Message) -> Vec<Option<SharedStr>> {
-    let uses = message
-        .content
-        .iter()
-        .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
-        .count();
+    let uses = message.content.iter().filter(|b| matches!(b, ContentBlock::ToolUse { .. })).count();
     let extract = || -> Option<Vec<Option<SharedStr>>> {
-        let shared = record
-            .shared()
-            .ok()
-            .filter(|s| uses > 0 && s.len() >= SHARED_INPUT_RECORD)?;
+        let shared = record.shared().ok().filter(|s| uses > 0 && s.len() >= SHARED_INPUT_RECORD)?;
         let json = shared.as_str();
         let parsed: RawMsg<'_> = serde_json::from_str(json).ok()?;
         (parsed.content.len() == message.content.len()).then(|| {
@@ -2477,11 +2196,7 @@ fn recorded_inputs(record: &EncodedPayload, message: &Message) -> Vec<Option<Sha
                         return None;
                     };
                     let same = parsed.kind == "tool_use"
-                        && parsed
-                            .id
-                            .and_then(|r| serde_json::from_str::<Cow<'_, str>>(r.get()).ok())
-                            .as_deref()
-                            == Some(id.as_str());
+                        && parsed.id.and_then(|r| serde_json::from_str::<Cow<'_, str>>(r.get()).ok()).as_deref() == Some(id.as_str());
                     Some(parsed.input.filter(|_| same).and_then(|input| {
                         let s = input.get();
                         let start = offset + (s.as_ptr() as usize - base);
@@ -2497,10 +2212,7 @@ fn recorded_inputs(record: &EncodedPayload, message: &Message) -> Vec<Option<Sha
 impl From<Message> for HistoryMessage {
     fn from(message: Message) -> Self {
         let typed = Arc::new(message);
-        Self(
-            Arc::new(Entry::new(&typed, Some(Arc::clone(&typed)), None)),
-            wire_id(),
-        )
+        Self(Arc::new(Entry::new(&typed, Some(Arc::clone(&typed)), None)), wire_id())
     }
 }
 
@@ -2510,9 +2222,7 @@ impl PartialEq for HistoryMessage {
             return true;
         }
         if self.is_stored() || other.is_stored() {
-            return self.has_cleared_bit() == other.has_cleared_bit()
-                && self.durable_key().is_some()
-                && self.durable_key() == other.durable_key();
+            return self.has_cleared_bit() == other.has_cleared_bit() && self.durable_key().is_some() && self.durable_key() == other.durable_key();
         }
         if self.is_cleared() || other.is_cleared() {
             return *self.typed() == *other.typed();
@@ -2550,10 +2260,7 @@ impl Serialize for HistoryMessage {
                     content: &typed.content,
                     output_config: typed.output_config.as_ref(),
                     paged: &p.0,
-                    results: hot
-                        .as_deref()
-                        .and_then(|h| h.results.get())
-                        .map_or(&[][..], |r| &r[..]),
+                    results: hot.as_deref().and_then(|h| h.results.get()).map_or(&[][..], |r| &r[..]),
                 }
                 .serialize(s)
             }
@@ -2581,12 +2288,7 @@ impl WireMessage for HistoryMessage {
         Some(self.1 as u64)
     }
 
-    fn append_cold_run(
-        messages: &[Self],
-        at: usize,
-        out: &mut String,
-        ranges: &mut Vec<Range<usize>>,
-    ) -> usize {
+    fn append_cold_run(messages: &[Self], at: usize, out: &mut String, ranges: &mut Vec<Range<usize>>) -> usize {
         let cold_slot = |m: &Self| -> Option<(Arc<ColdBlock>, u16)> {
             if m.is_cleared() || m.0.has_typed() {
                 return None;
@@ -2623,10 +2325,7 @@ impl WireMessage for HistoryMessage {
         }
         if !self.is_cleared()
             && !self.0.has_typed()
-            && let Some(layout) = self
-                .0
-                .content()
-                .and_then(|c| MessageLayout::from_json(self.0.role(), c.json()?))
+            && let Some(layout) = self.0.content().and_then(|c| MessageLayout::from_json(self.0.role(), c.json()?))
         {
             self.0.flags.fetch_or(LAYOUT_PLAIN, AcqRel);
             return layout;
@@ -2634,10 +2333,7 @@ impl WireMessage for HistoryMessage {
         <Message as WireMessage>::layout(&self.typed())
     }
 
-    fn digests(
-        &self,
-        encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
-    ) -> Result<MessageDigests, ClaudeError> {
+    fn digests(&self, encode: &dyn Fn(&Message) -> Result<String, ClaudeError>) -> Result<MessageDigests, ClaudeError> {
         let cleared = self.is_cleared();
         if let Some(digests) = self.0.stored(|s| {
             if cleared {
@@ -2666,11 +2362,7 @@ impl WireMessage for HistoryMessage {
         let cleared = self.is_cleared();
         if let Some(planned) = self.0.stored(|s| {
             let (key, len) = (s.key(), s.length());
-            let splices = if cleared {
-                Arc::clone(&s.splices)
-            } else {
-                Arc::from([])
-            };
+            let splices = if cleared { Arc::clone(&s.splices) } else { Arc::from([]) };
             match s.resident() {
                 Some(owner) => PlannedMessage::held(key, owner, len, splices),
                 None => PlannedMessage::cached(key, Weak::clone(&UNLOADED), len, splices),
@@ -2681,16 +2373,8 @@ impl WireMessage for HistoryMessage {
         let form = self.cleared_form()?;
         let (record, owner, splices) = form.planned.as_deref()?;
         let len = u32::try_from(owner.len()).ok()?;
-        let owner = owner
-            .clone()
-            .into_whole()
-            .unwrap_or_else(|s| Arc::from(s.as_str()));
-        Some(PlannedMessage::held(
-            Arc::from(record.key()),
-            owner,
-            len,
-            Arc::clone(splices),
-        ))
+        let owner = owner.clone().into_whole().unwrap_or_else(|s| Arc::from(s.as_str()));
+        Some(PlannedMessage::held(Arc::from(record.key()), owner, len, Arc::clone(splices)))
     }
 
     fn shared_wire(&self) -> Option<SharedStr> {
@@ -2709,10 +2393,7 @@ impl WireMessage for HistoryMessage {
             return None;
         }
         let chunk = self.0.external_chunk.load_full()?;
-        let (s, e) = (
-            self.0.external_start.load(Acquire) as usize,
-            self.0.external_end.load(Acquire) as usize,
-        );
+        let (s, e) = (self.0.external_start.load(Acquire) as usize, self.0.external_end.load(Acquire) as usize);
         Some((chunk, s..e))
     }
 
@@ -2739,9 +2420,7 @@ impl WireMessage for HistoryMessage {
             }
             _ => return,
         }
-        if self
-            .0
-            .cas_content(&Some(current), Some(Arc::new(Content::Wire(slice))))
+        if self.0.cas_content(&Some(current), Some(Arc::new(Content::Wire(slice))))
             && !mutated(Mutation::WireTypedKept)
             && let Some(hot) = self.0.hot.load_full()
         {
@@ -2772,10 +2451,7 @@ impl WireMessage for HistoryMessage {
             return;
         }
         let current = self.0.content();
-        if current
-            .as_deref()
-            .is_some_and(|c| !self.0.content_matches(c, json))
-        {
+        if current.as_deref().is_some_and(|c| !self.0.content_matches(c, json)) {
             return;
         }
         let typed = self.0.hot.load_full().and_then(|h| h.typed.load_full());
@@ -2783,11 +2459,7 @@ impl WireMessage for HistoryMessage {
         self.0.install_external(chunk, start, end, &current);
     }
 
-    fn encoded<'a>(
-        &'a self,
-        subscription: bool,
-        encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
-    ) -> Result<Encoded<'a>, ClaudeError> {
+    fn encoded<'a>(&'a self, subscription: bool, encode: &dyn Fn(&Message) -> Result<String, ClaudeError>) -> Result<Encoded<'a>, ClaudeError> {
         assert!(!self.reaches_wire_uncleared());
         if self.is_cleared() {
             if !subscription {
@@ -2839,9 +2511,7 @@ impl WireMessage for HistoryMessage {
                 encode(&self.0.typed()).map(Encoded::Owned)
             }
             Content::Wire(s) if !subscription => Ok(Encoded::Slice(s.clone())),
-            Content::Wire(s) => {
-                self.subscription_or_same(s.as_str(), || Ok(Encoded::Slice(s.clone())), encode)
-            }
+            Content::Wire(s) => self.subscription_or_same(s.as_str(), || Ok(Encoded::Slice(s.clone())), encode),
             Content::Zstd(b) => owned(decompress_wire(b)),
             Content::Full(f) if subscription => {
                 let json = f.0.json().expect("message bytes");
@@ -2909,9 +2579,8 @@ impl<'de> Deserialize<'de> for CodeRound {
 static ADMITTED_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn admitted_hash(id: &str) -> u64 {
-    id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
+    id.bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 fn narrow(value: usize, what: &str) -> u32 {
@@ -2957,18 +2626,9 @@ impl AdmittedRun {
             .ends
             .iter()
             .copied()
-            .chain(
-                b.ends
-                    .iter()
-                    .map(|e| e.checked_add(off).expect("id bytes fit u32")),
-            )
+            .chain(b.ends.iter().map(|e| e.checked_add(off).expect("id bytes fit u32")))
             .collect();
-        let mut index: Vec<_> = a
-            .index
-            .iter()
-            .copied()
-            .chain(b.index.iter().map(|&(h, s)| (h, s + shift)))
-            .collect();
+        let mut index: Vec<_> = a.index.iter().copied().chain(b.index.iter().map(|&(h, s)| (h, s + shift))).collect();
         index.sort_unstable();
         Self {
             text: [&*a.text, &*b.text].concat().into(),
@@ -3102,10 +2762,7 @@ impl IntoIterator for AdmittedIds {
     type IntoIter = std::vec::IntoIter<Arc<str>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.ids_from(0)
-            .map(Arc::from)
-            .collect::<Vec<_>>()
-            .into_iter()
+        self.ids_from(0).map(Arc::from).collect::<Vec<_>>().into_iter()
     }
 }
 
@@ -3154,9 +2811,7 @@ pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
                 ContentBlock::ToolResult {
                     content: ToolResultContent::Blocks(bs),
                     ..
-                } => bs
-                    .iter()
-                    .any(|b| b["type"].as_str().and_then(tag).is_some()),
+                } => bs.iter().any(|b| b["type"].as_str().and_then(tag).is_some()),
                 _ => false,
             });
         if !has {
@@ -3183,10 +2838,7 @@ pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
 }
 
 fn is_thinking(block: &ContentBlock) -> bool {
-    matches!(
-        block,
-        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-    )
+    matches!(block, ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. })
 }
 
 fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
@@ -3194,8 +2846,7 @@ fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
     !view.content.is_empty()
         && view.content.iter().all(|b| match b {
             ContentBlock::Text { text, .. } => {
-                (text.starts_with(super::DEVELOPER_NOTICE_OPEN)
-                    && text.ends_with(super::DEVELOPER_NOTICE_CLOSE))
+                (text.starts_with(super::DEVELOPER_NOTICE_OPEN) && text.ends_with(super::DEVELOPER_NOTICE_CLOSE))
                     || [
                         super::REFUSAL_CONTINUATION,
                         super::OUTPUT_LIMIT_CONTINUATION,
@@ -3208,9 +2859,7 @@ fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
 }
 
 pub(super) fn strip_closed_thinking(messages: &mut History) {
-    let old = |m: &HistoryMessage| {
-        m.role() == Role::User && m.any_block(|b| !matches!(b, ContentBlock::ToolResult { .. }))
-    };
+    let old = |m: &HistoryMessage| m.role() == Role::User && m.any_block(|b| !matches!(b, ContentBlock::ToolResult { .. }));
     let open = if mutated(Mutation::TurnThinkingStrippedByMidTurnUser) {
         messages.iter().rposition(old)
     } else {
@@ -3284,11 +2933,7 @@ impl<'a> IndexReader<'a> {
         std::str::from_utf8(self.take(len)?).ok()
     }
 
-    fn read_vec<T>(
-        &mut self,
-        width: usize,
-        mut f: impl FnMut(&mut Self) -> Option<T>,
-    ) -> Option<Vec<T>> {
+    fn read_vec<T>(&mut self, width: usize, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
         let n = self.u32()?;
         let mut out = Vec::with_capacity(usize::try_from(n).ok()?.min(self.0.len() / width));
         for _ in 0..n {

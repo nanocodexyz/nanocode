@@ -50,9 +50,7 @@ impl Interval {
         let fired = self.delay.deadline();
         let current = now();
         let next = match self.behavior {
-            MissedTickBehavior::Delay if current > fired + MISSED_TICK_TOLERANCE => {
-                current + self.period
-            }
+            MissedTickBehavior::Delay if current > fired + MISSED_TICK_TOLERANCE => current + self.period,
             MissedTickBehavior::Burst | MissedTickBehavior::Delay => fired + self.period,
         };
         self.delay.reset(next);

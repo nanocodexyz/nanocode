@@ -93,10 +93,7 @@ impl ResponsesSocket {
         ))
     }
 
-    pub(crate) async fn send(
-        &self,
-        request: EncodedRequest,
-    ) -> Result<SendOutcome, ResponsesError> {
+    pub(crate) async fn send(&self, request: EncodedRequest) -> Result<SendOutcome, ResponsesError> {
         if self.connection.is_closed() {
             return Ok(SendOutcome::Disconnected);
         }

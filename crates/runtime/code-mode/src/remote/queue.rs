@@ -1,11 +1,5 @@
-use std::{
-    collections::{HashMap, HashSet},
-    future::Future,
-    pin::pin,
-    sync::Arc,
-    time::Duration,
-};
-
+use super::{NOT_RECEIVED, RemoteClient, RemoteContext, RemoteLink, RemoteOperation, RemoteTransport, output_from_wire};
+use crate::embedded::CodeModeHostError;
 use nanocode_platform::Instant;
 use nanocode_sync::{
     FutureExt, Stream, StreamExt,
@@ -14,23 +8,21 @@ use nanocode_sync::{
     stream::FuturesUnordered,
 };
 use serde_json::Value;
-
-use super::{
-    NOT_RECEIVED, RemoteClient, RemoteContext, RemoteLink, RemoteOperation, RemoteTransport,
-    output_from_wire,
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::pin,
+    sync::Arc,
+    time::Duration,
 };
-use crate::embedded::CodeModeHostError;
-
 const DERIVED_REQUESTS: u64 = 1 << 52;
-
 #[must_use]
 pub fn request_id(call_id: &str) -> u64 {
-    let hash = call_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
+    let hash = call_id
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     DERIVED_REQUESTS | ((hash ^ (hash >> 52)) & (DERIVED_REQUESTS - 1))
 }
-
 pub struct QueuedCall<O> {
     pub name: String,
     pub input: Arc<Value>,
@@ -38,22 +30,18 @@ pub struct QueuedCall<O> {
     pub request: Option<u64>,
     pub origin: O,
 }
-
 impl<O> QueuedCall<O> {
     #[must_use]
     pub fn request_id(&self) -> u64 {
-        self.request
-            .unwrap_or_else(|| request_id(&self.context.call_id))
+        self.request.unwrap_or_else(|| request_id(&self.context.call_id))
     }
 }
-
 pub struct Polled<O> {
     pub calls: Vec<QueuedCall<O>>,
     pub stop: Vec<(String, String)>,
     pub cancel: Vec<(String, String)>,
     pub watch: Vec<(String, String)>,
 }
-
 impl<O> Default for Polled<O> {
     fn default() -> Self {
         Self {
@@ -64,50 +52,35 @@ impl<O> Default for Polled<O> {
         }
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Admit {
     Send,
     Wait,
     Refuse(String),
 }
-
 pub enum Settlement {
     Completed(Value),
     Unavailable(String),
     Unknown,
 }
-
 impl Settlement {
     #[must_use]
     pub fn outcome(&self) -> Option<Value> {
         match self {
-            Self::Completed(output) => {
-                Some(serde_json::json!({"status": "completed", "output": output}))
-            }
-            Self::Unavailable(message) => {
-                Some(serde_json::json!({"status": "unavailable", "message": message}))
-            }
+            Self::Completed(output) => Some(serde_json::json!({"status": "completed", "output": output})),
+            Self::Unavailable(message) => Some(serde_json::json!({"status": "unavailable", "message": message})),
             Self::Unknown => None,
         }
     }
 }
-
 pub trait CommandQueue: Send + Sync + 'static {
     type Origin: Clone + Send + Sync + 'static;
     type Error: std::fmt::Display + Send + 'static;
-
     fn poll(&self) -> impl Future<Output = Result<Polled<Self::Origin>, Self::Error>> + Send;
-    fn admit(
-        &self,
-        calls: &[QueuedCall<Self::Origin>],
-    ) -> impl Future<Output = Result<Vec<Admit>, Self::Error>> + Send {
+    fn admit(&self, calls: &[QueuedCall<Self::Origin>]) -> impl Future<Output = Result<Vec<Admit>, Self::Error>> + Send {
         std::future::ready(Ok(vec![Admit::Send; calls.len()]))
     }
-    fn settle(
-        &self,
-        settled: &[(String, Settlement)],
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn settle(&self, settled: &[(String, Settlement)]) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn turns_ended(&self, turns: &[(String, String)]) -> impl Future<Output = Vec<bool>> + Send;
     fn unsettled(&self, commands: &[String], error: &str);
     fn next_deadline(&self) -> Option<Instant> {
@@ -117,7 +90,6 @@ pub trait CommandQueue: Send + Sync + 'static {
         false
     }
 }
-
 #[derive(Clone, Copy)]
 pub struct QueueOptions {
     pub operation_timeout: Option<Duration>,
@@ -126,15 +98,12 @@ pub struct QueueOptions {
     pub end_check: Duration,
     pub cancels_calls: bool,
 }
-
 type Replied = BoxFuture<'static, (String, u64, bool, Result<Option<Value>, CodeModeHostError>)>;
-
 enum Released {
     Settled(Vec<String>),
     Retry(Vec<String>),
     Refused(Vec<String>),
 }
-
 enum Done {
     Reply {
         command: String,
@@ -148,7 +117,6 @@ enum Done {
         reason: String,
     },
 }
-
 pub async fn serve_queue<Q: CommandQueue>(
     link: impl RemoteLink,
     queue: Arc<Q>,
@@ -160,25 +128,17 @@ pub async fn serve_queue<Q: CommandQueue>(
     let mut flights: HashMap<String, String> = HashMap::new();
     let mut stopped: HashMap<String, String> = HashMap::new();
     let pending = first.calls.iter().map(QueuedCall::request_id).collect();
-    let (client, driver, resumed) =
-        RemoteClient::resuming(link, options.operation_timeout, pending);
+    let (client, driver, resumed) = RemoteClient::resuming(link, options.operation_timeout, pending);
     let mut driver = nanocode_platform::spawn_task(driver);
     let mut replies: FuturesUnordered<Replied> = FuturesUnordered::new();
     for (call, (request, reply)) in first.calls.iter().zip(resumed) {
         let command = call.context.call_id.clone();
         flights.insert(command.clone(), call.context.session_id.clone());
-        replies.push(Box::pin(
-            reply.map(move |result| (command, request, true, result)),
-        ));
+        replies.push(Box::pin(reply.map(move |result| (command, request, true, result))));
     }
     let (done, settling) = mpsc::unbounded_channel();
     let (release, mut released) = mpsc::unbounded_channel();
-    nanocode_platform::spawn_task(settle(
-        Arc::clone(&queue),
-        client.clone(),
-        settling,
-        release,
-    ));
+    nanocode_platform::spawn_task(settle(Arc::clone(&queue), client.clone(), settling, release));
     let mut failed = pin!(failed);
     let mut wakeups = pin!(wakeups);
     let mut awake = true;
@@ -263,18 +223,12 @@ pub async fn serve_queue<Q: CommandQueue>(
                     }
                 }
                 for ((command, request), reply) in sent.into_iter().zip(client.calls(operations)) {
-                    replies.push(Box::pin(
-                        reply.map(move |result| (command, request, false, result.map(Some))),
-                    ));
+                    replies.push(Box::pin(reply.map(move |result| (command, request, false, result.map(Some)))));
                 }
             }
             if !watching.is_empty() && (queue.end_due() || checked.elapsed() >= options.end_check) {
                 let turns: Vec<_> = watching.iter().cloned().collect();
-                for ((session_id, turn_id), ended) in turns
-                    .clone()
-                    .into_iter()
-                    .zip(queue.turns_ended(&turns).await)
-                {
+                for ((session_id, turn_id), ended) in turns.clone().into_iter().zip(queue.turns_ended(&turns).await) {
                     if ended {
                         watching.remove(&(session_id.clone(), turn_id.clone()));
                         notify(
@@ -292,9 +246,7 @@ pub async fn serve_queue<Q: CommandQueue>(
             let now = nanocode_platform::now();
             next = if calls > 0 || !flights.is_empty() || !watching.is_empty() {
                 let polled = now + options.busy_poll;
-                queue
-                    .next_deadline()
-                    .map_or(polled, |d| d.clamp(now, polled))
+                queue.next_deadline().map_or(polled, |d| d.clamp(now, polled))
             } else {
                 now + options.poll
             };
@@ -343,14 +295,12 @@ pub async fn serve_queue<Q: CommandQueue>(
     driver.abort();
     result
 }
-
 fn notify(client: &RemoteClient, operation: RemoteOperation) {
     let client = client.clone();
     nanocode_platform::spawn_task(async move {
         drop(client.request(operation, Vec::new(), None).await);
     });
 }
-
 async fn settle<Q: CommandQueue>(
     queue: Arc<Q>,
     client: RemoteClient,
@@ -362,8 +312,7 @@ async fn settle<Q: CommandQueue>(
         while let Ok(more) = done.try_recv() {
             batch.push(more);
         }
-        let (mut settled, mut acks, mut released, mut refused, mut finished) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut settled, mut acks, mut released, mut refused, mut finished) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for item in batch {
             match item {
                 Done::Refused { command, reason } => {
@@ -379,18 +328,9 @@ async fn settle<Q: CommandQueue>(
                     Ok(Some(value)) => {
                         acks.push(request);
                         let completed = output_from_wire(value)
-                            .and_then(|o| {
-                                o.into_wire()
-                                    .map_err(|e| CodeModeHostError::new(e.to_string()))
-                            })
-                            .and_then(|w| {
-                                serde_json::to_value(w)
-                                    .map_err(|e| CodeModeHostError::new(e.to_string()))
-                            });
-                        settled.push((
-                            command,
-                            completed.map_or(Settlement::Unknown, Settlement::Completed),
-                        ));
+                            .and_then(|o| o.into_wire().map_err(|e| CodeModeHostError::new(e.to_string())))
+                            .and_then(|w| serde_json::to_value(w).map_err(|e| CodeModeHostError::new(e.to_string())));
+                        settled.push((command, completed.map_or(Settlement::Unknown, Settlement::Completed)));
                     }
                     Ok(None) => {
                         acks.push(request);

@@ -1,17 +1,9 @@
 use super::*;
-
 #[inline(never)]
-pub(super) fn exec(
-    args: Box<SessionArgs>,
-    clients: ModelClients,
-) -> nanocode_sync::future::BoxFuture<'static, Result<ExitCode>> {
+pub(super) fn exec(args: Box<SessionArgs>, clients: ModelClients) -> nanocode_sync::future::BoxFuture<'static, Result<ExitCode>> {
     Box::pin(async move {
         let name = naming::chosen_title(&args)?;
-        let piped = if clients.answering().is_some() {
-            None
-        } else {
-            piped_prompt().await?
-        };
+        let piped = if clients.answering().is_some() { None } else { piped_prompt().await? };
         let prompt = [
             args.prompt.clone().filter(|p| !p.trim().is_empty()),
             piped.clone().filter(|p| !p.trim().is_empty()),
@@ -49,13 +41,7 @@ pub(super) fn exec(
         Ok(status)
     })
 }
-
-fn run(
-    args: Box<SessionArgs>,
-    prepared: Prepared,
-    name: Option<String>,
-    prompt: String,
-) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
+fn run(args: Box<SessionArgs>, prepared: Prepared, name: Option<String>, prompt: String) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
         let mut runner_events = prepared.runner_events;
         nanocode_platform::spawn_task(async move {
@@ -67,25 +53,17 @@ fn run(
         });
         let host = prepared.host;
         let escalation = match (&args.escalate_model, args.escalate_after) {
-            (Some(name), Some(after)) => Some((
-                escalation_model(&host, name, prepared.route, &prepared.model).await?,
-                after,
-            )),
+            (Some(name), Some(after)) => Some((escalation_model(&host, name, prepared.route, &prepared.model).await?, after)),
             _ => None,
         };
         let resume = match (&args.resume, args.continue_last) {
-            (Some(wanted), _) if !wanted.is_empty() => {
-                Some(resumed_session(&host, wanted).boxed().await?)
-            }
+            (Some(wanted), _) if !wanted.is_empty() => Some(resumed_session(&host, wanted).boxed().await?),
             (_, true) => Some(latest_session(&host).boxed().await?),
             _ => None,
         };
         let (mut agent, events, pending) = match resume.clone() {
             Some(id) if host.config.gates.is_some() => {
-                let (agent, events) = host
-                    .reopen_gates(&id, &prepared.model, prepared.thinking, prepared.route)
-                    .boxed()
-                    .await?;
+                let (agent, events) = host.reopen_gates(&id, &prepared.model, prepared.thinking, prepared.route).boxed().await?;
                 if args.tier.is_some() {
                     app::apply_tier(&agent, &prepared.model, prepared.tier).await?;
                 }
@@ -95,26 +73,16 @@ fn run(
                 let ready = app::open_session(
                     &host,
                     &id,
-                    args.thinking
-                        .as_deref()
-                        .map(host::parse_thinking)
-                        .transpose()?,
+                    args.thinking.as_deref().map(host::parse_thinking).transpose()?,
                     args.tier.as_deref().map(host::parse_tier).transpose()?,
                 )
                 .boxed()
                 .await?;
-                if let Err(error) = host
-                    .config
-                    .clients
-                    .check_auth_model(ready.route, &ready.model)
-                {
+                if let Err(error) = host.config.clients.check_auth_model(ready.route, &ready.model) {
                     drop(ready.agent.shutdown().await);
                     return Err(error);
                 }
-                let (asked, runs) = (
-                    prepared.route.label(&prepared.model),
-                    ready.route.label(&ready.model),
-                );
+                let (asked, runs) = (prepared.route.label(&prepared.model), ready.route.label(&ready.model));
                 if args.model.is_some() && asked != runs {
                     drop(ready.agent.shutdown().await);
                     return Err(format!(
@@ -125,10 +93,7 @@ fn run(
                 (ready.agent, ready.events, ready.pending)
             }
             None => {
-                let (agent, events) = host
-                    .start(&prepared.model, prepared.thinking, prepared.route)
-                    .boxed()
-                    .await?;
+                let (agent, events) = host.start(&prepared.model, prepared.thinking, prepared.route).boxed().await?;
                 app::apply_tier(&agent, &prepared.model, prepared.tier).await?;
                 (agent, events, Vec::new())
             }
@@ -154,29 +119,18 @@ fn run(
         }
         let outcome: Result<()> = async {
             if let Some(title) = name {
-                agent
-                    .set_title(nanocode::SessionTitle::Chosen(title))
-                    .await?;
+                agent.set_title(nanocode::SessionTitle::Chosen(title)).await?;
             }
             if args.json && resume.is_some() && host.config.gates.is_some() {
                 stream_interrupted(&agent).await?;
             }
             for pending in pending {
                 eprintln!("nanocode: resuming interrupted turn {}", pending.id);
-                let turn = agent
-                    .prompt(nanocode::PromptRequest::new(pending.prompt).request_id(&pending.id))
-                    .await?;
+                let turn = agent.prompt(nanocode::PromptRequest::new(pending.prompt).request_id(&pending.id)).await?;
                 if args.json {
                     stream_turn(turn, std::io::stdout(), false, None, true).await?;
                 } else {
-                    stream_turn(
-                        turn,
-                        std::io::stderr(),
-                        std::io::stderr().is_terminal(),
-                        None,
-                        false,
-                    )
-                    .await?;
+                    stream_turn(turn, std::io::stderr(), std::io::stderr().is_terminal(), None, false).await?;
                 }
             }
             let terminal = std::io::stdout().is_terminal();
@@ -189,10 +143,7 @@ fn run(
             )
             .await?;
             if let (true, Some((model, after))) = (stalled, &escalation) {
-                let (next, _) = host
-                    .runtime
-                    .switch(&agent, model.clone(), Some(prepared.thinking))
-                    .await?;
+                let (next, _) = host.runtime.switch(&agent, model.clone(), Some(prepared.thinking)).await?;
                 app::apply_tier(&next, model, prepared.tier).await?;
                 drop(agent.flush().await);
                 drop(agent.shutdown().await);
@@ -224,9 +175,7 @@ fn run(
             }
         }
         let flushed = agent.flush().await;
-        let unanswered = outcome.is_err()
-            && resume.is_none()
-            && unanswered(&host, agent.session_id()).boxed().await;
+        let unanswered = outcome.is_err() && resume.is_none() && unanswered(&host, agent.session_id()).boxed().await;
         if unanswered {
             drop(writeln!(
                 stderr,
@@ -241,13 +190,11 @@ fn run(
         Ok(())
     })
 }
-
 async fn acknowledged(agent: &nanocode::Agent, prompt: &str) -> Result<nanocode::agent::Turn> {
     let turn = agent.prompt(nanocode::PromptRequest::new(prompt)).await?;
     agent.acknowledge().await?;
     Ok(turn)
 }
-
 async fn stream_interrupted(agent: &nanocode::Agent) -> Result<()> {
     let requests = agent.interrupted_requests();
     if requests.is_empty() {
@@ -283,7 +230,6 @@ async fn stream_interrupted(agent: &nanocode::Agent) -> Result<()> {
     outcome?;
     Ok(())
 }
-
 struct Signals {
     #[cfg(unix)]
     terminate: nanocode_executor::signal::unix::Signal,
@@ -292,7 +238,6 @@ struct Signals {
     #[cfg(unix)]
     hangup: nanocode_executor::signal::unix::Signal,
 }
-
 impl Signals {
     fn listen() -> std::io::Result<Self> {
         #[cfg(unix)]
@@ -306,7 +251,6 @@ impl Signals {
             hangup: signal(SignalKind::hangup())?,
         })
     }
-
     async fn recv(&mut self) -> ExitCode {
         #[cfg(unix)]
         {

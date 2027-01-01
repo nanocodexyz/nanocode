@@ -1,3 +1,10 @@
+use super::{Event, parse};
+use crate::terminal;
+use nanocode_executor::{JoinHandle, spawn_blocking};
+use nanocode_sys::{
+    console::{ConsoleInput, Wakeup, pending_input, read_input, wait_input},
+    windows_sys::Win32::System::Console::INPUT_RECORD,
+};
 use std::{
     io,
     os::windows::io::AsHandle,
@@ -5,24 +12,12 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-
-use nanocode_executor::{JoinHandle, spawn_blocking};
-use nanocode_sys::{
-    console::{ConsoleInput, Wakeup, pending_input, read_input, wait_input},
-    windows_sys::Win32::System::Console::INPUT_RECORD,
-};
-
-use super::{Event, parse};
-use crate::terminal;
-
 const INPUT_RECORDS: usize = 256;
 const HIGH_SURROGATES: std::ops::Range<u16> = 0xD800..0xDC00;
-
 struct Chunk {
     resized: bool,
     more: bool,
 }
-
 struct Reader {
     console: terminal::Tty,
     wakeup: Arc<Wakeup>,
@@ -30,7 +25,6 @@ struct Reader {
     surrogate: Option<u16>,
     bytes: Vec<u8>,
 }
-
 impl Reader {
     fn push(&mut self, unit: u16) {
         if HIGH_SURROGATES.contains(&unit) {
@@ -44,13 +38,10 @@ impl Reader {
             self.push_char(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
         }
     }
-
     fn push_char(&mut self, character: char) {
         let mut encoded = [0; 4];
-        self.bytes
-            .extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+        self.bytes.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
     }
-
     fn fill(&mut self) -> io::Result<Option<Chunk>> {
         self.bytes.clear();
         let mut resized = false;
@@ -71,22 +62,18 @@ impl Reader {
         Ok(Some(Chunk { resized, more }))
     }
 }
-
 type Filled = (Box<Reader>, io::Result<Option<Chunk>>);
-
 enum State {
     Idle(Box<Reader>),
     Busy(JoinHandle<Filled>),
     Ended,
 }
-
 pub struct EventStream {
     state: State,
     wakeup: Arc<Wakeup>,
     parser: parse::Parser,
     resized: bool,
 }
-
 impl EventStream {
     pub fn new() -> io::Result<Self> {
         let wakeup = Arc::new(Wakeup::new()?);
@@ -104,11 +91,9 @@ impl EventStream {
             resized: false,
         })
     }
-
     pub async fn next(&mut self) -> Option<io::Result<Event>> {
         std::future::poll_fn(|context| self.poll_next(context)).await
     }
-
     pub fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<io::Result<Event>>> {
         loop {
             if let Some(event) = self.parser.next_event() {
@@ -116,9 +101,7 @@ impl EventStream {
             }
             if self.resized {
                 self.resized = false;
-                return Poll::Ready(Some(
-                    terminal::size().map(|(columns, rows)| Event::Resize(columns, rows)),
-                ));
+                return Poll::Ready(Some(terminal::size().map(|(columns, rows)| Event::Resize(columns, rows))));
             }
             match std::mem::replace(&mut self.state, State::Ended) {
                 State::Idle(mut reader) => {
@@ -136,9 +119,7 @@ impl EventStream {
                         }
                     };
                     let Ok((reader, filled)) = joined else {
-                        return Poll::Ready(Some(Err(io::Error::other(
-                            "the console input reader stopped",
-                        ))));
+                        return Poll::Ready(Some(Err(io::Error::other("the console input reader stopped"))));
                     };
                     match filled {
                         Ok(Some(chunk)) => {
@@ -158,7 +139,6 @@ impl EventStream {
         }
     }
 }
-
 impl Drop for EventStream {
     fn drop(&mut self) {
         if matches!(self.state, State::Busy(_)) {

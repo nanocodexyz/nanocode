@@ -24,10 +24,7 @@ pub fn validate(name: &str, schema: &Value, input: &Value) -> Result<Option<Valu
         );
     }
     for (key, prop) in props.into_iter().flatten() {
-        let (Some(val), Some(kind)) = (
-            coerced.get_mut(key),
-            prop.get("type").and_then(Value::as_str),
-        ) else {
+        let (Some(val), Some(kind)) = (coerced.get_mut(key), prop.get("type").and_then(Value::as_str)) else {
             continue;
         };
         if matches!(kind, "number" | "integer")
@@ -57,9 +54,7 @@ pub fn validate(name: &str, schema: &Value, input: &Value) -> Result<Option<Valu
             Value::Array(_) => "array",
             Value::Object(_) => "object",
         };
-        issues.push(format!(
-            "The parameter `{key}` type is expected as `{expected}` but provided as `{got}`"
-        ));
+        issues.push(format!("The parameter `{key}` type is expected as `{expected}` but provided as `{got}`"));
     }
     if issues.is_empty() {
         return Ok((coerced != *fields).then_some(Value::Object(coerced)));

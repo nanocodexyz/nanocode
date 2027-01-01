@@ -1,14 +1,10 @@
-use super::{
-    Anchor, Class, CodePointSet, Error, Node, Repeat, fold_class, unicode, unravel_ignore_case,
-};
-
+use super::{Anchor, Class, CodePointSet, Error, Node, Repeat, fold_class, unicode, unravel_ignore_case};
 #[derive(Clone, Copy, Default)]
 struct Options {
     ignore_case: bool,
     extend: bool,
     multiline: bool,
 }
-
 #[derive(Clone, Copy)]
 struct RepeatSpec {
     lower: u32,
@@ -16,7 +12,6 @@ struct RepeatSpec {
     greedy: bool,
     possessive: bool,
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClassState {
     Start,
@@ -25,13 +20,11 @@ enum ClassState {
     Range(u32),
     Complete,
 }
-
 enum EscAtom {
     Char(char),
     Set(CodePointSet, bool),
     Word(bool),
 }
-
 struct Parser<'a> {
     pattern: &'a str,
     pos: usize,
@@ -41,7 +34,6 @@ struct Parser<'a> {
     names: Vec<(&'a str, Vec<usize>)>,
     depth: u32,
 }
-
 pub(super) fn parse(pattern: &str) -> Result<(Node, usize), Error> {
     let mut p = Parser {
         pattern,
@@ -58,12 +50,10 @@ pub(super) fn parse(pattern: &str) -> Result<(Node, usize), Error> {
     }
     Ok((root, p.groups))
 }
-
 impl<'a> Parser<'a> {
     fn peek(&self) -> Option<char> {
         self.pattern[self.pos..].chars().next()
     }
-
     fn eat(&mut self, expected: char) -> bool {
         if self.peek() == Some(expected) {
             self.pos += expected.len_utf8();
@@ -72,13 +62,11 @@ impl<'a> Parser<'a> {
             false
         }
     }
-
     fn next_char(&mut self) -> Option<char> {
         let ch = self.peek()?;
         self.pos += ch.len_utf8();
         Some(ch)
     }
-
     const fn enter(&mut self) -> Result<(), Error> {
         self.depth += 1;
         if self.depth > 4_096 {
@@ -86,7 +74,6 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-
     fn skip_ignored(&mut self) -> Result<(), Error> {
         loop {
             if self.pattern[self.pos..].starts_with("(?#") {
@@ -111,21 +98,10 @@ impl<'a> Parser<'a> {
             }
         }
     }
-
-    fn scan_radix(
-        &mut self,
-        radix: u32,
-        min: usize,
-        max: usize,
-        i32_cap: bool,
-    ) -> Result<(u32, usize), Error> {
+    fn scan_radix(&mut self, radix: u32, min: usize, max: usize, i32_cap: bool) -> Result<(u32, usize), Error> {
         let (mut val, mut n) = (0_u32, 0);
         while n < max {
-            let Some(d) = self
-                .peek()
-                .filter(char::is_ascii)
-                .and_then(|c| c.to_digit(radix))
-            else {
+            let Some(d) = self.peek().filter(char::is_ascii).and_then(|c| c.to_digit(radix)) else {
                 break;
             };
             self.pos += 1;
@@ -141,12 +117,10 @@ impl<'a> Parser<'a> {
         }
         Ok((val, n))
     }
-
     fn scan_number(&mut self) -> Result<Option<u32>, Error> {
         let (v, n) = self.scan_radix(10, 0, usize::MAX, true)?;
         Ok((n > 0).then_some(v))
     }
-
     fn scan_delimited(&mut self, opening: char) -> Result<&'a str, Error> {
         let closing = if opening == '<' { '>' } else { '\'' };
         let start = self.pos;
@@ -160,7 +134,6 @@ impl<'a> Parser<'a> {
             }
         }
     }
-
     fn alternatives(&mut self, in_group: bool) -> Result<Node, Error> {
         self.enter()?;
         let saved = self.options;
@@ -183,7 +156,6 @@ impl<'a> Parser<'a> {
             Node::Alt(branches)
         })
     }
-
     fn flush_ic(&self, ic_buf: &mut String, nodes: &mut Vec<Node>) -> Result<(), Error> {
         if !ic_buf.is_empty() {
             match unravel_ignore_case(&std::mem::take(ic_buf), self.lb_neg.is_some())? {
@@ -193,7 +165,6 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-
     fn branch(&mut self, in_group: bool) -> Result<Node, Error> {
         self.enter()?;
         let (mut nodes, mut ic_buf) = (Vec::<Node>::new(), String::new());
@@ -237,11 +208,7 @@ impl<'a> Parser<'a> {
                     return Err(Error("repeat target invalid"));
                 }
                 let r = assign_quantifier(spec, node)?;
-                node = if spec.possessive {
-                    Node::Atomic(Box::new(r))
-                } else {
-                    r
-                };
+                node = if spec.possessive { Node::Atomic(Box::new(r)) } else { r };
                 self.depth -= 1;
                 self.skip_ignored()?;
                 q = self.try_quantifier()?;
@@ -260,7 +227,6 @@ impl<'a> Parser<'a> {
             _ => Node::Concat(nodes),
         })
     }
-
     fn atom(&mut self) -> Result<Option<(Node, bool)>, Error> {
         let ch = self.next_char().expect("peeked");
         Ok(Some(match ch {
@@ -270,14 +236,7 @@ impl<'a> Parser<'a> {
             '$' => (Node::Anchor(Anchor::EndLine), false),
             '[' => {
                 let c = self.class()?;
-                (
-                    if self.options.ignore_case {
-                        fold_class(c)
-                    } else {
-                        Node::Class(c)
-                    },
-                    false,
-                )
+                (if self.options.ignore_case { fold_class(c) } else { Node::Class(c) }, false)
             }
             '(' => return Ok(self.group()?.map(|n| (n, false))),
             '*' | '+' | '?' => return Err(Error("repeat target missing")),
@@ -292,7 +251,6 @@ impl<'a> Parser<'a> {
             other => (Node::Lit(other.to_string()), true),
         }))
     }
-
     fn try_quantifier(&mut self) -> Result<Option<RepeatSpec>, Error> {
         let (lower, upper) = match self.peek() {
             Some('*') => (0, None),
@@ -318,7 +276,6 @@ impl<'a> Parser<'a> {
             possessive,
         }))
     }
-
     fn try_interval(&mut self) -> Result<Option<RepeatSpec>, Error> {
         let start = self.pos;
         let lo_opt = self.scan_number()?;
@@ -358,7 +315,6 @@ impl<'a> Parser<'a> {
             possessive,
         }))
     }
-
     fn group(&mut self) -> Result<Option<Node>, Error> {
         if self.pos >= self.pattern.len() {
             return Err(Error("unmatched parenthesis"));
@@ -405,12 +361,8 @@ impl<'a> Parser<'a> {
         }
         self.groups += 1;
         let group = self.groups;
-        Ok(Some(Node::Capture(
-            group,
-            Box::new(self.alternatives(true)?),
-        )))
+        Ok(Some(Node::Capture(group, Box::new(self.alternatives(true)?))))
     }
-
     fn named_group(&mut self, opening: char) -> Result<Node, Error> {
         if self.lb_neg == Some(true) {
             return Err(Error("invalid look-behind"));
@@ -430,7 +382,6 @@ impl<'a> Parser<'a> {
         }
         Ok(Node::Capture(group, Box::new(self.alternatives(true)?)))
     }
-
     fn option_group(&mut self, mut ch: char) -> Result<Option<Node>, Error> {
         let (mut opts, mut negated) = (self.options, false);
         loop {
@@ -455,22 +406,15 @@ impl<'a> Parser<'a> {
             ch = self.next_char().ok_or(Error("end pattern in group"))?;
         }
     }
-
     fn scan_escape_atom(&mut self, ch: char, in_class: bool) -> Result<EscAtom, Error> {
         let neg = ch.is_ascii_uppercase();
         match ch.to_ascii_lowercase() {
             'w' => return Ok(EscAtom::Word(neg)),
             'd' => {
-                return Ok(EscAtom::Set(
-                    CodePointSet::from_iter(unicode::DECIMAL_NUMBER),
-                    neg,
-                ));
+                return Ok(EscAtom::Set(CodePointSet::from_iter(unicode::DECIMAL_NUMBER), neg));
             }
             's' => {
-                return Ok(EscAtom::Set(
-                    CodePointSet::from_iter(unicode::WHITE_SPACE),
-                    neg,
-                ));
+                return Ok(EscAtom::Set(CodePointSet::from_iter(unicode::WHITE_SPACE), neg));
             }
             'h' => return Ok(EscAtom::Set(hex_set(), neg)),
             'p' if self.eat('{') => {
@@ -512,11 +456,8 @@ impl<'a> Parser<'a> {
             '0' => self.octal(2)?,
             other => self.escaped_value(other)?,
         };
-        Ok(EscAtom::Char(
-            char::from_u32(code).ok_or(Error("invalid code point"))?,
-        ))
+        Ok(EscAtom::Char(char::from_u32(code).ok_or(Error("invalid code point"))?))
     }
-
     fn octal(&mut self, max: usize) -> Result<u32, Error> {
         let (code, _) = self.scan_radix(8, 0, max, false)?;
         if code > 0xFF {
@@ -527,7 +468,6 @@ impl<'a> Parser<'a> {
         }
         Ok(code)
     }
-
     fn backref_node(&self, group: usize) -> Result<Node, Error> {
         if self.lb_neg.is_some() {
             return Err(Error("backreference in look-behind"));
@@ -537,7 +477,6 @@ impl<'a> Parser<'a> {
         }
         Ok(Node::Backref(group))
     }
-
     fn escape(&mut self) -> Result<(Node, bool), Error> {
         let ch = self.next_char().ok_or(Error("end pattern at escape"))?;
         match ch {
@@ -549,14 +488,7 @@ impl<'a> Parser<'a> {
                 if self.lb_neg.is_some() {
                     return Err(Error("invalid look-behind"));
                 }
-                return Ok((
-                    Node::Anchor(if ch == 'z' {
-                        Anchor::EndBuffer
-                    } else {
-                        Anchor::SemiEndBuffer
-                    }),
-                    false,
-                ));
+                return Ok((Node::Anchor(if ch == 'z' { Anchor::EndBuffer } else { Anchor::SemiEndBuffer }), false));
             }
             'y' | 'Y' | 'K' | 'R' | 'N' | 'O' | 'X' | 'g' => {
                 return Err(Error("unsupported escape"));
@@ -605,7 +537,6 @@ impl<'a> Parser<'a> {
             EscAtom::Set(set, negated) => (Node::Class(Class { set, negated }), false),
         })
     }
-
     fn next_escaped_code(&mut self, msg: &'static str) -> Result<u32, Error> {
         let c = self.next_char().ok_or(Error(msg))?;
         if c == '\\' {
@@ -615,7 +546,6 @@ impl<'a> Parser<'a> {
             Ok(c as u32)
         }
     }
-
     fn escaped_value(&mut self, ch: char) -> Result<u32, Error> {
         let ctrl = |p: &mut Self| -> Result<u32, Error> {
             if p.eat('?') {
@@ -648,7 +578,6 @@ impl<'a> Parser<'a> {
             other => other as u32,
         })
     }
-
     fn property(&mut self) -> Result<Option<CodePointSet>, Error> {
         let start = self.pos;
         loop {
@@ -686,34 +615,28 @@ impl<'a> Parser<'a> {
         };
         Ok(Some(CodePointSet::from_iter(table)))
     }
-
     fn class(&mut self) -> Result<Class, Error> {
         self.enter()?;
         let negated = self.eat('^');
-        let (mut set, mut prev, mut state) =
-            (CodePointSet::new(), None::<CodePointSet>, ClassState::Start);
-        let add_ch =
-            |set: &mut CodePointSet, state: &mut ClassState, val: u32| -> Result<(), Error> {
-                match *state {
-                    ClassState::Value(p) => {
-                        set.add(p);
-                        *state = ClassState::Value(val);
-                    }
-                    ClassState::Range(lo) => {
-                        if lo > val {
-                            return Err(Error("empty range in char class"));
-                        }
-                        set.add_range(lo, val);
-                        *state = ClassState::Complete;
-                    }
-                    _ => *state = ClassState::Value(val),
+        let (mut set, mut prev, mut state) = (CodePointSet::new(), None::<CodePointSet>, ClassState::Start);
+        let add_ch = |set: &mut CodePointSet, state: &mut ClassState, val: u32| -> Result<(), Error> {
+            match *state {
+                ClassState::Value(p) => {
+                    set.add(p);
+                    *state = ClassState::Value(val);
                 }
-                Ok(())
-            };
-        let add_set = |set: &mut CodePointSet,
-                       state: &mut ClassState,
-                       added: &CodePointSet|
-         -> Result<(), Error> {
+                ClassState::Range(lo) => {
+                    if lo > val {
+                        return Err(Error("empty range in char class"));
+                    }
+                    set.add_range(lo, val);
+                    *state = ClassState::Complete;
+                }
+                _ => *state = ClassState::Value(val),
+            }
+            Ok(())
+        };
+        let add_set = |set: &mut CodePointSet, state: &mut ClassState, added: &CodePointSet| -> Result<(), Error> {
             if matches!(*state, ClassState::Range(_)) {
                 return Err(Error("value at end of range"));
             }
@@ -731,10 +654,7 @@ impl<'a> Parser<'a> {
             add_ch(&mut set, &mut state, ']' as u32)?;
         }
         loop {
-            match self
-                .next_char()
-                .ok_or(Error("premature end of char class"))?
-            {
+            match self.next_char().ok_or(Error("premature end of char class"))? {
                 ']' => break,
                 '&' if self.eat('&') => {
                     if let ClassState::Value(c) = state {
@@ -757,15 +677,10 @@ impl<'a> Parser<'a> {
                     }
                     state = ClassState::Complete;
                     let nested = self.class()?;
-                    set.union_with(&if nested.negated {
-                        nested.set.complement()
-                    } else {
-                        nested.set
-                    });
+                    set.union_with(&if nested.negated { nested.set.complement() } else { nested.set });
                 }
                 '-' => {
-                    let at_end = self.pattern[self.pos..].starts_with(']')
-                        || self.pattern[self.pos..].starts_with("&&");
+                    let at_end = self.pattern[self.pos..].starts_with(']') || self.pattern[self.pos..].starts_with("&&");
                     match state {
                         ClassState::Value(lo) if !at_end => state = ClassState::Range(lo),
                         ClassState::Value(lo) => {
@@ -804,7 +719,6 @@ impl<'a> Parser<'a> {
         self.depth -= 1;
         Ok(Class { set, negated })
     }
-
     fn try_posix_bracket(&mut self) -> Result<Option<CodePointSet>, Error> {
         let Some(rest) = self.pattern[self.pos..].strip_prefix(':') else {
             return Ok(None);
@@ -822,19 +736,18 @@ impl<'a> Parser<'a> {
             "word" => CodePointSet::from_iter(unicode::WORD),
             "space" => CodePointSet::from_iter(unicode::WHITE_SPACE),
             "digit" => CodePointSet::from_iter(unicode::DECIMAL_NUMBER),
-            "alnum" | "alpha" | "blank" | "cntrl" | "graph" | "lower" | "print" | "punct"
-            | "upper" => return Err(Error("unsupported POSIX bracket")),
+            "alnum" | "alpha" | "blank" | "cntrl" | "graph" | "lower" | "print" | "punct" | "upper" => {
+                return Err(Error("unsupported POSIX bracket"));
+            }
             _ => return Err(Error("invalid POSIX bracket type")),
         };
         self.pos += 3 + body.len();
         Ok(Some(if negated { set.complement() } else { set }))
     }
 }
-
 fn hex_set() -> CodePointSet {
     CodePointSet::from_ranges(&[(48, 57), (65, 70), (97, 102)])
 }
-
 fn close_exists(rest: &str) -> bool {
     let mut escaped = false;
     for ch in rest.chars() {
@@ -848,7 +761,6 @@ fn close_exists(rest: &str) -> bool {
     }
     false
 }
-
 fn invalid_quantifier_target(node: &Node) -> bool {
     match node {
         Node::Anchor(_) | Node::LookAhead(..) | Node::LookBehind(..) => true,
@@ -856,7 +768,6 @@ fn invalid_quantifier_target(node: &Node) -> bool {
         _ => false,
     }
 }
-
 const fn popular(lower: u32, upper: Option<u32>, greedy: bool) -> Option<usize> {
     match (greedy, lower, upper) {
         (true, 0, Some(1)) => Some(0),
@@ -868,7 +779,6 @@ const fn popular(lower: u32, upper: Option<u32>, greedy: bool) -> Option<usize> 
         _ => None,
     }
 }
-
 const REDUCTION: [[u8; 6]; 6] = [
     [1, 2, 2, 5, 4, 0],
     [1, 1, 1, 6, 6, 1],
@@ -877,16 +787,9 @@ const REDUCTION: [[u8; 6]; 6] = [
     [1, 1, 1, 1, 1, 1],
     [0, 2, 3, 4, 4, 1],
 ];
-
 fn rep(lower: u32, upper: Option<u32>, greedy: bool, body: Box<Node>) -> Node {
-    Node::Repeat(Repeat {
-        lower,
-        upper,
-        greedy,
-        body,
-    })
+    Node::Repeat(Repeat { lower, upper, greedy, body })
 }
-
 fn assign_quantifier(spec: RepeatSpec, target: Node) -> Result<Node, Error> {
     if spec.lower == 1 && spec.upper == Some(1) {
         return Ok(target);
@@ -904,12 +807,7 @@ fn assign_quantifier(spec: RepeatSpec, target: Node) -> Result<Node, Error> {
         } else {
             spec.upper
         };
-        return Ok(rep(
-            spec.lower,
-            upper,
-            spec.greedy,
-            Box::new(Node::Repeat(child)),
-        ));
+        return Ok(rep(spec.lower, upper, spec.greedy, Box::new(Node::Repeat(child))));
     }
     let (Some(pk), Some(ck)) = (p, c) else {
         if spec.upper == Some(spec.lower) && child.upper == Some(child.lower) {
@@ -920,20 +818,10 @@ fn assign_quantifier(spec: RepeatSpec, target: Node) -> Result<Node, Error> {
                 .ok_or(Error("repeat range too big"))?;
             return Ok(rep(n, Some(n), spec.greedy, child.body));
         }
-        return Ok(rep(
-            spec.lower,
-            spec.upper,
-            spec.greedy,
-            Box::new(Node::Repeat(child)),
-        ));
+        return Ok(rep(spec.lower, spec.upper, spec.greedy, Box::new(Node::Repeat(child))));
     };
     Ok(match REDUCTION[ck][pk] {
-        0 => rep(
-            spec.lower,
-            spec.upper,
-            spec.greedy,
-            Box::new(Node::Repeat(child)),
-        ),
+        0 => rep(spec.lower, spec.upper, spec.greedy, Box::new(Node::Repeat(child))),
         1 => Node::Repeat(child),
         2 => rep(0, None, true, child.body),
         3 => rep(1, None, true, child.body),

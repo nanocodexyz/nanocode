@@ -1,7 +1,37 @@
 mod local;
 mod output;
 mod replay;
-
+pub use crate::embedded::{CodeModeCell, CodeModeExecution, CodeModeNotification, CodeModeObserver, CodeModeUpdate, NestedToolCall};
+use crate::{
+    CodeModeToolObservation, CodeModeToolset, ToolContext, ToolOutput, ToolOutputBody, ToolOutputContent,
+    code_mode_spec::{
+        self as spec, COMPLETED_STATUS, EXEC_PRAGMA_PREFIX, NOTHING_YET, RUNNING_FOR, RUNNING_OUTPUT, RUNNING_STATUS, SILENT_SINCE_YIELD,
+        STILL_RUNNING,
+    },
+    embedded::OwnedToolContext,
+    sim::{Mutation, mutated},
+};
+pub use local::LocalCells;
+pub use nanocode_cell_journal::JournalEntry;
+#[cfg(target_family = "wasm")]
+pub use nanocode_code_mode_engine::DEFAULT_INTERRUPT_CHECKS;
+use nanocode_code_mode_engine::{CellTools, EmbeddedHost as Worker, Interrupt, RuntimeEvent};
+pub use nanocode_code_mode_engine::{SnapshotStore, bytes, cell_memory, set_cell_memory, set_interrupt_checks, set_snapshot_store};
+use nanocode_platform::{Instant, elapsed, now};
+use nanocode_process_contracts::MIN_POLL_YIELD_MS;
+use nanocode_sync::{Atom, FutureExt, InOrder, Notify, Signal, Slot, StreamExt, mpsc, oneshot, watch};
+use nanocode_tool_contracts::{CellGate, ToolProcessTraceWire, ToolReceipt};
+use nanocode_trace::{Instrument, Span, field::Empty, info_span, warn};
+pub use replay::{
+    CELL_JOURNAL_DROPPED, CELL_JOURNAL_VERSION, CellHold, CellJournal, CellJournalHeader, CellJournalSink, CellJournalState, CellJournalUpdate,
+    CellJournals, JournaledCall, JournaledCallState, MovedCells, PendingRestore,
+};
+use replay::{CellLife, CellRecord, CellStatus, ReplayPlan, Restored};
+use serde_json::{Value, json, value::RawValue};
+pub use spec::{
+    exec_spec, exec_spec_budgeted, exec_spec_with, exec_spec_yielding, source_budgeted, source_with_options, source_yielding, wait_budgeted,
+    wait_spec, wait_spec_with, wait_spec_yielding, wait_yielding,
+};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     future::Future,
@@ -11,52 +41,6 @@ use std::{
     },
     time::Duration,
 };
-
-use nanocode_code_mode_engine::{CellTools, EmbeddedHost as Worker, Interrupt, RuntimeEvent};
-use nanocode_platform::{Instant, elapsed, now};
-use nanocode_process_contracts::MIN_POLL_YIELD_MS;
-use nanocode_sync::{
-    Atom, FutureExt, InOrder, Notify, Signal, Slot, StreamExt, mpsc, oneshot, watch,
-};
-use nanocode_tool_contracts::{CellGate, ToolProcessTraceWire, ToolReceipt};
-use nanocode_trace::{Instrument, Span, field::Empty, info_span, warn};
-use serde_json::{Value, json, value::RawValue};
-
-use crate::{
-    CodeModeToolObservation, CodeModeToolset, ToolContext, ToolOutput, ToolOutputBody,
-    ToolOutputContent,
-    code_mode_spec::{
-        self as spec, COMPLETED_STATUS, EXEC_PRAGMA_PREFIX, NOTHING_YET, RUNNING_FOR,
-        RUNNING_OUTPUT, RUNNING_STATUS, SILENT_SINCE_YIELD, STILL_RUNNING,
-    },
-    embedded::OwnedToolContext,
-    sim::{Mutation, mutated},
-};
-
-pub use crate::embedded::{
-    CodeModeCell, CodeModeExecution, CodeModeNotification, CodeModeObserver, CodeModeUpdate,
-    NestedToolCall,
-};
-pub use local::LocalCells;
-pub use nanocode_cell_journal::JournalEntry;
-#[cfg(target_family = "wasm")]
-pub use nanocode_code_mode_engine::DEFAULT_INTERRUPT_CHECKS;
-pub use nanocode_code_mode_engine::{
-    SnapshotStore, bytes, cell_memory, set_cell_memory, set_interrupt_checks, set_snapshot_store,
-};
-pub use replay::{
-    CELL_JOURNAL_DROPPED, CELL_JOURNAL_VERSION, CellHold, CellJournal, CellJournalHeader,
-    CellJournalSink, CellJournalState, CellJournalUpdate, CellJournals, JournaledCall,
-    JournaledCallState, MovedCells, PendingRestore,
-};
-pub use spec::{
-    exec_spec, exec_spec_budgeted, exec_spec_with, exec_spec_yielding, source_budgeted,
-    source_with_options, source_yielding, wait_budgeted, wait_spec, wait_spec_with,
-    wait_spec_yielding, wait_yielding,
-};
-
-use replay::{CellLife, CellRecord, CellStatus, ReplayPlan, Restored};
-
 #[cfg(not(target_family = "wasm"))]
 type CallFuture<'a> = nanocode_sync::future::BoxFuture<'a, CompletedNestedCall>;
 #[cfg(target_family = "wasm")]
@@ -65,7 +49,6 @@ type CallFuture<'a> = nanocode_sync::future::LocalBoxFuture<'a, CompletedNestedC
 type FlushFuture = nanocode_sync::future::BoxFuture<'static, ()>;
 #[cfg(target_family = "wasm")]
 type FlushFuture = nanocode_sync::future::LocalBoxFuture<'static, ()>;
-
 const OBSERVER_YIELD_GRACE: Duration = Duration::from_secs(1);
 const MIN_YIELD_FOR_OBSERVER_GRACE: Duration = Duration::from_secs(10);
 const CELL_RUNNING: u8 = 0;
@@ -81,53 +64,41 @@ const STREAMED_OUTPUT_BYTES: usize = 64 * 1024;
 const TERMINATED_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_BOUNDED_WAIT_MS: u64 = 180_000;
 const BOUNDED_GRACE_MS: u64 = 2_000;
-
 #[cfg(not(target_family = "wasm"))]
 fn spawn(future: impl Future<Output = ()> + Send + 'static) {
     nanocode_platform::spawn(future);
 }
-
 #[cfg(target_family = "wasm")]
 fn spawn(future: impl Future<Output = ()> + 'static) {
     nanocode_platform::spawn_local(future);
 }
-
 async fn maybe_fut<F: Future>(fut: Option<F>) -> F::Output {
     match fut {
         Some(f) => f.await,
         None => std::future::pending().await,
     }
 }
-
 fn elapsed_ns(since: Instant) -> u64 {
     u64::try_from(elapsed(since).as_nanos()).unwrap_or(u64::MAX)
 }
-
 fn ns_between(later: Instant, earlier: Instant) -> u64 {
     u64::try_from(later.duration_since(earlier).as_nanos()).unwrap_or(u64::MAX)
 }
-
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
-
 fn record_elapsed(field: &'static str, since: Instant) {
     Span::current().record(field, elapsed_ns(since));
 }
-
 fn record_span_outcome(span: &Span, ok: bool, since: Instant) {
     span.record("status", if ok { "completed" } else { "failed" });
     span.record("otel.status_code", if ok { "OK" } else { "ERROR" });
     span.record("duration_ns", elapsed_ns(since));
 }
-
 fn with_image_reader(metadata: &[Arc<Value>]) -> Vec<Arc<Value>> {
     let mut tools = metadata.to_vec();
     if let Some((i, field)) = tools.iter().enumerate().find_map(|(i, tool)| {
-        let name = tool
-            .get("tool_name")
-            .or_else(|| tool.get("name"))
-            .and_then(Value::as_str)?;
+        let name = tool.get("tool_name").or_else(|| tool.get("name")).and_then(Value::as_str)?;
         let field = crate::code_mode_description::image_reader(name)?;
         if tool
             .get("input_schema")
@@ -143,12 +114,7 @@ fn with_image_reader(metadata: &[Arc<Value>]) -> Vec<Arc<Value>> {
     }
     tools
 }
-
-fn request_flush(
-    record: Option<&Arc<CellRecord>>,
-    flushing: &mut Option<FlushFuture>,
-    again: &mut bool,
-) {
+fn request_flush(record: Option<&Arc<CellRecord>>, flushing: &mut Option<FlushFuture>, again: &mut bool) {
     let Some(record) = record.filter(|r| r.persistence.is_some()) else {
         return;
     };
@@ -159,7 +125,6 @@ fn request_flush(
     let record = Arc::clone(record);
     *flushing = Some(Box::pin(async move { record.flush().await }));
 }
-
 async fn persist_observer(record: &Arc<CellRecord>) {
     record.register_observer();
     if mutated(Mutation::ObserverSaveHeld) {
@@ -168,7 +133,6 @@ async fn persist_observer(record: &Arc<CellRecord>) {
         record.queue_persist();
     }
 }
-
 #[derive(Clone, Copy, Debug)]
 pub struct CellGuard {
     pub calls_per_tool: u64,
@@ -176,24 +140,20 @@ pub struct CellGuard {
     pub failing_streak: usize,
     pub failing_stall: Duration,
 }
-
 #[derive(Clone, Copy)]
 struct Limits {
     nested: usize,
     guard: Option<CellGuard>,
 }
-
 struct NestedCatalog {
     metadata: Arc<[Arc<Value>]>,
     encoded: Arc<CellTools>,
 }
-
 impl NestedCatalog {
     fn encodes(&self, metadata: &Arc<[Arc<Value>]>) -> bool {
         Arc::ptr_eq(&self.metadata, metadata) || *self.metadata == **metadata
     }
 }
-
 pub struct CodeModeRuntime {
     cells: Arc<Atom<CellRegistry>>,
     stored: Arc<Atom<HashMap<String, Arc<RawValue>>>>,
@@ -208,7 +168,6 @@ pub struct CodeModeRuntime {
     wait_yield: Duration,
     catalog: Arc<Atom<Option<Arc<NestedCatalog>>>>,
 }
-
 #[derive(Clone)]
 pub struct CodeModeControl {
     current_turn: Arc<AtomicU64>,
@@ -218,7 +177,6 @@ pub struct CodeModeControl {
     host: Arc<Slot<Worker>>,
     catalog: Arc<Atom<Option<Arc<NestedCatalog>>>>,
 }
-
 async fn spawn_worker() -> Result<Worker, String> {
     let started = now();
     let span = info_span!(
@@ -229,7 +187,6 @@ async fn spawn_worker() -> Result<Worker, String> {
     record_span_outcome(&span, res.is_ok(), started);
     res
 }
-
 #[derive(Clone)]
 struct CellRegistry {
     next_cell_id: u64,
@@ -237,36 +194,27 @@ struct CellRegistry {
     finished: BTreeMap<String, CellJournals>,
     admission_epoch: u64,
 }
-
 impl CellRegistry {
     fn admits(&self, epoch: u64) -> bool {
         self.admission_epoch == epoch || mutated(Mutation::AdmitsStale)
     }
-
     fn fence(&mut self) {
-        self.admission_epoch = self
-            .admission_epoch
-            .checked_add(1)
-            .expect("admission epochs fit in u64");
+        self.admission_epoch = self.admission_epoch.checked_add(1).expect("admission epochs fit in u64");
     }
-
     const fn allocate_cell_id(&mut self) -> u64 {
         let id = self.next_cell_id;
         self.next_cell_id = self.next_cell_id.saturating_add(1);
         id
     }
 }
-
 struct ObsLock {
     slot: Slot<CellObservationState>,
     notify: Notify,
 }
-
 struct ObsGuard<'a> {
     lock: &'a ObsLock,
     state: Option<CellObservationState>,
 }
-
 impl Drop for ObsGuard<'_> {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
@@ -275,7 +223,6 @@ impl Drop for ObsGuard<'_> {
         }
     }
 }
-
 impl ObsLock {
     fn new(state: CellObservationState) -> Self {
         Self {
@@ -283,7 +230,6 @@ impl ObsLock {
             notify: Notify::new(),
         }
     }
-
     async fn lock(&self) -> ObsGuard<'_> {
         loop {
             let notified = self.notify.notified();
@@ -297,7 +243,6 @@ impl ObsLock {
         }
     }
 }
-
 struct LiveCell {
     tools: Arc<dyn CodeModeToolset>,
     id: u64,
@@ -313,15 +258,12 @@ struct LiveCell {
     relay: Slot<(Arc<Notify>, Arc<Signal>)>,
     record: Option<Arc<CellRecord>>,
 }
-
 struct Fire(Arc<Signal>);
-
 impl Drop for Fire {
     fn drop(&mut self) {
         self.0.fire();
     }
 }
-
 struct CellObservationState {
     updates: mpsc::UnboundedReceiver<CellUpdate>,
     replay: VecDeque<CellUpdate>,
@@ -335,14 +277,12 @@ struct CellObservationState {
     yielded: bool,
     truncated: bool,
 }
-
 struct RunningCall {
     call_id: String,
     input: Arc<Value>,
     name: String,
     started: Instant,
 }
-
 #[derive(Default)]
 struct ObservationBuffer {
     content: Vec<ToolOutputContent>,
@@ -354,7 +294,6 @@ struct ObservationBuffer {
     latest: Option<(String, String)>,
     abandoned: Vec<String>,
 }
-
 enum CellUpdate {
     Started {
         call_id: String,
@@ -378,13 +317,10 @@ enum CellUpdate {
     ScriptFailed(String),
     HostFailed(String),
 }
-
 struct NoopObserver;
-
 impl CodeModeObserver for NoopObserver {
     fn update(&mut self, _: CodeModeUpdate<'_>) {}
 }
-
 struct CompletedNestedCall {
     id: u64,
     input: Arc<Value>,
@@ -393,7 +329,6 @@ struct CompletedNestedCall {
     receipts: Vec<Arc<dyn ToolReceipt>>,
     encoded: Option<String>,
 }
-
 struct ObservedNestedCall {
     id: u64,
     call: NestedToolCall,
@@ -402,7 +337,6 @@ struct ObservedNestedCall {
     logged: bool,
     receipts: Vec<Arc<dyn ToolReceipt>>,
 }
-
 struct PendingCall {
     call_id: String,
     name: String,
@@ -411,20 +345,14 @@ struct PendingCall {
     started_after_ns: u64,
     logged: bool,
 }
-
 struct UnloggedCalls {
     parent_call_id: String,
     counts: HashMap<String, u64>,
     updates: mpsc::UnboundedSender<CellUpdate>,
 }
-
 impl Drop for UnloggedCalls {
     fn drop(&mut self) {
-        let mut counts: Vec<_> = self
-            .counts
-            .drain()
-            .filter(|(_, c)| *c > LOGGED_PER_TOOL)
-            .collect();
+        let mut counts: Vec<_> = self.counts.drain().filter(|(_, c)| *c > LOGGED_PER_TOOL).collect();
         counts.sort();
         for (name, count) in counts {
             let text = format!(
@@ -439,7 +367,6 @@ impl Drop for UnloggedCalls {
         }
     }
 }
-
 struct CellWatch {
     guard: Option<CellGuard>,
     refused: usize,
@@ -449,13 +376,11 @@ struct CellWatch {
     noted: bool,
     stall: Option<Instant>,
 }
-
 enum Watched {
     Quiet,
     Note(String),
     Stop(String),
 }
-
 impl CellWatch {
     const fn new(guard: Option<CellGuard>) -> Self {
         Self {
@@ -468,7 +393,6 @@ impl CellWatch {
             stall: None,
         }
     }
-
     fn settled(&mut self, call: &NestedToolCall, at: Instant) -> Watched {
         let Some(guard) = self.guard else {
             return Watched::Quiet;
@@ -485,16 +409,9 @@ impl CellWatch {
         let code = value
             .get("code")
             .and_then(Value::as_str)
-            .filter(|c| {
-                !c.is_empty()
-                    && c.len() <= 40
-                    && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-            })
+            .filter(|c| !c.is_empty() && c.len() <= 40 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
             .unwrap_or("failed");
-        *self
-            .failed
-            .entry((call.name.clone(), code.to_owned()))
-            .or_default() += 1;
+        *self.failed.entry((call.name.clone(), code.to_owned())).or_default() += 1;
         if code == CALL_LIMIT {
             self.refused += 1;
             if self.refused >= guard.refused_before_stop {
@@ -530,27 +447,21 @@ impl CellWatch {
             guard.failing_stall.as_secs()
         ))
     }
-
     fn stalled(&self) -> String {
         let stall = self.guard.map_or(0, |g| g.failing_stall.as_secs());
-        format!(
-            "This cell ran {stall} seconds after its nested calls kept failing without one succeeding, so it was stopped."
-        )
+        format!("This cell ran {stall} seconds after its nested calls kept failing without one succeeding, so it was stopped.")
     }
 }
-
 #[derive(Clone, Copy)]
 enum Nested {
     Run,
     Recover,
     Refuse(u64),
 }
-
 struct PendingCallReceipts {
     calls: BTreeMap<u64, PendingCall>,
     updates: mpsc::UnboundedSender<CellUpdate>,
 }
-
 impl Drop for PendingCallReceipts {
     fn drop(&mut self) {
         let message = "Code Mode cell ended before the tool returned; execution outcome unknown";
@@ -569,20 +480,17 @@ impl Drop for PendingCallReceipts {
                 metadata: None,
                 settled_after_script: true,
             };
-            let _ = self
-                .updates
-                .send(CellUpdate::NestedCall(ObservedNestedCall {
-                    id,
-                    call,
-                    process_trace: None,
-                    delivered: false,
-                    logged: p.logged,
-                    receipts: Vec::new(),
-                }));
+            let _ = self.updates.send(CellUpdate::NestedCall(ObservedNestedCall {
+                id,
+                call,
+                process_trace: None,
+                delivered: false,
+                logged: p.logged,
+                receipts: Vec::new(),
+            }));
         }
     }
 }
-
 enum CellTerminal {
     Completed(HashMap<String, Arc<RawValue>>),
     ScriptFailed(String, HashMap<String, Arc<RawValue>>),
@@ -590,7 +498,6 @@ enum CellTerminal {
     Diverged(String),
     Stopped(String),
 }
-
 struct CellLaunch {
     id: u64,
     turn_id: u64,
@@ -605,7 +512,6 @@ struct CellLaunch {
     limits: Limits,
     journaling: Option<(Arc<CellRecord>, Option<ReplayPlan>)>,
 }
-
 impl CodeModeRuntime {
     pub fn new_with_turn(current_turn: Arc<AtomicU64>) -> Self {
         Self {
@@ -631,7 +537,6 @@ impl CodeModeRuntime {
             catalog: Arc::default(),
         }
     }
-
     fn preemption(&self) -> Preemption {
         Preemption {
             signal: self.preempt.subscribe(),
@@ -640,22 +545,15 @@ impl CodeModeRuntime {
             consumed: Arc::clone(&self.preempt_consumed),
         }
     }
-
     fn cell_tools(&self, metadata: &Arc<[Arc<Value>]>) -> Result<Arc<CellTools>, String> {
-        static LIVE: std::sync::LazyLock<Atom<Vec<Weak<NestedCatalog>>>> =
-            std::sync::LazyLock::new(Atom::default);
-        if let Some(encoded) = self.catalog.read(|c| {
-            c.as_ref()
-                .filter(|c| c.encodes(metadata))
-                .map(|c| Arc::clone(&c.encoded))
-        }) {
+        static LIVE: std::sync::LazyLock<Atom<Vec<Weak<NestedCatalog>>>> = std::sync::LazyLock::new(Atom::default);
+        if let Some(encoded) = self
+            .catalog
+            .read(|c| c.as_ref().filter(|c| c.encodes(metadata)).map(|c| Arc::clone(&c.encoded)))
+        {
             return Ok(encoded);
         }
-        let catalog = match LIVE.read(|live| {
-            live.iter()
-                .filter_map(Weak::upgrade)
-                .find(|c| c.encodes(metadata))
-        }) {
+        let catalog = match LIVE.read(|live| live.iter().filter_map(Weak::upgrade).find(|c| c.encodes(metadata))) {
             Some(c) => c,
             None => {
                 let c = Arc::new(NestedCatalog {
@@ -674,55 +572,44 @@ impl CodeModeRuntime {
         self.catalog.set(Some(catalog));
         Ok(encoded)
     }
-
     pub const fn set_nested_call_limit(&mut self, limit: usize) {
         self.limits.nested = limit;
     }
-
     pub const fn set_cell_guard(&mut self, guard: CellGuard) {
         self.limits.guard = Some(guard);
     }
-
     pub const fn set_default_yield(&mut self, after: Duration) {
         self.exec_yield = after;
         self.wait_yield = after;
     }
-
     pub const fn set_exec_yield(&mut self, after: Duration) {
         self.exec_yield = after;
     }
-
     #[must_use]
     pub fn with_journals(mut self, journals: CellJournals) -> Self {
         self.journals = Some(journals);
         self
     }
-
     fn with_stored(mut self, stored: Arc<Atom<HashMap<String, Arc<RawValue>>>>) -> Self {
         self.stored = stored;
         self
     }
-
     pub fn set_journals(&mut self, journals: CellJournals) {
         self.journals = Some(journals);
     }
-
     #[must_use]
     pub const fn journals(&self) -> Option<&CellJournals> {
         self.journals.as_ref()
     }
-
     #[must_use]
     pub fn with_prelude(mut self, prelude: impl Into<Arc<str>>) -> Self {
         self.prelude = Some(prelude.into());
         self
     }
-
     #[must_use]
     pub fn quiet(&self) -> bool {
         self.cells.read(|r| r.live_cells.is_empty())
     }
-
     pub fn control(&self) -> CodeModeControl {
         CodeModeControl {
             current_turn: Arc::clone(&self.current_turn),
@@ -733,7 +620,6 @@ impl CodeModeRuntime {
             catalog: Arc::clone(&self.catalog),
         }
     }
-
     pub async fn adopt(&self, tools: Arc<dyn CodeModeToolset>, context: &OwnedToolContext) {
         let Some(journals) = &self.journals else {
             return;
@@ -771,9 +657,7 @@ impl CodeModeRuntime {
                 journals.keep_dormant(journal, &restored);
                 continue;
             }
-            if let Some(Err(cell)) =
-                self.revive(&tools, context, journals, journal, &restored, turn, epoch)
-            {
+            if let Some(Err(cell)) = self.revive(&tools, context, journals, journal, &restored, turn, epoch) {
                 refused.push(cell);
             }
         }
@@ -781,12 +665,9 @@ impl CodeModeRuntime {
             cell.join().await;
         }
     }
-
     fn bump_cell_id(&self, cell_id: u64) {
-        self.cells
-            .update(|r| r.next_cell_id = r.next_cell_id.max(cell_id.saturating_add(1)));
+        self.cells.update(|r| r.next_cell_id = r.next_cell_id.max(cell_id.saturating_add(1)));
     }
-
     fn restore_stored(&self, journals: &CellJournals, session_id: &str) {
         let Some(restored) = journals.take_stored(session_id) else {
             return;
@@ -797,7 +678,6 @@ impl CodeModeRuntime {
             }
         });
     }
-
     #[allow(clippy::too_many_arguments)]
     fn revive(
         &self,
@@ -815,9 +695,7 @@ impl CodeModeRuntime {
         let cell_id = journal.cell_id;
         let cell_context = OwnedToolContext {
             call_id: journal.origin_call_id.clone(),
-            output_token_budget: journal
-                .max_output_tokens
-                .unwrap_or(context.output_token_budget),
+            output_token_budget: journal.max_output_tokens.unwrap_or(context.output_token_budget),
             cell_gate: None,
             deferred_output: false,
             ..context.clone()
@@ -858,10 +736,7 @@ impl CodeModeRuntime {
             gate: None,
         });
         journals.register(&record);
-        let completed = if journal.finished
-            && journal.origin_call_id == context.call_id
-            && !mutated(Mutation::DropReplayedCalls)
-        {
+        let completed = if journal.finished && journal.origin_call_id == context.call_id && !mutated(Mutation::DropReplayedCalls) {
             completed_calls(&journal)
         } else {
             Vec::new()
@@ -888,18 +763,9 @@ impl CodeModeRuntime {
             limits: self.limits,
             journaling: Some((record, Some(plan))),
         }));
-        Some(
-            self.register_cell(cell, epoch, true)
-                .inspect(|cell| cell.yielded()),
-        )
+        Some(self.register_cell(cell, epoch, true).inspect(|cell| cell.yielded()))
     }
-
-    fn register_cell(
-        &self,
-        cell: Arc<LiveCell>,
-        epoch: u64,
-        restored: bool,
-    ) -> Result<Arc<LiveCell>, Arc<LiveCell>> {
+    fn register_cell(&self, cell: Arc<LiveCell>, epoch: u64, restored: bool) -> Result<Arc<LiveCell>, Arc<LiveCell>> {
         let admitted = self.cells.update(|r| {
             if restored {
                 r.next_cell_id = r.next_cell_id.max(cell.id.saturating_add(1));
@@ -917,36 +783,23 @@ impl CodeModeRuntime {
         cell.request_terminate();
         Err(cell)
     }
-
     fn find_recorded_cell(&self, call_id: &str) -> Option<Arc<LiveCell>> {
         self.cells.read(|r| {
             r.live_cells
                 .values()
                 .find(|c| {
-                    c.record.as_ref().is_some_and(|rec| {
-                        rec.origin_call_id == call_id
-                            || rec.status(|s| s.observer_call_id.as_deref() == Some(call_id))
-                    })
+                    c.record
+                        .as_ref()
+                        .is_some_and(|rec| rec.origin_call_id == call_id || rec.status(|s| s.observer_call_id.as_deref() == Some(call_id)))
                 })
                 .cloned()
         })
     }
-
     #[must_use]
     pub fn never_recorded(&self, session_id: &str, call_id: &str) -> bool {
-        self.journals
-            .as_ref()
-            .is_some_and(|j| j.never_recorded(session_id, call_id))
-            && self.find_recorded_cell(call_id).is_none()
+        self.journals.as_ref().is_some_and(|j| j.never_recorded(session_id, call_id)) && self.find_recorded_cell(call_id).is_none()
     }
-
-    async fn finish_observation(
-        &self,
-        cell: &Arc<LiveCell>,
-        mut execution: CodeModeExecution,
-        running: bool,
-        secure: bool,
-    ) -> CodeModeExecution {
+    async fn finish_observation(&self, cell: &Arc<LiveCell>, mut execution: CodeModeExecution, running: bool, secure: bool) -> CodeModeExecution {
         if running {
             if secure {
                 cell.yielded();
@@ -963,7 +816,6 @@ impl CodeModeRuntime {
         });
         execution
     }
-
     pub async fn recover_with_updates(
         &self,
         tools: Arc<dyn CodeModeToolset>,
@@ -993,20 +845,14 @@ impl CodeModeRuntime {
         let record = cell.record.clone()?;
         let claim = cell.begin_observation().await?;
         let (yield_ms, persisted_since) = record.update(|s| {
-            let obs_yield = s
-                .observer_yield_ms
-                .filter(|_| s.observer_call_id.as_deref() == Some(call_id));
+            let obs_yield = s.observer_yield_ms.filter(|_| s.observer_call_id.as_deref() == Some(call_id));
             let persisted = s
                 .observer_since_ms
                 .filter(|_| match s.observer_call_id.as_deref() {
                     Some(obs) => obs == call_id,
                     None => record.origin_call_id == call_id,
                 })
-                .or_else(|| {
-                    (record.origin_call_id == call_id)
-                        .then_some(record.started_at_ms)
-                        .flatten()
-                });
+                .or_else(|| (record.origin_call_id == call_id).then_some(record.started_at_ms).flatten());
             let since = persisted.unwrap_or_else(replay::wall_ms);
             s.observer_call_id = Some(call_id.to_owned());
             s.observer_yield_ms = obs_yield;
@@ -1019,8 +865,7 @@ impl CodeModeRuntime {
             )
         });
         persist_observer(&record).await;
-        cell.turn_id
-            .store(self.current_turn.load(Ordering::Acquire), Ordering::Release);
+        cell.turn_id.store(self.current_turn.load(Ordering::Acquire), Ordering::Release);
         cell.tools.cell_observed(&cell.origin_call_id, true);
         let preempt = self
             .journals
@@ -1042,22 +887,11 @@ impl CodeModeRuntime {
                 observer,
             )
             .await;
-        Some(
-            self.finish_observation(&cell, execution, running, true)
-                .await,
-        )
+        Some(self.finish_observation(&cell, execution, running, true).await)
     }
-
-    pub async fn execute(
-        &self,
-        source: &str,
-        tools: Arc<dyn CodeModeToolset>,
-        context: OwnedToolContext,
-    ) -> CodeModeExecution {
-        self.execute_with_updates(source, tools, context, &mut NoopObserver)
-            .await
+    pub async fn execute(&self, source: &str, tools: Arc<dyn CodeModeToolset>, context: OwnedToolContext) -> CodeModeExecution {
+        self.execute_with_updates(source, tools, context, &mut NoopObserver).await
     }
-
     pub async fn execute_with_updates(
         &self,
         source: &str,
@@ -1082,7 +916,6 @@ impl CodeModeRuntime {
         finish_cell_span(&span, &execution, started);
         execution
     }
-
     async fn execute_inner(
         &self,
         source: &str,
@@ -1097,13 +930,10 @@ impl CodeModeRuntime {
             Ok(s) => s,
             Err(m) => return failed_execution(started_at, &m),
         };
-        let budget = source
-            .max_output_tokens
-            .unwrap_or(crate::contract::DEFAULT_TOOL_OUTPUT_TOKENS);
+        let budget = source.max_output_tokens.unwrap_or(crate::contract::DEFAULT_TOOL_OUTPUT_TOKENS);
         Span::current().record("output.max_tokens", budget);
         let context = context.with_output_token_budget(budget);
         let turn_id = context.turn_id.clone();
-
         let held = crate::sim::hold_admission();
         if let Some(j) = &self.journals {
             j.load(&context.session_id).await;
@@ -1119,10 +949,7 @@ impl CodeModeRuntime {
             j.release_finished(&context.session_id).await;
         }
         let yield_ms = source.yield_time_ms;
-        let cell = match self
-            .admit(source, tools, context, (epoch, started_at))
-            .await
-        {
+        let cell = match self.admit(source, tools, context, (epoch, started_at)).await {
             Ok(c) => c,
             Err(refused) => return refused,
         };
@@ -1139,10 +966,8 @@ impl CodeModeRuntime {
             )
             .await;
         Span::current().record("running", running);
-        self.finish_observation(&cell, execution, running, true)
-            .await
+        self.finish_observation(&cell, execution, running, true).await
     }
-
     async fn admit(
         &self,
         source: ParsedExecSource,
@@ -1153,9 +978,7 @@ impl CodeModeRuntime {
         let budget = context.output_token_budget;
         let stored = HashMap::clone(&self.stored.get());
         let metadata = tools.shared_nested_tool_metadata();
-        let catalog = self
-            .cell_tools(&metadata)
-            .map_err(|m| failed_execution(started_at, &m))?;
+        let catalog = self.cell_tools(&metadata).map_err(|m| failed_execution(started_at, &m))?;
         let cell_id = self.allocate_cell_id(&context.session_id);
         Span::current().record("cell.id", cell_id);
         let record = self.journals.as_ref().map(|j| {
@@ -1204,21 +1027,12 @@ impl CodeModeRuntime {
             Ok(cell) => Ok(cell),
             Err(cell) => {
                 cell.join().await;
-                Err(terminated_execution(
-                    cell.tools.as_ref(),
-                    started_at,
-                    budget,
-                ))
+                Err(terminated_execution(cell.tools.as_ref(), started_at, budget))
             }
         }
     }
-
     fn allocate_cell_id(&self, session_id: &str) -> u64 {
-        let Some(journals) = self
-            .journals
-            .as_ref()
-            .filter(|_| !mutated(Mutation::CancelReusesCellId))
-        else {
+        let Some(journals) = self.journals.as_ref().filter(|_| !mutated(Mutation::CancelReusesCellId)) else {
             return self.cells.update(CellRegistry::allocate_cell_id);
         };
         loop {
@@ -1235,18 +1049,10 @@ impl CodeModeRuntime {
             }
         }
     }
-
     pub async fn wait(&self, input: &str, context: ToolContext<'_>) -> CodeModeExecution {
-        self.wait_with_updates(input, context, &mut NoopObserver)
-            .await
+        self.wait_with_updates(input, context, &mut NoopObserver).await
     }
-
-    pub async fn wait_with_updates(
-        &self,
-        input: &str,
-        context: ToolContext<'_>,
-        observer: &mut dyn CodeModeObserver,
-    ) -> CodeModeExecution {
+    pub async fn wait_with_updates(&self, input: &str, context: ToolContext<'_>, observer: &mut dyn CodeModeObserver) -> CodeModeExecution {
         let started = now();
         let span = info_span!(
             target: "nanocode_code_mode", "code_mode.wait",
@@ -1256,24 +1062,14 @@ impl CodeModeRuntime {
             nested.busy_ns = Empty, nested.max_concurrent = Empty,
             running = Empty, status = Empty, duration_ns = Empty,
         );
-        let execution = self
-            .wait_inner(input, context, observer, started)
-            .instrument(span.clone())
-            .await;
+        let execution = self.wait_inner(input, context, observer, started).instrument(span.clone()).await;
         if let Some(cell) = &execution.cell {
             span.record("running", cell.running);
         }
         finish_cell_span(&span, &execution, started);
         execution
     }
-
-    async fn wait_inner(
-        &self,
-        input: &str,
-        context: ToolContext<'_>,
-        observer: &mut dyn CodeModeObserver,
-        started_at: Instant,
-    ) -> CodeModeExecution {
+    async fn wait_inner(&self, input: &str, context: ToolContext<'_>, observer: &mut dyn CodeModeObserver, started_at: Instant) -> CodeModeExecution {
         let call_id = context.call_id();
         let preempt = self.preemption();
         let (args, cell_id) = match spec::wait_arguments(input) {
@@ -1295,13 +1091,9 @@ impl CodeModeRuntime {
         };
         span.record("session.id", cell.session_id.as_str());
         span.record("tool.call_id", cell.origin_call_id.as_str());
-        cell.turn_id
-            .store(self.current_turn.load(Ordering::Acquire), Ordering::Release);
+        cell.turn_id.store(self.current_turn.load(Ordering::Acquire), Ordering::Release);
         let Some(claim) = cell.begin_observation().await else {
-            return failed_execution(
-                started_at,
-                &format!("exec cell {cell_id} already has an active observer"),
-            );
+            return failed_execution(started_at, &format!("exec cell {cell_id} already has an active observer"));
         };
         cell.tools.cell_observed(&cell.origin_call_id, true);
         if let Some(record) = &cell.record {
@@ -1330,10 +1122,8 @@ impl CodeModeRuntime {
                 observer,
             )
             .await;
-        self.finish_observation(&cell, execution, running, !args.terminate)
-            .await
+        self.finish_observation(&cell, execution, running, !args.terminate).await
     }
-
     async fn remove_and_join(&self, cell: &Arc<LiveCell>) {
         let journals = match (&self.journals, &cell.record) {
             (Some(j), Some(r)) => {
@@ -1347,59 +1137,41 @@ impl CodeModeRuntime {
         };
         self.cells.update(|r| {
             if let Some(j) = journals {
-                r.finished
-                    .entry(cell.session_id.clone())
-                    .or_insert_with(|| j.clone());
+                r.finished.entry(cell.session_id.clone()).or_insert_with(|| j.clone());
             }
-            if r.live_cells
-                .get(&cell.id)
-                .is_some_and(|reg| Arc::ptr_eq(reg, cell))
-            {
+            if r.live_cells.get(&cell.id).is_some_and(|reg| Arc::ptr_eq(reg, cell)) {
                 r.live_cells.remove(&cell.id);
             }
         });
         cell.join().await;
     }
 }
-
 fn retired(cells: &Atom<CellRegistry>, session_id: &str, journals: &CellJournals) {
     cells.update(|r| {
-        r.finished
-            .entry(session_id.to_owned())
-            .or_insert_with(|| journals.clone());
+        r.finished.entry(session_id.to_owned()).or_insert_with(|| journals.clone());
     });
 }
-
 fn retire_cell(cells: &Atom<CellRegistry>, cell: &LiveCell) {
     if let Some(j) = cell.retire() {
         retired(cells, &cell.session_id, &j);
     }
 }
-
 fn completed_calls(journal: &CellJournal) -> Vec<NestedToolCall> {
-    let (mut counts, mut pending, mut completed) =
-        (HashMap::new(), HashMap::new(), BTreeMap::new());
+    let (mut counts, mut pending, mut completed) = (HashMap::new(), HashMap::new(), BTreeMap::new());
     for entry in &journal.entries {
         match entry {
-            JournalEntry::Call {
-                id, name, input, ..
-            } => {
+            JournalEntry::Call { id, name, input, .. } => {
                 let count = counts.entry(name).or_insert(0_u64);
                 *count += 1;
                 if *count <= LOGGED_PER_TOOL {
                     pending.insert(*id, (name, input));
                 }
             }
-            JournalEntry::Result {
-                id,
-                encoded,
-                success,
-            } => {
+            JournalEntry::Result { id, encoded, success } => {
                 if let Some((name, input)) = pending.remove(id)
                     && let Ok(result) = serde_json::from_str(encoded)
                 {
-                    let output = serde_json::from_str(encoded)
-                        .unwrap_or_else(|_| ToolOutputBody::Text(encoded.clone()));
+                    let output = serde_json::from_str(encoded).unwrap_or_else(|_| ToolOutputBody::Text(encoded.clone()));
                     completed.insert(
                         *id,
                         NestedToolCall {
@@ -1422,14 +1194,12 @@ fn completed_calls(journal: &CellJournal) -> Vec<NestedToolCall> {
     }
     completed.into_values().collect()
 }
-
 fn finish_cell_span(span: &Span, execution: &CodeModeExecution, started: Instant) {
     record_span_outcome(span, execution.success, started);
     let (busy_ns, max_concurrent) = nested_overlap(&execution.nested_calls);
     span.record("nested.busy_ns", busy_ns);
     span.record("nested.max_concurrent", max_concurrent);
 }
-
 pub(crate) fn nested_overlap(calls: &[NestedToolCall]) -> (u64, u64) {
     let ends_first = mutated(Mutation::NestedEndsFirst);
     let starts_first = mutated(Mutation::NestedStartsFirst);
@@ -1465,7 +1235,6 @@ pub(crate) fn nested_overlap(calls: &[NestedToolCall]) -> (u64, u64) {
     }
     (busy_ns, max_c)
 }
-
 fn observer_yield_timeout(yield_time: Duration) -> Duration {
     if yield_time >= MIN_YIELD_FOR_OBSERVER_GRACE {
         yield_time.saturating_add(OBSERVER_YIELD_GRACE)
@@ -1473,24 +1242,18 @@ fn observer_yield_timeout(yield_time: Duration) -> Duration {
         yield_time
     }
 }
-
 impl CodeModeControl {
     #[must_use]
     pub fn quiet(&self) -> bool {
         self.cells.read(|r| r.live_cells.is_empty())
     }
-
     pub fn preempt_turn(&self) {
         let turn = self.current_turn.load(Ordering::Acquire);
-        self.preempt
-            .send_modify(|g| *g = (turn, g.1.wrapping_add(1)));
+        self.preempt.send_modify(|g| *g = (turn, g.1.wrapping_add(1)));
     }
-
     pub fn settle_preempt(&self) {
-        self.preempt_consumed
-            .store(self.preempt.borrow().1, Ordering::Release);
+        self.preempt_consumed.store(self.preempt.borrow().1, Ordering::Release);
     }
-
     pub fn begin_turn(&self) {
         if !mutated(Mutation::TurnKeepsCatalog) {
             self.catalog.set(None);
@@ -1499,12 +1262,7 @@ impl CodeModeControl {
             spawn(j.forget_finished(&sid));
         }
     }
-
-    pub async fn detach_turn(
-        &self,
-        turn_id: u64,
-        sink: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
-    ) {
+    pub async fn detach_turn(&self, turn_id: u64, sink: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send)) {
         let cells: Vec<_> = self.cells.read(|r| {
             r.live_cells
                 .values()
@@ -1516,12 +1274,7 @@ impl CodeModeControl {
             cell.detach(sink(&cell.origin_call_id));
         }
     }
-
-    async fn stop_cells(
-        &self,
-        cells: Vec<Arc<LiveCell>>,
-        mut observer: Option<&mut dyn CodeModeObserver>,
-    ) {
+    async fn stop_cells(&self, cells: Vec<Arc<LiveCell>>, mut observer: Option<&mut dyn CodeModeObserver>) {
         for cell in &cells {
             retire_cell(&self.cells, cell);
             cell.request_terminate();
@@ -1533,21 +1286,17 @@ impl CodeModeControl {
             }
         }
     }
-
     pub async fn terminate_turn(&self, turn_id: u64, observer: Option<&mut dyn CodeModeObserver>) {
         crate::sim::admission_released().await;
         let cells = self.cells.update(|r| {
             r.fence();
             r.live_cells
-                .extract_if(.., |_, cell| {
-                    cell.turn_id.load(Ordering::Acquire) == turn_id
-                })
+                .extract_if(.., |_, cell| cell.turn_id.load(Ordering::Acquire) == turn_id)
                 .map(|(_, cell)| cell)
                 .collect()
         });
         self.stop_cells(cells, observer).await;
     }
-
     pub async fn terminate_all(&self, observer: Option<&mut dyn CodeModeObserver>) {
         let cells: Vec<_> = self
             .cells
@@ -1563,13 +1312,11 @@ impl CodeModeControl {
         }
     }
 }
-
 struct ParsedExecSource {
     code: String,
     yield_time_ms: Option<u64>,
     max_output_tokens: Option<usize>,
 }
-
 fn parse_exec_source(input: &str) -> Result<ParsedExecSource, String> {
     if input.trim().is_empty() {
         return Err(
@@ -1598,29 +1345,17 @@ fn parse_exec_source(input: &str) -> Result<ParsedExecSource, String> {
     if directive.is_empty() {
         return Err(expected.into());
     }
-    let value: Value = serde_json::from_str(directive).map_err(|e| {
-        format!("exec pragma must be valid JSON with supported fields `yield_time_ms` and `max_output_tokens`: {e}")
-    })?;
+    let value: Value = serde_json::from_str(directive)
+        .map_err(|e| format!("exec pragma must be valid JSON with supported fields `yield_time_ms` and `max_output_tokens`: {e}"))?;
     let object = value.as_object().ok_or_else(|| expected.to_owned())?;
-    if let Some(key) = object
-        .keys()
-        .find(|k| !matches!(k.as_str(), "yield_time_ms" | "max_output_tokens"))
-    {
-        return Err(format!(
-            "exec pragma only supports `yield_time_ms` and `max_output_tokens`; got `{key}`"
-        ));
+    if let Some(key) = object.keys().find(|k| !matches!(k.as_str(), "yield_time_ms" | "max_output_tokens")) {
+        return Err(format!("exec pragma only supports `yield_time_ms` and `max_output_tokens`; got `{key}`"));
     }
     let field = |name: &str| {
         object
             .get(name)
             .filter(|v| !v.is_null())
-            .map(|v| {
-                spec::integer_value(v).map_err(|_| {
-                    format!(
-                        "exec pragma field `{name}` must be a non-negative safe integer, got {v}"
-                    )
-                })
-            })
+            .map(|v| spec::integer_value(v).map_err(|_| format!("exec pragma field `{name}` must be a non-negative safe integer, got {v}")))
             .transpose()
     };
     Ok(ParsedExecSource {
@@ -1629,13 +1364,9 @@ fn parse_exec_source(input: &str) -> Result<ParsedExecSource, String> {
         max_output_tokens: field("max_output_tokens")?.map(spec::token_budget),
     })
 }
-
 fn phase_transition(phase: &AtomicU8, next: u8) -> bool {
-    phase
-        .compare_exchange(CELL_RUNNING, next, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
+    phase.compare_exchange(CELL_RUNNING, next, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
-
 impl LiveCell {
     fn spawn(launch: CellLaunch) -> Self {
         let (updates_tx, updates) = mpsc::unbounded_channel();
@@ -1658,11 +1389,7 @@ impl LiveCell {
         let session_id = launch.context.session_id.clone();
         let finished = Arc::new(Signal::new());
         let guard = Fire(Arc::clone(&finished));
-        let content_seen = launch
-            .journaling
-            .as_ref()
-            .and_then(|(_, p)| p.as_ref())
-            .map_or(0, |p| p.content_returned);
+        let content_seen = launch.journaling.as_ref().and_then(|(_, p)| p.as_ref()).map_or(0, |p| p.content_returned);
         let record = launch.journaling.as_ref().map(|(r, _)| Arc::clone(r));
         let obs = Arc::new(ObsLock::new(CellObservationState {
             updates,
@@ -1678,15 +1405,9 @@ impl LiveCell {
             truncated: false,
         }));
         spawn(
-            run_cell_actor(
-                launch,
-                updates_tx,
-                terminate_rx,
-                interrupt.clone(),
-                Arc::clone(&phase),
-            )
-            .instrument(actor_span)
-            .map(move |()| drop(guard)),
+            run_cell_actor(launch, updates_tx, terminate_rx, interrupt.clone(), Arc::clone(&phase))
+                .instrument(actor_span)
+                .map(move |()| drop(guard)),
         );
         Self {
             tools,
@@ -1704,13 +1425,11 @@ impl LiveCell {
             record,
         }
     }
-
     fn retire(&self) -> Option<CellJournals> {
         let record = self.record.as_ref()?;
         record.update(|s| s.life = CellLife::Retired);
         record.forget()
     }
-
     fn detach(&self, sink: Box<dyn CodeModeObserver>) {
         if !self.relay.is_empty() {
             return;
@@ -1733,7 +1452,6 @@ impl LiveCell {
             relay_cell_updates(state.state.as_mut().expect("held"), stop, sink).await;
         });
     }
-
     fn claim(&self) -> Arc<()> {
         self.observers.update(|held| {
             held.upgrade().unwrap_or_else(|| {
@@ -1743,7 +1461,6 @@ impl LiveCell {
             })
         })
     }
-
     fn try_claim(&self) -> Option<Arc<()>> {
         self.observers.try_update(|held| {
             (held.strong_count() == 0).then(|| {
@@ -1753,7 +1470,6 @@ impl LiveCell {
             })
         })
     }
-
     async fn observe(
         &self,
         _claim: Arc<()>,
@@ -1775,7 +1491,6 @@ impl LiveCell {
         )
         .await
     }
-
     async fn finish_relay(&self, stop: bool) {
         if let Some((notify, done)) = self.relay.take() {
             if stop {
@@ -1784,7 +1499,6 @@ impl LiveCell {
             done.wait().await;
         }
     }
-
     async fn begin_observation(&self) -> Option<Arc<()>> {
         loop {
             self.finish_relay(true).await;
@@ -1796,14 +1510,12 @@ impl LiveCell {
             }
         }
     }
-
     fn yielded(&self) {
         self.tools.cell_observed(&self.origin_call_id, false);
         if self.phase.load(Ordering::Acquire) == CELL_CLOSED {
             self.tools.cell_observed(&self.origin_call_id, true);
         }
     }
-
     fn request_terminate(&self) {
         if phase_transition(&self.phase, CELL_TERMINATING)
             && let Some(term) = self.terminate.take()
@@ -1812,42 +1524,30 @@ impl LiveCell {
             let _ = term.send(());
         }
     }
-
     async fn join_and_observe(&self, observer: &mut dyn CodeModeObserver) {
         self.finished.wait().await;
         self.finish_relay(true).await;
         let claim = self.claim();
         let _ = self
-            .observe(
-                claim,
-                ObservationStart::Instant(now()),
-                ObservationMode::Terminate,
-                None,
-                None,
-                observer,
-            )
+            .observe(claim, ObservationStart::Instant(now()), ObservationMode::Terminate, None, None, observer)
             .await;
     }
-
     async fn join(&self) {
         self.finished.wait().await;
         self.finish_relay(false).await;
     }
 }
-
 impl Drop for LiveCell {
     fn drop(&mut self) {
         self.request_terminate();
     }
 }
-
 struct Preemption {
     signal: watch::Receiver<(u64, u64)>,
     turn: u64,
     seen: u64,
     consumed: Arc<AtomicU64>,
 }
-
 impl Preemption {
     fn take(&self) -> bool {
         let (turn, generation) = *self.signal.borrow();
@@ -1858,36 +1558,25 @@ impl Preemption {
         true
     }
 }
-
 enum ObservationMode {
     Started(Duration, Preemption, bool),
     YieldAfter(Duration, Duration, Option<Preemption>, bool),
     Terminate,
 }
-
 #[derive(Clone, Copy)]
 enum ObservationStart {
     Instant(Instant),
     WallMs(u64),
 }
-
 impl ObservationStart {
     fn elapsed_secs(self) -> f64 {
         match self {
             Self::Instant(t) => elapsed(t).as_secs_f64(),
-            Self::WallMs(ms) => {
-                Duration::from_millis(nanocode_platform::unix_millis().saturating_sub(ms))
-                    .as_secs_f64()
-            }
+            Self::WallMs(ms) => Duration::from_millis(nanocode_platform::unix_millis().saturating_sub(ms)).as_secs_f64(),
         }
     }
 }
-
-async fn relay_cell_updates(
-    obs: &mut CellObservationState,
-    stop: Arc<Notify>,
-    mut sink: Box<dyn CodeModeObserver>,
-) {
+async fn relay_cell_updates(obs: &mut CellObservationState, stop: Arc<Notify>, mut sink: Box<dyn CodeModeObserver>) {
     loop {
         let update = nanocode_sync::select! {
             () = stop.notified() => break,
@@ -1899,10 +1588,7 @@ async fn relay_cell_updates(
         };
         let terminal = matches!(
             update,
-            CellUpdate::Completed
-                | CellUpdate::Terminated
-                | CellUpdate::ScriptFailed(_)
-                | CellUpdate::HostFailed(_)
+            CellUpdate::Completed | CellUpdate::Terminated | CellUpdate::ScriptFailed(_) | CellUpdate::HostFailed(_)
         );
         match &mut update {
             CellUpdate::Started {
@@ -1914,11 +1600,7 @@ async fn relay_cell_updates(
                 ..
             } => {
                 if *logged {
-                    sink.update(CodeModeUpdate::NestedCallStarted {
-                        call_id,
-                        name,
-                        input,
-                    });
+                    sink.update(CodeModeUpdate::NestedCallStarted { call_id, name, input });
                 }
                 *delivered = true;
             }
@@ -1928,11 +1610,7 @@ async fn relay_cell_updates(
                 }
                 c.delivered = true;
             }
-            CellUpdate::Notification {
-                notification,
-                delivered,
-                ..
-            } => {
+            CellUpdate::Notification { notification, delivered, .. } => {
                 sink.update(CodeModeUpdate::Notification(notification));
                 *delivered = true;
             }
@@ -1945,13 +1623,9 @@ async fn relay_cell_updates(
         }
     }
 }
-
 fn push_text(obs: &mut CellObservationState, text: String) {
-    obs.buffered
-        .content
-        .push(ToolOutputContent::InputText { text });
+    obs.buffered.content.push(ToolOutputContent::InputText { text });
 }
-
 async fn observe_cell(
     cell: &LiveCell,
     obs: &mut CellObservationState,
@@ -1961,17 +1635,14 @@ async fn observe_cell(
     carrier: Option<(&str, Option<&str>)>,
     observer: &mut dyn CodeModeObserver,
 ) -> (CodeModeExecution, bool) {
-    let (mut execution, running) =
-        observe_updates(cell, obs, started_at, mode, max_output_tokens, observer).await;
+    let (mut execution, running) = observe_updates(cell, obs, started_at, mode, max_output_tokens, observer).await;
     if !obs.replayed_calls.is_empty() {
         let mut replayed = std::mem::take(&mut obs.replayed_calls);
         replayed.append(&mut execution.nested_calls);
         execution.nested_calls = replayed;
     }
     for notice in cell.tools.session_notices(&cell.session_id) {
-        execution
-            .notifications
-            .push(CodeModeNotification::new(&cell.origin_call_id, notice));
+        execution.notifications.push(CodeModeNotification::new(&cell.origin_call_id, notice));
     }
     if (running || mutated(Mutation::FinishedAdvancesReturned))
         && let Some(record) = &cell.record
@@ -1993,7 +1664,6 @@ async fn observe_cell(
     }
     (execution, running)
 }
-
 #[allow(clippy::too_many_lines)]
 async fn observe_updates(
     cell: &LiveCell,
@@ -2004,20 +1674,15 @@ async fn observe_updates(
     observer: &mut dyn CodeModeObserver,
 ) -> (CodeModeExecution, bool) {
     let tools = cell.tools.as_ref();
-    let (yield_after, quiet_until, terminating, mut preempt, started, mut awaits_commands) =
-        match mode {
-            ObservationMode::Started(y, p, def) => (Some(y), None, false, Some(p), true, def),
-            ObservationMode::YieldAfter(y, q, p, def) => (Some(y), Some(q), false, p, false, def),
-            ObservationMode::Terminate => (None, None, true, None, false, false),
-        };
+    let (yield_after, quiet_until, terminating, mut preempt, started, mut awaits_commands) = match mode {
+        ObservationMode::Started(y, p, def) => (Some(y), None, false, Some(p), true, def),
+        ObservationMode::YieldAfter(y, q, p, def) => (Some(y), Some(q), false, p, false, def),
+        ObservationMode::Terminate => (None, None, true, None, false, false),
+    };
     let mut awaited = Vec::new();
     let mut notice = (!terminating).then(|| tools.session_notice(&cell.session_id));
     let mut preempt_rem = None;
-    if started
-        && notice
-            .as_mut()
-            .is_some_and(|n| n.as_mut().now_or_never().is_some())
-    {
+    if started && notice.as_mut().is_some_and(|n| n.as_mut().now_or_never().is_some()) {
         notice = None;
         preempt_rem = Some(obs.updates.len() + obs.replay.len());
     }
@@ -2027,19 +1692,13 @@ async fn observe_updates(
         .filter(|q| yield_deadline.is_some_and(|d| *q > d));
     let mut yield_timer = yield_after.map(|y| Box::pin(nanocode_platform::sleep(y)));
     let mut yield_fired = false;
-    let mut replaying = cell
-        .record
-        .as_ref()
-        .is_some_and(|r| r.status(|s| s.life.replaying()));
+    let mut replaying = cell.record.as_ref().is_some_and(|r| r.status(|s| s.life.replaying()));
     let mut holding = false;
     let mut stream_open = false;
     let mut stream_timer = Box::pin(nanocode_platform::sleep(STREAM_OUTPUT_AFTER));
     let finish = |status: &str, ok: bool, obs: &mut CellObservationState| {
         let buf = take_buffered(obs);
-        (
-            observed_execution(tools, status, ok, started_at, buf, max_output_tokens),
-            false,
-        )
+        (observed_execution(tools, status, ok, started_at, buf, max_output_tokens), false)
     };
     loop {
         if !awaited.is_empty()
@@ -2051,8 +1710,7 @@ async fn observe_updates(
             yield_timer = Some(Box::pin(nanocode_platform::sleep(after)));
             yield_fired = false;
         }
-        let mut yield_elapsed =
-            !replaying && (yield_fired || yield_deadline.is_some_and(|d| d <= now()));
+        let mut yield_elapsed = !replaying && (yield_fired || yield_deadline.is_some_and(|d| d <= now()));
         if yield_elapsed
             && preempt_rem.is_none()
             && std::mem::take(&mut awaits_commands)
@@ -2078,9 +1736,7 @@ async fn observe_updates(
             yield_elapsed = false;
             holding = true;
         }
-        if preempt_rem.is_none()
-            && (preempt.as_ref().is_some_and(Preemption::take) || yield_elapsed)
-        {
+        if preempt_rem.is_none() && (preempt.as_ref().is_some_and(Preemption::take) || yield_elapsed) {
             preempt_rem = Some(obs.updates.len() + obs.replay.len());
         }
         let preempted = preempt_rem.is_some();
@@ -2129,22 +1785,16 @@ async fn observe_updates(
         if let Some(rem) = &mut preempt_rem {
             *rem = rem.saturating_sub(1);
         }
-        let update = update.unwrap_or_else(|| {
-            CellUpdate::HostFailed("local code-mode cell ended before a result".into())
-        });
+        let update = update.unwrap_or_else(|| CellUpdate::HostFailed("local code-mode cell ended before a result".into()));
         let reported = holding
             && matches!(
                 update,
-                CellUpdate::NestedCall(_)
-                    | CellUpdate::Content(_)
-                    | CellUpdate::Notification { buffered: true, .. }
+                CellUpdate::NestedCall(_) | CellUpdate::Content(_) | CellUpdate::Notification { buffered: true, .. }
             );
         if stream_open
             && matches!(
                 update,
-                CellUpdate::Started { .. }
-                    | CellUpdate::NestedCall(_)
-                    | CellUpdate::Notification { .. }
+                CellUpdate::Started { .. } | CellUpdate::NestedCall(_) | CellUpdate::Notification { .. }
             )
         {
             stream_output(&cell.origin_call_id, obs, observer);
@@ -2174,9 +1824,7 @@ async fn observe_updates(
             }
             CellUpdate::NestedCall(mut c) => {
                 obs.running.retain(|r| r.call_id != c.call.call_id);
-                if c.call.structured_result.get("code").and_then(Value::as_str)
-                    == Some(CALL_INTERRUPTED)
-                {
+                if c.call.structured_result.get("code").and_then(Value::as_str) == Some(CALL_INTERRUPTED) {
                     obs.buffered.abandoned.push(c.call.name.clone());
                 }
                 obs.buffered.returned += 1;
@@ -2213,10 +1861,7 @@ async fn observe_updates(
                 obs.content_seen += 1;
                 let unstreamed = obs.buffered.content.len() > obs.streamed;
                 match (obs.buffered.content.last_mut(), item) {
-                    (
-                        Some(ToolOutputContent::InputText { text: last }),
-                        ToolOutputContent::InputText { text },
-                    ) if unstreamed => {
+                    (Some(ToolOutputContent::InputText { text: last }), ToolOutputContent::InputText { text }) if unstreamed => {
                         last.push('\n');
                         last.push_str(&text);
                     }
@@ -2232,21 +1877,14 @@ async fn observe_updates(
             }
             CellUpdate::Yielded if terminating => {}
             CellUpdate::Yielded => {
-                return yielded_observation(tools, cell.id, started_at, obs, max_output_tokens)
-                    .await;
+                return yielded_observation(tools, cell.id, started_at, obs, max_output_tokens).await;
             }
             CellUpdate::Completed => {
                 if obs.buffered.content.is_empty() && obs.buffered.returned > 0 {
                     let text = if obs.yielded {
-                        format!(
-                            "{SILENT_SINCE_YIELD}{}",
-                            returned_summary(&obs.buffered, " since then")
-                        )
+                        format!("{SILENT_SINCE_YIELD}{}", returned_summary(&obs.buffered, " since then"))
                     } else {
-                        format!(
-                            "The script printed nothing.{}",
-                            returned_summary(&obs.buffered, "")
-                        )
+                        format!("The script printed nothing.{}", returned_summary(&obs.buffered, ""))
                     };
                     push_text(obs, text);
                 }
@@ -2258,11 +1896,7 @@ async fn observe_updates(
                 return finish(COMPLETED_STATUS, true, obs);
             }
             CellUpdate::Terminated => {
-                push_abandoned(
-                    obs,
-                    "the script was terminated",
-                    "Check what each did before calling it again.",
-                );
+                push_abandoned(obs, "the script was terminated", "Check what each did before calling it again.");
                 if terminating {
                     let text = output_tail(content_text(&obs.buffered.content));
                     stream_output(&cell.origin_call_id, obs, observer);
@@ -2291,20 +1925,17 @@ async fn observe_updates(
         }
     }
 }
-
 fn push_abandoned(obs: &mut CellObservationState, when: &str, advice: &str) {
     let ab = abandoned_calls(obs, when, advice);
     if !ab.is_empty() {
         push_text(obs, ab.trim_start().to_owned());
     }
 }
-
 fn take_buffered(obs: &mut CellObservationState) -> ObservationBuffer {
     obs.streamed = 0;
     obs.streamed_bytes = 0;
     std::mem::take(&mut obs.buffered)
 }
-
 fn content_text(content: &[ToolOutputContent]) -> String {
     content
         .iter()
@@ -2315,7 +1946,6 @@ fn content_text(content: &[ToolOutputContent]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-
 fn output_tail(text: String) -> String {
     if text.len() <= TERMINATED_OUTPUT_BYTES {
         return text;
@@ -2323,12 +1953,7 @@ fn output_tail(text: String) -> String {
     let start = text.ceil_char_boundary(text.len() - TERMINATED_OUTPUT_BYTES);
     format!("…\n{}", &text[start..])
 }
-
-fn stream_output(
-    call_id: &str,
-    obs: &mut CellObservationState,
-    observer: &mut dyn CodeModeObserver,
-) {
+fn stream_output(call_id: &str, obs: &mut CellObservationState, observer: &mut dyn CodeModeObserver) {
     let start = obs.streamed.min(obs.buffered.content.len());
     obs.streamed = obs.buffered.content.len();
     if obs.streamed_bytes >= STREAMED_OUTPUT_BYTES {
@@ -2346,11 +1971,8 @@ fn stream_output(
     } else {
         obs.streamed_bytes += text.len();
     }
-    observer.update(CodeModeUpdate::Notification(&CodeModeNotification::new(
-        call_id, text,
-    )));
+    observer.update(CodeModeUpdate::Notification(&CodeModeNotification::new(call_id, text)));
 }
-
 fn abandoned_calls(obs: &mut CellObservationState, when: &str, advice: &str) -> String {
     let mut names = BTreeMap::<String, usize>::new();
     for name in std::mem::take(&mut obs.buffered.abandoned)
@@ -2362,16 +1984,9 @@ fn abandoned_calls(obs: &mut CellObservationState, when: &str, advice: &str) -> 
     if names.is_empty() {
         return String::new();
     }
-    let list = names
-        .iter()
-        .map(|(n, c)| format!("{c} {n}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "\n\nNested calls that had not returned when {when} were abandoned: {list}. Whether each took effect is unknown. {advice}"
-    )
+    let list = names.iter().map(|(n, c)| format!("{c} {n}")).collect::<Vec<_>>().join(", ");
+    format!("\n\nNested calls that had not returned when {when} were abandoned: {list}. Whether each took effect is unknown. {advice}")
 }
-
 fn bounded_call_wait(input: &Value) -> Option<Duration> {
     let pos = |k: &str, scale: f64| {
         input
@@ -2381,24 +1996,18 @@ fn bounded_call_wait(input: &Value) -> Option<Duration> {
             .map(|v| (v * scale).round() as u64)
     };
     let ms = pos("wait_seconds", 1_000.0).or_else(|| pos("timeout_ms", 1.0))?;
-    Some(Duration::from_millis(
-        ms.min(MAX_BOUNDED_WAIT_MS).saturating_add(BOUNDED_GRACE_MS),
-    ))
+    Some(Duration::from_millis(ms.min(MAX_BOUNDED_WAIT_MS).saturating_add(BOUNDED_GRACE_MS)))
 }
-
 fn commands_return_by(tools: &dyn CodeModeToolset, running: &[RunningCall]) -> Option<Instant> {
     running
         .iter()
         .try_fold(None, |latest: Option<Instant>, c| {
-            let within = tools
-                .returns_within(&c.name, &c.input)
-                .or_else(|| bounded_call_wait(&c.input))?;
+            let within = tools.returns_within(&c.name, &c.input).or_else(|| bounded_call_wait(&c.input))?;
             let until = c.started.checked_add(within)?;
             Some(Some(latest.map_or(until, |l| l.max(until))))
         })
         .flatten()
 }
-
 fn nothing_to_report(obs: &CellObservationState) -> bool {
     obs.buffered.content.is_empty()
         && obs.buffered.returned == 0
@@ -2406,7 +2015,6 @@ fn nothing_to_report(obs: &CellObservationState) -> bool {
         && obs.updates.is_empty()
         && obs.replay.is_empty()
 }
-
 async fn yielded_observation(
     tools: &dyn CodeModeToolset,
     cell_id: u64,
@@ -2417,10 +2025,7 @@ async fn yielded_observation(
     let running = std::mem::take(&mut obs.running);
     let mut buf = take_buffered(obs);
     if buf.content.is_empty() && (buf.returned > 0 || !running.is_empty()) {
-        let mut text = format!(
-            "{SILENT_SINCE_YIELD}{}",
-            returned_summary(&buf, " since then")
-        );
+        let mut text = format!("{SILENT_SINCE_YIELD}{}", returned_summary(&buf, " since then"));
         if !running.is_empty() {
             text.push_str(STILL_RUNNING);
             for call in &running {
@@ -2432,24 +2037,12 @@ async fn yielded_observation(
     obs.running = running;
     obs.yielded = true;
     (
-        observed_execution(
-            tools,
-            &format!("{RUNNING_STATUS}{cell_id}"),
-            true,
-            started_at,
-            buf,
-            max_output_tokens,
-        ),
+        observed_execution(tools, &format!("{RUNNING_STATUS}{cell_id}"), true, started_at, buf, max_output_tokens),
         true,
     )
 }
-
 fn call_status(call: &NestedToolCall) -> String {
-    let outcome = match call
-        .structured_result
-        .get("exit_code")
-        .and_then(Value::as_i64)
-    {
+    let outcome = match call.structured_result.get("exit_code").and_then(Value::as_i64) {
         Some(code) => format!("exit code {code}"),
         None if call.success => "returned".into(),
         None => "failed".into(),
@@ -2460,7 +2053,6 @@ fn call_status(call: &NestedToolCall) -> String {
         Duration::from_nanos(call.duration_ns).as_secs_f64()
     )
 }
-
 fn returned_summary(buf: &ObservationBuffer, since: &str) -> String {
     let Some((name, tail)) = &buf.latest else {
         return String::new();
@@ -2472,22 +2064,13 @@ fn returned_summary(buf: &ObservationBuffer, since: &str) -> String {
         output_tail(buf.statuses.join("\n"))
     )
 }
-
 async fn running_status(tools: &dyn CodeModeToolset, call: &RunningCall) -> String {
     let mut text = format!("\n- {}", call.name);
     if let Some(desc) = call.input.get("description").and_then(Value::as_str) {
         text.push_str(&format!(" ({desc})"));
     }
-    text.push_str(&format!(
-        "{RUNNING_FOR}{:.1} s",
-        elapsed(call.started).as_secs_f64()
-    ));
-    match tools
-        .running_output(&call.call_id)
-        .await
-        .as_deref()
-        .map(str::trim_end)
-    {
+    text.push_str(&format!("{RUNNING_FOR}{:.1} s", elapsed(call.started).as_secs_f64()));
+    match tools.running_output(&call.call_id).await.as_deref().map(str::trim_end) {
         Some("") => text.push_str(NOTHING_YET),
         Some(out) => {
             text.push_str(RUNNING_OUTPUT);
@@ -2497,12 +2080,7 @@ async fn running_status(tools: &dyn CodeModeToolset, call: &RunningCall) -> Stri
     }
     text
 }
-
-fn terminated_execution(
-    tools: &dyn CodeModeToolset,
-    started_at: Instant,
-    budget: usize,
-) -> CodeModeExecution {
+fn terminated_execution(tools: &dyn CodeModeToolset, started_at: Instant, budget: usize) -> CodeModeExecution {
     observed_execution(
         tools,
         "Script terminated",
@@ -2512,7 +2090,6 @@ fn terminated_execution(
         Some(budget),
     )
 }
-
 fn observed_execution(
     tools: &dyn CodeModeToolset,
     status: &str,
@@ -2541,7 +2118,6 @@ fn observed_execution(
         truncated,
     }
 }
-
 struct CellCalls<'a> {
     pending_calls: InOrder<CallFuture<'a>>,
     unstarted: Arc<AtomicUsize>,
@@ -2555,7 +2131,6 @@ struct CellCalls<'a> {
     context: &'a OwnedToolContext,
     actor_started_at: Instant,
 }
-
 impl CellCalls<'_> {
     fn dispatch(&mut self, id: u64, name: String, input: Value, host: bool) {
         if self.pending_calls.len() >= self.limits.nested {
@@ -2568,7 +2143,6 @@ impl CellCalls<'_> {
         }
         self.start(id, name, input, host, false, None);
     }
-
     fn resume_deferred(&mut self) {
         while self.pending_calls.len() < self.limits.nested
             && let Some((id, name, text, host, queued_at)) = self.deferred.pop_front()
@@ -2577,21 +2151,9 @@ impl CellCalls<'_> {
             self.start(id, name, input, host, false, Some(queued_at));
         }
     }
-
-    fn start(
-        &mut self,
-        id: u64,
-        name: String,
-        input: Value,
-        host: bool,
-        recovering: bool,
-        queued_at: Option<Instant>,
-    ) {
+    fn start(&mut self, id: u64, name: String, input: Value, host: bool, recovering: bool, queued_at: Option<Instant>) {
         let nested_call_id = format!("{}/code-{id}", self.context.call_id);
-        let persists = self
-            .record
-            .as_ref()
-            .is_some_and(|r| r.persistence.is_some());
+        let persists = self.record.as_ref().is_some_and(|r| r.persistence.is_some());
         let journaled = self.record.as_ref().and_then(|record| {
             let shared = Arc::new(JournaledCall {
                 id,
@@ -2619,8 +2181,7 @@ impl CellCalls<'_> {
         let cell_gate = self.context.cell_gate.as_ref();
         let external = run && cell_gate.is_some_and(|g| g.needs_row(&name));
         let gate = cell_gate.filter(|g| external && !g.gated()).map(Arc::clone);
-        let recorded_first =
-            external || (run && cell_gate.is_none() && !mutated(Mutation::UnrecordedCallRuns));
+        let recorded_first = external || (run && cell_gate.is_none() && !mutated(Mutation::UnrecordedCallRuns));
         self.pending_receipts.calls.insert(
             id,
             PendingCall {
@@ -2650,23 +2211,9 @@ impl CellCalls<'_> {
             journaled,
             Arc::clone(&self.unstarted),
             (gate, recorded_first),
-            move |refused| {
-                execute_nested_call(
-                    tools,
-                    id,
-                    name,
-                    host,
-                    input,
-                    context,
-                    actor_started,
-                    how,
-                    refused,
-                    (logged, queued_ns),
-                )
-            },
+            move |refused| execute_nested_call(tools, id, name, host, input, context, actor_started, how, refused, (logged, queued_ns)),
         )));
     }
-
     fn queue(&self, id: u64, name: String, input: Value, host: bool) {
         if let Some(record) = &self.record {
             let queued = Arc::new(JournaledCall {
@@ -2682,7 +2229,6 @@ impl CellCalls<'_> {
         }
     }
 }
-
 fn hold_cell(worker: &mut Worker, cell_id: u64, record: Option<&CellRecord>) -> bool {
     let Some(record) = record else {
         return false;
@@ -2694,20 +2240,12 @@ fn hold_cell(worker: &mut Worker, cell_id: u64, record: Option<&CellRecord>) -> 
         false
     }
 }
-
-fn release_cell(
-    worker: &mut Worker,
-    cell_id: u64,
-    record: &CellRecord,
-    calls: &mut CellCalls<'_>,
-) -> Result<(), String> {
+fn release_cell(worker: &mut Worker, cell_id: u64, record: &CellRecord, calls: &mut CellCalls<'_>) -> Result<(), String> {
     let undelivered = record.update(|s| {
         s.life = s.life.holding(false);
         let (running, rest) = std::mem::take(&mut s.calls)
             .into_iter()
-            .partition::<nanocode_sync::OrdMap<_, _>, _>(|(_, c)| {
-                matches!(c.state, JournaledCallState::Running)
-            });
+            .partition::<nanocode_sync::OrdMap<_, _>, _>(|(_, c)| matches!(c.state, JournaledCallState::Running));
         s.calls = running;
         rest
     });
@@ -2725,14 +2263,7 @@ fn release_cell(
     }
     worker.release(cell_id)
 }
-
-fn resume_replayed(
-    worker: &mut Worker,
-    cell_id: u64,
-    plan: &ReplayPlan,
-    held: bool,
-    calls: &mut CellCalls<'_>,
-) -> Result<(), String> {
+fn resume_replayed(worker: &mut Worker, cell_id: u64, plan: &ReplayPlan, held: bool, calls: &mut CellCalls<'_>) -> Result<(), String> {
     for call in &plan.calls {
         if matches!(call.state, JournaledCallState::Queued) {
             if held {
@@ -2740,18 +2271,8 @@ fn resume_replayed(
             } else {
                 calls.dispatch(call.id, call.name.clone(), call.input.clone(), call.host);
             }
-        } else if !held
-            && matches!(call.state, JournaledCallState::Running)
-            && !plan.outcomes.contains_key(&call.call_id)
-        {
-            calls.start(
-                call.id,
-                call.name.clone(),
-                call.input.clone(),
-                call.host,
-                true,
-                None,
-            );
+        } else if !held && matches!(call.state, JournaledCallState::Running) && !plan.outcomes.contains_key(&call.call_id) {
+            calls.start(call.id, call.name.clone(), call.input.clone(), call.host, true, None);
         } else {
             let (encoded, success) = plan.outcome(call);
             if held {
@@ -2769,7 +2290,6 @@ fn resume_replayed(
     }
     Ok(())
 }
-
 fn send_completed_call(
     worker: &mut Worker,
     cell_id: u64,
@@ -2798,19 +2318,16 @@ fn send_completed_call(
     };
     let encoded = match encoded {
         Some(e) => e,
-        None => serde_json::to_string(&call.structured_result)
-            .map_err(|e| format!("failed to encode Code Mode tool result: {e}"))?,
+        None => serde_json::to_string(&call.structured_result).map_err(|e| format!("failed to encode Code Mode tool result: {e}"))?,
     };
-    let _ = pending_receipts
-        .updates
-        .send(CellUpdate::NestedCall(ObservedNestedCall {
-            id,
-            call,
-            process_trace,
-            delivered: false,
-            logged,
-            receipts,
-        }));
+    let _ = pending_receipts.updates.send(CellUpdate::NestedCall(ObservedNestedCall {
+        id,
+        call,
+        process_trace,
+        delivered: false,
+        logged,
+        receipts,
+    }));
     if let Some(record) = record {
         let kept = record.update(|s| {
             if !held {
@@ -2837,7 +2354,6 @@ fn send_completed_call(
     }
     Ok(false)
 }
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn drive_cell(
     worker: &mut Worker,
@@ -2876,8 +2392,7 @@ async fn drive_cell(
     let mut event_count = 0_u64;
     let mut replaying = plan.is_some();
     let mut suppressed = plan.as_ref().map_or(0, |p| p.content_returned);
-    let mut held = hold.as_mut().is_some_and(|r| *r.borrow_and_update())
-        && hold_cell(worker, cell_id, record.as_deref());
+    let mut held = hold.as_mut().is_some_and(|r| *r.borrow_and_update()) && hold_cell(worker, cell_id, record.as_deref());
     let mut flushing: Option<FlushFuture> = None;
     let mut flush_again = false;
     let mut terminal = None;
@@ -3058,7 +2573,6 @@ async fn drive_cell(
         }
     }
 }
-
 #[allow(clippy::too_many_lines)]
 async fn run_cell_actor(
     launch: CellLaunch,
@@ -3069,9 +2583,7 @@ async fn run_cell_actor(
 ) {
     let started_at = now();
     let host_wait = now();
-    let taken = cfg!(target_family = "wasm")
-        .then(|| launch.host.take())
-        .flatten();
+    let taken = cfg!(target_family = "wasm").then(|| launch.host.take()).flatten();
     let reused = taken.is_some();
     let mut worker = match taken {
         Some(w) => w,
@@ -3098,13 +2610,11 @@ async fn run_cell_actor(
         }
         None => (None, None, None),
     };
-    let engine_journaling = record
-        .as_ref()
-        .map(|r| nanocode_code_mode_engine::CellJournaling {
-            journal: r.journal.clone(),
-            replay: plan.as_mut().map(|p| std::mem::take(&mut p.entries)),
-            started_at_ms: r.started_at_ms,
-        });
+    let engine_journaling = record.as_ref().map(|r| nanocode_code_mode_engine::CellJournaling {
+        journal: r.journal.clone(),
+        replay: plan.as_mut().map(|p| std::mem::take(&mut p.entries)),
+        started_at_ms: r.started_at_ms,
+    });
     let run = async {
         worker.start_cell(
             launch.id,
@@ -3157,16 +2667,12 @@ async fn run_cell_actor(
     let terminated = matches!(&terminal, Ok(CellTerminal::Terminated(_)));
     let healthy = matches!(
         &terminal,
-        Ok(CellTerminal::Completed(_)
-            | CellTerminal::ScriptFailed(_, _)
-            | CellTerminal::Diverged(_))
+        Ok(CellTerminal::Completed(_) | CellTerminal::ScriptFailed(_, _) | CellTerminal::Diverged(_))
     );
     if let Some(rec) = &record
         && matches!(
             &terminal,
-            Ok(CellTerminal::Completed(_)
-                | CellTerminal::ScriptFailed(_, _)
-                | CellTerminal::Stopped(_))
+            Ok(CellTerminal::Completed(_) | CellTerminal::ScriptFailed(_, _) | CellTerminal::Stopped(_))
         )
     {
         rec.update(|s| s.life = s.life.finished());
@@ -3204,12 +2710,7 @@ async fn run_cell_actor(
     launch.tools.cell_observed(&launch.context.call_id, true);
     record_elapsed("duration_ns", started_at);
 }
-
-async fn keep_stored(
-    shared: &Arc<Atom<HashMap<String, Arc<RawValue>>>>,
-    record: Option<&Arc<CellRecord>>,
-    stored: HashMap<String, Arc<RawValue>>,
-) {
+async fn keep_stored(shared: &Arc<Atom<HashMap<String, Arc<RawValue>>>>, record: Option<&Arc<CellRecord>>, stored: HashMap<String, Arc<RawValue>>) {
     if stored.is_empty() {
         return;
     }
@@ -3218,17 +2719,9 @@ async fn keep_stored(
         record.save_stored(shared).await;
     }
 }
-
-async fn start_journaled_calls(
-    pending_calls: &mut InOrder<CallFuture<'_>>,
-    unstarted: &AtomicUsize,
-    flushing: &mut Option<FlushFuture>,
-) {
+async fn start_journaled_calls(pending_calls: &mut InOrder<CallFuture<'_>>, unstarted: &AtomicUsize, flushing: &mut Option<FlushFuture>) {
     std::future::poll_fn(|cx| {
-        if flushing
-            .as_mut()
-            .is_some_and(|f| f.as_mut().poll(cx).is_ready())
-        {
+        if flushing.as_mut().is_some_and(|f| f.as_mut().poll(cx).is_ready()) {
             *flushing = None;
         }
         while let std::task::Poll::Ready(Some(_)) = pending_calls.poll_ready(cx) {}
@@ -3240,7 +2733,6 @@ async fn start_journaled_calls(
     })
     .await;
 }
-
 async fn journaled_call<F: Future<Output = CompletedNestedCall>>(
     journal: Option<Arc<CellRecord>>,
     call: Option<JournaledCall>,
@@ -3269,7 +2761,6 @@ async fn journaled_call<F: Future<Output = CompletedNestedCall>>(
     }
     completed
 }
-
 #[allow(clippy::too_many_arguments)]
 async fn execute_nested_call(
     tools: &dyn CodeModeToolset,
@@ -3378,23 +2869,16 @@ async fn execute_nested_call(
         },
     }
 }
-
 async fn caught(call: impl Future<Output = ToolOutput>) -> ToolOutput {
     std::panic::AssertUnwindSafe(call)
         .catch_unwind()
         .await
         .unwrap_or_else(|_| crate::embedded::tool_panicked())
 }
-
 fn failed_execution(started_at: Instant, message: &str) -> CodeModeExecution {
     CodeModeExecution::failed(elapsed(started_at).as_secs_f64(), message, Vec::new())
 }
-
-fn with_status(
-    status: &str,
-    wall_time: f64,
-    mut content: Vec<ToolOutputContent>,
-) -> ToolOutputBody {
+fn with_status(status: &str, wall_time: f64, mut content: Vec<ToolOutputContent>) -> ToolOutputBody {
     let header = format!("{status}\nWall time {wall_time:.1} seconds\nOutput:\n");
     if content.is_empty() {
         return ToolOutputBody::Text(header);

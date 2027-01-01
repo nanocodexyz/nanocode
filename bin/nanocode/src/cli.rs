@@ -1,63 +1,36 @@
+use nanocode::{antigravity::AuthMethod, codex::transport::ApiFormat};
+use nanocode_arguments::{self as arguments, Alias, Argument, Choice, Group, Matches, Parser};
+use nanocode_observability::ObservabilityOutputArgs;
 use std::{
     ffi::OsStr,
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
-
-use nanocode::{antigravity::AuthMethod, codex::transport::ApiFormat};
-use nanocode_arguments::{self as arguments, Alias, Argument, Choice, Group, Matches, Parser};
-use nanocode_observability::ObservabilityOutputArgs;
-
-const fn val(
-    id: &'static str,
-    meta: &'static str,
-    p: Parser,
-    long: &'static str,
-    help: &'static str,
-) -> Argument {
+const fn val(id: &'static str, meta: &'static str, p: Parser, long: &'static str, help: &'static str) -> Argument {
     Argument::value(id, meta, p).long(long).help(help)
 }
-
-const fn val_env(
-    id: &'static str,
-    meta: &'static str,
-    p: Parser,
-    long: &'static str,
-    env: &'static str,
-    help: &'static str,
-) -> Argument {
+const fn val_env(id: &'static str, meta: &'static str, p: Parser, long: &'static str, env: &'static str, help: &'static str) -> Argument {
     Argument::value(id, meta, p).long(long).env(env).help(help)
 }
-
 const fn flag(id: &'static str, long: &'static str, help: &'static str) -> Argument {
     Argument::flag(id).long(long).help(help)
 }
-
-const fn flag_env(
-    id: &'static str,
-    long: &'static str,
-    env: &'static str,
-    help: &'static str,
-) -> Argument {
+const fn flag_env(id: &'static str, long: &'static str, env: &'static str, help: &'static str) -> Argument {
     Argument::flag(id).long(long).env(env).help(help)
 }
-
 fn pick<T: Copy>(m: &Matches, id: &str, all: &[T]) -> Option<T> {
     m.choice(id).map(|i| all[i])
 }
-
 fn or_vec<T>(a: Vec<T>, b: Vec<T>) -> Vec<T> {
     if a.is_empty() { b } else { a }
 }
-
 #[derive(Debug)]
 pub struct Cli {
     pub command: Option<Command>,
     pub session: SessionArgs,
     pub observability: ObservabilityOutputArgs,
 }
-
 #[derive(Debug)]
 pub enum Command {
     Acp(SessionArgs),
@@ -81,14 +54,12 @@ pub enum Command {
         words: Vec<String>,
     },
 }
-
 #[derive(Clone, Debug)]
 pub struct LoginArgs {
     pub google: GoogleArgs,
     pub no_browser: bool,
     pub opencode: bool,
 }
-
 impl LoginArgs {
     fn from_matches(matches: &Matches) -> Self {
         let (name, m) = matches.subcommand().expect("login requires a subcommand");
@@ -107,12 +78,10 @@ impl LoginArgs {
         }
     }
 }
-
 #[derive(Clone, Debug)]
 pub struct SetupArgs {
     pub command: SetupCommand,
 }
-
 #[derive(Clone, Debug)]
 pub enum SetupCommand {
     Google {
@@ -122,7 +91,6 @@ pub enum SetupCommand {
         no_browser: bool,
     },
 }
-
 impl SetupArgs {
     fn from_matches(matches: &Matches) -> Self {
         let (name, m) = matches.subcommand().expect("setup requires a subcommand");
@@ -138,12 +106,10 @@ impl SetupArgs {
         Self { command }
     }
 }
-
 #[derive(Clone, Debug)]
 pub struct CuaArgs {
     pub command: CuaCommand,
 }
-
 #[derive(Clone, Debug)]
 pub enum CuaCommand {
     Install {
@@ -161,7 +127,6 @@ pub enum CuaCommand {
         args: Vec<String>,
     },
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HarnessArg {
     Codex,
@@ -170,15 +135,8 @@ pub enum HarnessArg {
     Pi,
     Freehand,
 }
-
 impl HarnessArg {
-    const ALL: [Self; 5] = [
-        Self::Codex,
-        Self::Claude,
-        Self::Antigravity,
-        Self::Pi,
-        Self::Freehand,
-    ];
+    const ALL: [Self; 5] = [Self::Codex, Self::Claude, Self::Antigravity, Self::Pi, Self::Freehand];
     const CHOICES: [Choice; 5] = [
         Choice::new("codex").help("OpenAI Codex models (ChatGPT login)"),
         Choice::new("claude").help("Anthropic Claude models (Claude Code login)"),
@@ -186,7 +144,6 @@ impl HarnessArg {
         Choice::new("pi").help("Pi 1.8.0 prompt and tool harness running on Claude or OpenAI/GPT models"),
         Choice::new("freehand").help("Freehand 0.2.2 on tempo/ models: one bash tool, a transcript the model edits, and a meter"),
     ];
-
     pub fn named(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "codex" | "openai" | "chatgpt" => Some(Self::Codex),
@@ -197,7 +154,6 @@ impl HarnessArg {
             _ => None,
         }
     }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -208,23 +164,16 @@ impl HarnessArg {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CyberAccessProgramArg {
     Standard,
     DaybreakBlue,
     DaybreakRed,
 }
-
 impl CyberAccessProgramArg {
     const ALL: [Self; 3] = [Self::Standard, Self::DaybreakBlue, Self::DaybreakRed];
-    const CHOICES: [Choice; 3] = [
-        Choice::new("standard"),
-        Choice::new("daybreak_blue"),
-        Choice::new("daybreak_red"),
-    ];
+    const CHOICES: [Choice; 3] = [Choice::new("standard"), Choice::new("daybreak_blue"), Choice::new("daybreak_red")];
 }
-
 impl From<CyberAccessProgramArg> for nanocode::codex::CyberAccessProgram {
     fn from(program: CyberAccessProgramArg) -> Self {
         match program {
@@ -234,23 +183,18 @@ impl From<CyberAccessProgramArg> for nanocode::codex::CyberAccessProgram {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodexOrchestrationArg {
     CodeMode,
     Direct,
 }
-
 impl CodexOrchestrationArg {
     const ALL: [Self; 2] = [Self::CodeMode, Self::Direct];
     const CHOICES: [Choice; 2] = [
-        Choice::new("code-mode")
-            .help("Codex models call their tools from JavaScript cells (exec and wait)"),
-        Choice::new("direct")
-            .help("Codex models call their tools directly, as Codex CLI does (the default)"),
+        Choice::new("code-mode").help("Codex models call their tools from JavaScript cells (exec and wait)"),
+        Choice::new("direct").help("Codex models call their tools directly, as Codex CLI does (the default)"),
     ];
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NotifyArg {
     Auto,
@@ -259,24 +203,22 @@ pub enum NotifyArg {
     Bell,
     Off,
 }
-
 impl NotifyArg {
     const ALL: [Self; 5] = [Self::Auto, Self::Osc9, Self::Osc777, Self::Bell, Self::Off];
     const CHOICES: [Choice; 5] = [
-        Choice::new("auto").help("Use Rex Activity in Rex when available, desktop notifications in other supported terminals, and the bell elsewhere"),
+        Choice::new("auto")
+            .help("Use Rex Activity in Rex when available, desktop notifications in other supported terminals, and the bell elsewhere"),
         Choice::new("osc9").help("A desktop notification with OSC 9"),
         Choice::new("osc777").help("A desktop notification with a title, with OSC 777"),
         Choice::new("bell").help("The terminal bell"),
         Choice::new("off").help("No notification"),
     ];
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttemptPickArg {
     Verifier,
     SelfCheck,
 }
-
 impl AttemptPickArg {
     const ALL: [Self; 2] = [Self::Verifier, Self::SelfCheck];
     const CHOICES: [Choice; 2] = [
@@ -284,7 +226,6 @@ impl AttemptPickArg {
         Choice::new("self-check").help("Each attempt names a command that runs the task's checks, which runs again in its copy; the first attempt whose command exits 0 with every counted check passing wins and the rest stop, and when none does nothing is applied"),
     ];
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GatewayArg {
     Openrouter,
@@ -292,20 +233,13 @@ pub enum GatewayArg {
     Cloudflare,
     CloudflareGateway,
 }
-
 const API_FORMATS: [Choice; 3] = [
     Choice::new("openai-chat").help("OpenAI Chat Completions, at /v1/chat/completions"),
     Choice::new("openai-responses").help("OpenAI Responses, at /v1/responses"),
     Choice::new("anthropic").help("Anthropic Messages, at /v1/messages"),
 ];
-
 impl GatewayArg {
-    const ALL: [Self; 4] = [
-        Self::Openrouter,
-        Self::Vercel,
-        Self::Cloudflare,
-        Self::CloudflareGateway,
-    ];
+    const ALL: [Self; 4] = [Self::Openrouter, Self::Vercel, Self::Cloudflare, Self::CloudflareGateway];
     const CHOICES: [Choice; 4] = [
         Choice::new("openrouter").help("OpenRouter Responses API; key from OPENROUTER_API_KEY"),
         Choice::new("vercel").help("Vercel AI Gateway; key from AI_GATEWAY_API_KEY or VERCEL_OIDC_TOKEN"),
@@ -313,7 +247,6 @@ impl GatewayArg {
         Choice::new("cloudflare-gateway").help("Cloudflare AI Gateway OpenAI proxy; OPENAI_API_KEY, CF_AIG_TOKEN for stored keys, or CLOUDFLARE_API_TOKEN for Unified Billing; needs --cloudflare-account and --cloudflare-gateway"),
     ];
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GoogleAuthArg {
     Auto,
@@ -324,7 +257,6 @@ pub enum GoogleAuthArg {
     VertexExpress,
     Gateway,
 }
-
 impl GoogleAuthArg {
     const ALL: [Self; 7] = [
         Self::Auto,
@@ -344,7 +276,6 @@ impl GoogleAuthArg {
         Choice::new("vertex-express").help("Vertex AI express mode with a GOOGLE_API_KEY express key"),
         Choice::new("gateway").help("An Antigravity LLM gateway at AGY_LLM_GATEWAY_URL"),
     ];
-
     pub const fn method(self) -> Option<AuthMethod> {
         match self {
             Self::Auto => None,
@@ -357,29 +288,20 @@ impl GoogleAuthArg {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RunnerModeArg {
     #[default]
     Alongside,
     Replace,
 }
-
 impl RunnerModeArg {
     const ALL: [Self; 2] = [Self::Alongside, Self::Replace];
     const CHOICES: [Choice; 2] = [
-        Choice::new("alongside")
-            .help("Keep local tools; the runner's workspace is reachable under /<runner-name>"),
+        Choice::new("alongside").help("Keep local tools; the runner's workspace is reachable under /<runner-name>"),
         Choice::new("replace").help("Run every tool on the runner instead of this machine"),
     ];
 }
-
-const TIERS: [Choice; 3] = [
-    Choice::new("standard"),
-    Choice::new("fast"),
-    Choice::new("ultrafast"),
-];
-
+const TIERS: [Choice; 3] = [Choice::new("standard"), Choice::new("fast"), Choice::new("ultrafast")];
 const SESSION: Group = Group::new(&[
     Argument::positional("prompt", "PROMPT", Parser::Text).allow_hyphen_values().help("Prompt to send as soon as the session is ready"),
     val_env("model", "MODEL", Parser::Text, "model", "NANOCODE_MODEL", "Model id or alias (see 'nanocode models'); tempo/<model> runs it on the Tempo gateway, paid from your Tempo wallet; defaults to claude-opus-5-5 at xhigh thinking, or to what nc default saved").short('m'),
@@ -419,18 +341,33 @@ const SESSION: Group = Group::new(&[
     val_env("min_wait_ms", "MS", Parser::U64, "min-wait-ms", "NANOCODE_MIN_WAIT_MS", "Codex harness: exec_command and empty write_stdin polls wait up to this long for the process to exit before they return, at least their requested wait; Codex CLI caps exec_command at 30000 ms (off by default)"),
     val_env("time_limit", "SECONDS", Parser::U64, "time-limit", "NANOCODE_TIME_LIMIT", "Codex harness: exec_command, write_stdin and job results report the seconds left of this wall-clock limit, counted from the start of the run; Codex CLI reports none (off by default)"),
 ]);
-
 const ATTEMPTS: Group = Group::named("AttemptsArgs", &[
     val("attempts", "N", Parser::U64, "attempts", "Run the prompt as N independent attempts at once, each in its own copy of the workspace in a directory beside it, then a verifier turn that checks the attempts and picks one, whose changes are applied to the workspace"),
     val("attempt_timeout", "SECONDS", Parser::U64, "attempt-timeout", "Stop each attempt, its check command and the verifier after this many seconds; a stopped attempt's copy stays a candidate for the verifier").requires("attempts"),
     val("attempt_pick", "PICK", Parser::Choice(&AttemptPickArg::CHOICES), "attempt-pick", "How the attempt whose changes are applied is picked (default: verifier)").requires("attempts"),
 ]);
-
-const ESCALATION: Group = Group::named("EscalationArgs", &[
-    val("escalate_model", "MODEL", Parser::Text, "escalate-model", "Continue the prompt on MODEL once the session model makes --escalate-after tool calls in a row that write no file").requires("escalate_after").conflicts(&["attempts"]),
-    val("escalate_after", "N", Parser::U64, "escalate-after", "Tool calls in a row without a file write that switch the prompt to --escalate-model").requires("escalate_model"),
-]);
-
+const ESCALATION: Group = Group::named(
+    "EscalationArgs",
+    &[
+        val(
+            "escalate_model",
+            "MODEL",
+            Parser::Text,
+            "escalate-model",
+            "Continue the prompt on MODEL once the session model makes --escalate-after tool calls in a row that write no file",
+        )
+        .requires("escalate_after")
+        .conflicts(&["attempts"]),
+        val(
+            "escalate_after",
+            "N",
+            Parser::U64,
+            "escalate-after",
+            "Tool calls in a row without a file write that switch the prompt to --escalate-model",
+        )
+        .requires("escalate_model"),
+    ],
+);
 const EXEC_AUTH: Group = Group::new(&[val(
     "auth_home",
     "DIR",
@@ -438,11 +375,9 @@ const EXEC_AUTH: Group = Group::new(&[val(
     "auth-home",
     "Use the subscription logins and refresh state in this absolute directory while keeping sessions in --home (native Codex and Claude models only)",
 )]);
-
 const EXEC_OUTPUT: Group = Group::named("ExecOutputArgs", &[
     flag("json", "json", "Write every agent event of the run to stdout as one JSON object per line (the SDK's event wire format: protocol_version, request_id, seq, type, payload) instead of the reply text; the session line stays on stderr").conflicts(&["attempts"]),
 ]);
-
 const GATEWAY: Group = Group::named("GatewayArgs", &[
     val_env("gateway", "GATEWAY", Parser::Choice(&GatewayArg::CHOICES), "gateway", "NANOCODE_GATEWAY", "Route Codex models (sol, astra, gpt-6.1-sol, gpt-6-astra, terra, luna) through a Responses gateway for this process, including /new, /model and resumed sessions; keys are read from the provider's environment variable and never saved; Claude models keep their own login, and models named tempo/<model> run on the Tempo gateway; restart to change"),
     val_env("cloudflare_account", "ID", Parser::Text, "cloudflare-account", "CLOUDFLARE_ACCOUNT_ID", "Cloudflare account id for --gateway cloudflare or cloudflare-gateway"),
@@ -462,7 +397,6 @@ const GATEWAY: Group = Group::named("GatewayArgs", &[
     val_env("identity_email", "ADDRESS", Parser::Text, "identity-email", "NANOCODE_IDENTITY_EMAIL", "Email address to get an email pass for when an MPP service asks for one; without it the session asks (/pass <email>)"),
     Argument::repeated("identity_attestation", "JWS", Parser::Text).long("identity-attestation").env("NANOCODE_IDENTITY_ATTESTATION").help("Email pass already obtained from an issuer, sent in Identity-Attestation to the origin it names until it expires, repeatable or comma-separated"),
 ]);
-
 const GOOGLE: Group = Group::named(
     "GoogleArgs",
     &[
@@ -490,7 +424,6 @@ const GOOGLE: Group = Group::named(
         ),
     ],
 );
-
 const REMOTE: Group = Group::named("RemoteArgs", &[
     val("runner_connect", "WS_URL", Parser::Text, "runner-connect", "Dial a hand started with 'nanocode hand --listen ADDR'").conflicts(&["runner_host"]),
     val("runner_host", "ADDR", Parser::SocketAddress, "runner-host", "Listen on a loopback address for a hand started with 'nanocode hand URL'"),
@@ -502,20 +435,66 @@ const REMOTE: Group = Group::named("RemoteArgs", &[
     val("runner_connect_timeout_ms", "MS", Parser::U64, "runner-connect-timeout-ms", "Fail instead of retrying when --runner-connect has not connected within this many milliseconds"),
     flag("tab", "tab", "Make a browser tab this session's hand: prints a nanocode.xyz/hand link that pairs the tab with this agent through the nanocode.xyz hand relay, and waits for it").conflicts(&["runner_connect", "runner_host"]),
 ]);
-
-const HAND: Group = Group::named("HandArgs", &[
-    Argument::positional("url", "URL", Parser::Text).required_unless("listen").conflicts(&["listen"]).help("Brain WebSocket URL. With --runner-host or /hands listen, use the URL the brain prints"),
-    val("listen", "ADDR", Parser::SocketAddress, "listen", "Listen on a loopback address for --runner-connect or /hands connect"),
-    val_env("token", "TOKEN", Parser::Text, "token", "NANOCODE_RUNNER_TOKEN", "Use the same credential on the brain and the hand").hide_env_values().required(),
-    val("name", "NAME", Parser::Text, "name", "Hand name (defaults to this machine's host name)"),
-    val("directory", "DIRECTORY", Parser::Path, "cd", "Starting directory (defaults to the current directory)").short('C'),
-    flag("cua", "cua", "Also serve computer use from the installed provider"),
-    val("cell_yield_ms", "MS", Parser::U64, "cell-yield-ms", "How long a cell runs before it yields when the brain's call names no yield_time_ms (defaults to 10000). A brain whose host set a cell yield, or that has an operation deadline, names one in every call, so this reaches only a brain with neither"),
-    flag("own_processes", "own-processes", "Run every command in a process of its own, never in the hand's: one that exhausts memory then ends alone"),
-    val("pricing", "FILE", Parser::Path, "pricing", "Charge for operations by the rules in this JSON file, matched first to last: {\"payee\": \"0x…\", \"describe\": \"…\", \"currency\": \"OUSD\" (default) or \"USDC.e\", \"rules\": [{\"paths\": [\"data/**\"], \"ops\": [\"read\"], \"usd\": 0.01}]}"),
-    flag("tools_only", "tools-only", "Run no scripts here: agents call this hand's tools one at a time, so --pricing sees every file and command"),
-]);
-
+const HAND: Group = Group::named(
+    "HandArgs",
+    &[
+        Argument::positional("url", "URL", Parser::Text)
+            .required_unless("listen")
+            .conflicts(&["listen"])
+            .help("Brain WebSocket URL. With --runner-host or /hands listen, use the URL the brain prints"),
+        val(
+            "listen",
+            "ADDR",
+            Parser::SocketAddress,
+            "listen",
+            "Listen on a loopback address for --runner-connect or /hands connect",
+        ),
+        val_env(
+            "token",
+            "TOKEN",
+            Parser::Text,
+            "token",
+            "NANOCODE_RUNNER_TOKEN",
+            "Use the same credential on the brain and the hand",
+        )
+        .hide_env_values()
+        .required(),
+        val("name", "NAME", Parser::Text, "name", "Hand name (defaults to this machine's host name)"),
+        val(
+            "directory",
+            "DIRECTORY",
+            Parser::Path,
+            "cd",
+            "Starting directory (defaults to the current directory)",
+        )
+        .short('C'),
+        flag("cua", "cua", "Also serve computer use from the installed provider"),
+        val(
+            "cell_yield_ms",
+            "MS",
+            Parser::U64,
+            "cell-yield-ms",
+            "How long a cell runs before it yields when the brain's call names no yield_time_ms (defaults to 10000). A brain whose host set a cell yield, or that has an operation deadline, names one in every call, so this reaches only a brain with neither",
+        ),
+        flag(
+            "own_processes",
+            "own-processes",
+            "Run every command in a process of its own, never in the hand's: one that exhausts memory then ends alone",
+        ),
+        val(
+            "pricing",
+            "FILE",
+            Parser::Path,
+            "pricing",
+            "Charge for operations by the rules in this JSON file, matched first to last: {\"payee\": \"0x…\", \"describe\": \"…\", \"currency\": \"OUSD\" (default) or \"USDC.e\", \"rules\": [{\"paths\": [\"data/**\"], \"ops\": [\"read\"], \"usd\": 0.01}]}",
+        ),
+        flag(
+            "tools_only",
+            "tools-only",
+            "Run no scripts here: agents call this hand's tools one at a time, so --pricing sees every file and command",
+        ),
+    ],
+);
 const SESSIONS: Group = Group::named(
     "SessionsArgs",
     &[
@@ -535,11 +514,9 @@ const SESSIONS: Group = Group::named(
             "limit",
             "List at most N sessions, newest first (100 unless set)",
         ),
-        Argument::positional("session", "SESSION", Parser::Text)
-            .help("Print this session's user and assistant messages instead of listing sessions"),
+        Argument::positional("session", "SESSION", Parser::Text).help("Print this session's user and assistant messages instead of listing sessions"),
     ],
 );
-
 const LOG: arguments::Command = arguments::Command::new("log")
     .about("Inspect compressed session gate logs")
     .subcommand_required()
@@ -548,11 +525,7 @@ const LOG: arguments::Command = arguments::Command::new("log")
         .groups(&[Group::named(
             "LogDumpArgs",
             &[
-                flag(
-                    "jsonl",
-                    "jsonl",
-                    "Emit one decoded JSON object per line on stdout (default)",
-                ),
+                flag("jsonl", "jsonl", "Emit one decoded JSON object per line on stdout (default)"),
                 val_env(
                     "home",
                     "HOME",
@@ -568,11 +541,9 @@ const LOG: arguments::Command = arguments::Command::new("log")
                     "session",
                     "Dump only this session id or unique prefix",
                 ),
-                Argument::positional("target", "DB_OR_SESSION", Parser::Text)
-                    .help("SQLite gate log file path, home directory, or session id"),
+                Argument::positional("target", "DB_OR_SESSION", Parser::Text).help("SQLite gate log file path, home directory, or session id"),
             ],
         )])]);
-
 #[cfg(unix)]
 const CUA: arguments::Command = arguments::Command::new("cua")
     .about("Set up computer use: cua-driver for native apps and the nanocode browser extension for background tab groups")
@@ -594,7 +565,6 @@ const CUA: arguments::Command = arguments::Command::new("cua")
         arguments::Command::new("driver-mcp").hidden(),
         arguments::Command::new("browser-host").hidden().groups(&[Group::named("BrowserHost", &[Argument::trailing("args", "ARGS")])]),
     ]);
-
 const LOGIN_GOOGLE: Group = Group::named(
     "LoginGoogle",
     &[flag(
@@ -603,7 +573,6 @@ const LOGIN_GOOGLE: Group = Group::named(
         "Print the subscription sign-in link without opening a browser, then immediately prompt for the authorization code or full callback URL",
     )],
 );
-
 const LOGIN: arguments::Command = arguments::Command::new("login")
     .about("Sign in to a model provider")
     .subcommand_required()
@@ -614,7 +583,6 @@ const LOGIN: arguments::Command = arguments::Command::new("login")
         arguments::Command::new("vertex").about("Set up Google Cloud Application Default Credentials and a Vertex AI project").groups(&[GOOGLE]),
         arguments::Command::new("opencode").aliases(&[Alias::visible("opencode-go")]).about("Sign in to OpenCode in the browser; opencode-go/<model> then runs on your OpenCode Go subscription"),
     ]);
-
 const SETUP: arguments::Command = arguments::Command::new("setup")
     .about("Set up a model provider's credentials")
     .subcommand_required()
@@ -628,7 +596,6 @@ const SETUP: arguments::Command = arguments::Command::new("setup")
                 flag("check", "check", "Print the resolved auth method, project, location and model, and probe them: one minimal generation for antigravity (uses subscription quota), otherwise countTokens; never enables billing or services"),
             ]),
         ])]);
-
 const DEFAULT: arguments::Command = arguments::Command::new("default")
     .aliases(&[Alias::visible("defaults")])
     .about("Show or save the harness, model, thinking and tier new sessions start with")
@@ -636,20 +603,41 @@ const DEFAULT: arguments::Command = arguments::Command::new("default")
     .groups(&[Group::named("Default", &[
         Argument::trailing("words", "WORDS").help("Harness, model, thinking and tier, in any order; or model|harness|thinking|tier VALUE, unset KEY, reset"),
     ])]);
-
 pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
     .version(env!("CARGO_PKG_VERSION"))
     .about("Interactive coding agent for Codex and Claude")
-    .long_about("Interactive coding agent for Codex and Claude. Run without a subcommand to open the terminal interface; 'nc' is an alias of 'nanocode'.")
+    .long_about(
+        "Interactive coding agent for Codex and Claude. Run without a subcommand to open the terminal interface; 'nc' is an alias of 'nanocode'.",
+    )
     .groups(&[SESSION, GATEWAY, GOOGLE, REMOTE, ObservabilityOutputArgs::ARGUMENTS])
     .subcommands(&[
-        arguments::Command::new("hand").aliases(&[Alias::visible("runner")]).about("Make this machine a hand that runs a nanocode agent's exec cells: dial the brain's URL, or listen for the brain").groups(&[HAND]),
-        arguments::Command::new("sessions").about("List saved sessions (current workspace unless --all)").groups(&[SESSIONS]),
+        arguments::Command::new("hand")
+            .aliases(&[Alias::visible("runner")])
+            .about("Make this machine a hand that runs a nanocode agent's exec cells: dial the brain's URL, or listen for the brain")
+            .groups(&[HAND]),
+        arguments::Command::new("sessions")
+            .about("List saved sessions (current workspace unless --all)")
+            .groups(&[SESSIONS]),
         LOG,
-        arguments::Command::new("acp").about("Run an Agent Client Protocol (ACP) v1 JSON-RPC server over stdio backed by the persistent runtime and gate log").groups(&[SESSION, GATEWAY, GOOGLE, REMOTE]),
-        arguments::Command::new("exec").about("Run one prompt without the terminal interface, streaming the reply to stdout and reasoning summaries and tool calls to stderr").groups(&[SESSION, ATTEMPTS, ESCALATION, EXEC_AUTH, EXEC_OUTPUT, GATEWAY, GOOGLE, REMOTE]),
-        arguments::Command::new("models").about("List models per harness with thinking levels and speed tiers").groups(&[Group::new(&[flag("all", "all", "Include pay-per-token models available through Tempo ID")])]),
-        arguments::Command::new("resume").about("Resume a saved session by id or name; without one, pick one interactively").groups(&[Group::named("Resume", &[Argument::positional("id", "SESSION", Parser::Text).help("Session id or name to resume")])]),
+        arguments::Command::new("acp")
+            .about("Run an Agent Client Protocol (ACP) v1 JSON-RPC server over stdio backed by the persistent runtime and gate log")
+            .groups(&[SESSION, GATEWAY, GOOGLE, REMOTE]),
+        arguments::Command::new("exec")
+            .about("Run one prompt without the terminal interface, streaming the reply to stdout and reasoning summaries and tool calls to stderr")
+            .groups(&[SESSION, ATTEMPTS, ESCALATION, EXEC_AUTH, EXEC_OUTPUT, GATEWAY, GOOGLE, REMOTE]),
+        arguments::Command::new("models")
+            .about("List models per harness with thinking levels and speed tiers")
+            .groups(&[Group::new(&[flag(
+                "all",
+                "all",
+                "Include pay-per-token models available through Tempo ID",
+            )])]),
+        arguments::Command::new("resume")
+            .about("Resume a saved session by id or name; without one, pick one interactively")
+            .groups(&[Group::named(
+                "Resume",
+                &[Argument::positional("id", "SESSION", Parser::Text).help("Session id or name to resume")],
+            )]),
         #[cfg(unix)]
         CUA,
         #[cfg(unix)]
@@ -658,7 +646,6 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
         LOGIN,
         DEFAULT,
     ]);
-
 impl Cli {
     pub fn parse() -> Self {
         match COMMAND.parse_from(std::env::args_os()) {
@@ -668,28 +655,20 @@ impl Cli {
                 if error.use_stderr()
                     && let Some(netcat) = netcat()
                 {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "this nc is nanocode; netcat is {}",
-                        netcat.display()
-                    );
+                    let _ = writeln!(std::io::stderr(), "this nc is nanocode; netcat is {}", netcat.display());
                 }
                 std::process::exit(error.exit_code())
             }
         }
     }
-
     pub fn from_matches(matches: &Matches) -> Self {
         Self {
-            command: matches
-                .subcommand()
-                .map(|(n, m)| Command::from_matches(n, m)),
+            command: matches.subcommand().map(|(n, m)| Command::from_matches(n, m)),
             session: SessionArgs::from_matches(matches),
             observability: ObservabilityOutputArgs::from_matches(matches),
         }
     }
 }
-
 impl Command {
     fn from_matches(name: &str, m: &Matches) -> Self {
         match name {
@@ -706,14 +685,11 @@ impl Command {
             "update" => Self::Update,
             "setup" => Self::Setup(SetupArgs::from_matches(m)),
             "login" => Self::Login(LoginArgs::from_matches(m)),
-            "default" => Self::Default {
-                words: m.texts("words"),
-            },
+            "default" => Self::Default { words: m.texts("words") },
             other => unreachable!("{other} is not a nanocode subcommand"),
         }
     }
 }
-
 #[cfg(unix)]
 impl CuaArgs {
     fn from_matches(matches: &Matches) -> Self {
@@ -723,21 +699,16 @@ impl CuaArgs {
                 browser: m.texts("browser"),
                 skip_driver: m.flag("skip_driver"),
             },
-            "uninstall" => CuaCommand::Uninstall {
-                browser: m.texts("browser"),
-            },
+            "uninstall" => CuaCommand::Uninstall { browser: m.texts("browser") },
             "status" => CuaCommand::Status,
             #[cfg(target_os = "macos")]
             "driver-mcp" => CuaCommand::DriverMcp,
-            "browser-host" => CuaCommand::BrowserHost {
-                args: m.texts("args"),
-            },
+            "browser-host" => CuaCommand::BrowserHost { args: m.texts("args") },
             other => unreachable!("{other} is not a cua subcommand"),
         };
         Self { command }
     }
 }
-
 #[derive(Clone, Debug)]
 pub struct SessionArgs {
     pub prompt: Option<String>,
@@ -788,14 +759,12 @@ pub struct SessionArgs {
     pub google: GoogleArgs,
     pub remote: RemoteArgs,
 }
-
 #[derive(Clone, Debug, Default)]
 pub struct GoogleArgs {
     pub auth: Option<GoogleAuthArg>,
     pub project: Option<String>,
     pub location: Option<String>,
 }
-
 async fn saved_exists(path: PathBuf, label: &str) -> Result<bool, String> {
     match nanocode_platform::spawn_blocking(move || std::fs::symlink_metadata(path))
         .await
@@ -806,7 +775,6 @@ async fn saved_exists(path: PathBuf, label: &str) -> Result<bool, String> {
         Err(e) => Err(format!("could not check {label}: {e}")),
     }
 }
-
 impl GoogleArgs {
     fn from_matches(m: &Matches) -> Self {
         Self {
@@ -815,7 +783,6 @@ impl GoogleArgs {
             location: m.text("google_location"),
         }
     }
-
     pub(crate) fn or(self, r: Self) -> Self {
         Self {
             auth: self.auth.or(r.auth),
@@ -823,7 +790,6 @@ impl GoogleArgs {
             location: self.location.or(r.location),
         }
     }
-
     pub async fn resolved_config(&self) -> Result<nanocode::antigravity::GoogleConfig, String> {
         let mut config = self.config();
         let lookup = crate::custom_endpoint::env;
@@ -840,27 +806,21 @@ impl GoogleArgs {
             || config.project.is_some()
             || config.location.is_some()
             || explicit_env.iter().any(|n| lookup(n).is_some())
-            || lookup("GOOGLE_GENAI_USE_VERTEXAI")
-                .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            || lookup("GOOGLE_GENAI_USE_VERTEXAI").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         {
             return Ok(config);
         }
-        let plan = nanocode::antigravity::PlanStore::locate(None, &lookup)?
-            .path()
-            .to_owned();
+        let plan = nanocode::antigravity::PlanStore::locate(None, &lookup)?.path().to_owned();
         if saved_exists(plan, "the saved Google AI plan sign-in").await? {
             config.method = Some(AuthMethod::GoogleAiPlan);
             return Ok(config);
         }
-        let sub = nanocode::antigravity::SubscriptionStore::locate(None, &lookup)?
-            .path()
-            .to_owned();
+        let sub = nanocode::antigravity::SubscriptionStore::locate(None, &lookup)?.path().to_owned();
         if saved_exists(sub, "saved Antigravity subscription").await? {
             config.method = Some(AuthMethod::Antigravity);
         }
         Ok(config)
     }
-
     pub fn config(&self) -> nanocode::antigravity::GoogleConfig {
         nanocode::antigravity::GoogleConfig {
             method: self.auth.and_then(GoogleAuthArg::method),
@@ -870,7 +830,6 @@ impl GoogleArgs {
         }
     }
 }
-
 #[derive(Clone, Debug, Default)]
 pub struct GatewayArgs {
     pub gateway: Option<GatewayArg>,
@@ -891,7 +850,6 @@ pub struct GatewayArgs {
     pub identity_email: Option<String>,
     pub identity_attestation: Vec<String>,
 }
-
 impl GatewayArgs {
     fn from_matches(m: &Matches) -> Self {
         Self {
@@ -914,7 +872,6 @@ impl GatewayArgs {
             identity_attestation: listed(m, "identity_attestation"),
         }
     }
-
     fn or(self, r: Self) -> Self {
         Self {
             gateway: self.gateway.or(r.gateway),
@@ -937,7 +894,6 @@ impl GatewayArgs {
         }
     }
 }
-
 impl SessionArgs {
     fn from_matches(m: &Matches) -> Self {
         Self {
@@ -990,7 +946,6 @@ impl SessionArgs {
             remote: RemoteArgs::from_matches(m),
         }
     }
-
     pub fn or(self, r: Self) -> Self {
         Self {
             prompt: self.prompt.or(r.prompt),
@@ -1043,7 +998,6 @@ impl SessionArgs {
         }
     }
 }
-
 fn netcat() -> Option<PathBuf> {
     let invoked = std::env::args_os().next()?;
     if Path::new(&invoked).file_stem() != Some(OsStr::new("nc")) {
@@ -1051,12 +1005,8 @@ fn netcat() -> Option<PathBuf> {
     }
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join("nc"))
-        .find(|c| {
-            std::fs::canonicalize(c)
-                .is_ok_and(|r| r.is_file() && r.file_name() != Some(OsStr::new("nanocode")))
-        })
+        .find(|c| std::fs::canonicalize(c).is_ok_and(|r| r.is_file() && r.file_name() != Some(OsStr::new("nanocode"))))
 }
-
 fn listed(matches: &Matches, id: &str) -> Vec<String> {
     matches
         .texts(id)
@@ -1067,7 +1017,6 @@ fn listed(matches: &Matches, id: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
-
 #[derive(Clone, Debug, Default)]
 pub struct RemoteArgs {
     pub runner_connect: Option<String>,
@@ -1080,7 +1029,6 @@ pub struct RemoteArgs {
     pub runner_connect_timeout_ms: Option<u64>,
     pub tab: bool,
 }
-
 impl RemoteArgs {
     fn from_matches(m: &Matches) -> Self {
         Self {
@@ -1089,14 +1037,12 @@ impl RemoteArgs {
             runner_token: m.text("runner_token"),
             runner_name: m.text("runner_name"),
             runner_workspace: m.path("runner_workspace"),
-            runner_mode: pick(m, "runner_mode", &RunnerModeArg::ALL)
-                .expect("runner_mode has a default"),
+            runner_mode: pick(m, "runner_mode", &RunnerModeArg::ALL).expect("runner_mode has a default"),
             runner_call_timeout_ms: m.u64("runner_call_timeout_ms"),
             runner_connect_timeout_ms: m.u64("runner_connect_timeout_ms"),
             tab: m.flag("tab"),
         }
     }
-
     fn or(self, r: Self) -> Self {
         Self {
             runner_connect: self.runner_connect.or(r.runner_connect),
@@ -1105,15 +1051,12 @@ impl RemoteArgs {
             runner_name: self.runner_name.or(r.runner_name),
             runner_workspace: self.runner_workspace.or(r.runner_workspace),
             runner_call_timeout_ms: self.runner_call_timeout_ms.or(r.runner_call_timeout_ms),
-            runner_connect_timeout_ms: self
-                .runner_connect_timeout_ms
-                .or(r.runner_connect_timeout_ms),
+            runner_connect_timeout_ms: self.runner_connect_timeout_ms.or(r.runner_connect_timeout_ms),
             tab: self.tab || r.tab,
             ..self
         }
     }
 }
-
 #[derive(Clone, Debug)]
 pub struct HandArgs {
     pub url: Option<String>,
@@ -1127,7 +1070,6 @@ pub struct HandArgs {
     pub pricing: Option<PathBuf>,
     pub tools_only: bool,
 }
-
 impl HandArgs {
     fn from_matches(m: &Matches) -> Self {
         Self {
@@ -1144,7 +1086,6 @@ impl HandArgs {
         }
     }
 }
-
 #[derive(Clone, Debug)]
 pub struct SessionsArgs {
     pub home: Option<PathBuf>,
@@ -1152,7 +1093,6 @@ pub struct SessionsArgs {
     pub limit: Option<u64>,
     pub session: Option<String>,
 }
-
 impl SessionsArgs {
     fn from_matches(m: &Matches) -> Self {
         Self {
@@ -1163,17 +1103,14 @@ impl SessionsArgs {
         }
     }
 }
-
 #[derive(Clone, Debug)]
 pub struct LogArgs {
     pub command: LogCommand,
 }
-
 #[derive(Clone, Debug)]
 pub enum LogCommand {
     Dump(LogDumpArgs),
 }
-
 #[derive(Clone, Debug)]
 pub struct LogDumpArgs {
     pub jsonl: bool,
@@ -1181,7 +1118,6 @@ pub struct LogDumpArgs {
     pub session: Option<String>,
     pub target: Option<String>,
 }
-
 impl LogArgs {
     fn from_matches(matches: &Matches) -> Self {
         let (name, m) = matches.subcommand().expect("log requires a subcommand");

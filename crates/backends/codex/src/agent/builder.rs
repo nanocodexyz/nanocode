@@ -178,9 +178,12 @@ impl<F> CodexBuilder<F> {
             .thinking(snapshot.thinking)
             .reasoning_mode(snapshot.reasoning_mode)
             .service_tier(snapshot.service_tier);
-        self.session_id = Some(snapshot.session_id.parse().map_err(|error| {
-            NanocodeError::InvalidCheckpoint(format!("invalid child session: {error}"))
-        })?);
+        self.session_id = Some(
+            snapshot
+                .session_id
+                .parse()
+                .map_err(|error| NanocodeError::InvalidCheckpoint(format!("invalid child session: {error}")))?,
+        );
         self.session_id_explicit = false;
         self.resume = snapshot.conversation;
         self.lineage = Some(snapshot.lineage);
@@ -227,12 +230,8 @@ impl<F> CodexBuilder<F> {
 
     #[must_use]
     pub fn model_instructions(mut self, model: Model, instructions: impl Into<Arc<str>>) -> Self {
-        self.config
-            .model_system_prompts
-            .retain(|(existing, _)| *existing != model);
-        self.config
-            .model_system_prompts
-            .push((model, instructions.into()));
+        self.config.model_system_prompts.retain(|(existing, _)| *existing != model);
+        self.config.model_system_prompts.push((model, instructions.into()));
         self
     }
 
@@ -262,20 +261,14 @@ impl<F> CodexBuilder<F> {
     }
 
     #[must_use]
-    pub fn prompt_cache_retention(
-        mut self,
-        retention: impl Into<Option<crate::client::PromptCacheRetention>>,
-    ) -> Self {
+    pub fn prompt_cache_retention(mut self, retention: impl Into<Option<crate::client::PromptCacheRetention>>) -> Self {
         self.config.prompt_cache_retention = retention.into();
         self.prompt_cache_retention_explicit = true;
         self
     }
 
     #[must_use]
-    pub fn prompt_cache_ttl(
-        mut self,
-        ttl: impl Into<Option<crate::client::PromptCacheTtl>>,
-    ) -> Self {
+    pub fn prompt_cache_ttl(mut self, ttl: impl Into<Option<crate::client::PromptCacheTtl>>) -> Self {
         self.config.prompt_cache_ttl = ttl.into();
         self.prompt_cache_ttl_explicit = true;
         self
@@ -292,10 +285,7 @@ impl<F> CodexBuilder<F> {
     }
 
     #[must_use]
-    pub fn persistence_phrases(
-        mut self,
-        phrases: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> Self {
+    pub fn persistence_phrases(mut self, phrases: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         self.codex.persistence_nudge.set_phrases(phrases);
         self
     }
@@ -318,10 +308,7 @@ impl<F> CodexBuilder<F> {
     }
 
     #[must_use]
-    pub fn reasoning_summary(
-        mut self,
-        summary: impl Into<Option<crate::client::ReasoningSummary>>,
-    ) -> Self {
+    pub fn reasoning_summary(mut self, summary: impl Into<Option<crate::client::ReasoningSummary>>) -> Self {
         self.config.reasoning_summary = summary.into();
         self
     }
@@ -444,16 +431,10 @@ impl<F> CodexBuilder<F> {
         if folded || self.config.thinking == self.config.model.default_thinking() {
             self = self.thinking(settings.thinking);
         }
-        if folded
-            || !self.service_tier_explicit
-            || self.config.service_tier == ServiceTier::Standard
-        {
+        if folded || !self.service_tier_explicit || self.config.service_tier == ServiceTier::Standard {
             self = self.service_tier(settings.service_tier);
         }
-        if folded
-            || !self.reasoning_mode_explicit
-            || self.config.reasoning_mode == ReasoningMode::default()
-        {
+        if folded || !self.reasoning_mode_explicit || self.config.reasoning_mode == ReasoningMode::default() {
             self = self.reasoning_mode(settings.reasoning_mode);
         }
         self
@@ -461,12 +442,7 @@ impl<F> CodexBuilder<F> {
 
     #[doc(hidden)]
     #[must_use]
-    pub fn initial_settings(
-        mut self,
-        model: Model,
-        thinking: Thinking,
-        service_tier: ServiceTier,
-    ) -> Self {
+    pub fn initial_settings(mut self, model: Model, thinking: Thinking, service_tier: ServiceTier) -> Self {
         let explicit_thinking = self.config.thinking_explicit;
         self = self.model(model);
         if !explicit_thinking {
@@ -488,11 +464,7 @@ impl<F> CodexBuilder<F> {
     #[doc(hidden)]
     #[must_use]
     pub const fn explicit_session_id(&self) -> Option<SessionId> {
-        if self.session_id_explicit {
-            self.session_id
-        } else {
-            None
-        }
+        if self.session_id_explicit { self.session_id } else { None }
     }
 
     #[doc(hidden)]
@@ -556,8 +528,7 @@ where
 fn build<F>(builder: CodexBuilder<F>) -> Result<(Agent, AgentEvents)>
 where
     F: ResponsesServiceFactory + AgentFactory + 'static,
-    F::Service:
-        Service<ResponsesAttempt, Response = ResponsesServiceResponse> + AgentSend + 'static,
+    F::Service: Service<ResponsesAttempt, Response = ResponsesServiceResponse> + AgentSend + 'static,
     <F::Service as Service<ResponsesAttempt>>::Error: Into<ResponseError> + AgentSend + 'static,
     <F::Service as Service<ResponsesAttempt>>::Future: AgentSend,
 {
@@ -573,8 +544,7 @@ where
     validate(&builder.config, builder.prompt_cache.key.explicit())?;
     validate_execution_environment(builder.codex.context.execution_environment())?;
     let factory = builder.factory;
-    let service_factory: ServiceFactory =
-        Arc::new(move |config| Box::new(ResponsesClient::new(factory.make(config))));
+    let service_factory: ServiceFactory = Arc::new(move |config| Box::new(ResponsesClient::new(factory.make(config))));
     build_agent(
         Arc::new(builder.config),
         builder.tools,
@@ -595,28 +565,15 @@ fn validate_execution_environment(environment: Option<&ExecutionEnvironment>) ->
     let current_date = env.current_date();
     let trimmed_date = current_date.trim();
     let checks = [
+        (trimmed_date.is_empty(), "execution-environment current date must not be empty"),
+        (!is_iso_date(trimmed_date), "execution-environment current date must use YYYY-MM-DD"),
+        (env.timezone.trim().is_empty(), "execution-environment timezone must not be empty"),
         (
-            trimmed_date.is_empty(),
-            "execution-environment current date must not be empty",
-        ),
-        (
-            !is_iso_date(trimmed_date),
-            "execution-environment current date must use YYYY-MM-DD",
-        ),
-        (
-            env.timezone.trim().is_empty(),
-            "execution-environment timezone must not be empty",
-        ),
-        (
-            env.project_instructions
-                .as_deref()
-                .is_some_and(|s| s.trim().is_empty()),
+            env.project_instructions.as_deref().is_some_and(|s| s.trim().is_empty()),
             "execution-environment project instructions must not be empty",
         ),
         (
-            env.working_directory
-                .as_deref()
-                .is_some_and(|s| s.trim().is_empty()),
+            env.working_directory.as_deref().is_some_and(|s| s.trim().is_empty()),
             "execution-environment working directory must not be empty",
         ),
         (
@@ -638,12 +595,11 @@ fn is_iso_date(value: &str) -> bool {
         return false;
     }
     let parse = |slice: &[u8]| {
-        slice.iter().try_fold(0_u32, |acc, &c| {
-            c.is_ascii_digit().then(|| acc * 10 + u32::from(c - b'0'))
-        })
+        slice
+            .iter()
+            .try_fold(0_u32, |acc, &c| c.is_ascii_digit().then(|| acc * 10 + u32::from(c - b'0')))
     };
-    let (Some(year), Some(month), Some(day)) = (parse(&b[..4]), parse(&b[5..7]), parse(&b[8..]))
-    else {
+    let (Some(year), Some(month), Some(day)) = (parse(&b[..4]), parse(&b[5..7]), parse(&b[8..])) else {
         return false;
     };
     let days = match month {

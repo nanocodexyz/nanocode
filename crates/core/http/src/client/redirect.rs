@@ -46,9 +46,7 @@ impl Policy {
 
     #[must_use]
     pub const fn none() -> Self {
-        Self {
-            inner: PolicyKind::None,
-        }
+        Self { inner: PolicyKind::None }
     }
 
     pub fn custom<T: Fn(Attempt<'_>) -> Action + Send + Sync + 'static>(policy: T) -> Self {
@@ -63,17 +61,8 @@ impl Policy {
 
     pub(crate) fn check(&self, status: StatusCode, next: &Url, previous: &[Url]) -> ActionKind {
         match &self.inner {
-            PolicyKind::Custom(custom) => {
-                custom(Attempt {
-                    status,
-                    next,
-                    previous,
-                })
-                .inner
-            }
-            PolicyKind::Limit(max) if previous.len() > *max => {
-                ActionKind::Error(Box::new(TooManyRedirects))
-            }
+            PolicyKind::Custom(custom) => custom(Attempt { status, next, previous }).inner,
+            PolicyKind::Limit(max) if previous.len() > *max => ActionKind::Error(Box::new(TooManyRedirects)),
             PolicyKind::Limit(_) => ActionKind::Follow,
             PolicyKind::None => ActionKind::Stop,
         }
@@ -114,16 +103,12 @@ impl Attempt<'_> {
 
     #[must_use]
     pub const fn follow(self) -> Action {
-        Action {
-            inner: ActionKind::Follow,
-        }
+        Action { inner: ActionKind::Follow }
     }
 
     #[must_use]
     pub const fn stop(self) -> Action {
-        Action {
-            inner: ActionKind::Stop,
-        }
+        Action { inner: ActionKind::Stop }
     }
 
     pub fn error<E: Into<BoxError>>(self, error: E) -> Action {

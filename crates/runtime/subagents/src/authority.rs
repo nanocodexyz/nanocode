@@ -34,15 +34,11 @@ impl RootAgentAuthority {
     }
 
     pub async fn require_root(&self, session_id: &str) -> Result<(), AuthorityError> {
-        let registry = self
-            .registry
-            .upgrade()
-            .ok_or(AuthorityError::RuntimeClosed)?;
-        if registry.is_root_session(session_id).await {
-            Ok(())
-        } else {
-            Err(AuthorityError::ChildSession)
+        let registry = self.registry.upgrade().ok_or(AuthorityError::RuntimeClosed)?;
+        if !registry.is_root_session(session_id).await {
+            return Err(AuthorityError::ChildSession);
         }
+        Ok(())
     }
 }
 

@@ -1,34 +1,26 @@
 #[cfg(unix)]
+use crate::terminal;
+#[cfg(unix)]
+use nanocode_executor::signal::unix::{Signal, SignalKind, signal};
+#[cfg(unix)]
+use nanocode_executor::{Direction, Source};
+#[cfg(unix)]
 use std::{
     io,
     os::fd::AsFd,
     task::{Context, Poll},
 };
-
-#[cfg(unix)]
-use nanocode_executor::signal::unix::{Signal, SignalKind, signal};
-#[cfg(unix)]
-use nanocode_executor::{Direction, Source};
-
-#[cfg(unix)]
-use crate::terminal;
-
 #[cfg(windows)]
 mod console;
 mod event;
 mod parse;
-
 #[cfg(windows)]
 pub use console::EventStream;
-
 pub use event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MediaKeyCode,
-    ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MediaKeyCode, ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
 };
-
 #[cfg(unix)]
 const TTY_BUFFER_BYTES: usize = 1_024;
-
 #[cfg(unix)]
 pub struct EventStream {
     input: Source<terminal::Tty>,
@@ -38,7 +30,6 @@ pub struct EventStream {
     parser: parse::Parser,
     bytes: Box<[u8; TTY_BUFFER_BYTES]>,
 }
-
 #[cfg(unix)]
 impl EventStream {
     pub fn new() -> io::Result<Self> {
@@ -51,11 +42,9 @@ impl EventStream {
             bytes: Box::new([0; TTY_BUFFER_BYTES]),
         })
     }
-
     pub async fn next(&mut self) -> Option<io::Result<Event>> {
         std::future::poll_fn(|context| self.poll_next(context)).await
     }
-
     pub fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<io::Result<Event>>> {
         loop {
             if let Poll::Ready(event) = self.poll_job_control(context) {
@@ -100,7 +89,6 @@ impl EventStream {
             return Poll::Pending;
         }
     }
-
     fn poll_job_control(&mut self, context: &mut Context<'_>) -> Poll<io::Result<Event>> {
         if self.suspend.poll_recv(context).is_ready() {
             let stopped = terminal::stop();
@@ -113,7 +101,6 @@ impl EventStream {
         Poll::Pending
     }
 }
-
 #[cfg(unix)]
 fn resized() -> io::Result<Event> {
     terminal::size().map(|(columns, rows)| Event::Resize(columns, rows))

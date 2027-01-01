@@ -38,10 +38,7 @@ impl<S: MaybeSend + 'static> Owner<S> {
         })?;
         Ok(Self { jobs })
     }
-    pub(super) fn run<R, F>(
-        &self,
-        job: F,
-    ) -> impl Future<Output = Result<R>> + MaybeSend + use<S, R, F>
+    pub(super) fn run<R, F>(&self, job: F) -> impl Future<Output = Result<R>> + MaybeSend + use<S, R, F>
     where
         R: Send + 'static,
         F: for<'a> FnOnce(&'a mut S) -> AgentFuture<'a, R> + Send + 'static,
@@ -77,10 +74,7 @@ impl<S: MaybeSend + 'static> Owner<S> {
             }
         }
     }
-    pub(super) fn call<R, F>(
-        &self,
-        job: F,
-    ) -> impl Future<Output = Result<R>> + MaybeSend + use<S, R, F>
+    pub(super) fn call<R, F>(&self, job: F) -> impl Future<Output = Result<R>> + MaybeSend + use<S, R, F>
     where
         R: Send + 'static,
         F: FnOnce(&mut S) -> R + Send + 'static,
@@ -103,11 +97,7 @@ pub(super) struct Lent<S> {
     back: Tx<S>,
 }
 struct Lending<S>(oneshot::Receiver<Box<S>>, Tx<S>);
-async fn keep<S>(
-    mut here: Option<Box<S>>,
-    idle: Arc<AtomicBool>,
-    mut rx: mpsc::UnboundedReceiver<Desked<S>>,
-) {
+async fn keep<S>(mut here: Option<Box<S>>, idle: Arc<AtomicBool>, mut rx: mpsc::UnboundedReceiver<Desked<S>>) {
     let mut waiting: VecDeque<oneshot::Sender<Box<S>>> = VecDeque::new();
     let mut held = VecDeque::new();
     let mut handle = |msg| match msg {

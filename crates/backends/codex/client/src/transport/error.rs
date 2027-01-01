@@ -88,8 +88,7 @@ impl RetryAfter {
         let wall = nanocode_platform::system_time();
         let target = UNIX_EPOCH.checked_add(Duration::from_millis(deadline_unix_ms))?;
         Some(Self {
-            deadline: nanocode_platform::now()
-                .checked_add(target.duration_since(wall).unwrap_or_default())?,
+            deadline: nanocode_platform::now().checked_add(target.duration_since(wall).unwrap_or_default())?,
             deadline_unix_ms,
         })
     }
@@ -101,16 +100,12 @@ impl RetryAfter {
 
     #[must_use]
     pub fn remaining_delay(self) -> Duration {
-        self.deadline
-            .saturating_duration_since(nanocode_platform::now())
+        self.deadline.saturating_duration_since(nanocode_platform::now())
     }
 
     pub(crate) fn from_delay_received(delay: Duration, received: RetryReceipt) -> Option<Self> {
         let wall_ns = received.wall.duration_since(UNIX_EPOCH).ok()?.as_nanos();
-        let deadline_ms = wall_ns
-            .checked_add(delay.as_nanos())?
-            .checked_add(999_999)?
-            / 1_000_000;
+        let deadline_ms = wall_ns.checked_add(delay.as_nanos())?.checked_add(999_999)? / 1_000_000;
         let deadline_unix_ms = u64::try_from(deadline_ms).ok()?;
         (deadline_unix_ms <= MAX_SAFE_UNIX_MS).then_some(Self {
             deadline: received.monotonic.checked_add(delay)?,
@@ -121,10 +116,9 @@ impl RetryAfter {
     pub(crate) fn from_header_received(value: &str, received: RetryReceipt) -> Option<Self> {
         let value = value.trim_matches([' ', '\t']);
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        let numeric = value.split_once('.').map_or_else(
-            || digits(value),
-            |(whole, frac)| (whole.is_empty() || digits(whole)) && digits(frac),
-        );
+        let numeric = value
+            .split_once('.')
+            .map_or_else(|| digits(value), |(whole, frac)| (whole.is_empty() || digits(whole)) && digits(frac));
         let delay = if numeric {
             Duration::try_from_secs_f64(value.parse().ok()?).ok()?
         } else {
@@ -132,10 +126,7 @@ impl RetryAfter {
                 .ok()?
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()?;
-            UNIX_EPOCH
-                .checked_add(since_epoch)?
-                .duration_since(received.wall)
-                .unwrap_or_default()
+            UNIX_EPOCH.checked_add(since_epoch)?.duration_since(received.wall).unwrap_or_default()
         };
         Self::from_delay_received(delay, received)
     }
@@ -260,57 +251,35 @@ impl fmt::Display for ResponsesError {
                 write!(f, "invalid Responses session identifier header: {detail}")
             }
             Self::HandshakeTimeout { seconds } => {
-                write!(
-                    f,
-                    "Responses WebSocket handshake exceeded {seconds} seconds"
-                )
+                write!(f, "Responses WebSocket handshake exceeded {seconds} seconds")
             }
             Self::Handshake { detail, .. } => {
                 write!(f, "Responses WebSocket handshake failed: {detail}")
             }
             Self::HandshakeRejected { status, body, .. } => {
                 if let Some((code, msg)) = ApiJson::parse(body).and_then(|e| e.code_message()) {
-                    write!(
-                        f,
-                        "Responses WebSocket handshake rejected (HTTP {status}, {code}): {msg}"
-                    )
+                    write!(f, "Responses WebSocket handshake rejected (HTTP {status}, {code}): {msg}")
                 } else {
-                    write!(
-                        f,
-                        "Responses WebSocket handshake was rejected with HTTP {status}: {body}"
-                    )
+                    write!(f, "Responses WebSocket handshake was rejected with HTTP {status}: {body}")
                 }
             }
             Self::Send { detail, .. } => {
                 write!(f, "failed to send a Responses WebSocket frame: {detail}")
             }
             Self::SendTimeout { seconds } => {
-                write!(
-                    f,
-                    "sending a Responses WebSocket frame exceeded {seconds} seconds"
-                )
+                write!(f, "sending a Responses WebSocket frame exceeded {seconds} seconds")
             }
             Self::UnexpectedEnd => f.write_str("Responses WebSocket closed without a close frame"),
             Self::Receive { detail, .. } => {
                 write!(f, "failed to receive a Responses WebSocket frame: {detail}")
             }
-            Self::ReceiveTimeout { seconds } => write!(
-                f,
-                "the Responses WebSocket sent no frame for {seconds} seconds; the stream stalled"
-            ),
+            Self::ReceiveTimeout { seconds } => write!(f, "the Responses WebSocket sent no frame for {seconds} seconds; the stream stalled"),
             Self::InvalidJson(..) => f.write_str("Responses WebSocket event was not valid JSON"),
-            Self::UnexpectedBinary => {
-                f.write_str("Responses WebSocket returned a binary data frame; expected JSON text")
-            }
-            Self::EncodeRequest(..) => {
-                f.write_str("failed to encode a Responses WebSocket request")
-            }
+            Self::UnexpectedBinary => f.write_str("Responses WebSocket returned a binary data frame; expected JSON text"),
+            Self::EncodeRequest(..) => f.write_str("failed to encode a Responses WebSocket request"),
             Self::InvalidPayload { source, event } => {
                 if crate::sim::mutated(crate::sim::Mutation::InvalidPayloadEchoesRawEvent) {
-                    return write!(
-                        f,
-                        "Responses API event did not match its declared type: {source}: {event}"
-                    );
+                    return write!(f, "Responses API event did not match its declared type: {source}: {event}");
                 }
                 let category = match source.classify() {
                     serde_json::error::Category::Io => "io",
@@ -332,10 +301,7 @@ impl fmt::Display for ResponsesError {
                 }
             }
             Self::Closed { detail } => write!(f, "Responses WebSocket closed {detail}"),
-            Self::MessageTooLarge { detail } => write!(
-                f,
-                "Responses WebSocket request exceeds the server's message size limit: {detail}"
-            ),
+            Self::MessageTooLarge { detail } => write!(f, "Responses WebSocket request exceeds the server's message size limit: {detail}"),
             Self::Api { event, .. } => {
                 if let Some((code, msg)) = ApiJson::parse(event).and_then(|e| e.code_message()) {
                     write!(f, "Responses API returned {code}: {msg}")
@@ -343,9 +309,7 @@ impl fmt::Display for ResponsesError {
                     write!(f, "Responses API returned an error event: {event}")
                 }
             }
-            Self::ContextWindowExceeded { .. } => {
-                f.write_str("Responses input exceeded the model context window")
-            }
+            Self::ContextWindowExceeded { .. } => f.write_str("Responses input exceeded the model context window"),
             Self::InvalidImageRequest { event } => {
                 write!(f, "Responses API rejected invalid image data: {event}")
             }
@@ -355,30 +319,18 @@ impl fmt::Display for ResponsesError {
             }
             Self::HttpRejected { status, body, .. } => {
                 if let Some((code, msg)) = ApiJson::parse(body).and_then(|e| e.code_message()) {
-                    write!(
-                        f,
-                        "Responses HTTPS request was rejected with HTTP {status}: {code}: {msg}"
-                    )
+                    write!(f, "Responses HTTPS request was rejected with HTTP {status}: {code}: {msg}")
                 } else {
-                    write!(
-                        f,
-                        "Responses HTTPS request was rejected with HTTP {status}: {body}"
-                    )
+                    write!(f, "Responses HTTPS request was rejected with HTTP {status}: {body}")
                 }
             }
             Self::Interrupted { detail } => {
                 write!(f, "the host stopped the Responses request: {detail}")
             }
             Self::InvalidSseUtf8 { detail } => {
-                write!(
-                    f,
-                    "Responses HTTPS stream contained invalid UTF-8: {detail}"
-                )
+                write!(f, "Responses HTTPS stream contained invalid UTF-8: {detail}")
             }
-            Self::GatewayUnsupported { gateway, operation } => write!(
-                f,
-                "the {gateway} Responses gateway does not document {operation}"
-            ),
+            Self::GatewayUnsupported { gateway, operation } => write!(f, "the {gateway} Responses gateway does not document {operation}"),
             Self::CrossVendorModel { model, host, auth } => write!(
                 f,
                 "{model} is an Anthropic model, and this OpenAI client for {host} holds {}, so the request was not sent: set ANTHROPIC_API_KEY (or ANTHROPIC_BASE_URL) or switch to the Claude harness",
@@ -426,10 +378,7 @@ impl ResponsesError {
     #[must_use]
     pub fn retry_advice(&self) -> Option<RetryAdvice> {
         let (class, server_delay) = match self {
-            Self::Handshake {
-                reconnectable: true,
-                ..
-            } => ("handshake_transport", None),
+            Self::Handshake { reconnectable: true, .. } => ("handshake_transport", None),
             Self::HandshakeTimeout { .. } => ("handshake_timeout", None),
             Self::HandshakeRejected {
                 status,
@@ -461,52 +410,30 @@ impl ResponsesError {
                 (rejection_class(handshake, *status), *retry_after)
             }
             Self::SendTimeout { .. } => ("send_timeout", None),
-            Self::Send {
-                reconnectable,
-                detail,
-            } if *reconnectable || is_transient_transport_detail(detail) => {
-                ("send_transport", None)
-            }
+            Self::Send { reconnectable, detail } if *reconnectable || is_transient_transport_detail(detail) => ("send_transport", None),
             Self::UnexpectedEnd | Self::Closed { .. } => ("premature_close", None),
-            Self::Receive {
-                reconnectable,
-                detail,
-            } if *reconnectable || is_transient_transport_detail(detail) => {
-                ("receive_transport", None)
-            }
+            Self::Receive { reconnectable, detail } if *reconnectable || is_transient_transport_detail(detail) => ("receive_transport", None),
             Self::ReceiveTimeout { .. } => ("receive_timeout", None),
-            Self::Api { event, retry_after } => (
-                retryable_api_error(event, RetryReceipt::now())?.0,
-                *retry_after,
-            ),
+            Self::Api { event, retry_after } => (retryable_api_error(event, RetryReceipt::now())?.0, *retry_after),
             Self::HttpRequest { detail, .. } if invalid_provider_stream(detail) => return None,
             Self::HttpRequest { timeout: true, .. } => ("https_timeout", None),
-            Self::HttpRequest {
-                retryable, detail, ..
-            } if *retryable || is_transient_transport_detail(detail) => ("https_transport", None),
+            Self::HttpRequest { retryable, detail, .. } if *retryable || is_transient_transport_detail(detail) => ("https_transport", None),
             _ => return None,
         };
-        Some(RetryAdvice {
-            class,
-            server_delay,
-        })
+        Some(RetryAdvice { class, server_delay })
     }
 
     pub(crate) fn failure(&self) -> (RunFailureKind, Option<Duration>) {
         let kind = match self {
             Self::Authorization { .. } | Self::InvalidAuthorization { .. } => RunFailureKind::Auth,
-            Self::HandshakeRejected { status, body, .. }
-            | Self::HttpRejected { status, body, .. } => {
+            Self::HandshakeRejected { status, body, .. } | Self::HttpRejected { status, body, .. } => {
                 return api_failure(body, Some(*status));
             }
             Self::ContextWindowExceeded { .. } => RunFailureKind::ContextWindowExceeded,
-            Self::InvalidImageRequest { .. } | Self::InvalidToolSchema { .. } => {
-                RunFailureKind::RequestRejected
+            Self::InvalidImageRequest { .. } | Self::InvalidToolSchema { .. } => RunFailureKind::RequestRejected,
+            Self::HandshakeTimeout { .. } | Self::SendTimeout { .. } | Self::ReceiveTimeout { .. } | Self::HttpRequest { timeout: true, .. } => {
+                RunFailureKind::Timeout
             }
-            Self::HandshakeTimeout { .. }
-            | Self::SendTimeout { .. }
-            | Self::ReceiveTimeout { .. }
-            | Self::HttpRequest { timeout: true, .. } => RunFailureKind::Timeout,
             Self::Send { .. }
             | Self::Receive { .. }
             | Self::Handshake { .. }
@@ -523,11 +450,7 @@ impl ResponsesError {
     pub(crate) fn is_stall(&self) -> bool {
         match self {
             Self::ReceiveTimeout { .. } => true,
-            Self::HttpRequest {
-                detail,
-                timeout: true,
-                ..
-            } => detail.ends_with(super::idle::STALLED),
+            Self::HttpRequest { detail, timeout: true, .. } => detail.ends_with(super::idle::STALLED),
             _ => false,
         }
     }
@@ -535,16 +458,10 @@ impl ResponsesError {
     pub(crate) fn stalled_again(&mut self) {
         *self = match std::mem::replace(self, Self::UnexpectedEnd) {
             Self::ReceiveTimeout { seconds } => Self::Receive {
-                detail: format!(
-                    "the Responses WebSocket sent no frame for {seconds} seconds, twice in a row; the stream stalled"
-                ),
+                detail: format!("the Responses WebSocket sent no frame for {seconds} seconds, twice in a row; the stream stalled"),
                 reconnectable: false,
             },
-            Self::HttpRequest {
-                detail,
-                timeout: true,
-                ..
-            } => Self::HttpRequest {
+            Self::HttpRequest { detail, timeout: true, .. } => Self::HttpRequest {
                 detail: format!("{detail}, twice in a row"),
                 retryable: false,
                 timeout: false,
@@ -556,25 +473,13 @@ impl ResponsesError {
     pub(crate) fn throttled_for(&self) -> Option<Option<Duration>> {
         let hinted = self.retry_after().map(RetryAfter::remaining_delay);
         match self {
-            Self::HttpRejected {
-                status: 429, body, ..
-            }
-            | Self::HandshakeRejected {
-                status: 429, body, ..
-            } => {
+            Self::HttpRejected { status: 429, body, .. } | Self::HandshakeRejected { status: 429, body, .. } => {
                 if crate::sim::mutated(crate::sim::Mutation::LimitResetCoolsCredential) {
                     return Some(self.failure().1.max(hinted));
                 }
-                Some(
-                    ApiJson::parse(body)
-                        .and_then(|e| e.throttle())
-                        .flatten()
-                        .max(hinted),
-                )
+                Some(ApiJson::parse(body).and_then(|e| e.throttle()).flatten().max(hinted))
             }
-            Self::Api { event, .. } => ApiJson::parse(event)
-                .and_then(|e| e.throttle())
-                .map(|reset| reset.max(hinted)),
+            Self::Api { event, .. } => ApiJson::parse(event).and_then(|e| e.throttle()).map(|reset| reset.max(hinted)),
             _ => None,
         }
     }
@@ -582,9 +487,7 @@ impl ResponsesError {
     #[must_use]
     pub const fn retry_after(&self) -> Option<RetryAfter> {
         match self {
-            Self::Api { retry_after, .. }
-            | Self::HttpRejected { retry_after, .. }
-            | Self::HandshakeRejected { retry_after, .. } => *retry_after,
+            Self::Api { retry_after, .. } | Self::HttpRejected { retry_after, .. } | Self::HandshakeRejected { retry_after, .. } => *retry_after,
             _ => None,
         }
     }
@@ -627,15 +530,11 @@ impl ResponsesError {
             return false;
         }
         match self {
-            Self::HttpRejected { status, .. } | Self::HandshakeRejected { status, .. } => {
-                *status >= 400
-            }
+            Self::HttpRejected { status, .. } | Self::HandshakeRejected { status, .. } => *status >= 400,
             Self::ContextWindowExceeded { .. } => true,
             Self::Api { event, .. } => ApiJson::parse(event).is_some_and(|e| {
                 e.is_terminal()
-                    || e.status().is_some_and(|s| {
-                        matches!(s, 400..=499) && !matches!(s, 408 | 409 | 425 | 429)
-                    })
+                    || e.status().is_some_and(|s| matches!(s, 400..=499) && !matches!(s, 408 | 409 | 425 | 429))
                     || matches!(e.event_type(), Some("response.failed" | "error"))
             }),
             _ => false,
@@ -644,11 +543,10 @@ impl ResponsesError {
 
     pub(crate) fn is_patient(&self) -> bool {
         match self {
-            Self::HttpRejected { status, .. } | Self::HandshakeRejected { status, .. } => {
-                retry::patient_status(*status)
+            Self::HttpRejected { status, .. } | Self::HandshakeRejected { status, .. } => retry::patient_status(*status),
+            Self::Api { event, .. } => {
+                retryable_api_error(event, RetryReceipt::now()).is_some_and(|(class, _)| matches!(class, "api_rate_limit" | "api_overload"))
             }
-            Self::Api { event, .. } => retryable_api_error(event, RetryReceipt::now())
-                .is_some_and(|(class, _)| matches!(class, "api_rate_limit" | "api_overload")),
             _ => false,
         }
     }
@@ -679,9 +577,7 @@ impl ResponsesError {
                 let parsed = ApiJson::parse(body);
                 match parsed.as_ref() {
                     Some(e) if e.is_checkpoint_missing() => "checkpoint_missing",
-                    Some(e) if e.code() == Some("misalignment_policy_violation") => {
-                        "misalignment_policy_violation"
-                    }
+                    Some(e) if e.code() == Some("misalignment_policy_violation") => "misalignment_policy_violation",
                     _ => match self {
                         Self::HttpRejected { status, .. } => rejection_class(false, *status),
                         _ if parsed.is_some_and(|e| e.is_content_filter()) => "content_filter",
@@ -692,9 +588,7 @@ impl ResponsesError {
             Self::ContextWindowExceeded { .. } => "context_window_exceeded",
             Self::InvalidImageRequest { .. } => "invalid_image_request",
             Self::InvalidToolSchema { .. } => "invalid_tool_schema",
-            Self::HttpRequest { detail, .. } if invalid_provider_stream(detail) => {
-                "invalid_provider_stream"
-            }
+            Self::HttpRequest { detail, .. } if invalid_provider_stream(detail) => "invalid_provider_stream",
             Self::HttpRequest { timeout: true, .. } => "https_timeout",
             Self::HttpRequest { .. } => "https_transport",
             Self::Interrupted { .. } => "interrupted",
@@ -711,9 +605,7 @@ impl ResponsesError {
 
     #[must_use]
     pub fn is_checkpoint_missing(&self) -> bool {
-        self.event_body()
-            .and_then(ApiJson::parse)
-            .is_some_and(|e| e.is_checkpoint_missing())
+        self.event_body().and_then(ApiJson::parse).is_some_and(|e| e.is_checkpoint_missing())
     }
 
     #[must_use]
@@ -755,23 +647,16 @@ impl ResponsesError {
         }
     }
 
-    pub(crate) fn with_request_input<'a>(
-        self,
-        mut input: impl Iterator<Item = &'a crate::client::ResponseItem>,
-    ) -> Self {
+    pub(crate) fn with_request_input<'a>(self, mut input: impl Iterator<Item = &'a crate::client::ResponseItem>) -> Self {
         let event = match &self {
             Self::Api { event, .. } => event,
-            Self::HttpRejected {
-                status: 400, body, ..
-            } => body,
+            Self::HttpRejected { status: 400, body, .. } => body,
             _ => return self,
         };
         let Some(indices) = ApiJson::parse(event).and_then(|e| e.invalid_tool_schema_path()) else {
             return self;
         };
-        let Some(crate::client::ResponseItem::ToolSearchOutput { tools, .. }) =
-            input.nth(indices[0])
-        else {
+        let Some(crate::client::ResponseItem::ToolSearchOutput { tools, .. }) = input.nth(indices[0]) else {
             return self;
         };
         let Some(mut definition) = tools.get(indices[1]).map(|t| t.as_value()) else {
@@ -781,11 +666,7 @@ impl ResponsesError {
             if definition["type"] != "namespace" {
                 return self;
             }
-            let Some(child) = definition
-                .get("tools")
-                .and_then(Value::as_array)
-                .and_then(|tools| tools.get(index))
-            else {
+            let Some(child) = definition.get("tools").and_then(Value::as_array).and_then(|tools| tools.get(index)) else {
                 return self;
             };
             definition = child;
@@ -806,18 +687,10 @@ impl ResponsesError {
             .is_some_and(|e| e.code() == Some("misalignment_policy_violation"))
     }
 
-    pub(crate) fn http_rejected(
-        status: u16,
-        body: String,
-        retry_after: Option<RetryAfter>,
-        should_retry: Option<bool>,
-    ) -> Self {
+    pub(crate) fn http_rejected(status: u16, body: String, retry_after: Option<RetryAfter>, should_retry: Option<bool>) -> Self {
         if status == 400 {
             let classified = Self::api_event(body.clone());
-            if matches!(
-                classified,
-                Self::InvalidImageRequest { .. } | Self::ContextWindowExceeded { .. }
-            ) {
+            if matches!(classified, Self::InvalidImageRequest { .. } | Self::ContextWindowExceeded { .. }) {
                 return classified;
             }
         }
@@ -837,23 +710,15 @@ impl ResponsesError {
     pub(crate) fn api_event_received(event: String, received: RetryReceipt) -> Self {
         let parsed = ApiJson::parse(&event);
         let code = parsed.as_ref().and_then(ApiJson::code);
-        if matches!(
-            code,
-            Some("misalignment_policy_violation" | "cyber_policy" | "bio_policy")
-        ) {
-            return Self::Api {
-                event,
-                retry_after: None,
-            };
+        if matches!(code, Some("misalignment_policy_violation" | "cyber_policy" | "bio_policy")) {
+            return Self::Api { event, retry_after: None };
         }
         let invalid_image_url = parsed.as_ref().and_then(ApiJson::error).is_some_and(|err| {
             str_field(err, "type") == Some("invalid_request_error")
                 && str_field(err, "code") == Some("invalid_value")
-                && str_field(err, "param")
-                    .is_some_and(|p| p.starts_with("input[") && p.ends_with(".image_url"))
+                && str_field(err, "param").is_some_and(|p| p.starts_with("input[") && p.ends_with(".image_url"))
         });
-        if invalid_image_url || code == Some("invalid_image") || event.contains(INVALID_IMAGE_ERROR)
-        {
+        if invalid_image_url || code == Some("invalid_image") || event.contains(INVALID_IMAGE_ERROR) {
             Self::InvalidImageRequest { event }
         } else if code == Some("context_length_exceeded") {
             Self::ContextWindowExceeded { event }
@@ -903,8 +768,7 @@ impl Credentials {
             return;
         }
         self.0.push(Arc::clone(secret));
-        self.0
-            .sort_unstable_by_key(|known| std::cmp::Reverse(known.len()));
+        self.0.sort_unstable_by_key(|known| std::cmp::Reverse(known.len()));
     }
 
     pub(crate) fn extend(&mut self, other: &Self) {
@@ -972,24 +836,17 @@ impl ApiJson {
     }
 
     fn incomplete_reason(&self) -> Option<&str> {
-        self.0
-            .pointer("/response/incomplete_details/reason")
-            .and_then(Value::as_str)
+        self.0.pointer("/response/incomplete_details/reason").and_then(Value::as_str)
     }
 
     fn is_content_filter(&self) -> bool {
-        self.event_type() == Some("response.incomplete")
-            && self.incomplete_reason() == Some("content_filter")
+        self.event_type() == Some("response.incomplete") && self.incomplete_reason() == Some("content_filter")
     }
 
     fn code_message(&self) -> Option<(String, String)> {
         let err = self.error();
-        let code = err
-            .and_then(|e| str_field(e, "code"))
-            .or_else(|| str_field(&self.0, "code"))?;
-        let msg = err
-            .and_then(|e| str_field(e, "message"))
-            .or_else(|| str_field(&self.0, "detail"))?;
+        let code = err.and_then(|e| str_field(e, "code")).or_else(|| str_field(&self.0, "code"))?;
+        let msg = err.and_then(|e| str_field(e, "message")).or_else(|| str_field(&self.0, "detail"))?;
         Some((code.to_owned(), msg.to_owned()))
     }
 
@@ -1018,25 +875,18 @@ impl ApiJson {
                 .into_iter()
                 .flatten()
                 .any(is_terminal_code)
-            || self.errors().any(|e| {
-                [str_field(e, "code"), str_field(e, "type")]
-                    .into_iter()
-                    .flatten()
-                    .any(is_terminal_code)
-            })
-            || str_field(&self.0, "detail").is_some_and(upstream_client_error)
             || self
                 .errors()
-                .filter_map(|e| str_field(e, "message"))
-                .any(upstream_client_error)
+                .any(|e| [str_field(e, "code"), str_field(e, "type")].into_iter().flatten().any(is_terminal_code))
+            || str_field(&self.0, "detail").is_some_and(upstream_client_error)
+            || self.errors().filter_map(|e| str_field(e, "message")).any(upstream_client_error)
     }
 
     fn is_checkpoint_missing(&self) -> bool {
         self.error().is_some_and(|e| {
             str_field(e, "code") == Some("previous_response_not_found")
                 || str_field(e, "type") == Some("invalid_request_error")
-                    && str_field(e, "message")
-                        .is_some_and(|m| m.eq_ignore_ascii_case("Invalid `previous_response_id`."))
+                    && str_field(e, "message").is_some_and(|m| m.eq_ignore_ascii_case("Invalid `previous_response_id`."))
         })
     }
 
@@ -1045,16 +895,8 @@ impl ApiJson {
         let throttled = [self.code(), err.and_then(|e| str_field(e, "type"))]
             .into_iter()
             .flatten()
-            .any(|c| {
-                matches!(
-                    c,
-                    "usage_limit_reached" | "rate_limit_exceeded" | "insufficient_quota"
-                )
-            });
-        throttled.then(|| {
-            err.and_then(|e| e.get("resets_in_seconds")?.as_u64())
-                .map(Duration::from_secs)
-        })
+            .any(|c| matches!(c, "usage_limit_reached" | "rate_limit_exceeded" | "insufficient_quota"));
+        throttled.then(|| err.and_then(|e| e.get("resets_in_seconds")?.as_u64()).map(Duration::from_secs))
     }
 
     fn invalid_tool_schema_path(&self) -> Option<Vec<usize>> {
@@ -1075,9 +917,7 @@ impl ApiJson {
             rest = suffix;
         }
         let suffix = rest.strip_prefix(".parameters")?;
-        (indices.len() >= 2
-            && (suffix.is_empty() || suffix.starts_with('.') || suffix.starts_with('[')))
-        .then_some(indices)
+        (indices.len() >= 2 && (suffix.is_empty() || suffix.starts_with('.') || suffix.starts_with('['))).then_some(indices)
     }
 }
 
@@ -1085,24 +925,16 @@ fn is_terminal(raw: &str) -> bool {
     ApiJson::parse(raw).is_some_and(|e| e.is_terminal())
 }
 
-fn retryable_api_error(
-    raw: &str,
-    received: RetryReceipt,
-) -> Option<(&'static str, Option<RetryAfter>)> {
+fn retryable_api_error(raw: &str, received: RetryReceipt) -> Option<(&'static str, Option<RetryAfter>)> {
     let event = ApiJson::parse(raw)?;
     if event.is_terminal() || event.should_retry() == Some(false) {
         return None;
     }
-    if event.event_type() == Some("response.incomplete")
-        && event.incomplete_reason() == Some("max_output_tokens")
-    {
-        return (!(is_empty_incomplete_event(raw) || cut_output_event(raw).is_some()))
-            .then_some(("incomplete_max_output_tokens", None));
+    if event.event_type() == Some("response.incomplete") && event.incomplete_reason() == Some("max_output_tokens") {
+        return (!(is_empty_incomplete_event(raw) || cut_output_event(raw).is_some())).then_some(("incomplete_max_output_tokens", None));
     }
     let err = event.error();
-    let discriminator = event
-        .code()
-        .or_else(|| err.and_then(|e| str_field(e, "type")));
+    let discriminator = event.code().or_else(|| err.and_then(|e| str_field(e, "type")));
     let server_delay = err
         .and_then(|e| e.get("retry_after")?.as_f64())
         .and_then(|s| Duration::try_from_secs_f64(s).ok())
@@ -1122,28 +954,16 @@ fn retryable_api_error(
     let status = event.status();
     let class = match (event.event_type(), discriminator) {
         (Some("response.incomplete"), _) => "api_incomplete",
-        (_, Some("server_is_overloaded" | "slow_down" | "policy_capacity_unavailable")) => {
-            "api_overload"
-        }
+        (_, Some("server_is_overloaded" | "slow_down" | "policy_capacity_unavailable")) => "api_overload",
         (_, Some("rate_limit_exceeded")) => "api_rate_limit",
-        (_, Some("turn_rate_limit_exceeded"))
-            if !crate::sim::mutated(crate::sim::Mutation::TurnRateLimitUnclassified) =>
-        {
-            "api_rate_limit"
-        }
+        (_, Some("turn_rate_limit_exceeded")) if !crate::sim::mutated(crate::sim::Mutation::TurnRateLimitUnclassified) => "api_rate_limit",
         (_, Some("server_error" | "websocket_connection_limit_reached")) => "api_server",
-        (Some("error" | "response.failed"), _) if status.is_some_and(retry::retryable_status) => {
-            match status {
-                Some(429) => "api_rate_limit",
-                Some(500..=599) => "api_server",
-                _ => "api_error",
-            }
-        }
-        (Some("response.failed" | "error"), _)
-            if event.should_retry() == Some(true) || server_delay.is_some() =>
-        {
-            "api_failed"
-        }
+        (Some("error" | "response.failed"), _) if status.is_some_and(retry::retryable_status) => match status {
+            Some(429) => "api_rate_limit",
+            Some(500..=599) => "api_server",
+            _ => "api_error",
+        },
+        (Some("response.failed" | "error"), _) if event.should_retry() == Some(true) || server_delay.is_some() => "api_failed",
         _ => return None,
     };
     Some((class, server_delay))
@@ -1155,38 +975,25 @@ fn api_failure(raw: &str, status: Option<u16>) -> (RunFailureKind, Option<Durati
         return (fallback, None);
     };
     let details = [&event["error"], &event["response"]["error"]];
-    let limit = details.into_iter().chain([&event]).find(|detail| {
-        ["code", "type"]
-            .into_iter()
-            .any(|k| detail[k].as_str().is_some_and(is_usage_limit))
-    });
+    let limit = details
+        .into_iter()
+        .chain([&event])
+        .find(|detail| ["code", "type"].into_iter().any(|k| detail[k].as_str().is_some_and(is_usage_limit)));
     if let Some(detail) = limit
         && !crate::sim::mutated(crate::sim::Mutation::UsageLimitUnclassified)
     {
-        return (
-            RunFailureKind::UsageLimit,
-            limit_reset(detail).or_else(|| limit_reset(&event)),
-        );
+        return (RunFailureKind::UsageLimit, limit_reset(detail).or_else(|| limit_reset(&event)));
     }
     if status.is_some() {
         return (fallback, None);
     }
-    let error = details
-        .into_iter()
-        .find(|d| d.is_object())
-        .unwrap_or(&Value::Null);
-    let code = [&event["code"], &error["code"], &error["type"]]
-        .into_iter()
-        .find_map(Value::as_str);
+    let error = details.into_iter().find(|d| d.is_object()).unwrap_or(&Value::Null);
+    let code = [&event["code"], &error["code"], &error["type"]].into_iter().find_map(Value::as_str);
     let kind = match code {
         Some("rate_limit_exceeded" | "turn_rate_limit_exceeded") => RunFailureKind::RateLimit,
-        Some(
-            "server_is_overloaded"
-            | "slow_down"
-            | "policy_capacity_unavailable"
-            | "server_error"
-            | "websocket_connection_limit_reached",
-        ) => RunFailureKind::ServiceUnavailable,
+        Some("server_is_overloaded" | "slow_down" | "policy_capacity_unavailable" | "server_error" | "websocket_connection_limit_reached") => {
+            RunFailureKind::ServiceUnavailable
+        }
         Some("context_length_exceeded") => RunFailureKind::ContextWindowExceeded,
         Some("invalid_api_key" | "authentication_error") => RunFailureKind::Auth,
         Some("invalid_request_error") => RunFailureKind::RequestRejected,
@@ -1253,9 +1060,7 @@ fn upstream_client_error(detail: &str) -> bool {
 fn parse_try_again_delay(message: &str) -> Option<Duration> {
     let lower = message.to_ascii_lowercase();
     let rest = lower.split_once("try again in ")?.1.trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(rest.len());
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
     let amount: f64 = rest.get(..end)?.parse().ok()?;
     if end == 0 || !amount.is_finite() || amount < 0.0 {
         return None;
@@ -1287,9 +1092,7 @@ fn is_empty_incomplete_event(raw: &str) -> bool {
             && response["incomplete_details"]["reason"] == "max_output_tokens"
             && match response["usage"]["output_tokens"].as_u64() {
                 Some(1) => true,
-                Some(0) | None => !response["output"]
-                    .as_array()
-                    .is_some_and(|items| items.iter().any(produced_output)),
+                Some(0) | None => !response["output"].as_array().is_some_and(|items| items.iter().any(produced_output)),
                 Some(_) => false,
             }
     })
@@ -1301,16 +1104,11 @@ fn cut_output_event(raw: &str) -> Option<Vec<crate::client::ResponseItem>> {
     }
     let event = serde_json::from_str::<Value>(raw).ok()?;
     let response = &event["response"];
-    if event["type"] != "response.incomplete"
-        || response["incomplete_details"]["reason"] != "max_output_tokens"
-    {
+    if event["type"] != "response.incomplete" || response["incomplete_details"]["reason"] != "max_output_tokens" {
         return None;
     }
     let items = response["output"].as_array()?;
-    if items
-        .iter()
-        .any(|item| !matches!(item["type"].as_str(), Some("reasoning" | "message")))
-    {
+    if items.iter().any(|item| !matches!(item["type"].as_str(), Some("reasoning" | "message"))) {
         return None;
     }
     items
@@ -1335,12 +1133,7 @@ fn has_non_empty_parts(item: &Value) -> bool {
 
 fn produced_output(item: &Value) -> bool {
     match item["type"].as_str() {
-        Some("reasoning") => {
-            item["encrypted_content"]
-                .as_str()
-                .is_some_and(|t| !t.trim().is_empty())
-                || has_non_empty_parts(item)
-        }
+        Some("reasoning") => item["encrypted_content"].as_str().is_some_and(|t| !t.trim().is_empty()) || has_non_empty_parts(item),
         Some("message") => has_non_empty_parts(item),
         _ => true,
     }
@@ -1363,7 +1156,5 @@ fn recognized_event_type(raw: &str) -> Option<&'static str> {
 
 fn is_transient_transport_detail(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
-    TRANSIENT_DETAILS
-        .iter()
-        .any(|needle| lower.contains(needle))
+    TRANSIENT_DETAILS.iter().any(|needle| lower.contains(needle))
 }

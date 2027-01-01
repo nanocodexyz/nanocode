@@ -13,11 +13,7 @@ fn set_status(span: &Span, status: &str, ok: bool) {
     span.record("otel.status_code", if ok { "OK" } else { "ERROR" });
 }
 fn record_usage(span: &Span, u: &Usage) {
-    let (cr, cw, out) = (
-        u.cache_read_input_tokens,
-        u.cache_creation_input_tokens,
-        u.output_tokens,
-    );
+    let (cr, cw, out) = (u.cache_read_input_tokens, u.cache_creation_input_tokens, u.output_tokens);
     let input = u.input_tokens.saturating_add(cr).saturating_add(cw);
     span.record("input_tokens", input);
     span.record("cached_input_tokens", cr);
@@ -78,14 +74,7 @@ pub(super) fn finish_turn(span: &Span, result: &Result<TurnResult>, panicked: bo
     }
     finish(span, result.as_ref().err(), "agent turn failed");
 }
-pub(super) fn model_call_span(
-    session_id: &str,
-    call_index: u32,
-    model: &str,
-    reasoning_mode: &str,
-    effort: &str,
-    message_count: usize,
-) -> Span {
+pub(super) fn model_call_span(session_id: &str, call_index: u32, model: &str, reasoning_mode: &str, effort: &str, message_count: usize) -> Span {
     info_span!(
         target: "nanocode", "model.call",
         otel.kind = "internal", otel.status_code = Empty, status = Empty, duration_ns = Empty,
@@ -100,13 +89,7 @@ pub(super) fn model_call_span(
         request.speed = Empty, request.cache_ttl = Empty, request.wire = Empty,
     )
 }
-pub(super) fn record_prompt<M: WireMessage>(
-    span: &Span,
-    req: &MessagesRequest,
-    messages: &[M],
-    subscription: bool,
-    cache: &crate::WireCache,
-) {
+pub(super) fn record_prompt<M: WireMessage>(span: &Span, req: &MessagesRequest, messages: &[M], subscription: bool, cache: &crate::WireCache) {
     if span.is_disabled() {
         return;
     }
@@ -122,14 +105,9 @@ pub(super) fn record_prompt<M: WireMessage>(
     rec(span, "prompt.tools", tools);
     rec(span, "prompt.system", sys);
     rec(span, "prompt.first_message", first);
-    let speed = req
-        .speed
-        .map(|s| if s == Speed::Fast { "fast" } else { "standard" });
+    let speed = req.speed.map(|s| if s == Speed::Fast { "fast" } else { "standard" });
     let is_1h = |c: &crate::CacheControl| c.ttl == Some(CacheTtl::OneHour);
-    let ttl = req
-        .cache_control
-        .as_ref()
-        .map(|c| if is_1h(c) { "1h" } else { "5m" });
+    let ttl = req.cache_control.as_ref().map(|c| if is_1h(c) { "1h" } else { "5m" });
     rec(span, "request.speed", speed);
     rec(span, "request.cache_ttl", ttl);
 }
@@ -168,11 +146,7 @@ pub(super) fn record_model_response(span: &Span, res: &MessageResponse, t: &Mode
         span.record("time_to_first_event_ns", t.first_event_ns);
     }
     let status = stop_reason(res.stop_reason.unwrap_or(StopReason::Unknown));
-    let tools = res
-        .content
-        .iter()
-        .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
-        .count();
+    let tools = res.content.iter().filter(|b| matches!(b, ContentBlock::ToolUse { .. })).count();
     span.record("model.response.id", res.id.as_str());
     span.record("model.response.status", status);
     span.record("model.output.item_count", res.content.len());
@@ -268,12 +242,7 @@ pub(super) fn record_hedge(span: &Span, hedge: HedgeOutcome) {
     rec(span, "hedge.deadline_ns", dl);
     rec(span, "hedge.winner", w);
 }
-pub(super) fn fail_attempt(
-    span: &Span,
-    error: &ClaudeError,
-    retry_delay_ns: Option<u64>,
-    retry_after: bool,
-) {
+pub(super) fn fail_attempt(span: &Span, error: &ClaudeError, retry_delay_ns: Option<u64>, retry_after: bool) {
     if let ClaudeError::Http { status, .. } = error {
         span.record("http.status_code", *status);
     }
@@ -300,10 +269,7 @@ pub(super) fn fail_attempt(
     nanocode_trace::warn!(target: "nanocode_claude", parent: span, error = %msg, "Claude Messages attempt failed");
 }
 fn finish(span: &Span, error: Option<&NanocodeError>, message: &'static str) {
-    let stopped = matches!(
-        error,
-        Some(NanocodeError::TurnCancelled | NanocodeError::TurnStopped)
-    );
+    let stopped = matches!(error, Some(NanocodeError::TurnCancelled | NanocodeError::TurnStopped));
     let status = match error {
         None => "completed",
         Some(_) if stopped => "cancelled",
@@ -331,12 +297,8 @@ pub(super) fn retry_class(error: &ClaudeError) -> &'static str {
     match error {
         Http { status: 429, .. } => "http_rate_limit",
         Http { status: 529, .. } => "http_overloaded",
-        Http {
-            status: 500..=599, ..
-        } => "http_server",
-        Transport(crate::transport::HttpError::Transport { timeout: true, .. }) => {
-            "transport_timeout"
-        }
+        Http { status: 500..=599, .. } => "http_server",
+        Transport(crate::transport::HttpError::Transport { timeout: true, .. }) => "transport_timeout",
         StreamError { kind, .. } => match kind.as_str() {
             "overloaded_error" => "stream_overloaded",
             "rate_limit_error" => "stream_rate_limit",

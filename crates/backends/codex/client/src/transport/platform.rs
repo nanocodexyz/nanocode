@@ -8,12 +8,10 @@ use crate::client::{
 };
 
 #[cfg(target_family = "wasm")]
-pub(crate) type ServiceFuture =
-    Pin<Box<dyn Future<Output = Result<ResponsesServiceResponse, ResponsesServiceError>>>>;
+pub(crate) type ServiceFuture = Pin<Box<dyn Future<Output = Result<ResponsesServiceResponse, ResponsesServiceError>>>>;
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) type ServiceFuture =
-    Pin<Box<dyn Future<Output = Result<ResponsesServiceResponse, ResponsesServiceError>> + Send>>;
+pub(crate) type ServiceFuture = Pin<Box<dyn Future<Output = Result<ResponsesServiceResponse, ResponsesServiceError>> + Send>>;
 
 #[derive(Clone)]
 pub(crate) struct ServicePlatform {
@@ -65,10 +63,7 @@ pub(crate) async fn connect_socket(
 ) -> Result<(ResponsesSocket, ConnectionMetadata), ResponsesError> {
     #[cfg(target_family = "wasm")]
     {
-        let host = platform
-            .host
-            .as_deref()
-            .ok_or(ResponsesError::HostUnavailable)?;
+        let host = platform.host.as_deref().ok_or(ResponsesError::HostUnavailable)?;
         ResponsesSocket::connect(
             host,
             &config.websocket_url,

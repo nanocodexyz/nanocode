@@ -31,10 +31,7 @@ impl State {
         self.kept_changed.notify_waiters();
         if !self.keeping.swap(true, SeqCst) {
             match self.this.get() {
-                Some(s) => spawn_task(Box::pin(keep_cache(
-                    Weak::clone(s),
-                    Arc::clone(&self.kept_changed),
-                ))),
+                Some(s) => spawn_task(Box::pin(keep_cache(Weak::clone(s), Arc::clone(&self.kept_changed)))),
                 None => self.keeping.store(false, SeqCst),
             }
         }
@@ -53,8 +50,7 @@ impl State {
     pub(super) fn refresh_due(&self, kept: &KeptRequest) -> Option<Duration> {
         let req = &kept.request;
         let one_hour = req.cache_control.as_ref()?.ttl == Some(CacheTtl::OneHour);
-        let root_or_fork = self.lineage.depth == 0
-            || matches!(self.lineage.origin, Origin::Fork | Origin::SideConversation);
+        let root_or_fork = self.lineage.depth == 0 || matches!(self.lineage.origin, Origin::Fork | Origin::SideConversation);
         let continues = (!self.headless || mutated(HeadlessKeepaliveContinues)) && root_or_fork;
         if !continues && !self.conversation.busy() {
             return None;
@@ -64,20 +60,13 @@ impl State {
         if !continues {
             allowed = allowed.min(3);
         }
-        let life = if one_hour {
-            HOUR_CACHE_LIFETIME
-        } else {
-            CACHE_LIFETIME
-        };
+        let life = if one_hour { HOUR_CACHE_LIFETIME } else { CACHE_LIFETIME };
         let elapsed = nanocode_platform::elapsed(self.requested.read(|r| *r)?);
         let reach = kept.reach.saturating_mul(2);
-        (self.refreshes.load(SeqCst) < allowed && elapsed < life)
-            .then(|| life.saturating_sub(reach).saturating_sub(elapsed))
+        (self.refreshes.load(SeqCst) < allowed && elapsed < life).then(|| life.saturating_sub(reach).saturating_sub(elapsed))
     }
     async fn refresh_kept(&self) {
-        let Some(kept) = Option::clone(&self.kept.get())
-            .filter(|k| self.refresh_due(k).is_some_and(|w| w.is_zero()))
-        else {
+        let Some(kept) = Option::clone(&self.kept.get()).filter(|k| self.refresh_due(k).is_some_and(|w| w.is_zero())) else {
             return;
         };
         let started = nanocode_platform::now();
@@ -102,13 +91,7 @@ impl State {
                 context: kept.origin.clone(),
                 session: Some(Arc::from(self.session_id.as_str())),
             };
-            Ok::<_, NanocodeError>(
-                origin
-                    .scope(client.create_prepared(&wire))
-                    .await
-                    .map_err(provider_error)?
-                    .usage,
-            )
+            Ok::<_, NanocodeError>(origin.scope(client.create_prepared(&wire)).await.map_err(provider_error)?.usage)
         }
         .instrument(span.clone())
         .await;
@@ -139,8 +122,7 @@ impl State {
                 *r = Some(started);
             }
         });
-        self.requested_at
-            .store(nanocode_platform::unix_millis() / 1000, SeqCst);
+        self.requested_at.store(nanocode_platform::unix_millis() / 1000, SeqCst);
         self.refreshes.fetch_add(1, SeqCst);
     }
 }

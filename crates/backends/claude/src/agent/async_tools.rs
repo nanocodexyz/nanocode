@@ -84,8 +84,7 @@ pub(super) fn install(
     }
     if !dynamic.is_empty() && (!code || after.is_some()) {
         for f in dynamic.iter_mut() {
-            let (orig, inner, hooks, jobs) =
-                (f.clone(), inner.clone(), hooks.to_vec(), jobs.clone());
+            let (orig, inner, hooks, jobs) = (f.clone(), inner.clone(), hooks.to_vec(), jobs.clone());
             *f = Arc::new(move || {
                 let mut cat = orig();
                 if !code
@@ -124,11 +123,7 @@ fn spawn_host(work: ToolResultFuture, stopped: bool) -> Work {
     let sink = live.clone();
     spawn(async move {
         let out = work.await;
-        sink.reply.put(if stopped {
-            out.map_err(|_| STOPPED.into())
-        } else {
-            out
-        });
+        sink.reply.put(if stopped { out.map_err(|_| STOPPED.into()) } else { out });
         sink.done.notify_one();
     });
     Work::Host(live)
@@ -162,38 +157,21 @@ fn revive_one(s: &State, j: &Jobs, call: &str, name: &str, ctx: (&AgentEventPubl
     };
     enroll(j, call.to_owned(), work);
 }
-pub(super) fn crashed(
-    state: &State,
-    id: &str,
-    name: &str,
-    events: &AgentEventPublisher,
-    cursor: &Cursor,
-) -> Option<ContentBlock> {
+pub(super) fn crashed(state: &State, id: &str, name: &str, events: &AgentEventPublisher, cursor: &Cursor) -> Option<ContentBlock> {
     let jobs = state.async_cells.as_ref().filter(|_| hosted(name))?;
     revive_one(state, jobs, id, name, (events, cursor));
     Some(unanswered(id.to_owned()))
 }
-pub(super) fn revive(
-    state: &State,
-    msgs: &[HistoryMessage],
-    events: &AgentEventPublisher,
-    cursor: &Cursor,
-) {
+pub(super) fn revive(state: &State, msgs: &[HistoryMessage], events: &AgentEventPublisher, cursor: &Cursor) {
     let Some(j) = &state.async_cells else { return };
     if j.read(|b| b.scanned) {
         return;
     }
     j.update(|b| b.scanned = true);
     let mut open = Vec::<String>::new();
-    for m in msgs
-        .iter()
-        .filter(|m| m.role() == Role::User && m.mentions("status"))
-    {
+    for m in msgs.iter().filter(|m| m.role() == Role::User && m.mentions("status")) {
         for b in &m.view().content {
-            if let ToolResult {
-                tool_use_id: id, ..
-            } = b
-            {
+            if let ToolResult { tool_use_id: id, .. } = b {
                 match b.tool_result_status() {
                     Some(S::Running) if !open.contains(id) => open.push(id.clone()),
                     Some(S::Running) | None => {}
@@ -207,11 +185,7 @@ pub(super) fn revive(
         return;
     }
     let mut names = BTreeMap::<String, String>::new();
-    for m in msgs
-        .iter()
-        .rev()
-        .filter(|m| m.role() == Role::Assistant && m.mentions("tool_use"))
-    {
+    for m in msgs.iter().rev().filter(|m| m.role() == Role::Assistant && m.mentions("tool_use")) {
         for b in &m.view().content {
             if let ToolUse { id, name, .. } = b
                 && open.contains(id)
@@ -224,32 +198,17 @@ pub(super) fn revive(
         }
     }
     for call in open {
-        revive_one(
-            state,
-            j,
-            &call,
-            names.get(&call).map_or("", String::as_str),
-            (events, cursor),
-        );
+        revive_one(state, j, &call, names.get(&call).map_or("", String::as_str), (events, cursor));
     }
 }
 fn pick(jobs: &Jobs, cell: Option<u64>) -> Option<(String, Work)> {
     jobs.read(|b| {
-        let hit = cell.and_then(|w| {
-            b.jobs
-                .iter()
-                .find(|(_, (_, x))| matches!(x, Work::Cell(c) if *c == w))
-        });
+        let hit = cell.and_then(|w| b.jobs.iter().find(|(_, (_, x))| matches!(x, Work::Cell(c) if *c == w)));
         let found = hit.or_else(|| b.jobs.iter().min_by_key(|(_, (o, _))| *o))?;
         Some((found.0.clone(), found.1.1.clone()))
     })
 }
-async fn run_wait(
-    inner: Arc<Option<Handler>>,
-    jobs: Jobs,
-    input: Value,
-    inv: ClaudeToolInvocation,
-) -> StdResult<ClaudeToolReply, String> {
+async fn run_wait(inner: Arc<Option<Handler>>, jobs: Jobs, input: Value, inv: ClaudeToolInvocation) -> StdResult<ClaudeToolReply, String> {
     let nothing = || Ok(reply("No call is running.", false, None));
     let cell = input.get("cell_id").and_then(|v| match v {
         Value::String(s) => s.parse().ok(),
@@ -291,11 +250,7 @@ async fn run_wait(
         Work::Lost => reply(STOPPED, true, None),
     };
     let waited = elapsed(began).as_secs();
-    if let Some(f) = out
-        .metadata
-        .get_or_insert_with(|| json!({}))
-        .as_object_mut()
-    {
+    if let Some(f) = out.metadata.get_or_insert_with(|| json!({})).as_object_mut() {
         f.insert(CALL.into(), Value::from(call));
         f.insert(WAITED.into(), Value::from(waited));
     }
@@ -304,19 +259,11 @@ async fn run_wait(
 fn leading_text(c: &ToolResultContent) -> Option<&str> {
     match c {
         ToolResultContent::Text(t) => Some(t),
-        ToolResultContent::Blocks(b) => {
-            b.iter().find_map(|x| x.get("text").and_then(Value::as_str))
-        }
+        ToolResultContent::Blocks(b) => b.iter().find_map(|x| x.get("text").and_then(Value::as_str)),
     }
 }
 fn running_cell(c: &ToolResultContent) -> Option<u64> {
-    leading_text(c)?
-        .strip_prefix(RUNNING_STATUS)?
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
+    leading_text(c)?.strip_prefix(RUNNING_STATUS)?.lines().next()?.trim().parse().ok()
 }
 pub(super) fn result(
     state: &State,
@@ -349,10 +296,7 @@ pub(super) fn result(
     let quiet = meta.is_some_and(|m| m.get(QUIET).is_some());
     let running = !quiet && running_cell(&content).is_some();
     if quiet || (running && leading_text(&content).is_some_and(|t| unchanged_yield(t, None))) {
-        let w = meta
-            .and_then(|m| m.get(WAITED))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let w = meta.and_then(|m| m.get(WAITED)).and_then(Value::as_u64).unwrap_or(0);
         return Ok(ContentBlock::tool_result(
             id,
             format!("No news. The wait ended after {w} seconds."),
@@ -372,10 +316,7 @@ pub(super) fn result(
     let late = mk(call, content, status);
     let mut answer = ContentBlock::tool_result(id, "A result arrived.", false);
     if let ToolResult { extra, .. } = &mut answer {
-        extra.insert(
-            LATE.into(),
-            serde_json::to_value(&late).expect("content blocks serialize"),
-        );
+        extra.insert(LATE.into(), serde_json::to_value(&late).expect("content blocks serialize"));
     }
     Ok(answer)
 }
@@ -388,22 +329,14 @@ fn take_late(b: &mut ContentBlock) -> Option<ContentBlock> {
 pub(super) fn expand(results: &mut Vec<ContentBlock>) {
     let mut late = Vec::<ContentBlock>::new();
     for block in results.iter_mut().filter_map(take_late) {
-        if let ToolResult {
-            tool_use_id: id, ..
-        } = &block
-        {
+        if let ToolResult { tool_use_id: id, .. } = &block {
             late.retain(|e| !matches!(e, ToolResult { tool_use_id: o, .. } if o == id));
         }
         late.push(block);
     }
     results.extend(late);
 }
-pub(super) async fn hold(
-    state: &State,
-    cursor: &Cursor,
-    events: &AgentEventPublisher,
-    cancel: &Cancellation,
-) -> Option<Held> {
+pub(super) async fn hold(state: &State, cursor: &Cursor, events: &AgentEventPublisher, cancel: &Cancellation) -> Option<Held> {
     let j = state.async_cells.as_ref()?;
     let handler = state.handlers.get(ASYNC_WAIT_TOOL_NAME)?;
     let (call, _) = pick(j, None)?;

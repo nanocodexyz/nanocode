@@ -5,7 +5,6 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-
 const EDIT_POLL: Duration = Duration::from_millis(50);
 const PROBE_TICKS: u8 = 5;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -22,36 +21,22 @@ const SPLIT_LUA: &str = concat!(
     "return job end)()",
 );
 const EDIT_LUA: &str = "vim.schedule(function() local args = vim.json.decode(_A); vim.cmd('botright split ' .. vim.fn.fnameescape(args[1])); local buf = vim.api.nvim_get_current_buf(); vim.bo[buf].bufhidden = 'wipe'; vim.bo[buf].filetype = 'markdown'; vim.api.nvim_create_autocmd('BufWipeout', { buffer = buf, once = true, callback = function() vim.fn.writefile({'done'}, args[2]) end }) end)";
-
 pub(crate) enum HostEditOutcome {
     Closed(String),
     Disconnected(String),
     Failed(String),
 }
-
 pub(crate) fn server() -> Option<OsString> {
     env::var_os("NVIM").filter(|value| !value.is_empty())
 }
-
-pub(crate) fn split_arguments(
-    address: &OsString,
-    arguments: &[OsString],
-) -> Result<Vec<OsString>, String> {
+pub(crate) fn split_arguments(address: &OsString, arguments: &[OsString]) -> Result<Vec<OsString>, String> {
     let words = arguments
         .iter()
-        .map(|arg| {
-            arg.to_str()
-                .ok_or_else(|| format!("{} is not valid UTF-8", arg.to_string_lossy()))
-        })
+        .map(|arg| arg.to_str().ok_or_else(|| format!("{} is not valid UTF-8", arg.to_string_lossy())))
         .collect::<Result<Vec<_>, _>>()?;
-    let encoded = serde_json::to_string(&words)
-        .map_err(|e| format!("could not encode split arguments: {e}"))?;
-    Ok(remote_expr_arguments(
-        address,
-        &luaeval(SPLIT_LUA, &encoded),
-    ))
+    let encoded = serde_json::to_string(&words).map_err(|e| format!("could not encode split arguments: {e}"))?;
+    Ok(remote_expr_arguments(address, &luaeval(SPLIT_LUA, &encoded)))
 }
-
 pub(crate) async fn edit_in_host(address: OsString, path: PathBuf) -> HostEditOutcome {
     let Some(path_str) = path.to_str() else {
         return HostEditOutcome::Failed(format!("{} is not valid UTF-8", path.display()));
@@ -74,20 +59,14 @@ pub(crate) async fn edit_in_host(address: OsString, path: PathBuf) -> HostEditOu
     }
     let mut ticks = 0u8;
     loop {
-        if nanocode_executor::fs::try_exists(&sentinel)
-            .await
-            .unwrap_or(false)
-        {
+        if nanocode_executor::fs::try_exists(&sentinel).await.unwrap_or(false) {
             return finish_edit(&path, &sentinel).await;
         }
         ticks = ticks.saturating_add(1);
         if ticks >= PROBE_TICKS {
             ticks = 0;
             if let Err(error) = run_remote_expr(&address, "1").await {
-                return if nanocode_executor::fs::try_exists(&sentinel)
-                    .await
-                    .unwrap_or(false)
-                {
+                return if nanocode_executor::fs::try_exists(&sentinel).await.unwrap_or(false) {
                     finish_edit(&path, &sentinel).await
                 } else {
                     HostEditOutcome::Disconnected(error)
@@ -97,7 +76,6 @@ pub(crate) async fn edit_in_host(address: OsString, path: PathBuf) -> HostEditOu
         nanocode_platform::sleep(EDIT_POLL).await;
     }
 }
-
 pub(crate) fn checktime() {
     let Some(address) = server() else {
         return;
@@ -105,10 +83,7 @@ pub(crate) fn checktime() {
     nanocode_platform::spawn_task(async move {
         drop(
             nanocode_executor::process::Command::new("nvim")
-                .args(remote_expr_arguments(
-                    &address,
-                    "execute('silent! checktime')",
-                ))
+                .args(remote_expr_arguments(&address, "execute('silent! checktime')"))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -118,17 +93,13 @@ pub(crate) fn checktime() {
         );
     });
 }
-
 async fn finish_edit(path: &Path, sentinel: &Path) -> HostEditOutcome {
     drop(nanocode_executor::fs::remove_file(sentinel).await);
     match nanocode_executor::fs::read_to_string(path).await {
         Ok(text) => HostEditOutcome::Closed(text),
-        Err(error) => {
-            HostEditOutcome::Disconnected(format!("could not read {}: {error}", path.display()))
-        }
+        Err(error) => HostEditOutcome::Disconnected(format!("could not read {}: {error}", path.display())),
     }
 }
-
 async fn run_remote_expr(address: &OsString, expr: &str) -> Result<(), String> {
     let mut command = nanocode_executor::process::Command::new("nvim");
     command
@@ -151,20 +122,9 @@ async fn run_remote_expr(address: &OsString, expr: &str) -> Result<(), String> {
     }
     Ok(())
 }
-
 fn remote_expr_arguments(address: &OsString, expr: &str) -> Vec<OsString> {
-    vec![
-        "--server".into(),
-        address.clone(),
-        "--remote-expr".into(),
-        expr.into(),
-    ]
+    vec!["--server".into(), address.clone(), "--remote-expr".into(), expr.into()]
 }
-
 fn luaeval(code: &str, payload: &str) -> String {
-    format!(
-        "luaeval('{}', '{}')",
-        code.replace('\'', "''"),
-        payload.replace('\'', "''")
-    )
+    format!("luaeval('{}', '{}')", code.replace('\'', "''"), payload.replace('\'', "''"))
 }

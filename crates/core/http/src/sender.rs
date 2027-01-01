@@ -29,12 +29,7 @@ impl Sender for ClientSender<'_> {
             Ok(Response::new(
                 status,
                 headers,
-                Box::pin(
-                    response
-                        .bytes_stream()
-                        .map_ok(Vec::from)
-                        .map_err(client_error),
-                ),
+                Box::pin(response.bytes_stream().map_ok(Vec::from).map_err(client_error)),
             ))
         })
     }
@@ -42,8 +37,7 @@ impl Sender for ClientSender<'_> {
 
 #[must_use]
 pub fn retryable(error: &crate::Error) -> bool {
-    !crate::connect::untrusted_certificate(error)
-        && (error.is_connect() || error.is_body() || error.is_request() || error.is_decode())
+    !crate::connect::untrusted_certificate(error) && (error.is_connect() || error.is_body() || error.is_request() || error.is_decode())
 }
 
 #[must_use]
@@ -86,15 +80,8 @@ impl std::fmt::Display for BoundedError {
 
 impl std::error::Error for BoundedError {}
 
-pub async fn bounded_text(
-    request: crate::RequestBuilder,
-    limit: usize,
-) -> Result<(u16, String), BoundedError> {
-    let mut response = request
-        .send()
-        .await
-        .map(crate::decode_flate_response)
-        .map_err(BoundedError::Http)?;
+pub async fn bounded_text(request: crate::RequestBuilder, limit: usize) -> Result<(u16, String), BoundedError> {
+    let mut response = request.send().await.map(crate::decode_flate_response).map_err(BoundedError::Http)?;
     let status = response.status().as_u16();
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(BoundedError::Http)? {
@@ -103,23 +90,12 @@ pub async fn bounded_text(
             return Err(BoundedError::Over(limit));
         }
     }
-    Ok((
-        status,
-        String::from_utf8(bytes).map_err(BoundedError::Text)?,
-    ))
+    Ok((status, String::from_utf8(bytes).map_err(BoundedError::Text)?))
 }
 
-pub async fn execute(
-    client: &crate::Client,
-    layer: Option<&dyn Layer>,
-    request: crate::Request,
-) -> Result<crate::Response, Error> {
+pub async fn execute(client: &crate::Client, layer: Option<&dyn Layer>, request: crate::Request) -> Result<crate::Response, Error> {
     let Some(layer) = layer else {
-        return client
-            .execute(request)
-            .await
-            .map(crate::decode_flate_response)
-            .map_err(client_error);
+        return client.execute(request).await.map(crate::decode_flate_response).map_err(client_error);
     };
     let url = request.url().clone();
     let sent = Request {
@@ -128,15 +104,12 @@ pub async fn execute(
         headers: request.headers().clone(),
         body: match request.body() {
             None => layer::RequestBody::new(),
-            Some(body) => body.request_body().ok_or_else(|| {
-                Error::new("a one-shot body stream cannot pass an HTTP layer").unsent(true)
-            })?,
+            Some(body) => body
+                .request_body()
+                .ok_or_else(|| Error::new("a one-shot body stream cannot pass an HTTP layer").unsent(true))?,
         },
     };
-    let (status, headers, body, _) = layer
-        .send(sent, Next::new(&ClientSender::new(client)))
-        .await?
-        .into_parts();
+    let (status, headers, body, _) = layer.send(sent, Next::new(&ClientSender::new(client))).await?.into_parts();
     Ok(crate::Response::from_stream(
         status,
         headers,

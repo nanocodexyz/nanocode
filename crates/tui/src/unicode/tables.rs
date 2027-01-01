@@ -1,29 +1,18 @@
 use super::{Conjunct, GraphemeCategory, Properties, WidthKind};
-
 pub(super) const LEAF_BITS: u32 = 7;
 pub(super) const MIDDLE_BITS: u32 = 5;
-
 const DATA: &[u8] = include_bytes!("tables.bin");
 const PROPERTIES_COUNT: usize = 53;
 const PROPERTIES_BYTES: usize = PROPERTIES_COUNT * 2;
 const ROOT_BYTES: usize = 272;
 const MIDDLE_BYTES: usize = 24 * 32;
-
 const fn section(start: usize, len: usize) -> &'static [u8] {
     DATA.split_at(start).1.split_at(len).0
 }
-
 pub(super) static PROPERTIES: [Properties; PROPERTIES_COUNT] = decode_properties();
 pub(super) const ROOT: &[u8] = section(PROPERTIES_BYTES, ROOT_BYTES);
-pub(super) const MIDDLE: &[[u8; 32]] = section(PROPERTIES_BYTES + ROOT_BYTES, MIDDLE_BYTES)
-    .as_chunks::<32>()
-    .0;
-pub(super) const LEAVES: &[[u8; 128]] = DATA
-    .split_at(PROPERTIES_BYTES + ROOT_BYTES + MIDDLE_BYTES)
-    .1
-    .as_chunks::<128>()
-    .0;
-
+pub(super) const MIDDLE: &[[u8; 32]] = section(PROPERTIES_BYTES + ROOT_BYTES, MIDDLE_BYTES).as_chunks::<32>().0;
+pub(super) const LEAVES: &[[u8; 128]] = DATA.split_at(PROPERTIES_BYTES + ROOT_BYTES + MIDDLE_BYTES).1.as_chunks::<128>().0;
 const fn decode_width(code: u16) -> WidthKind {
     match code {
         0 => WidthKind::Zero,
@@ -49,7 +38,6 @@ const fn decode_width(code: u16) -> WidthKind {
         _ => panic!("invalid width kind"),
     }
 }
-
 const fn decode_grapheme(code: u16) -> GraphemeCategory {
     match code {
         0 => GraphemeCategory::Other,
@@ -71,7 +59,6 @@ const fn decode_grapheme(code: u16) -> GraphemeCategory {
         _ => panic!("invalid grapheme category"),
     }
 }
-
 const fn decode_conjunct(code: u16) -> Conjunct {
     match code {
         0 => Conjunct::None,
@@ -80,7 +67,6 @@ const fn decode_conjunct(code: u16) -> Conjunct {
         _ => panic!("invalid conjunct"),
     }
 }
-
 const fn decode_property(packed: u16) -> Properties {
     Properties {
         width: decode_width(packed & 0x1F),
@@ -93,7 +79,6 @@ const fn decode_property(packed: u16) -> Properties {
         ligature_transparent: ((packed >> 15) & 1) != 0,
     }
 }
-
 const fn decode_properties() -> [Properties; PROPERTIES_COUNT] {
     let raw = DATA.split_at(PROPERTIES_BYTES).0.as_chunks::<2>().0;
     let mut output = [const { decode_property(0) }; PROPERTIES_COUNT];

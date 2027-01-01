@@ -1,18 +1,14 @@
-use std::ops::BitOr;
-
 use super::{
     buffer::{Buffer, symbol_width},
     layout::{Alignment, Rect},
     style::Style,
     text::{Line, Text},
 };
-
+use std::ops::BitOr;
 pub trait Widget {
     fn render(self, area: Rect, buffer: &mut Buffer);
 }
-
 pub struct Clear;
-
 impl Widget for Clear {
     fn render(self, area: Rect, buffer: &mut Buffer) {
         let area = area.intersection(buffer.area);
@@ -23,19 +19,16 @@ impl Widget for Clear {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Wrap {
     pub trim: bool,
 }
-
 pub struct Paragraph<'a> {
     text: Text<'a>,
     style: Style,
     alignment: Alignment,
     wrap: Option<Wrap>,
 }
-
 impl<'a> Paragraph<'a> {
     pub fn new(text: impl Into<Text<'a>>) -> Self {
         let text = text.into();
@@ -47,26 +40,22 @@ impl<'a> Paragraph<'a> {
             wrap: None,
         }
     }
-
     #[must_use]
     pub const fn wrap(mut self, wrap: Wrap) -> Self {
         self.wrap = Some(wrap);
         self
     }
-
     #[must_use]
     pub fn style(mut self, style: impl Into<Style>) -> Self {
         self.style = style.into();
         self
     }
-
     #[must_use]
     pub const fn alignment(mut self, alignment: Alignment) -> Self {
         self.alignment = alignment;
         self
     }
 }
-
 fn wrap_lines(lines: &[Line<'_>], width: u16, trim: bool) -> Vec<Line<'static>> {
     let mut wrapped = Vec::with_capacity(lines.len());
     for line in lines {
@@ -86,7 +75,6 @@ fn wrap_lines(lines: &[Line<'_>], width: u16, trim: bool) -> Vec<Line<'static>> 
     }
     wrapped
 }
-
 impl Widget for Paragraph<'_> {
     fn render(self, area: Rect, buffer: &mut Buffer) {
         let area = area.intersection(buffer.area);
@@ -126,18 +114,14 @@ impl Widget for Paragraph<'_> {
                 if width == 0 {
                     continue;
                 }
-                buffer[(area.left() + x, area.top() + row)]
-                    .set_symbol(symbol)
-                    .set_style(style);
+                buffer[(area.left() + x, area.top() + row)].set_symbol(symbol).set_style(style);
                 x += width;
             }
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Borders(u8);
-
 impl Borders {
     pub const NONE: Self = Self(0);
     pub const TOP: Self = Self(1);
@@ -145,27 +129,23 @@ impl Borders {
     pub const BOTTOM: Self = Self(1 << 2);
     pub const LEFT: Self = Self(1 << 3);
     pub const ALL: Self = Self(Self::TOP.0 | Self::RIGHT.0 | Self::BOTTOM.0 | Self::LEFT.0);
-
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 }
-
 impl BitOr for Borders {
     type Output = Self;
     fn bitor(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BorderType {
     #[default]
     Plain,
     Rounded,
 }
-
 #[derive(Default)]
 pub struct Block<'a> {
     titles: Vec<(bool, Line<'a>)>,
@@ -174,60 +154,47 @@ pub struct Block<'a> {
     border_style: Style,
     border_type: BorderType,
 }
-
 impl<'a> Block<'a> {
     #[must_use]
     pub fn bordered() -> Self {
         Self::default().borders(Borders::ALL)
     }
-
     #[must_use]
     pub const fn borders(mut self, borders: Borders) -> Self {
         self.borders = borders;
         self
     }
-
     #[must_use]
     pub const fn border_type(mut self, border_type: BorderType) -> Self {
         self.border_type = border_type;
         self
     }
-
     #[must_use]
     pub fn style(mut self, style: impl Into<Style>) -> Self {
         self.style = style.into();
         self
     }
-
     #[must_use]
     pub fn border_style(mut self, style: impl Into<Style>) -> Self {
         self.border_style = style.into();
         self
     }
-
     #[must_use]
     pub fn title(self, title: impl Into<Line<'a>>) -> Self {
         self.titled(false, title.into())
     }
-
     #[must_use]
     pub fn title_bottom(self, title: impl Into<Line<'a>>) -> Self {
         self.titled(true, title.into())
     }
-
     fn titled(mut self, bottom: bool, title: Line<'a>) -> Self {
-        assert!(
-            matches!(title.alignment, None | Some(Alignment::Left)),
-            "block titles are left aligned"
-        );
+        assert!(matches!(title.alignment, None | Some(Alignment::Left)), "block titles are left aligned");
         self.titles.push((bottom, title));
         self
     }
-
     fn has_title(&self, bottom: bool) -> bool {
         self.titles.iter().any(|(at, _)| *at == bottom)
     }
-
     #[must_use]
     pub fn inner(&self, area: Rect) -> Rect {
         let mut inner = area;
@@ -247,7 +214,6 @@ impl<'a> Block<'a> {
         }
         inner
     }
-
     fn render_borders(&self, area: Rect, buffer: &mut Buffer) {
         let (tl, tr, bl, br) = match self.border_type {
             BorderType::Plain => ("┌", "┐", "└", "┘"),
@@ -273,23 +239,16 @@ impl<'a> Block<'a> {
             (Borders::LEFT | Borders::TOP, left, top, tl),
         ] {
             if self.borders.contains(border) {
-                buffer[(x, y)]
-                    .set_symbol(symbol)
-                    .set_style(self.border_style);
+                buffer[(x, y)].set_symbol(symbol).set_style(self.border_style);
             }
         }
     }
-
     fn render_titles(&self, bottom: bool, area: Rect, buffer: &mut Buffer) {
         let left_b = u16::from(self.borders.contains(Borders::LEFT));
         let right_b = u16::from(self.borders.contains(Borders::RIGHT));
         let mut titles_area = Rect {
             x: area.left().saturating_add(left_b),
-            y: if bottom {
-                area.bottom().saturating_sub(1)
-            } else {
-                area.top()
-            },
+            y: if bottom { area.bottom().saturating_sub(1) } else { area.top() },
             width: area.width.saturating_sub(left_b).saturating_sub(right_b),
             height: 1,
         };
@@ -311,7 +270,6 @@ impl<'a> Block<'a> {
         }
     }
 }
-
 impl Widget for &Block<'_> {
     fn render(self, area: Rect, buffer: &mut Buffer) {
         let area = area.intersection(buffer.area);
@@ -324,7 +282,6 @@ impl Widget for &Block<'_> {
         self.render_titles(true, area, buffer);
     }
 }
-
 impl Widget for Block<'_> {
     fn render(self, area: Rect, buffer: &mut Buffer) {
         (&self).render(area, buffer);

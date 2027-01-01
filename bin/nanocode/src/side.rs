@@ -1,8 +1,8 @@
-use std::{
-    collections::{HashMap, HashSet},
-    time::Instant,
+use crate::{
+    app::{App, AppEvent, BtwUpdate, ESCAPE_INTERRUPT_WINDOW, PendingTurn, QUIT_CONFIRMATION, Redraw, new_transcript},
+    events::EventMapper,
+    focus::{Scope, SubagentView},
 };
-
 use nanocode::{
     PromptRequest, TurnControl,
     agent::{
@@ -16,21 +16,14 @@ use nanocode_tui::{
     transcript::{CellKind, NoticeLevel, ToolStatus, Transcript},
     ui::layout::{Position, Rect},
 };
-
-use crate::{
-    app::{
-        App, AppEvent, BtwUpdate, ESCAPE_INTERRUPT_WINDOW, PendingTurn, QUIT_CONFIRMATION, Redraw,
-        new_transcript,
-    },
-    events::EventMapper,
-    focus::{Scope, SubagentView},
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
 };
-
 const BTW_BOUNDARY: &str = "You are answering an ephemeral BTW side question.
 Treat inherited conversation history only as reference context. Do not resume or complete an
 earlier task. Answer only the question after this boundary. Do not modify the workspace unless
 that side question explicitly requests a mutation.
-
 BTW question:
 ";
 const COLLAPSED: &str = "Collapsed /btw";
@@ -38,24 +31,17 @@ const COLLAPSE_INSTRUCTION: &str = "The user finished a /btw side conversation f
 const EARLIER: &str = "Earlier questions and answers in this side conversation, for context:";
 pub const SIDE_AGENT: &str = "btw:";
 const SIDE_COMMANDS: [&str; 16] = [
-    "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "quiet", "mouse", "help",
-    "keys", "quit", "exit", "reload", "restart",
+    "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "quiet", "mouse", "help", "keys", "quit", "exit", "reload", "restart",
 ];
-
 pub fn prompt_display(text: &str) -> &str {
     if let Some(q) = text.strip_prefix(BTW_BOUNDARY) {
         return q;
     }
     match text.split_once("\n\n") {
-        Some((display, rest))
-            if display.starts_with(COLLAPSED) && rest.starts_with(COLLAPSE_INSTRUCTION) =>
-        {
-            display
-        }
+        Some((display, rest)) if display.starts_with(COLLAPSED) && rest.starts_with(COLLAPSE_INSTRUCTION) => display,
         _ => text,
     }
 }
-
 pub enum SideUpdate {
     Forked(Agent),
     Restored {
@@ -69,13 +55,11 @@ pub enum SideUpdate {
     Finished(Result<(), String>),
     PromptFailed(String),
 }
-
 enum Mode {
     Forking,
     Fork(Agent),
     Questions,
 }
-
 pub struct SidePane {
     id: u64,
     owner: Option<AgentId>,
@@ -98,7 +82,6 @@ pub struct SidePane {
     pub(crate) focus: Option<AgentId>,
     pub(crate) views: HashMap<AgentId, SubagentView>,
 }
-
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SavedSide {
     session: Option<String>,
@@ -111,7 +94,6 @@ pub(crate) struct SavedSide {
     active: bool,
     zoomed: bool,
 }
-
 impl SidePane {
     pub fn label(&self) -> &str {
         &self.label
@@ -133,7 +115,6 @@ impl SidePane {
         }
     }
 }
-
 #[derive(Default)]
 pub struct Panes {
     pub side: Option<SidePane>,
@@ -144,7 +125,6 @@ pub struct Panes {
     armed: Option<Instant>,
     next: u64,
 }
-
 impl Panes {
     pub(crate) fn saved(&self) -> Option<SavedSide> {
         let side = self.side.as_ref()?;
@@ -168,7 +148,6 @@ impl Panes {
             zoomed: self.zoomed,
         })
     }
-
     pub fn session(&self) -> Option<&str> {
         let side = self.side.as_ref()?;
         match &side.mode {
@@ -176,35 +155,24 @@ impl Panes {
             _ => side.session_hint.as_deref(),
         }
     }
-
     pub(crate) fn learn_agent(&mut self, id: AgentId, role: String) {
         if let Some(side) = self.side.as_mut() {
             side.mapper.learn_agent(id, role);
         }
     }
-
     pub const fn side_active(&self) -> bool {
         self.active && self.side.is_some()
     }
-
     pub fn busy(&self) -> bool {
         self.side.as_ref().is_some_and(|s| s.busy)
     }
 }
-
 fn conversation(exchanges: &[(bool, String)]) -> String {
     exchanges
         .iter()
-        .map(|(user, text)| {
-            format!(
-                "{}:\n{}\n\n",
-                if *user { "User" } else { "Assistant" },
-                text.trim()
-            )
-        })
+        .map(|(user, text)| format!("{}:\n{}\n\n", if *user { "User" } else { "Assistant" }, text.trim()))
         .collect()
 }
-
 fn collapse_prompt(exchanges: &[(bool, String)]) -> String {
     let q = exchanges
         .iter()
@@ -215,7 +183,6 @@ fn collapse_prompt(exchanges: &[(bool, String)]) -> String {
         conversation(exchanges)
     )
 }
-
 impl App {
     pub(crate) fn pane_transcript(&mut self, side: bool) -> &mut Transcript {
         if side && self.panes.side.is_some() {
@@ -227,19 +194,14 @@ impl App {
         }
         self.visible_transcript()
     }
-
     pub(crate) fn toggle_quiet(&mut self) {
         self.quiet = !self.quiet;
         let q = self.quiet;
         self.transcript.set_quiet(q);
-        self.views
-            .values_mut()
-            .for_each(|v| v.transcript.set_quiet(q));
+        self.views.values_mut().for_each(|v| v.transcript.set_quiet(q));
         if let Some(pane) = self.panes.side.as_mut() {
             pane.transcript.set_quiet(q);
-            pane.views
-                .values_mut()
-                .for_each(|v| v.transcript.set_quiet(q));
+            pane.views.values_mut().for_each(|v| v.transcript.set_quiet(q));
         }
         self.flash(if q {
             "quiet: one line per reasoning step and tool call · ctrl+o expands · /quiet restores"
@@ -247,16 +209,13 @@ impl App {
             "quiet off: tools and reasoning show their previews"
         });
     }
-
     pub(crate) fn active_transcript(&mut self) -> &mut Transcript {
         self.pane_transcript(self.panes.active)
     }
-
     pub(crate) fn transcript_at(&mut self, col: u16, row: u16) -> &mut Transcript {
         let side = self.pane_at(col, row).unwrap_or(self.panes.active);
         self.pane_transcript(side)
     }
-
     pub(crate) const fn pane_at(&self, col: u16, row: u16) -> Option<bool> {
         let pos = Position::new(col, row);
         if self.panes.side_area.contains(pos) {
@@ -267,7 +226,6 @@ impl App {
             None
         }
     }
-
     pub(crate) const fn click_pane(&mut self, col: u16, row: u16) -> bool {
         let Some(side) = self.pane_at(col, row) else {
             return false;
@@ -277,14 +235,12 @@ impl App {
         self.panes.armed = None;
         changed
     }
-
     pub(crate) const fn toggle_pane(&mut self) {
         if self.panes.side.is_some() {
             self.panes.active = !self.panes.active;
             self.panes.armed = None;
         }
     }
-
     pub(crate) fn btw(&mut self, question: String) {
         let _span = self.action_span("btw");
         if self.btw_agent_command(&question) {
@@ -298,7 +254,6 @@ impl App {
             self.side_ask(question);
         }
     }
-
     pub(crate) fn restore_side(&mut self, saved: SavedSide) {
         let focused = self.focus;
         self.focus = saved.owner;
@@ -317,7 +272,6 @@ impl App {
         self.panes.zoomed = saved.zoomed;
         self.side_next();
     }
-
     fn open_side_session(&mut self, restore: Option<(String, Option<PendingTurn>)>) -> bool {
         let _span = self.action_span("open_side");
         let Some(agent) = self.agent.clone() else {
@@ -328,21 +282,16 @@ impl App {
         let id = self.panes.next;
         let owner = self.focus;
         let label = match owner {
-            Some(child) => format!(
-                "#{child} {}",
-                self.views
-                    .get(&child)
-                    .map_or("subagent", |v| v.role.as_str())
-            ),
+            Some(child) => format!("#{child} {}", self.views.get(&child).map_or("subagent", |v| v.role.as_str())),
             None => "main thread".to_owned(),
         };
         let mut transcript = new_transcript(self.quiet);
         transcript.push(CellKind::Notice(
             NoticeLevel::Info,
             match owner {
-                Some(_) => format!(
-                    "side questions to {label}, answered from its context without interrupting it · /collapse sends them to it · /close"
-                ),
+                Some(_) => {
+                    format!("side questions to {label}, answered from its context without interrupting it · /collapse sends them to it · /close")
+                }
                 None => "forking the main thread into a side conversation…".to_owned(),
             },
         ));
@@ -427,7 +376,6 @@ impl App {
         }
         true
     }
-
     fn side_ask(&mut self, question: String) {
         let _span = self.action_span("side_ask");
         let Some(side) = self.panes.side.as_mut() else {
@@ -444,7 +392,6 @@ impl App {
             self.side_question(question);
         }
     }
-
     fn side_next(&mut self) {
         if self.quit {
             return;
@@ -463,7 +410,6 @@ impl App {
             self.side_ask(next);
         }
     }
-
     fn side_prompt(&mut self, question: String) {
         let _span = self.action_span("side_prompt");
         let Some(side) = self.panes.side.as_mut() else {
@@ -485,7 +431,6 @@ impl App {
             shown: false,
         });
     }
-
     fn side_launch(&mut self, turn: PendingTurn) {
         let Some(side) = self.panes.side.as_mut() else {
             return;
@@ -508,10 +453,7 @@ impl App {
         nanocode_platform::spawn_joined(&mut self.submissions, async move {
             let send = |update| drop(tx.send(AppEvent::Side { pane: id, update }));
             let prompt = crate::extras::attach_rex_prompt(turn.prompt, &tx).await;
-            match agent
-                .prompt(PromptRequest::new(prompt).request_id(turn.id))
-                .await
-            {
+            match agent.prompt(PromptRequest::new(prompt).request_id(turn.id)).await {
                 Ok(turn) => {
                     let ack = agent.acknowledge().await;
                     send(SideUpdate::Started(turn.control()));
@@ -526,7 +468,6 @@ impl App {
             }
         });
     }
-
     fn side_question(&mut self, question: String) {
         let _span = self.action_span("side_question");
         let root = self.agent.clone();
@@ -562,11 +503,7 @@ impl App {
             let prompt = crate::extras::attach_rex_text(prompt, &tx).await;
             let answer = match (owner, root, control) {
                 (None, Some(agent), _) => agent.side_question(prompt).await,
-                (Some(child), Some(agent), Some(control)) => {
-                    control
-                        .side_question(agent.session_id(), child, prompt)
-                        .await
-                }
+                (Some(child), Some(agent), Some(control)) => control.side_question(agent.session_id(), child, prompt).await,
                 _ => return send(BtwUpdate::Failed("no session to ask".to_owned())),
             };
             match answer {
@@ -579,18 +516,12 @@ impl App {
         });
         side.asking = Some((id, task.abort_handle()));
     }
-
     pub(crate) fn side_owns(&self, id: u64, owner: Option<AgentId>) -> bool {
-        self.panes
-            .side
-            .as_ref()
-            .is_some_and(|s| s.owner == owner && s.asks.contains(&id))
+        self.panes.side.as_ref().is_some_and(|s| s.owner == owner && s.asks.contains(&id))
     }
-
     pub(crate) fn side_transcript_mut(&mut self) -> Option<&mut Transcript> {
         self.panes.side.as_mut().map(|s| &mut s.transcript)
     }
-
     pub(crate) fn side_answered(&mut self, id: u64, cell: usize, failed: bool) {
         let Some(side) = self.panes.side.as_mut() else {
             return;
@@ -598,11 +529,7 @@ impl App {
         if !side.asks.remove(&id) {
             return;
         }
-        if side
-            .asking
-            .as_ref()
-            .is_some_and(|(asking, _)| *asking == id)
-        {
+        if side.asking.as_ref().is_some_and(|(asking, _)| *asking == id) {
             side.asking = None;
         }
         side.busy = false;
@@ -615,12 +542,8 @@ impl App {
         }
         self.side_next();
     }
-
     pub(crate) fn side_update(&mut self, pane: u64, update: SideUpdate) -> Redraw {
-        let native = self
-            .agent
-            .as_ref()
-            .is_some_and(|a| a.capabilities().side_question);
+        let native = self.agent.as_ref().is_some_and(|a| a.capabilities().side_question);
         let shown = self.panes.active || !self.panes.zoomed;
         let Some(side) = self.panes.side.as_mut().filter(|s| s.id == pane) else {
             if let SideUpdate::Forked(agent) = update {
@@ -629,11 +552,7 @@ impl App {
             return Redraw::None;
         };
         match update {
-            SideUpdate::Restored {
-                agent,
-                pending,
-                history,
-            } => {
+            SideUpdate::Restored { agent, pending, history } => {
                 side.transcript.clear();
                 crate::sessions::replay(&mut side.transcript, history);
                 side.mode = Mode::Fork(agent);
@@ -661,10 +580,7 @@ impl App {
                     )
                 } else {
                     side.waiting.clear();
-                    (
-                        NoticeLevel::Error,
-                        format!("could not fork the main thread: {error}"),
-                    )
+                    (NoticeLevel::Error, format!("could not fork the main thread: {error}"))
                 };
                 side.transcript.push(CellKind::Notice(level, msg));
                 side.mode = Mode::Questions;
@@ -679,12 +595,7 @@ impl App {
                 {
                     side.exchanges.push((false, text.to_owned()));
                 }
-                if !side
-                    .mapper
-                    .apply(&mut side.transcript, &event, None)
-                    .changed
-                    || !shown
-                {
+                if !side.mapper.apply(&mut side.transcript, &event, None).changed || !shown {
                     return Redraw::None;
                 }
             }
@@ -699,8 +610,7 @@ impl App {
                     Err(error) => {
                         side.transcript.finish_running_tools(ToolStatus::Failed);
                         if !side.mapper.reported() {
-                            side.transcript
-                                .push(CellKind::Notice(NoticeLevel::Error, error));
+                            side.transcript.push(CellKind::Notice(NoticeLevel::Error, error));
                         }
                     }
                 }
@@ -711,16 +621,13 @@ impl App {
                 side.busy = false;
                 side.since = None;
                 side.exchanges.pop();
-                side.transcript.push(CellKind::Notice(
-                    NoticeLevel::Error,
-                    format!("side prompt failed: {error}"),
-                ));
+                side.transcript
+                    .push(CellKind::Notice(NoticeLevel::Error, format!("side prompt failed: {error}")));
                 self.side_next();
             }
         }
         Redraw::Streaming
     }
-
     pub(crate) fn side_submit(&mut self, text: String) {
         let _span = self.action_span("side_submit");
         if let Some(command) = text.strip_prefix('/')
@@ -748,7 +655,6 @@ impl App {
             self.side_ask(text);
         }
     }
-
     fn side_armed(&mut self, window: std::time::Duration, hint: &str) -> bool {
         if self.panes.armed.is_some_and(|at| at.elapsed() < window) {
             self.panes.armed = None;
@@ -758,7 +664,6 @@ impl App {
         self.confirm(hint, window);
         false
     }
-
     pub(crate) fn side_escape(&mut self) {
         let _span = self.action_span("side_escape");
         let Some(side) = self.panes.side.as_ref() else {
@@ -792,17 +697,12 @@ impl App {
             self.spawn_err("side cancel failed", async move { control.cancel().await });
         }
     }
-
     pub(crate) fn side_ctrl_c(&mut self) {
         let _span = self.action_span("side_ctrl_c");
-        if self.side_armed(
-            QUIT_CONFIRMATION,
-            "press ctrl+c again to close the side pane",
-        ) {
+        if self.side_armed(QUIT_CONFIRMATION, "press ctrl+c again to close the side pane") {
             self.close_side();
         }
     }
-
     fn take_side(&mut self) -> Option<SidePane> {
         let side = self.panes.side.take()?;
         for id in &side.asks {
@@ -818,7 +718,6 @@ impl App {
         self.panes.side_area = Rect::default();
         Some(side)
     }
-
     pub(crate) fn close_side(&mut self) {
         let _span = self.action_span("close_side");
         let Some(side) = self.take_side() else {
@@ -836,7 +735,6 @@ impl App {
         }
         self.flash("closed the side pane");
     }
-
     pub(crate) fn zoom_pane(&mut self) {
         let _span = self.action_span("zoom_pane");
         if self.panes.side.is_some() {
@@ -845,7 +743,6 @@ impl App {
             self.flash("/zoom needs an open /btw side pane");
         }
     }
-
     fn settled_side(&mut self, command: &str) -> bool {
         let problem = match &self.panes.side {
             None => format!("/{command} needs an open /btw side pane"),
@@ -860,7 +757,6 @@ impl App {
         self.flash(problem);
         false
     }
-
     pub(crate) fn collapse_side(&mut self) {
         let _span = self.action_span("collapse_side");
         if !self.settled_side("collapse") {
@@ -879,14 +775,12 @@ impl App {
         }
         self.flash(format!("collapsed the side pane into {}", side.label));
     }
-
     pub(crate) fn side_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
         if let Some(side) = self.panes.side.as_mut() {
             side.transcript.push(CellKind::Notice(level, text.into()));
             side.transcript.scroll_to_bottom();
         }
     }
-
     pub(crate) fn split_side(&mut self) {
         let _span = self.action_span("split_side");
         if !self.settled_side("split") {
@@ -943,21 +837,12 @@ impl App {
             } else if let Err(error) = agent.shutdown().await {
                 (
                     NoticeLevel::Error,
-                    format!(
-                        "could not hand off side thread {session}: {error}; run `nc resume {session}`"
-                    ),
+                    format!("could not hand off side thread {session}: {error}; run `nc resume {session}`"),
                 )
             } else {
                 let s = session.clone();
-                match nanocode_platform::spawn_blocking(move || {
-                    split.launch(&s, &family, &home, &workspace)
-                })
-                .await
-                {
-                    Ok(Ok(dest)) => (
-                        NoticeLevel::Info,
-                        format!("side thread {session} opened in {dest}"),
-                    ),
+                match nanocode_platform::spawn_blocking(move || split.launch(&s, &family, &home, &workspace)).await {
+                    Ok(Ok(dest)) => (NoticeLevel::Info, format!("side thread {session} opened in {dest}")),
                     Ok(Err(error)) => (
                         NoticeLevel::Error,
                         format!("{error}; side thread {session} is saved, run `nc resume {session}`"),

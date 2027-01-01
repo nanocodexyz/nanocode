@@ -1,9 +1,6 @@
 use super::*;
 use crate::durability::{CodexDecision, CodexFacts, CodexFold, Settings};
-use nanocode_durability::facts::{
-    Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget, ModelOut,
-    OwnedFact,
-};
+use nanocode_durability::facts::{Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget, ModelOut, OwnedFact};
 use nanocode_tool_host::contract::ToolOutputWire;
 
 fn encode_err(e: serde_json::Error) -> NanocodeError {
@@ -22,15 +19,9 @@ fn decided(facts: &CodexFacts, turn: &str, d: CodexDecision) -> Result<OwnedFact
     decided_by(facts.keeps_only_facts(), turn, d)
 }
 
-pub(crate) fn decided_by(
-    only: bool,
-    turn: &str,
-    d: CodexDecision,
-) -> Result<OwnedFact<CodexDecision>> {
+pub(crate) fn decided_by(only: bool, turn: &str, d: CodexDecision) -> Result<OwnedFact<CodexDecision>> {
     Ok(match d {
-        CodexDecision::Template { .. } | CodexDecision::Render(_) => {
-            Fact::Decision(Decision::Backend(d))
-        }
+        CodexDecision::Template { .. } | CodexDecision::Render(_) => Fact::Decision(Decision::Backend(d)),
         d if only => Fact::Input(Input {
             turn: turn.to_owned(),
             kind: InputKind::Harness,
@@ -46,15 +37,12 @@ pub(crate) fn decided_by(
 }
 
 fn same(left: &ResponseItem, right: &ResponseItem) -> bool {
-    let enc =
-        |i: &ResponseItem| serde_json::to_vec(i).expect("a Codex response item encodes as JSON");
+    let enc = |i: &ResponseItem| serde_json::to_vec(i).expect("a Codex response item encodes as JSON");
     enc(left) == enc(right)
 }
 
 fn index(at: usize) -> Result<u32> {
-    u32::try_from(at).map_err(|_| {
-        NanocodeError::InvalidExecutionPolicy("a Codex history outgrows u32 items".into())
-    })
+    u32::try_from(at).map_err(|_| NanocodeError::InvalidExecutionPolicy("a Codex history outgrows u32 items".into()))
 }
 
 fn synced_history(fold: &CodexFold, sent: &[&ResponseItem]) -> Result<Option<CodexDecision>> {
@@ -95,30 +83,18 @@ pub(super) async fn sync_model_call(
     let mut template = serde_json::Map::new();
     template.insert("model".into(), Value::from(model.as_str()));
     template.insert("service_tier".into(), Value::from(service_tier.as_str()));
-    let tool_output_tokens = history_tool_output_tokens(
-        model,
-        tool_output_tokens(model, config.custom_tool_output_tokens),
-    );
+    let tool_output_tokens = history_tool_output_tokens(model, tool_output_tokens(model, config.custom_tool_output_tokens));
     let profile = factory.profile();
     let prefix = profile.shared_prefix();
     let sent_full = sent.full().clone();
     let render = only
         .then(|| {
             let tpl = RenderTemplate::resolve(config, model, effort, service_tier, profile)
-                .map_err(|e| {
-                    NanocodeError::InvalidExecutionPolicy(format!(
-                        "a Codex render template does not encode: {e}"
-                    ))
-                })?;
+                .map_err(|e| NanocodeError::InvalidExecutionPolicy(format!("a Codex render template does not encode: {e}")))?;
             Ok::<_, NanocodeError>((raw(&tpl)?, tpl, profile.logical_turn()))
         })
         .transpose()?;
-    let context = only.then(|| {
-        (
-            workspace.to_owned(),
-            (*conversation.canonical_context).clone(),
-        )
-    });
+    let context = only.then(|| (workspace.to_owned(), (*conversation.canonical_context).clone()));
     let settings = defaults.filter(|_| only);
     let reasoning = only.then(|| conversation.reasoning.clone());
     let continued = (only && config.store_responses).then(|| {
@@ -126,41 +102,34 @@ pub(super) async fn sync_model_call(
             .map(|id| (id.to_owned(), sent.incremental_start() + prefix.len()))
     });
 
-    let (flags, history_diff, template, prefix, sent_full, render, context, reasoning, continued) =
-        facts
-            .read(move |fold| {
-                let items: Vec<_> = sent_full.iter().collect();
-                let history = synced_history(fold, &items);
-                let r_diff = render.as_ref().map_or((false, false), |(enc, _, t)| {
-                    let held = fold.rendered_template();
-                    (
-                        held.is_none_or(|(h, _)| {
-                            serde_json::to_string(h).ok().as_deref() != Some(enc.get())
-                        }),
-                        held.is_none_or(|(_, h)| h != *t),
-                    )
-                });
-                let flags = (
-                    fold.template() != Some((&template, tool_output_tokens)),
-                    !(fold.prefix().len() == prefix.len()
-                        && fold.prefix().iter().zip(&*prefix).all(|(l, r)| same(l, r))),
-                    context.as_ref().is_some_and(|(ws, i)| {
-                        fold.context().is_none_or(|(h, c)| h != ws || !same(c, i))
-                    }),
-                    settings.is_some() && fold.settings() != settings,
-                    reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
-                    r_diff,
-                    continued.as_ref().is_some_and(|c| {
-                        fold.continued() != c.as_ref().map(|(id, n)| (id.as_str(), *n))
-                    }),
-                );
-                drop(items);
+    let (flags, history_diff, template, prefix, sent_full, render, context, reasoning, continued) = facts
+        .read(move |fold| {
+            let items: Vec<_> = sent_full.iter().collect();
+            let history = synced_history(fold, &items);
+            let r_diff = render.as_ref().map_or((false, false), |(enc, _, t)| {
+                let held = fold.rendered_template();
                 (
-                    flags, history, template, prefix, sent_full, render, context, reasoning,
-                    continued,
+                    held.is_none_or(|(h, _)| serde_json::to_string(h).ok().as_deref() != Some(enc.get())),
+                    held.is_none_or(|(_, h)| h != *t),
                 )
-            })
-            .await?;
+            });
+            let flags = (
+                fold.template() != Some((&template, tool_output_tokens)),
+                !(fold.prefix().len() == prefix.len() && fold.prefix().iter().zip(&*prefix).all(|(l, r)| same(l, r))),
+                context
+                    .as_ref()
+                    .is_some_and(|(ws, i)| fold.context().is_none_or(|(h, c)| h != ws || !same(c, i))),
+                settings.is_some() && fold.settings() != settings,
+                reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
+                r_diff,
+                continued
+                    .as_ref()
+                    .is_some_and(|c| fold.continued() != c.as_ref().map(|(id, n)| (id.as_str(), *n))),
+            );
+            drop(items);
+            (flags, history, template, prefix, sent_full, render, context, reasoning, continued)
+        })
+        .await?;
 
     let mut decisions = Vec::new();
     if flags.0 {
@@ -226,21 +195,13 @@ fn only_facts(steps: Option<&ExecutionSteps>) -> Option<(&ExecutionSteps, &Codex
     Some((steps, steps.facts().filter(|f| f.keeps_only_facts())?))
 }
 
-pub(super) async fn fact_context_overflow(
-    steps: Option<&ExecutionSteps>,
-    defaults: Option<Settings>,
-) -> Result<()> {
+pub(super) async fn fact_context_overflow(steps: Option<&ExecutionSteps>, defaults: Option<Settings>) -> Result<()> {
     let Some((steps, facts)) = only_facts(steps) else {
         return Ok(());
     };
-    let s = defaults.ok_or_else(|| {
-        NanocodeError::InvalidExecutionPolicy("a Codex turn has no session settings".into())
-    })?;
+    let s = defaults.ok_or_else(|| NanocodeError::InvalidExecutionPolicy("a Codex turn has no session settings".into()))?;
     let d = CodexDecision::Settings(s.with_force_compaction(true));
-    facts
-        .commit(decided(facts, steps.operation_id(), d)?)
-        .await
-        .map(drop)
+    facts.commit(decided(facts, steps.operation_id(), d)?).await.map(drop)
 }
 
 async fn commit_model_out(
@@ -302,29 +263,13 @@ pub(super) async fn fact_compaction(
     };
     let turn = steps.operation_id().to_owned();
     let t2 = turn.clone();
-    let compacting = facts
-        .read(move |fold| fold.compaction(logical_turn, &t2, settings, pre_turn))
-        .await?;
+    let compacting = facts.read(move |fold| fold.compaction(logical_turn, &t2, settings, pre_turn)).await?;
     facts
-        .commit(Fact::Decision(Decision::Backend(
-            CodexDecision::Compacting(Box::new(compacting)),
-        )))
+        .commit(Fact::Decision(Decision::Backend(CodexDecision::Compacting(Box::new(compacting)))))
         .await?;
     let output = to_value(&history.full().iter().collect::<Vec<_>>())?;
-    let usage = (!mutated(Mutation::CompactionUsageDropped))
-        .then_some(usage)
-        .flatten();
-    commit_model_out(
-        facts,
-        turn,
-        None,
-        Some(model),
-        Some(status),
-        output,
-        usage,
-        None,
-    )
-    .await
+    let usage = (!mutated(Mutation::CompactionUsageDropped)).then_some(usage).flatten();
+    commit_model_out(facts, turn, None, Some(model), Some(status), output, usage, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -338,11 +283,7 @@ pub(super) async fn fact_model(
     attempt: u32,
 ) -> Result<()> {
     let id = resp.id.clone();
-    if replayed
-        && facts
-            .read(move |f| f.previous_response_id() == Some(id.as_str()))
-            .await?
-    {
+    if replayed && facts.read(move |f| f.previous_response_id() == Some(id.as_str())).await? {
         return Ok(());
     }
     commit_model_out(
@@ -353,32 +294,18 @@ pub(super) async fn fact_model(
         Some(&resp.status),
         to_value(&resp.output_items)?,
         resp.usage.as_ref(),
-        Some((
-            replayed,
-            duration_ns,
-            attempt,
-            resp.time_to_first_event_ns,
-            resp.time_to_first_output_ns,
-        )),
+        Some((replayed, duration_ns, attempt, resp.time_to_first_event_ns, resp.time_to_first_output_ns)),
     )
     .await
 }
 
-pub(super) async fn fact_intent(
-    steps: &ExecutionSteps,
-    call_id: &str,
-    tool: &str,
-    cell: bool,
-) -> Result<()> {
+pub(super) async fn fact_intent(steps: &ExecutionSteps, call_id: &str, tool: &str, cell: bool) -> Result<()> {
     let Some(facts) = steps.facts() else {
         return Ok(());
     };
     let id = call_id.to_owned();
     let reconciled = facts.keeps_only_facts() && facts.reconciles();
-    let block = match facts
-        .read(move |f| f.open_call(&id).map(|c| (c.block, c.intended, c.output)))
-        .await?
-    {
+    let block = match facts.read(move |f| f.open_call(&id).map(|c| (c.block, c.intended, c.output))).await? {
         Some((block, false, _)) => block,
         Some((_, true, false)) if reconciled => return Ok(()),
         _ => {
@@ -450,18 +377,13 @@ pub(super) async fn fact_result(steps: &ExecutionSteps, c: &CompletedToolCall) -
         return Ok(());
     };
     let output = match &c.output {
-        ToolOutputBody::Text(text)
-            if facts.keeps_only_facts() && !mutated(Mutation::ResultUntruncated) =>
-        {
-            crate::client::session::truncated_output(
-                &FunctionOutputBody::Text(text.as_str().into()),
-                tokens,
-            )
-            .and_then(|t| match t {
-                FunctionOutputBody::Text(text) => Some(ToolOutputBody::Text(text.as_ref().into())),
-                FunctionOutputBody::Content(_) => None,
-            })
-            .unwrap_or_else(|| c.output.clone())
+        ToolOutputBody::Text(text) if facts.keeps_only_facts() && !mutated(Mutation::ResultUntruncated) => {
+            crate::client::session::truncated_output(&FunctionOutputBody::Text(text.as_str().into()), tokens)
+                .and_then(|t| match t {
+                    FunctionOutputBody::Text(text) => Some(ToolOutputBody::Text(text.as_ref().into())),
+                    FunctionOutputBody::Content(_) => None,
+                })
+                .unwrap_or_else(|| c.output.clone())
         }
         _ => c.output.clone(),
     };
@@ -517,11 +439,7 @@ pub(super) async fn fact_result_unknown(
     Ok(true)
 }
 
-pub(super) async fn fact_rendered(
-    steps: &ExecutionSteps,
-    call_id: &str,
-    items: &[ResponseItem],
-) -> Result<()> {
+pub(super) async fn fact_rendered(steps: &ExecutionSteps, call_id: &str, items: &[ResponseItem]) -> Result<()> {
     let Some(facts) = steps.facts() else {
         return Ok(());
     };
@@ -529,16 +447,10 @@ pub(super) async fn fact_rendered(
         call_id: call_id.to_owned(),
         items: items.to_vec(),
     };
-    facts
-        .commit(decided(facts, steps.operation_id(), d)?)
-        .await
-        .map(drop)
+    facts.commit(decided(facts, steps.operation_id(), d)?).await.map(drop)
 }
 
-pub(super) async fn settled_output(
-    steps: &ExecutionSteps,
-    call_id: &str,
-) -> Result<Option<ResponseItem>> {
+pub(super) async fn settled_output(steps: &ExecutionSteps, call_id: &str) -> Result<Option<ResponseItem>> {
     let Some(facts) = steps.facts() else {
         return Ok(None);
     };
@@ -546,11 +458,7 @@ pub(super) async fn settled_output(
     facts.read(move |f| f.settled_output(&id).cloned()).await
 }
 
-pub(super) async fn settled_aborts(
-    steps: &ExecutionSteps,
-    tools: Option<&ToolRuntime>,
-    open: Vec<String>,
-) -> Result<HashMap<String, ResponseItem>> {
+pub(super) async fn settled_aborts(steps: &ExecutionSteps, tools: Option<&ToolRuntime>, open: Vec<String>) -> Result<HashMap<String, ResponseItem>> {
     let Some(facts) = steps.facts() else {
         return Ok(HashMap::new());
     };
@@ -567,12 +475,7 @@ pub(super) async fn settled_aborts(
     let mut abandoned = Vec::new();
     if let Some(tools) = tools {
         for id in &intended {
-            if tools
-                .abandon(id)
-                .await
-                .map_err(NanocodeError::InvalidExecutionPolicy)?
-                .is_some()
-            {
+            if tools.abandon(id).await.map_err(NanocodeError::InvalidExecutionPolicy)?.is_some() {
                 abandoned.push(id.clone());
             }
         }
@@ -594,16 +497,10 @@ pub(super) async fn settled_aborts(
     Ok(settled)
 }
 
-pub(super) fn named_outputs(
-    call_id: &str,
-    tokens: usize,
-    items: Vec<ResponseItem>,
-) -> Vec<ResponseItem> {
+pub(super) fn named_outputs(call_id: &str, tokens: usize, items: Vec<ResponseItem>) -> Vec<ResponseItem> {
     items
         .into_iter()
         .enumerate()
-        .filter_map(|(at, item)| {
-            crate::client::session::folded_item(item, tokens, &format!("{call_id}:{at}"))
-        })
+        .filter_map(|(at, item)| crate::client::session::folded_item(item, tokens, &format!("{call_id}:{at}")))
         .collect()
 }

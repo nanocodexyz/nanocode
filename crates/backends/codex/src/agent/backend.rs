@@ -4,16 +4,11 @@ use super::*;
 pub use nanocode_agent_core::backend::AgentFactory;
 pub use nanocode_agent_core::backend::*;
 
-pub(super) fn resolve_fork_point(
-    point: crate::session::ForkPoint,
-    conversation_id: &str,
-) -> Result<ForkFrom> {
+pub(super) fn resolve_fork_point(point: crate::session::ForkPoint, conversation_id: &str) -> Result<ForkFrom> {
     match point {
         crate::session::ForkPoint::Latest => Ok(ForkFrom::Latest),
         crate::session::ForkPoint::Turn(completed) => {
-            let boundary = completed
-                .boundary()
-                .ok_or(NanocodeError::ReplayedCheckpointUnavailable)?;
+            let boundary = completed.boundary().ok_or(NanocodeError::ReplayedCheckpointUnavailable)?;
             let Some(committed) = boundary.downcast::<CommittedSession>() else {
                 if !boundary.is::<super::checkpoint::ReplayedBoundary>()
                     && let Ok(checkpoint) = boundary.checkpoint()
@@ -45,9 +40,8 @@ pub(super) fn fork_session_id(request: &ForkRequest) -> Result<SessionId> {
     request.requested_session_id().map_or_else(
         || Ok(SessionId::new()),
         |id| {
-            id.parse::<SessionId>().map_err(|error| {
-                NanocodeError::InvalidRequest(format!("fork session id {id}: {error}"))
-            })
+            id.parse::<SessionId>()
+                .map_err(|error| NanocodeError::InvalidRequest(format!("fork session id {id}: {error}")))
         },
     )
 }
@@ -113,12 +107,7 @@ impl LocalLifecycle {
         self.request(|result| Command::ChildSnapshot { result })
     }
 
-    fn steer_cmd(
-        &self,
-        key: BackendTurnKey,
-        id: Option<String>,
-        mut prompt: Prompt,
-    ) -> BackendFuture<Result<()>> {
+    fn steer_cmd(&self, key: BackendTurnKey, id: Option<String>, mut prompt: Prompt) -> BackendFuture<Result<()>> {
         let commands = self.commands.clone();
         let shutdown = self.shutdown.clone();
         let images = self.images.clone();
@@ -144,10 +133,7 @@ impl LifecycleBackend for LocalLifecycle {
 
     fn capabilities(&self) -> Capabilities {
         let mut capabilities = CODEX_CAPABILITIES;
-        let model = self
-            .child_handle
-            .harness_model()
-            .capabilities(crate::ModelTransport::Native);
+        let model = self.child_handle.harness_model().capabilities(crate::ModelTransport::Native);
         capabilities.ultrafast_service_tier = model.supports_service_tier(ServiceTier::Ultrafast);
         if !model.fast_mode() {
             capabilities.service_tier = crate::session::Mutability::Fixed;
@@ -156,10 +142,7 @@ impl LifecycleBackend for LocalLifecycle {
     }
 
     fn persistence(&self) -> Option<Persistence> {
-        self.execution
-            .policy()
-            .and_then(|p| p.durable_state_id())
-            .map(Persistence::durable)
+        self.execution.policy().and_then(|p| p.durable_state_id()).map(Persistence::durable)
     }
 
     fn submit(&self, mut request: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
@@ -169,11 +152,7 @@ impl LifecycleBackend for LocalLifecycle {
         let images = self.images.clone();
         Box::pin(async move {
             store_prompt_images(&images, &mut request.prompt).await?;
-            if !request.carried_steers.is_empty()
-                && !execution
-                    .policy()
-                    .is_some_and(|p| p.supports_steer_receipts())
-            {
+            if !request.carried_steers.is_empty() && !execution.policy().is_some_and(|p| p.supports_steer_receipts()) {
                 return Err(NanocodeError::UnsupportedCapability {
                     capability: "carried_steers",
                 });
@@ -185,18 +164,13 @@ impl LifecycleBackend for LocalLifecycle {
                 .request_id
                 .map(|id| ExecutionOperation::new(OperationKind::Caller, id))
                 .or_else(|| {
-                    execution.policy().is_some().then(|| {
-                        ExecutionOperation::new(
-                            OperationKind::Automatic,
-                            SessionId::new().to_string(),
-                        )
-                    })
+                    execution
+                        .policy()
+                        .is_some()
+                        .then(|| ExecutionOperation::new(OperationKind::Automatic, SessionId::new().to_string()))
                 });
             let (result, receiver) = oneshot::channel();
-            let (accepted, acceptance) = execution_operation
-                .as_ref()
-                .map(|_| oneshot::channel())
-                .unzip();
+            let (accepted, acceptance) = execution_operation.as_ref().map(|_| oneshot::channel()).unzip();
             let turn = Box::new(PromptCommand {
                 key: TurnKey(request.key.0),
                 prompt: request.prompt,
@@ -209,11 +183,7 @@ impl LifecycleBackend for LocalLifecycle {
                 events: EventSink::from_publisher(request.events),
                 result,
             });
-            if commands
-                .send(Command::Prompt { turn, accepted })
-                .await
-                .is_err()
-            {
+            if commands.send(Command::Prompt { turn, accepted }).await.is_err() {
                 return Err(shutdown.stopped_error().await);
             }
             let request_id = if let Some(acceptance) = acceptance {
@@ -229,9 +199,7 @@ impl LifecycleBackend for LocalLifecycle {
             };
             Ok(BackendTurn {
                 request_id,
-                result: Box::pin(
-                    async move { receiver.await.map_err(|_| NanocodeError::TurnStopped)? },
-                ),
+                result: Box::pin(async move { receiver.await.map_err(|_| NanocodeError::TurnStopped)? }),
             })
         })
     }
@@ -244,9 +212,7 @@ impl LifecycleBackend for LocalLifecycle {
         Box::pin(async move {
             store_prompt_images(&images, &mut request.prompt).await?;
             if let Some(id) = &request.request_id
-                && execution
-                    .identified_steer_accepted(id.clone(), &request.prompt)
-                    .await?
+                && execution.identified_steer_accepted(id.clone(), &request.prompt).await?
             {
                 return Ok(BackendPromptRoute::Steered);
             }
@@ -283,17 +249,11 @@ impl LifecycleBackend for LocalLifecycle {
                     }
                     Ok(BackendPromptRoute::Started(BackendTurn {
                         request_id,
-                        result: Box::pin(async move {
-                            turn_receiver
-                                .await
-                                .map_err(|_| NanocodeError::TurnStopped)?
-                        }),
+                        result: Box::pin(async move { turn_receiver.await.map_err(|_| NanocodeError::TurnStopped)? }),
                     }))
                 }
                 Ok(Ok(PromptRouteKind::Steered)) => Ok(BackendPromptRoute::Steered),
-                Ok(Err(NanocodeError::AgentStopped)) | Err(_) => {
-                    Err(shutdown.stopped_error().await)
-                }
+                Ok(Err(NanocodeError::AgentStopped)) | Err(_) => Err(shutdown.stopped_error().await),
                 Ok(Err(error)) => Err(error),
             }
         })
@@ -303,12 +263,7 @@ impl LifecycleBackend for LocalLifecycle {
         self.steer_cmd(key, None, prompt)
     }
 
-    fn steer_with_id(
-        &self,
-        key: BackendTurnKey,
-        id: String,
-        prompt: Prompt,
-    ) -> BackendFuture<Result<()>> {
+    fn steer_with_id(&self, key: BackendTurnKey, id: String, prompt: Prompt) -> BackendFuture<Result<()>> {
         self.steer_cmd(key, Some(id), prompt)
     }
 
@@ -317,11 +272,7 @@ impl LifecycleBackend for LocalLifecycle {
         Box::pin(async move { execution.unfinished_operation(id).await })
     }
 
-    fn steer_receipt(
-        &self,
-        id: String,
-        mut prompt: Prompt,
-    ) -> BackendFuture<Result<SteerReceiptStatus>> {
+    fn steer_receipt(&self, id: String, mut prompt: Prompt) -> BackendFuture<Result<SteerReceiptStatus>> {
         let execution = self.execution.clone();
         let images = self.images.clone();
         Box::pin(async move {
@@ -353,11 +304,7 @@ impl LifecycleBackend for LocalLifecycle {
 
     fn set_harness_model(&self, model: crate::ModelSelection) -> BackendFuture<Result<()>> {
         let Some(model) = model.as_codex() else {
-            return Box::pin(async {
-                Err(NanocodeError::InvalidRequest(
-                    "model belongs to another harness family".into(),
-                ))
-            });
+            return Box::pin(async { Err(NanocodeError::InvalidRequest("model belongs to another harness family".into())) });
         };
         self.control(ControlAction::SetModel(model))
     }
@@ -407,11 +354,7 @@ impl LifecycleBackend for LocalLifecycle {
         })
     }
 
-    fn append_developer_notice(
-        &self,
-        text: String,
-        prefix: Option<String>,
-    ) -> BackendFuture<Result<bool>> {
+    fn append_developer_notice(&self, text: String, prefix: Option<String>) -> BackendFuture<Result<bool>> {
         self.request(move |result| Command::AppendDeveloperMessage {
             text,
             result: super::turn::DeveloperMessageResult::Notice { prefix, result },
@@ -424,21 +367,10 @@ impl LifecycleBackend for LocalLifecycle {
 
     fn transcript(&self) -> BackendFuture<Result<Vec<crate::input::PromptMessage>>> {
         let snapshot = self.snapshot();
-        Box::pin(async move {
-            Ok(snapshot
-                .await?
-                .conversation
-                .as_ref()
-                .map(SessionSnapshot::transcript)
-                .unwrap_or_default())
-        })
+        Box::pin(async move { Ok(snapshot.await?.conversation.as_ref().map(SessionSnapshot::transcript).unwrap_or_default()) })
     }
 
-    fn generate_title_with_model(
-        &self,
-        content: String,
-        model: crate::ModelSelection,
-    ) -> BackendFuture<Result<Option<String>>> {
+    fn generate_title_with_model(&self, content: String, model: crate::ModelSelection) -> BackendFuture<Result<Option<String>>> {
         let thinking = model.default_thinking();
         self.generate_title_with_thinking(content, model, thinking)
     }
@@ -465,10 +397,7 @@ impl LifecycleBackend for LocalLifecycle {
         })
     }
 
-    fn side_question(
-        &self,
-        question: String,
-    ) -> BackendFuture<Result<nanocode_agent_core::SideAnswer>> {
+    fn side_question(&self, question: String) -> BackendFuture<Result<nanocode_agent_core::SideAnswer>> {
         self.request(move |result| Command::SideQuestion { question, result })
     }
 
@@ -481,11 +410,7 @@ impl LifecycleBackend for LocalLifecycle {
         let snapshot = self.snapshot();
         Box::pin(async move {
             let state = snapshot.await?;
-            Ok((
-                crate::ModelSelection::Codex(state.model),
-                state.thinking,
-                state.reasoning_mode,
-            ))
+            Ok((crate::ModelSelection::Codex(state.model), state.thinking, state.reasoning_mode))
         })
     }
 
@@ -538,10 +463,7 @@ impl LifecycleBackend for LocalLifecycle {
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
             if shutdown.request() && commands.send(Command::Shutdown).await.is_err() {
-                let outcome = execution
-                    .shutdown()
-                    .await
-                    .and(Err(NanocodeError::AgentStopped));
+                let outcome = execution.shutdown().await.and(Err(NanocodeError::AgentStopped));
                 shutdown.complete(outcome);
             }
             shutdown.outcome().await.map_err(NanocodeError::Shutdown)

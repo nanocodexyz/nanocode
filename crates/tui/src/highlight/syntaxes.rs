@@ -1,19 +1,14 @@
 use super::grammar::{ClearAmount, Context, List, MatchPattern, Operation, Pattern, Scope, Syntax};
 use std::sync::OnceLock;
-
 const MAGIC: &[u8; 4] = b"NCSX";
 const VERSION: u8 = 1;
-
 const VARUINT_PAYLOAD_MASK: u8 = 0x7F;
 const VARUINT_CONTINUATION: u8 = 0x80;
 const VARUINT_PAYLOAD_BITS: u32 = 7;
-
 const ATOMS_PER_HALF: usize = 4;
 const ATOM_BITS: u32 = 16;
 const ATOMS_PER_SCOPE: usize = 8;
-
 const PATTERN_INCLUDE_BIT: u32 = 1;
-
 const CONTEXT_USES_BACKREFS: u8 = 1 << 0;
 const CONTEXT_META_SCOPE: u8 = 1 << 1;
 const CONTEXT_META_CONTENT_SCOPE: u8 = 1 << 2;
@@ -24,7 +19,6 @@ const CONTEXT_CLEAR_MASK: u8 = 0b11;
 const CLEAR_NONE: u8 = 0;
 const CLEAR_ALL: u8 = 1;
 const CLEAR_TOP_N: u8 = 2;
-
 const MATCH_HAS_CAPTURES: u8 = 1 << 0;
 const MATCH_SCOPE: u8 = 1 << 1;
 const MATCH_CAPTURES: u8 = 1 << 2;
@@ -35,10 +29,8 @@ const OP_NONE: u8 = 0;
 const OP_POP: u8 = 1;
 const OP_PUSH: u8 = 2;
 const OP_SET: u8 = 3;
-
 static DATA: &[u8] = include_bytes!("syntaxes.bin");
 static TABLES: OnceLock<Tables> = OnceLock::new();
-
 struct Tables {
     atoms: Box<[&'static str]>,
     scopes: Box<[Scope]>,
@@ -52,92 +44,67 @@ struct Tables {
     contexts: Box<[Context]>,
     matches: Box<[MatchPattern]>,
 }
-
 fn tables() -> &'static Tables {
     TABLES.get_or_init(decode)
 }
-
 pub(super) fn atoms() -> &'static [&'static str] {
     &tables().atoms
 }
-
 pub(super) fn scopes() -> &'static [Scope] {
     &tables().scopes
 }
-
 pub(super) fn regexes() -> &'static [&'static str] {
     &tables().regexes
 }
-
 pub(super) fn extension_lists() -> &'static [&'static str] {
     &tables().extension_lists
 }
-
 pub(super) fn syntaxes() -> &'static [Syntax] {
     &tables().syntaxes
 }
-
 pub(super) fn contexts() -> &'static [Context] {
     &tables().contexts
 }
-
 pub(super) fn matches() -> &'static [MatchPattern] {
     &tables().matches
 }
-
 pub(super) fn scope_lists() -> &'static [u16] {
     &tables().scope_lists
 }
-
 pub(super) fn context_lists() -> &'static [u32] {
     &tables().context_lists
 }
-
 pub(super) fn pattern_lists() -> &'static [Pattern] {
     &tables().pattern_lists
 }
-
 pub(super) fn capture_lists() -> &'static [(usize, List<u16>)] {
     &tables().capture_lists
 }
-
 struct Reader {
     bytes: &'static [u8],
     pos: usize,
 }
-
 impl Reader {
     const fn new(bytes: &'static [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
-
     const fn is_empty(&self) -> bool {
         self.pos == self.bytes.len()
     }
-
     fn read_bytes(&mut self, len: usize) -> &'static [u8] {
-        let end = self
-            .pos
-            .checked_add(len)
-            .expect("embedded syntax slice overflows usize");
+        let end = self.pos.checked_add(len).expect("embedded syntax slice overflows usize");
         assert!(end <= self.bytes.len(), "embedded syntax data is truncated");
         let slice = &self.bytes[self.pos..end];
         self.pos = end;
         slice
     }
-
     fn read_u8(&mut self) -> u8 {
         self.read_bytes(1)[0]
     }
-
     fn read_u16(&mut self) -> u16 {
-        let bytes: [u8; 2] = self
-            .read_bytes(2)
-            .try_into()
-            .expect("two bytes convert into u16");
+        let bytes: [u8; 2] = self.read_bytes(2).try_into().expect("two bytes convert into u16");
         u16::from_le_bytes(bytes)
     }
-
     fn read_varuint(&mut self) -> u32 {
         let mut value = 0_u32;
         let mut shift = 0_u32;
@@ -155,22 +122,18 @@ impl Reader {
             shift += VARUINT_PAYLOAD_BITS;
         }
     }
-
     fn read_count(&mut self) -> usize {
         usize::try_from(self.read_varuint()).expect("embedded syntax count fits usize")
     }
-
     fn read_str(&mut self) -> &'static str {
         let len = self.read_count();
         std::str::from_utf8(self.read_bytes(len)).expect("embedded syntax string is valid UTF-8")
     }
-
     fn read_list<T>(&mut self) -> List<T> {
         let start = self.read_varuint();
         let len = self.read_varuint();
         List::new(start, len)
     }
-
     fn read_table<T>(&mut self, mut decode_item: impl FnMut(&mut Self) -> T) -> Box<[T]> {
         let count = self.read_count();
         let mut items = Vec::with_capacity(count);
@@ -179,7 +142,6 @@ impl Reader {
         }
         items.into_boxed_slice()
     }
-
     fn read_scope(&mut self) -> Scope {
         let count = usize::from(self.read_u8());
         assert!(count <= ATOMS_PER_SCOPE, "scope atom count exceeds eight");
@@ -195,7 +157,6 @@ impl Reader {
         }
         Scope::new(a, b)
     }
-
     fn read_pattern(&mut self) -> Pattern {
         let encoded = self.read_varuint();
         let index = encoded >> 1;
@@ -205,7 +166,6 @@ impl Reader {
             Pattern::Include(index)
         }
     }
-
     fn read_context(&mut self) -> Context {
         let flags = self.read_u8();
         let meta_scope = if flags & CONTEXT_META_SCOPE != 0 {
@@ -225,11 +185,7 @@ impl Reader {
             tag => panic!("unknown embedded clear_scopes tag {tag}"),
         };
         let prototype = (flags & CONTEXT_PROTOTYPE != 0).then(|| self.read_varuint());
-        let patterns = if flags & CONTEXT_PATTERNS != 0 {
-            self.read_list()
-        } else {
-            List::EMPTY
-        };
+        let patterns = if flags & CONTEXT_PATTERNS != 0 { self.read_list() } else { List::EMPTY };
         Context {
             meta_scope,
             meta_content_scope,
@@ -239,20 +195,11 @@ impl Reader {
             patterns,
         }
     }
-
     fn read_match(&mut self) -> MatchPattern {
         let flags = self.read_u8();
         let regex = self.read_varuint();
-        let scope = if flags & MATCH_SCOPE != 0 {
-            self.read_list()
-        } else {
-            List::EMPTY
-        };
-        let captures = if flags & MATCH_CAPTURES != 0 {
-            self.read_list()
-        } else {
-            List::EMPTY
-        };
+        let scope = if flags & MATCH_SCOPE != 0 { self.read_list() } else { List::EMPTY };
+        let captures = if flags & MATCH_CAPTURES != 0 { self.read_list() } else { List::EMPTY };
         let operation = match (flags >> MATCH_OP_SHIFT) & MATCH_OP_MASK {
             OP_NONE => Operation::None,
             OP_POP => Operation::Pop,
@@ -271,20 +218,10 @@ impl Reader {
         }
     }
 }
-
 fn decode() -> Tables {
     let mut reader = Reader::new(DATA);
-    assert_eq!(
-        reader.read_bytes(MAGIC.len()),
-        MAGIC,
-        "embedded syntax magic header mismatch"
-    );
-    assert_eq!(
-        reader.read_u8(),
-        VERSION,
-        "embedded syntax version mismatch"
-    );
-
+    assert_eq!(reader.read_bytes(MAGIC.len()), MAGIC, "embedded syntax magic header mismatch");
+    assert_eq!(reader.read_u8(), VERSION, "embedded syntax version mismatch");
     let atoms = reader.read_table(Reader::read_str);
     let scopes = reader.read_table(Reader::read_scope);
     let regexes = reader.read_table(Reader::read_str);
@@ -294,9 +231,7 @@ fn decode() -> Tables {
         let name = reader.read_str();
         let ext_len = reader.read_varuint();
         let file_extensions = List::new(ext_offset, ext_len);
-        ext_offset = ext_offset
-            .checked_add(ext_len)
-            .expect("embedded syntax extension count overflows u32");
+        ext_offset = ext_offset.checked_add(ext_len).expect("embedded syntax extension count overflows u32");
         let start = reader.read_varuint();
         Syntax {
             name,
@@ -315,9 +250,7 @@ fn decode() -> Tables {
     let capture_lists = reader.read_table(|reader| (reader.read_count(), reader.read_list()));
     let contexts = reader.read_table(Reader::read_context);
     let matches = reader.read_table(Reader::read_match);
-
     assert!(reader.is_empty(), "embedded syntax data has trailing bytes");
-
     Tables {
         atoms,
         scopes,

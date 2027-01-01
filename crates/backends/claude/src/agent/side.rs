@@ -5,8 +5,7 @@ use nanocode_agent_core::{SideAnswer, input::PromptMessage};
 
 pub(super) type SideRequest = (MessagesRequest, Option<FrozenWireProfile>);
 
-const RUNNING: &str =
-    "This tool call is still running in the main conversation; its result is not available yet.";
+const RUNNING: &str = "This tool call is still running in the main conversation; its result is not available yet.";
 const PENDING: &str = "<system-reminder>The user message above is still being handled by the main agent. Do not answer it or act on it here; only answer the side question below.</system-reminder>";
 
 pub(super) async fn run_aside(
@@ -53,16 +52,12 @@ pub(super) fn claude_transcript(messages: &[HistoryMessage]) -> Vec<PromptMessag
         for block in &message.view().content {
             match block {
                 Text { text, .. } => push(&mut tr, role, text),
-                ToolUse {
-                    id, name, input, ..
-                } => {
+                ToolUse { id, name, input, .. } => {
                     tools.insert(id.clone(), name.clone());
                     tr.tool_call(name, &input.to_string());
                 }
                 ToolResult {
-                    tool_use_id: id,
-                    content,
-                    ..
+                    tool_use_id: id, content, ..
                 } => {
                     let body = match content {
                         ToolResultContent::Text(t) => t.clone(),
@@ -94,10 +89,7 @@ fn side_messages(mut messages: Vec<HistoryMessage>, question: &str) -> Vec<Histo
     let text = ContentBlock::text(side_question_prompt(question));
     if let Some(m) = messages.last_mut().filter(|m| m.role() == Role::User) {
         let mut m = m.make_mut();
-        let all_res = m
-            .content
-            .iter()
-            .all(|b| matches!(b, ContentBlock::ToolResult { .. }));
+        let all_res = m.content.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. }));
         if !all_res {
             m.content.push(ContentBlock::text(PENDING));
         }
@@ -127,17 +119,11 @@ impl State {
     pub(super) fn clear_side_view(&self) {
         self.keep_side_spare(self.side_view.set(None));
     }
-    pub(super) fn publish_side_view(
-        &self,
-        pending: &history::History,
-        assistant: Option<&HistoryMessage>,
-    ) {
+    pub(super) fn publish_side_view(&self, pending: &history::History, assistant: Option<&HistoryMessage>) {
         let mut spares = self.side_spares.take().unwrap_or_default();
         let spare = spares.pop();
         self.side_spares.put(spares);
-        let mut view = spare
-            .and_then(|s| Arc::try_unwrap(s).ok())
-            .unwrap_or_default();
+        let mut view = spare.and_then(|s| Arc::try_unwrap(s).ok()).unwrap_or_default();
         view.refill(pending);
         view.extend(assistant.cloned());
         assert_eq!(view.len(), pending.len() + usize::from(assistant.is_some()));
@@ -150,15 +136,10 @@ impl State {
             self.side_spares.put(spares);
         }
     }
-    pub(super) fn publish_side_request(
-        &self,
-        template: &MessagesRequest,
-        wire_profile: Option<&FrozenWireProfile>,
-    ) {
-        let same = self.side_request.read(|l| {
-            l.as_ref()
-                .is_some_and(|l| l.0 == *template && l.1.as_ref() == wire_profile)
-        });
+    pub(super) fn publish_side_request(&self, template: &MessagesRequest, wire_profile: Option<&FrozenWireProfile>) {
+        let same = self
+            .side_request
+            .read(|l| l.as_ref().is_some_and(|l| l.0 == *template && l.1.as_ref() == wire_profile));
         if !same {
             let entry = Arc::new((template.clone(), wire_profile.cloned()));
             self.side_request.set(Some(entry));
@@ -168,19 +149,10 @@ impl State {
         if self.life.stopped() {
             return Err(NanocodeError::AgentStopped);
         }
-        let live = self
-            .conversation
-            .busy()
-            .then(|| Option::clone(&self.side_view.get()))
-            .flatten();
+        let live = self.conversation.busy().then(|| Option::clone(&self.side_view.get())).flatten();
         let transcript = match live {
             Some(m) => m.to_vec(),
-            None => self
-                .latest_boundary()
-                .await?
-                .conversation
-                .packed_messages()
-                .into_vec(),
+            None => self.latest_boundary().await?.conversation.packed_messages().into_vec(),
         };
         let (mut template, wp) = match Option::clone(&self.side_request.get()) {
             Some(latest) => SideRequest::clone(&latest),
@@ -193,14 +165,9 @@ impl State {
         let bp = crate::cache_tail(&transcript);
         let mut messages = side_messages(transcript, &question);
         if let (Some(control), Some((msg, blk))) = (template.cache_control.clone(), bp) {
-            let prof = wp
-                .as_ref()
-                .map_or_else(|| self.client.wire_profile(), FrozenWireProfile::view);
-            let sub = prof.uses_subscription()
-                && !crate::openai_responses::is_openai_model(&template.model);
-            template
-                .cache_system_prefix_for(&messages, sub)
-                .map_err(provider_error)?;
+            let prof = wp.as_ref().map_or_else(|| self.client.wire_profile(), FrozenWireProfile::view);
+            let sub = prof.uses_subscription() && !crate::openai_responses::is_openai_model(&template.model);
+            template.cache_system_prefix_for(&messages, sub).map_err(provider_error)?;
             template.cache_control = None;
             messages[msg].make_mut().content[blk]
                 .set_cache_control(&control)
@@ -220,16 +187,11 @@ impl State {
             preempt: None,
             stamp: None,
         };
-        let res = self
-            .response(&messages, None, &Cancellation::default(), None, 0, ctx)
-            .await;
+        let res = self.response(&messages, None, &Cancellation::default(), None, 0, ctx).await;
         let res = res.map_err(|f| f.error)?.message;
         let text = text_content(&res.content);
         if text.trim().is_empty() {
-            let tool = res
-                .content
-                .iter()
-                .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+            let tool = res.content.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. }));
             return Err(provider_error(if tool {
                 "the side question response called a tool instead of answering directly"
             } else {

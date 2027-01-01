@@ -1,3 +1,9 @@
+#[cfg(not(target_family = "wasm"))]
+use super::wire::WireDecoder;
+use super::wire::{WIRE_CHUNK_BYTES_MAX, WireEncoder};
+use super::{PEER_CLOSED, RemoteDelivery, RemoteFrame, RemoteLink};
+use crate::embedded::{CodeModeHostError, HostFuture};
+use nanocode_sync::{OnceCell, Sink, SinkExt, Slot, Stream, StreamExt, mpsc, oneshot};
 use std::{
     fmt::Display,
     sync::{
@@ -5,32 +11,18 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-
-use nanocode_sync::{OnceCell, Sink, SinkExt, Slot, Stream, StreamExt, mpsc, oneshot};
-
-#[cfg(not(target_family = "wasm"))]
-use super::wire::WireDecoder;
-use super::wire::{WIRE_CHUNK_BYTES_MAX, WireEncoder};
-use super::{PEER_CLOSED, RemoteDelivery, RemoteFrame, RemoteLink};
-use crate::embedded::{CodeModeHostError, HostFuture};
-
 const STREAM_LOST: &str = "the message stream was lost when its reader could not start";
 const READER_STOPPED: &str = "the message stream's reader stopped";
-
 type Received = Result<String, String>;
-
 enum Queued<M> {
     Frames(Vec<String>),
     Raw(Vec<M>),
 }
-
 type Writes<M> = mpsc::UnboundedSender<(Queued<M>, Option<oneshot::Sender<bool>>)>;
-
 pub struct MessageWriter<M> {
     writes: Writes<M>,
     failed: Arc<AtomicBool>,
 }
-
 impl<M> Clone for MessageWriter<M> {
     fn clone(&self) -> Self {
         Self {
@@ -39,17 +31,10 @@ impl<M> Clone for MessageWriter<M> {
         }
     }
 }
-
 fn write_failed() -> CodeModeHostError {
     CodeModeHostError::new("socket write failed")
 }
-
-async fn feed_batch<Si: Sink<M> + Unpin, M>(
-    sink: &mut Si,
-    codec: &mut FrameCodec<M>,
-    batch: &mut Vec<String>,
-    wrote: &mut bool,
-) {
+async fn feed_batch<Si: Sink<M> + Unpin, M>(sink: &mut Si, codec: &mut FrameCodec<M>, batch: &mut Vec<String>, wrote: &mut bool) {
     if batch.is_empty() {
         return;
     }
@@ -81,7 +66,6 @@ async fn feed_batch<Si: Sink<M> + Unpin, M>(
     }
     batch.clear();
 }
-
 enum FrameCodec<M> {
     Text(fn(String) -> M),
     Zstd {
@@ -90,15 +74,10 @@ enum FrameCodec<M> {
         max_chunk_bytes: usize,
     },
 }
-
 impl<M: Send + 'static> MessageWriter<M> {
-    pub fn new<Si: Sink<M> + Unpin + Send + 'static>(
-        sink: Si,
-        to_binary: fn(Vec<u8>) -> M,
-    ) -> (Self, impl Future<Output = ()> + Send) {
+    pub fn new<Si: Sink<M> + Unpin + Send + 'static>(sink: Si, to_binary: fn(Vec<u8>) -> M) -> (Self, impl Future<Output = ()> + Send) {
         Self::new_bounded(sink, to_binary, WIRE_CHUNK_BYTES_MAX)
     }
-
     pub fn new_bounded<Si: Sink<M> + Unpin + Send + 'static>(
         sink: Si,
         to_binary: fn(Vec<u8>) -> M,
@@ -113,22 +92,14 @@ impl<M: Send + 'static> MessageWriter<M> {
             },
         )
     }
-
-    pub fn new_text<Si: Sink<M> + Unpin + Send + 'static>(
-        sink: Si,
-    ) -> (Self, impl Future<Output = ()> + Send)
+    pub fn new_text<Si: Sink<M> + Unpin + Send + 'static>(sink: Si) -> (Self, impl Future<Output = ()> + Send)
     where
         M: From<String>,
     {
         Self::with_codec(sink, FrameCodec::Text(M::from))
     }
-
-    fn with_codec<Si: Sink<M> + Unpin + Send + 'static>(
-        mut sink: Si,
-        mut codec: FrameCodec<M>,
-    ) -> (Self, impl Future<Output = ()> + Send) {
-        let (writes, mut written) =
-            mpsc::unbounded_channel::<(Queued<M>, Option<oneshot::Sender<bool>>)>();
+    fn with_codec<Si: Sink<M> + Unpin + Send + 'static>(mut sink: Si, mut codec: FrameCodec<M>) -> (Self, impl Future<Output = ()> + Send) {
+        let (writes, mut written) = mpsc::unbounded_channel::<(Queued<M>, Option<oneshot::Sender<bool>>)>();
         let failed = Arc::new(AtomicBool::new(false));
         let failed_writer = Arc::clone(&failed);
         let writer = async move {
@@ -166,26 +137,16 @@ impl<M: Send + 'static> MessageWriter<M> {
         };
         (Self { writes, failed }, writer)
     }
-
     #[cfg(not(target_family = "wasm"))]
-    pub fn spawn<Si: Sink<M> + Unpin + Send + 'static>(
-        sink: Si,
-        to_binary: fn(Vec<u8>) -> M,
-    ) -> Self {
+    pub fn spawn<Si: Sink<M> + Unpin + Send + 'static>(sink: Si, to_binary: fn(Vec<u8>) -> M) -> Self {
         Self::spawn_bounded(sink, to_binary, WIRE_CHUNK_BYTES_MAX)
     }
-
     #[cfg(not(target_family = "wasm"))]
-    pub fn spawn_bounded<Si: Sink<M> + Unpin + Send + 'static>(
-        sink: Si,
-        to_binary: fn(Vec<u8>) -> M,
-        max_chunk_bytes: usize,
-    ) -> Self {
+    pub fn spawn_bounded<Si: Sink<M> + Unpin + Send + 'static>(sink: Si, to_binary: fn(Vec<u8>) -> M, max_chunk_bytes: usize) -> Self {
         let (writer, writing) = Self::new_bounded(sink, to_binary, max_chunk_bytes);
         nanocode_platform::spawn_task(writing);
         writer
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub fn spawn_text<Si: Sink<M> + Unpin + Send + 'static>(sink: Si) -> Self
     where
@@ -195,51 +156,39 @@ impl<M: Send + 'static> MessageWriter<M> {
         nanocode_platform::spawn_task(writing);
         writer
     }
-
     async fn write_queued(&self, queued: Queued<M>) -> Result<(), CodeModeHostError> {
         let (done, written) = oneshot::channel();
-        self.writes
-            .send((queued, Some(done)))
-            .map_err(|_| write_failed())?;
+        self.writes.send((queued, Some(done))).map_err(|_| write_failed())?;
         match written.await {
             Ok(true) => Ok(()),
             _ => Err(write_failed()),
         }
     }
-
     pub async fn send(&self, message: M) -> Result<(), CodeModeHostError> {
         self.write_queued(Queued::Raw(vec![message])).await
     }
-
     pub async fn write_frames(&self, frames: Vec<String>) -> Result<(), CodeModeHostError> {
         self.write_queued(Queued::Frames(frames)).await
     }
-
     pub fn post_frames(&self, frames: Vec<String>) -> Result<(), CodeModeHostError> {
         if self.failed.load(Ordering::Acquire) {
             return Err(write_failed());
         }
-        self.writes
-            .send((Queued::Frames(frames), None))
-            .map_err(|_| write_failed())
+        self.writes.send((Queued::Frames(frames), None)).map_err(|_| write_failed())
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn post(&self, message: M) {
         let _ = self.writes.send((Queued::Raw(vec![message]), None));
     }
 }
-
 struct ReaderState {
     rx: Slot<mpsc::UnboundedReceiver<Received>>,
     pending_error: Slot<String>,
 }
-
 struct ReceiverGuard<'a> {
     slot: &'a Slot<mpsc::UnboundedReceiver<Received>>,
     rx: Option<mpsc::UnboundedReceiver<Received>>,
 }
-
 impl Drop for ReceiverGuard<'_> {
     fn drop(&mut self) {
         if let Some(rx) = self.rx.take() {
@@ -247,7 +196,6 @@ impl Drop for ReceiverGuard<'_> {
         }
     }
 }
-
 pub struct MessageLink<St, M> {
     stream: Slot<St>,
     reader: OnceCell<ReaderState>,
@@ -255,14 +203,8 @@ pub struct MessageLink<St, M> {
     max_frame_bytes: Option<usize>,
     resumes: Option<String>,
 }
-
 impl<St, M> MessageLink<St, M> {
-    pub fn new(
-        stream: St,
-        writer: MessageWriter<M>,
-        max_frame_bytes: Option<usize>,
-        resumes: Option<String>,
-    ) -> Self {
+    pub fn new(stream: St, writer: MessageWriter<M>, max_frame_bytes: Option<usize>, resumes: Option<String>) -> Self {
         Self {
             stream: Slot::new(Some(stream)),
             reader: OnceCell::new(),
@@ -271,7 +213,6 @@ impl<St, M> MessageLink<St, M> {
             resumes,
         }
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn from_channel(
         rx: mpsc::UnboundedReceiver<Received>,
@@ -292,7 +233,6 @@ impl<St, M> MessageLink<St, M> {
             resumes,
         }
     }
-
     async fn receive_texts<E: Display + 'static>(&self) -> Result<Vec<String>, CodeModeHostError>
     where
         St: Stream<Item = Result<String, E>> + Unpin + Send + 'static,
@@ -305,10 +245,7 @@ impl<St, M> MessageLink<St, M> {
         if let Some(error) = reader.pending_error.take() {
             return Err(CodeModeHostError::new(error));
         }
-        let rx = reader
-            .rx
-            .take()
-            .ok_or_else(|| CodeModeHostError::new(READER_STOPPED))?;
+        let rx = reader.rx.take().ok_or_else(|| CodeModeHostError::new(READER_STOPPED))?;
         let mut guard = ReceiverGuard {
             slot: &reader.rx,
             rx: Some(rx),
@@ -332,35 +269,23 @@ impl<St, M> MessageLink<St, M> {
         Ok(frames)
     }
 }
-
 impl<St, M, E> RemoteLink for MessageLink<St, M>
 where
     St: Stream<Item = Result<String, E>> + Unpin + Send + 'static,
     E: Display + 'static,
     M: From<String> + Send + 'static,
 {
-    fn send(
-        &self,
-        frames: Vec<RemoteFrame>,
-        delivery: RemoteDelivery,
-    ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
+    fn send(&self, frames: Vec<RemoteFrame>, delivery: RemoteDelivery) -> HostFuture<'_, Result<(), CodeModeHostError>> {
         self.send_encoded(frames.into_iter().map(|f| (f, None)).collect(), delivery)
     }
-
-    fn send_encoded(
-        &self,
-        frames: Vec<(RemoteFrame, Option<String>)>,
-        delivery: RemoteDelivery,
-    ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
+    fn send_encoded(&self, frames: Vec<(RemoteFrame, Option<String>)>, delivery: RemoteDelivery) -> HostFuture<'_, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             let limit = self.max_frame_bytes.unwrap_or(usize::MAX);
             let mut texts = Vec::with_capacity(frames.len());
             for (frame, text) in frames {
                 texts.push(match text {
                     Some(text) => text,
-                    None => frame
-                        .encode(limit)
-                        .map_err(|e| CodeModeHostError::unsent(e.to_string()))?,
+                    None => frame.encode(limit).map_err(|e| CodeModeHostError::unsent(e.to_string()))?,
                 });
             }
             match delivery {
@@ -369,35 +294,25 @@ where
             }
         })
     }
-
     fn receive(&self) -> HostFuture<'_, Result<Vec<RemoteFrame>, CodeModeHostError>> {
         Box::pin(async move {
             let limit = self.max_frame_bytes.unwrap_or(usize::MAX);
-            self.receive_texts()
-                .await?
-                .iter()
-                .map(|t| RemoteFrame::decode(t, limit))
-                .collect()
+            self.receive_texts().await?.iter().map(|t| RemoteFrame::decode(t, limit)).collect()
         })
     }
-
     fn receive_raw(&self) -> Option<HostFuture<'_, Result<Vec<String>, CodeModeHostError>>> {
         Some(Box::pin(self.receive_texts()))
     }
-
     fn close<'a>(&'a self, _: &'a str) -> HostFuture<'a, ()> {
         Box::pin(async {})
     }
-
     fn max_frame_bytes(&self) -> Option<usize> {
         self.max_frame_bytes
     }
-
     fn resumes(&self) -> Option<String> {
         self.resumes.clone()
     }
 }
-
 fn start_reader<St, E>(stream: Option<St>) -> std::io::Result<ReaderState>
 where
     St: Stream<Item = Result<String, E>> + Unpin + Send + 'static,
@@ -417,21 +332,16 @@ where
         pending_error: Slot::new(None),
     })
 }
-
 #[cfg(not(target_family = "wasm"))]
 fn spawn_reader(reading: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
-    nanocode_platform::Handle::try_current()
-        .map_err(std::io::Error::other)?
-        .spawn(reading);
+    nanocode_platform::Handle::try_current().map_err(std::io::Error::other)?.spawn(reading);
     Ok(())
 }
-
 #[cfg(target_family = "wasm")]
 fn spawn_reader(reading: impl Future<Output = ()> + 'static) -> std::io::Result<()> {
     nanocode_platform::spawn_local(reading);
     Ok(())
 }
-
 pub enum SocketMessage<M> {
     Text(String),
     Binary(Vec<u8>),
@@ -440,7 +350,6 @@ pub enum SocketMessage<M> {
     Close,
     Invalid(&'static str),
 }
-
 #[cfg(not(target_family = "wasm"))]
 #[expect(clippy::type_complexity, reason = "the link's boxed message stream")]
 #[allow(clippy::too_many_arguments)]
@@ -462,7 +371,6 @@ where
     M: Send + 'static,
 {
     use std::sync::atomic::AtomicU64;
-
     let mut decoder = decoder.into();
     let start = nanocode_platform::now();
     let answered = Arc::new(AtomicU64::new(0));

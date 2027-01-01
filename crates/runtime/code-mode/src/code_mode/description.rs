@@ -1,14 +1,10 @@
-use std::{collections::BTreeSet, fmt::Write as _, sync::Arc};
-
 use nanocode_tool_contracts::ToolDefinition;
 use nanocode_types_core::responses::JsonSchema;
 use serde_json::Value;
-
+use std::{collections::BTreeSet, fmt::Write as _, sync::Arc};
 mod schema_types;
 use schema_types::render_json_schema_to_typescript;
-
 const DEFERRED_NESTED_TOOLS_GUIDANCE: &str = "Some deferred nested tools may be omitted from this description. They are still available on the global `tools` object and listed in `ALL_TOOLS`.\nTo find one, filter `ALL_TOOLS` by `name` and `description`.\n\nTool availability can change between calls.";
-
 const MCP_TYPESCRIPT_PREAMBLE: &str = r#"type Role = "user" | "assistant";
 type MetaObject = Record<string, unknown>;
 type Annotations = {
@@ -85,7 +81,6 @@ type CallToolResult<TStructured = { [key: string]: unknown }> = {
   structuredContent?: TStructured;
   [key: string]: unknown;
 };"#;
-
 const EXEC_HEAD: &str = r#"Run JavaScript code to orchestrate tool calls in a fresh async module.
 - Nested tools live on `tools` as normalized identifiers (for example `await tools.example_tool(...)`, `await tools.mcp__ologs__get_profile(...)`), accepting and returning a string or object per their description.
 - Send raw JavaScript source text (no JSON, quotes, or markdown fences); no Node, file system, network, or console.
@@ -94,25 +89,21 @@ const EXEC_HEAD: &str = r#"Run JavaScript code to orchestrate tool calls in a fr
 - `yield_time_ms` yields early if still running. Defaults to 10000 ms. Without it, a script waiting only on foreground commands yields once they return or time out.
 - `max_output_tokens` sets the direct `exec` token budget. Omit it for no budget of its own; the agent may still shorten a long result in its context, marking the cut with `…N tokens truncated…`.
 - When evaluation ends, timers are discarded, unawaited nested calls finish and report with the cell (values unread), and unhandled rejections fail the script.
-
 - Global helpers:
 - `exit()`: Ends the script successfully at once (no `catch`/`finally`).
 - `text(value)`: Appends text (process results format as unescaped text; other non-strings use `JSON.stringify(...)`).
 - `image(imageUrlOrItem, detail?)`: Appends an image from a base64 `data:` URL, `{ image_url }` or `{ file_id }` (never a local path; optional `detail`: `"auto"|"low"|"high"|"original"|null`), or an MCP `ImageContent` block (`image(result.content[0])`, optional `_meta["codex/imageDetail"]`). The second `detail` arg overrides embedded detail."#;
-
 const EXEC_COMPACT_HEAD: &str = r#"Run JavaScript to orchestrate tool calls in a fresh async module.
 - Nested tools are async functions on `tools` (for example `await tools.example_tool(...)`, `await tools.mcp__ologs__get_profile(...)`), taking/returning a string or object. Send raw JS (no JSON, quotes, or fences).
 - Batch independent work (reads, verification, cleanup, diffs) into existing `exec` cells; prefer `Promise.all([tools.exec_command(...)])` over cross-cell `job_start` + `job_wait`.
 - Optional first line `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}` sets when a cell that is still running yields (default 10000 ms, or when foreground commands finish) and output budget (default none, though the agent may still cut a long result, marked `…N tokens truncated…`).
 - Await every promise: timers drop when code ends, started nested calls still finish without returning values, and unhandled rejections fail the script.
 - Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. `WebAssembly` exports run synchronously when provided."#;
-
-pub const DIRECT_TOOL_GUIDANCE: &str = "- Use a direct tool for individual calls when available. Use `exec` for nested-only tools and for scripts that combine multiple calls.";
-
+pub const DIRECT_TOOL_GUIDANCE: &str =
+    "- Use a direct tool for individual calls when available. Use `exec` for nested-only tools and for scripts that combine multiple calls.";
 const MCP_TYPESCRIPT_COMPACT: &str = r#"type ImageContent = { type: "image"; data: string; mimeType: string };
 type ContentBlock = { type: "text"; text: string } | ImageContent | { type: "audio"; data: string; mimeType: string } | { type: "resource_link"; uri: string; name: string } | { type: "resource"; resource: { uri: string; text?: string; blob?: string } };
 type CallToolResult<TStructured = { [key: string]: unknown }> = { content: ContentBlock[]; isError?: boolean; structuredContent?: TStructured; [key: string]: unknown };"#;
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecLayout {
     pub heading: Option<Arc<str>>,
@@ -120,11 +111,9 @@ pub struct ExecLayout {
     pub headless: bool,
     pub omit_copy: bool,
 }
-
 pub(crate) fn has_node_builtins() -> bool {
     !crate::sim::mutated(crate::sim::Mutation::ExecDescPlatformDrift)
 }
-
 pub fn exec_description(
     definitions: &[ToolDefinition],
     provider_summaries: &[(String, String)],
@@ -142,7 +131,6 @@ pub fn exec_description(
         false,
     )
 }
-
 pub fn exec_description_with(
     definitions: &[ToolDefinition],
     provider_summaries: &[(String, String)],
@@ -161,13 +149,8 @@ pub fn exec_description_with(
         false,
     )
 }
-
 fn base_description(compact: bool, headless: bool, omit_copy: bool) -> String {
-    let mut text = String::from(if compact {
-        EXEC_COMPACT_HEAD
-    } else {
-        EXEC_HEAD
-    });
+    let mut text = String::from(if compact { EXEC_COMPACT_HEAD } else { EXEC_HEAD });
     if compact {
         text.push_str("\n- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`);");
         if !headless {
@@ -203,7 +186,6 @@ fn base_description(compact: bool, headless: bool, omit_copy: bool) -> String {
     }
     text
 }
-
 pub(super) fn exec_description_for(
     definitions: &[ToolDefinition],
     provider_summaries: &[(String, String)],
@@ -214,11 +196,7 @@ pub(super) fn exec_description_for(
     prefer_direct: bool,
 ) -> String {
     let mut description = base_description(compact, layout.headless, layout.omit_copy);
-    if let Some(definition) = definitions
-        .iter()
-        .find(|d| d.name() == "exec_command")
-        .or_else(|| definitions.first())
-    {
+    if let Some(definition) = definitions.iter().find(|d| d.name() == "exec_command").or_else(|| definitions.first()) {
         description = description.replacen(
             "tools.example_tool(...)",
             &format!("tools.{}(...)", normalize_identifier(definition.name())),
@@ -268,7 +246,9 @@ pub(super) fn exec_description_for(
         for (name, summary) in provider_summaries {
             let _ = write!(description, "\n- `tools.{name}`: {}", summary.trim());
         }
-        description.push_str("\nBefore using one for the first time, read its `ALL_TOOLS` entry for complete guidance and `toolSchema(name)` for its input schema.");
+        description.push_str(
+            "\nBefore using one for the first time, read its `ALL_TOOLS` entry for complete guidance and `toolSchema(name)` for its input schema.",
+        );
     }
     if has_deferred_tools {
         let _ = write!(description, "\n\n{DEFERRED_NESTED_TOOLS_GUIDANCE}");
@@ -281,20 +261,14 @@ pub(super) fn exec_description_for(
         return description;
     }
     if has_deferred_tools
-        || definitions.iter().any(|spec| {
-            spec.output_schema()
-                .and_then(|s| mcp_structured_content_schema(s.as_value()))
-                .is_some()
-        })
+        || definitions
+            .iter()
+            .any(|spec| spec.output_schema().and_then(|s| mcp_structured_content_schema(s.as_value())).is_some())
     {
         let _ = write!(
             description,
             "\n\nShared MCP Types:\n```ts\n{}\n```",
-            if compact {
-                MCP_TYPESCRIPT_COMPACT
-            } else {
-                MCP_TYPESCRIPT_PREAMBLE
-            }
+            if compact { MCP_TYPESCRIPT_COMPACT } else { MCP_TYPESCRIPT_PREAMBLE }
         );
     }
     let mut rendered_namespaces = BTreeSet::new();
@@ -302,10 +276,7 @@ pub(super) fn exec_description_for(
         if let Some((namespace, _)) = crate::code_mode_order::namespace_and_name(spec.name())
             && rendered_namespaces.insert(namespace)
         {
-            let _ = write!(
-                description,
-                "\n\n## {namespace}\nTools in the {namespace} namespace."
-            );
+            let _ = write!(description, "\n\n## {namespace}\nTools in the {namespace} namespace.");
         }
         let Some(declaration) = exec_tool_declaration(spec) else {
             continue;
@@ -320,11 +291,7 @@ pub(super) fn exec_description_for(
             let _ = write!(description, "\n\n### `{global_name}` (`{}`)", spec.name());
         }
         let _ = write!(description, "\n{}", spec.description());
-        if !layout
-            .undeclared
-            .iter()
-            .any(|name| *name == global_name || name == spec.name())
-        {
+        if !layout.undeclared.iter().any(|name| *name == global_name || name == spec.name()) {
             let _ = write!(description, "\n\n{declaration}");
         }
     }
@@ -333,26 +300,21 @@ pub(super) fn exec_description_for(
     }
     description
 }
-
 pub fn augment_definition_for_code_mode(mut definition: ToolDefinition) -> ToolDefinition {
     let Some(declaration) = exec_tool_declaration(&definition) else {
         return definition;
     };
-    if let ToolDefinition::Function { description, .. }
-    | ToolDefinition::Custom { description, .. } = &mut definition
-    {
+    if let ToolDefinition::Function { description, .. } | ToolDefinition::Custom { description, .. } = &mut definition {
         *description = format!("{description}\n\n{declaration}").into();
     }
     definition
 }
-
 fn exec_tool_declaration(spec: &ToolDefinition) -> Option<String> {
     Some(format!(
         "exec tool declaration:\n```ts\ndeclare const tools: {{ {} }};\n```",
         tool_declaration(spec)?
     ))
 }
-
 #[must_use]
 pub fn tool_declaration(spec: &ToolDefinition) -> Option<String> {
     let (input_name, input_type) = match spec {
@@ -380,7 +342,6 @@ pub fn tool_declaration(spec: &ToolDefinition) -> Option<String> {
         normalize_identifier(spec.name())
     ))
 }
-
 fn mcp_structured_content_schema(output_schema: &Value) -> Option<&Value> {
     fn ty<'a>(obj: &'a serde_json::Map<String, Value>, k: &str) -> Option<&'a str> {
         obj.get(k)?.as_object()?.get("type")?.as_str()
@@ -396,7 +357,6 @@ fn mcp_structured_content_schema(output_schema: &Value) -> Option<&Value> {
     }
     Some(props.get("structuredContent").unwrap_or(&Value::Bool(true)))
 }
-
 #[must_use]
 pub fn image_reader(name: &str) -> Option<&'static str> {
     match name {
@@ -406,24 +366,16 @@ pub fn image_reader(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-
 fn schema_has_property(schema: Option<&JsonSchema>, field: &str) -> bool {
     schema
         .and_then(|s| s.as_value().get("properties")?.as_object())
         .is_none_or(|props| props.contains_key(field))
 }
-
 pub fn normalize_identifier(name: &str) -> String {
     name.chars()
         .enumerate()
         .map(|(i, c)| {
-            let valid = c == '_'
-                || c == '$'
-                || if i == 0 {
-                    c.is_ascii_alphabetic()
-                } else {
-                    c.is_ascii_alphanumeric()
-                };
+            let valid = c == '_' || c == '$' || if i == 0 { c.is_ascii_alphabetic() } else { c.is_ascii_alphanumeric() };
             if valid { c } else { '_' }
         })
         .collect()

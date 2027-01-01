@@ -117,10 +117,7 @@ pub fn mozilla_roots() -> Vec<CertificateDer<'static>> {
 }
 
 fn der_length(der: &[u8]) -> usize {
-    assert_eq!(
-        der[0], DER_SEQUENCE,
-        "a generated Mozilla root is a DER sequence"
-    );
+    assert_eq!(der[0], DER_SEQUENCE, "a generated Mozilla root is a DER sequence");
     let first = der[1];
     if first < DER_LONG_LENGTH {
         return DER_HEADER_BYTES + usize::from(first);
@@ -133,9 +130,9 @@ fn der_length(der: &[u8]) -> usize {
 }
 
 pub fn native_bundle_file() -> Option<PathBuf> {
-    if env::var_os(CERTIFICATE_DIRECTORY_VARIABLE).is_some_and(|directories| {
-        env::split_paths(&directories).any(|directory| !directory.as_os_str().is_empty())
-    }) {
+    if env::var_os(CERTIFICATE_DIRECTORY_VARIABLE)
+        .is_some_and(|directories| env::split_paths(&directories).any(|directory| !directory.as_os_str().is_empty()))
+    {
         return None;
     }
     match env::var_os(CERTIFICATE_FILE_VARIABLE) {
@@ -159,18 +156,12 @@ fn load_paths(file: Option<&Path>, directories: &[PathBuf]) -> NativeCertificate
     for directory in directories {
         load_directory(directory, &mut read, &mut loaded);
     }
-    loaded
-        .certificates
-        .sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
+    loaded.certificates.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
     loaded.certificates.dedup();
     loaded
 }
 
-fn load_directory(
-    directory: &Path,
-    read: &mut BTreeSet<FileIdentity>,
-    loaded: &mut NativeCertificates,
-) {
+fn load_directory(directory: &Path, read: &mut BTreeSet<FileIdentity>, loaded: &mut NativeCertificates) {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) => {
@@ -236,20 +227,14 @@ fn load_pem(path: &Path, loaded: &mut NativeCertificates) {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
-    use super::{
-        CERTIFICATE_DIRECTORY_VARIABLE, CERTIFICATE_FILE_VARIABLE, NativeCertificates, load_paths,
-    };
+    use super::{CERTIFICATE_DIRECTORY_VARIABLE, CERTIFICATE_FILE_VARIABLE, NativeCertificates, load_paths};
     use std::{
         env,
         path::{Path, PathBuf},
     };
 
     #[cfg(target_os = "linux")]
-    const CERTIFICATE_DIRECTORIES: &[&str] = &[
-        "/etc/ssl/certs",
-        "/etc/pki/tls/certs",
-        "/etc/security/certificates",
-    ];
+    const CERTIFICATE_DIRECTORIES: &[&str] = &["/etc/ssl/certs", "/etc/pki/tls/certs", "/etc/security/certificates"];
 
     #[cfg(target_os = "freebsd")]
     const CERTIFICATE_DIRECTORIES: &[&str] = &["/etc/ssl/certs", "/usr/local/share/certs"];
@@ -264,10 +249,7 @@ mod platform {
     const CERTIFICATE_DIRECTORIES: &[&str] = &["/var/ssl/certs"];
 
     #[cfg(target_os = "android")]
-    const CERTIFICATE_DIRECTORIES: &[&str] = &[
-        "/apex/com.android.conscrypt/cacerts",
-        "/system/etc/security/cacerts",
-    ];
+    const CERTIFICATE_DIRECTORIES: &[&str] = &["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"];
 
     #[cfg(not(any(
         target_os = "linux",
@@ -330,35 +312,19 @@ mod platform {
     const CERTIFICATE_FILES: &[&str] = &["/etc/ssl/certs/ca-certificates.crt"];
 
     fn existing(variable: &str) -> Option<PathBuf> {
-        env::var_os(variable)
-            .map(PathBuf::from)
-            .filter(|path| path.exists())
+        env::var_os(variable).map(PathBuf::from).filter(|path| path.exists())
     }
 
     pub(super) fn bundle_file() -> Option<PathBuf> {
-        CERTIFICATE_FILES
-            .iter()
-            .map(Path::new)
-            .find(|path| path.is_file())
-            .map(PathBuf::from)
+        CERTIFICATE_FILES.iter().map(Path::new).find(|path| path.is_file()).map(PathBuf::from)
     }
 
     pub(super) fn load() -> NativeCertificates {
-        let file = existing(CERTIFICATE_FILE_VARIABLE).or_else(|| {
-            CERTIFICATE_FILES
-                .iter()
-                .map(Path::new)
-                .find(|path| path.exists())
-                .map(PathBuf::from)
-        });
+        let file =
+            existing(CERTIFICATE_FILE_VARIABLE).or_else(|| CERTIFICATE_FILES.iter().map(Path::new).find(|path| path.exists()).map(PathBuf::from));
         let directories: Vec<PathBuf> = existing(CERTIFICATE_DIRECTORY_VARIABLE)
             .into_iter()
-            .chain(
-                CERTIFICATE_DIRECTORIES
-                    .iter()
-                    .map(PathBuf::from)
-                    .filter(|path| path.exists()),
-            )
+            .chain(CERTIFICATE_DIRECTORIES.iter().map(PathBuf::from).filter(|path| path.exists()))
             .collect();
         load_paths(file.as_deref(), &directories)
     }
@@ -410,9 +376,7 @@ mod platform {
         }
         loaded.certificates = found
             .into_iter()
-            .filter(|(_, trust)| {
-                matches!(trust, TrustSetting::TrustRoot | TrustSetting::TrustAsRoot)
-            })
+            .filter(|(_, trust)| matches!(trust, TrustSetting::TrustRoot | TrustSetting::TrustAsRoot))
             .map(|(der, _)| CertificateDer::from(der))
             .collect();
         loaded
@@ -445,9 +409,7 @@ mod platform {
         for certificate in certificates {
             let usable = match certificate.usages {
                 Ok(Usages::All) => true,
-                Ok(Usages::Identifiers(identifiers)) => identifiers
-                    .iter()
-                    .any(|identifier| identifier == SERVER_AUTHENTICATION),
+                Ok(Usages::Identifiers(identifiers)) => identifiers.iter().any(|identifier| identifier == SERVER_AUTHENTICATION),
                 Err(error) => {
                     loaded.errors.push(Error {
                         context: "failed to read certificate usages",
@@ -457,9 +419,7 @@ mod platform {
                 }
             };
             if usable && certificate.time_valid {
-                loaded
-                    .certificates
-                    .push(CertificateDer::from(certificate.der));
+                loaded.certificates.push(CertificateDer::from(certificate.der));
             }
         }
         loaded

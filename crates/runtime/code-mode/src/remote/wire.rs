@@ -1,8 +1,6 @@
-use nanocode_zstd::{DecoderOptions, FlushingEncoder, StreamingDecoder};
-
 use super::oversized;
 use crate::embedded::CodeModeHostError;
-
+use nanocode_zstd::{DecoderOptions, FlushingEncoder, StreamingDecoder};
 pub const WIRE_HEADER: &str = "nanocode-wire";
 pub const WIRE_ZSTD_STREAM: &str = "zstd-stream";
 pub const WIRE_WINDOW_LOG: u32 = 17;
@@ -12,7 +10,6 @@ const WIRE_WINDOW_BYTES_MAX: u64 = 1_u64 << WIRE_WINDOW_LOG;
 const LENGTH_PREFIX_BYTES: usize = 4;
 const PENDING_SHRINK_THRESHOLD: usize = 256 * 1024;
 const BATCH_OUTPUT_FLOOR: usize = 4 * 1024 * 1024;
-
 #[must_use]
 pub fn negotiate_wire(header: Option<&str>) -> Option<&'static str> {
     header?
@@ -21,11 +18,9 @@ pub fn negotiate_wire(header: Option<&str>) -> Option<&'static str> {
         .any(|token| token.eq_ignore_ascii_case(WIRE_ZSTD_STREAM))
         .then_some(WIRE_ZSTD_STREAM)
 }
-
 pub trait WireText {
     fn as_wire_str(&self) -> &str;
 }
-
 impl WireText for str {
     fn as_wire_str(&self) -> &str {
         self
@@ -51,37 +46,30 @@ impl WireText for std::sync::Arc<str> {
         self
     }
 }
-
 pub struct WireEncoder {
     encoder: FlushingEncoder,
 }
-
 impl Default for WireEncoder {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl WireEncoder {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            encoder: FlushingEncoder::new(WIRE_LEVEL, WIRE_WINDOW_LOG)
-                .expect("wire compression parameters are valid"),
+            encoder: FlushingEncoder::new(WIRE_LEVEL, WIRE_WINDOW_LOG).expect("wire compression parameters are valid"),
         }
     }
-
     fn write_frame(&mut self, bytes: &[u8]) {
         let len = u32::try_from(bytes.len()).expect("frame length fits in u32");
         self.encoder.write(&len.to_le_bytes());
         self.encoder.write(bytes);
     }
-
     #[must_use]
     pub fn encode_one(&mut self, frame: &str) -> Vec<u8> {
         self.encode_batch(&[frame])
     }
-
     #[must_use]
     pub fn encode_batch<S: WireText>(&mut self, frames: &[S]) -> Vec<u8> {
         let mut total = 0_usize;
@@ -94,18 +82,12 @@ impl WireEncoder {
         self.encoder.flush(&mut out);
         out
     }
-
     #[must_use]
     pub fn encode_one_chunks(&mut self, frame: &str, max_chunk_bytes: usize) -> Vec<Vec<u8>> {
         self.encode_batch_chunks(&[frame], max_chunk_bytes)
     }
-
     #[must_use]
-    pub fn encode_batch_chunks<S: WireText>(
-        &mut self,
-        frames: &[S],
-        max_chunk_bytes: usize,
-    ) -> Vec<Vec<u8>> {
+    pub fn encode_batch_chunks<S: WireText>(&mut self, frames: &[S], max_chunk_bytes: usize) -> Vec<Vec<u8>> {
         let limit = max_chunk_bytes.max(1);
         let mut chunks = Vec::new();
         let mut batch_raw = 0_usize;
@@ -128,7 +110,6 @@ impl WireEncoder {
         chunks
     }
 }
-
 fn push_chunks(chunks: &mut Vec<Vec<u8>>, scratch: &mut Vec<u8>, limit: usize) {
     if scratch.is_empty() {
         return;
@@ -140,20 +121,13 @@ fn push_chunks(chunks: &mut Vec<Vec<u8>>, scratch: &mut Vec<u8>, limit: usize) {
     chunks.extend(scratch.chunks(limit).map(<[u8]>::to_vec));
     scratch.clear();
 }
-
 pub struct WireDecoder {
     decoder: StreamingDecoder,
     pending: Vec<u8>,
     pos: usize,
     max_frame_bytes: usize,
 }
-
-fn parse_frames(
-    buf: &[u8],
-    mut pos: usize,
-    max_frame_bytes: usize,
-    frames: &mut Vec<String>,
-) -> Result<usize, CodeModeHostError> {
+fn parse_frames(buf: &[u8], mut pos: usize, max_frame_bytes: usize, frames: &mut Vec<String>) -> Result<usize, CodeModeHostError> {
     while buf.len() - pos >= LENGTH_PREFIX_BYTES {
         let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
         if len > max_frame_bytes {
@@ -172,7 +146,6 @@ fn parse_frames(
     }
     Ok(pos)
 }
-
 impl WireDecoder {
     #[must_use]
     pub fn new(max_frame_bytes: usize) -> Self {
@@ -188,12 +161,8 @@ impl WireDecoder {
             max_frame_bytes,
         }
     }
-
     pub fn decode(&mut self, bytes: &[u8]) -> Result<Vec<String>, CodeModeHostError> {
-        let max_pending = self
-            .max_frame_bytes
-            .saturating_add(WIRE_CHUNK_BYTES_MAX)
-            .max(BATCH_OUTPUT_FLOOR);
+        let max_pending = self.max_frame_bytes.saturating_add(WIRE_CHUNK_BYTES_MAX).max(BATCH_OUTPUT_FLOOR);
         let remaining = max_pending.saturating_sub(self.pending.len().saturating_sub(self.pos));
         self.decoder
             .push_bounded(bytes, remaining)

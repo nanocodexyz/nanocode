@@ -55,15 +55,8 @@ impl GatewayHeader {
 
 impl fmt::Debug for GatewayHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let value: &dyn fmt::Debug = if self.secret {
-            &"[redacted]"
-        } else {
-            &self.value
-        };
-        f.debug_struct("GatewayHeader")
-            .field("name", &self.name)
-            .field("value", value)
-            .finish()
+        let value: &dyn fmt::Debug = if self.secret { &"[redacted]" } else { &self.value };
+        f.debug_struct("GatewayHeader").field("name", &self.name).field("value", value).finish()
     }
 }
 
@@ -83,11 +76,7 @@ pub(crate) struct VercelProviderOptions<'a> {
 }
 
 impl ResponsesGateway {
-    fn new(
-        provider: Provider,
-        api_base_url: impl Into<Arc<str>>,
-        path_segments: Vec<Arc<str>>,
-    ) -> Self {
+    fn new(provider: Provider, api_base_url: impl Into<Arc<str>>, path_segments: Vec<Arc<str>>) -> Self {
         Self {
             provider,
             api_base_url: api_base_url.into(),
@@ -100,29 +89,17 @@ impl ResponsesGateway {
 
     #[must_use]
     pub fn openrouter() -> Self {
-        Self::new(
-            Provider::OpenRouter,
-            "https://openrouter.ai/api/v1",
-            Vec::new(),
-        )
+        Self::new(Provider::OpenRouter, "https://openrouter.ai/api/v1", Vec::new())
     }
 
     #[must_use]
     pub fn opencode_go() -> Self {
-        Self::new(
-            Provider::OpenCodeGo,
-            super::chat::OPENCODE_GO_API_BASE_URL,
-            Vec::new(),
-        )
+        Self::new(Provider::OpenCodeGo, super::chat::OPENCODE_GO_API_BASE_URL, Vec::new())
     }
 
     #[must_use]
     pub fn vercel() -> Self {
-        Self::new(
-            Provider::Vercel,
-            "https://ai-gateway.vercel.sh/v1",
-            Vec::new(),
-        )
+        Self::new(Provider::Vercel, "https://ai-gateway.vercel.sh/v1", Vec::new())
     }
 
     #[must_use]
@@ -133,18 +110,11 @@ impl ResponsesGateway {
     }
 
     #[must_use]
-    pub fn cloudflare_gateway(
-        account_id: impl Into<String>,
-        gateway_id: impl Into<String>,
-    ) -> Self {
+    pub fn cloudflare_gateway(account_id: impl Into<String>, gateway_id: impl Into<String>) -> Self {
         let account_id: Arc<str> = Arc::from(account_id.into().trim());
         let gateway_id: Arc<str> = Arc::from(gateway_id.into().trim());
         let url = format!("https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/openai");
-        Self::new(
-            Provider::CloudflareGateway,
-            url,
-            vec![account_id, gateway_id],
-        )
+        Self::new(Provider::CloudflareGateway, url, vec![account_id, gateway_id])
     }
 
     #[must_use]
@@ -200,13 +170,7 @@ impl ResponsesGateway {
 
     #[must_use]
     pub fn app_url(self, url: impl Into<String>) -> Self {
-        self.header_for(
-            Provider::OpenRouter,
-            "HTTP-Referer",
-            url.into(),
-            false,
-            "app_url applies to OpenRouter",
-        )
+        self.header_for(Provider::OpenRouter, "HTTP-Referer", url.into(), false, "app_url applies to OpenRouter")
     }
 
     #[must_use]
@@ -214,21 +178,13 @@ impl ResponsesGateway {
         if matches!(self.provider, Provider::OpenRouter | Provider::Vercel) {
             self.routing = Some(Arc::new(routing));
         } else {
-            self.misuse.get_or_insert(
-                "provider_routing applies to OpenRouter provider preferences and Vercel providerOptions.gateway",
-            );
+            self.misuse
+                .get_or_insert("provider_routing applies to OpenRouter provider preferences and Vercel providerOptions.gateway");
         }
         self
     }
 
-    fn header_for(
-        mut self,
-        provider: Provider,
-        name: &'static str,
-        value: String,
-        secret: bool,
-        misuse: &'static str,
-    ) -> Self {
+    fn header_for(mut self, provider: Provider, name: &'static str, value: String, secret: bool, misuse: &'static str) -> Self {
         if self.provider == provider {
             self.headers.retain(|h| h.name != name);
             self.headers.push(GatewayHeader {
@@ -289,10 +245,7 @@ impl ResponsesGateway {
 
     #[must_use]
     pub const fn sends_custom_tools_as_functions(&self, model: Model) -> bool {
-        matches!(
-            model,
-            Model::Glm53 | Model::Kimi | Model::Mimo | Model::Custom(_)
-        )
+        matches!(model, Model::Glm53 | Model::Kimi | Model::Mimo | Model::Custom(_))
     }
 
     #[must_use]
@@ -309,17 +262,12 @@ impl ResponsesGateway {
                 | Model::DaybreakBlue
                 | Model::DaybreakRed
                 | Model::Custom(_)
-        ) || matches!(self.provider, Provider::Vercel)
-            && matches!(model, Model::Glm53 | Model::Kimi | Model::Mimo)
+        ) || matches!(self.provider, Provider::Vercel) && matches!(model, Model::Glm53 | Model::Kimi | Model::Mimo)
     }
 
     #[must_use]
     pub fn authenticates_requests(&self) -> bool {
-        matches!(self.provider, Provider::CloudflareGateway)
-            && self
-                .headers
-                .iter()
-                .any(|h| h.name == "cf-aig-authorization")
+        matches!(self.provider, Provider::CloudflareGateway) && self.headers.iter().any(|h| h.name == "cf-aig-authorization")
     }
 
     #[must_use]
@@ -333,10 +281,7 @@ impl ResponsesGateway {
     }
 
     pub(crate) const fn supports_prompt_cache_retention(&self) -> bool {
-        matches!(
-            self.provider,
-            Provider::OpenRouter | Provider::CloudflareGateway
-        )
+        matches!(self.provider, Provider::OpenRouter | Provider::CloudflareGateway)
     }
 
     #[must_use]
@@ -346,15 +291,11 @@ impl ResponsesGateway {
 
     pub(crate) const fn stored_responses_rejection(&self) -> Option<&'static str> {
         match self.provider {
-            Provider::OpenRouter => {
-                Some("OpenRouter's Responses API is stateless and rejects store: true")
+            Provider::OpenRouter => Some("OpenRouter's Responses API is stateless and rejects store: true"),
+            Provider::Cloudflare => {
+                Some("Cloudflare's unified Responses API replaces response IDs, so previous_response_id cannot continue them; use store: false")
             }
-            Provider::Cloudflare => Some(
-                "Cloudflare's unified Responses API replaces response IDs, so previous_response_id cannot continue them; use store: false",
-            ),
-            Provider::OpenCodeGo => {
-                Some("OpenCode Go's Responses API keeps no responses; use store: false")
-            }
+            Provider::OpenCodeGo => Some("OpenCode Go's Responses API keeps no responses; use store: false"),
             Provider::Vercel | Provider::CloudflareGateway => None,
         }
     }
@@ -376,16 +317,12 @@ impl ResponsesGateway {
     }
 
     pub(crate) fn session_header(&self, session_id: &str) -> Option<GatewayHeader> {
-        (matches!(self.provider, Provider::OpenCodeGo)
-            && !session_id.is_empty()
-            && nanocode_http::types::HeaderValue::from_str(session_id).is_ok())
-        .then(|| GatewayHeader::plain(super::chat::OPENCODE_SESSION, session_id))
+        (matches!(self.provider, Provider::OpenCodeGo) && !session_id.is_empty() && nanocode_http::types::HeaderValue::from_str(session_id).is_ok())
+            .then(|| GatewayHeader::plain(super::chat::OPENCODE_SESSION, session_id))
     }
 
     pub(crate) fn openrouter_provider(&self) -> Option<&Value> {
-        matches!(self.provider, Provider::OpenRouter)
-            .then_some(self.routing.as_deref())
-            .flatten()
+        matches!(self.provider, Provider::OpenRouter).then_some(self.routing.as_deref()).flatten()
     }
 
     pub(crate) fn vercel_provider_options(&self) -> Option<VercelProviderOptions<'_>> {
@@ -401,20 +338,18 @@ impl ResponsesGateway {
         }
         if self.path_segments.iter().any(|segment| {
             matches!(segment.as_ref(), "" | "." | "..")
-                || segment.chars().any(|c| {
-                    c.is_whitespace()
-                        || c.is_control()
-                        || matches!(c, '/' | '\\' | '?' | '#' | '%' | '@')
-                })
+                || segment
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%' | '@'))
         }) {
-            return Err(
-                "Cloudflare account and gateway IDs must be single non-empty URL path segments",
-            );
+            return Err("Cloudflare account and gateway IDs must be single non-empty URL path segments");
         }
         validate_base_url(&self.api_base_url)?;
-        if self.headers.iter().any(|h| {
-            h.value.is_empty() || nanocode_http::types::HeaderValue::from_str(&h.value).is_err()
-        }) {
+        if self
+            .headers
+            .iter()
+            .any(|h| h.value.is_empty() || nanocode_http::types::HeaderValue::from_str(&h.value).is_err())
+        {
             return Err("gateway header values must be non-empty visible ASCII");
         }
         if self
@@ -444,9 +379,7 @@ const fn names_vendor(model: &str) -> bool {
 }
 
 pub(crate) fn validate_base_url(url: &str) -> Result<(), &'static str> {
-    let uri: nanocode_http::types::Uri = url
-        .parse()
-        .map_err(|_| "the gateway base URL must be an absolute http or https URL")?;
+    let uri: nanocode_http::types::Uri = url.parse().map_err(|_| "the gateway base URL must be an absolute http or https URL")?;
     if !matches!(uri.scheme_str(), Some("http" | "https")) {
         return Err("the gateway base URL must use http or https");
     }
@@ -454,17 +387,13 @@ pub(crate) fn validate_base_url(url: &str) -> Result<(), &'static str> {
         return Err("the gateway base URL must include a host");
     };
     if authority.as_str().contains('@') {
-        return Err(
-            "the gateway base URL must not embed credentials; use the API key or gateway headers",
-        );
+        return Err("the gateway base URL must not embed credentials; use the API key or gateway headers");
     }
     if authority.host().is_empty() {
         return Err("the gateway base URL must include a host");
     }
     if uri.query().is_some() || url.contains('#') {
-        return Err(
-            "the gateway base URL must not contain a query or fragment because request paths are appended to it",
-        );
+        return Err("the gateway base URL must not contain a query or fragment because request paths are appended to it");
     }
     if uri.path().split('/').any(|s| matches!(s, "." | "..")) {
         return Err("the gateway base URL must not contain dot path segments");

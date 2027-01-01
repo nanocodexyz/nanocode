@@ -6,19 +6,11 @@ use crate::ui::{
     text::{Line, Span},
 };
 use crate::unicode;
-
 pub fn render(source: &str, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     render_rows(source, width, theme, usize::MAX).0
 }
-
-pub fn render_rows(
-    source: &str,
-    width: u16,
-    theme: &Theme,
-    rows: usize,
-) -> (Vec<Line<'static>>, usize) {
-    let _span =
-        nanocode_trace::info_span!("tui.diff.render", width, text.bytes = source.len()).entered();
+pub fn render_rows(source: &str, width: u16, theme: &Theme, rows: usize) -> (Vec<Line<'static>>, usize) {
+    let _span = nanocode_trace::info_span!("tui.diff.render", width, text.bytes = source.len()).entered();
     if width == 0 {
         return (Vec::new(), 0);
     }
@@ -36,13 +28,11 @@ pub fn render_rows(
     }
     (rendered.lines, rendered.total)
 }
-
 struct Rows {
     lines: Vec<Line<'static>>,
     limit: usize,
     total: usize,
 }
-
 impl Rows {
     fn push(&mut self, line: Line<'static>) {
         if self.lines.len() < self.limit {
@@ -50,17 +40,14 @@ impl Rows {
         }
         self.total += 1;
     }
-
     const fn full(&self) -> bool {
         self.lines.len() >= self.limit
     }
 }
-
 struct FileDiff {
     path: String,
     hunks: Vec<Hunk>,
 }
-
 struct Hunk {
     heading: String,
     lines: Vec<DiffLine>,
@@ -68,7 +55,6 @@ struct Hunk {
     next_new: Option<u64>,
     relative_lines: bool,
 }
-
 impl Default for Hunk {
     fn default() -> Self {
         Self {
@@ -80,21 +66,18 @@ impl Default for Hunk {
         }
     }
 }
-
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub text: String,
     pub old_line: Option<u64>,
     pub new_line: Option<u64>,
 }
-
 #[derive(Clone, Copy)]
 pub enum DiffLineKind {
     Context,
     Addition,
     Deletion,
 }
-
 fn parse(source: &str) -> Vec<FileDiff> {
     let mut files = Vec::<FileDiff>::new();
     let mut current_file = None;
@@ -102,13 +85,9 @@ fn parse(source: &str) -> Vec<FileDiff> {
     let mut old_path = None;
     let mut apply_patch = false;
     let push_file = |files: &mut Vec<FileDiff>, path: String| {
-        files.push(FileDiff {
-            path,
-            hunks: Vec::new(),
-        });
+        files.push(FileDiff { path, hunks: Vec::new() });
         files.len() - 1
     };
-
     for line in source.trim_end_matches('\n').lines() {
         if line == "*** Begin Patch" {
             apply_patch = true;
@@ -122,14 +101,9 @@ fn parse(source: &str) -> Vec<FileDiff> {
             .and_then(|p| p.split_ascii_whitespace().nth(1))
             .and_then(clean_path)
             .or_else(|| {
-                let p = [
-                    "*** Add File: ",
-                    "*** Update File: ",
-                    "*** Delete File: ",
-                    "*** Move to: ",
-                ]
-                .into_iter()
-                .find_map(|prefix| line.strip_prefix(prefix))?;
+                let p = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
+                    .into_iter()
+                    .find_map(|prefix| line.strip_prefix(prefix))?;
                 apply_patch = true;
                 Some(p.to_owned())
             });
@@ -155,18 +129,13 @@ fn parse(source: &str) -> Vec<FileDiff> {
             continue;
         }
         if line.starts_with("@@") {
-            let file =
-                *current_file.get_or_insert_with(|| push_file(&mut files, "diff".to_owned()));
+            let file = *current_file.get_or_insert_with(|| push_file(&mut files, "diff".to_owned()));
             let body = line.trim_start_matches('@').trim();
-            let (ranges, context) = body
-                .split_once("@@")
-                .map_or((body, ""), |(r, c)| (r.trim(), c.trim()));
+            let (ranges, context) = body.split_once("@@").map_or((body, ""), |(r, c)| (r.trim(), c.trim()));
             let mut tokens = ranges.split_ascii_whitespace();
             let old_tok = tokens.next();
             let new_tok = tokens.next();
-            let parse_start = |tok: Option<&str>, prefix: char| {
-                tok?.strip_prefix(prefix)?.split(',').next()?.parse().ok()
-            };
+            let parse_start = |tok: Option<&str>, prefix: char| tok?.strip_prefix(prefix)?.split(',').next()?.parse().ok();
             let (old_start, new_start) = (parse_start(old_tok, '-'), parse_start(new_tok, '+'));
             let relative_lines = old_start.is_none() && new_start.is_none();
             let heading = match (
@@ -245,7 +214,6 @@ fn parse(source: &str) -> Vec<FileDiff> {
             new_line,
         });
     }
-
     if files.is_empty() {
         files.push(FileDiff {
             path: "diff".to_owned(),
@@ -255,24 +223,11 @@ fn parse(source: &str) -> Vec<FileDiff> {
     files.retain(|f| !f.hunks.is_empty());
     files
 }
-
 fn clean_path(path: &str) -> Option<String> {
     let path = path.trim().split_ascii_whitespace().next()?;
-    (path != "/dev/null").then(|| {
-        path.strip_prefix("a/")
-            .or_else(|| path.strip_prefix("b/"))
-            .unwrap_or(path)
-            .to_owned()
-    })
+    (path != "/dev/null").then(|| path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")).unwrap_or(path).to_owned())
 }
-
-fn render_file(
-    rendered: &mut Rows,
-    file: &FileDiff,
-    width: u16,
-    theme: &Theme,
-    syntax_theme: &SyntaxTheme,
-) {
+fn render_file(rendered: &mut Rows, file: &FileDiff, width: u16, theme: &Theme, syntax_theme: &SyntaxTheme) {
     let (add, del) = change_counts(file.hunks.iter().flat_map(|h| &h.lines));
     let counts = format!(" · +{add} −{del}");
     let num_w = file
@@ -291,32 +246,22 @@ fn render_file(
         render_narrow_file(rendered, &label, file, width, theme);
         return;
     }
-
     let label = keep_tail(&file.path, &counts, width.saturating_sub(5), true);
     rendered.push(component_header(&label, width, theme));
     let assets = super::highlight::assets();
     let syntax = super::highlight::syntax_for_path(&assets.syntaxes, &file.path);
     let code_width = width.saturating_sub(overhead).max(1);
     for hunk in &file.hunks {
-        rendered.push(hunk_divider(
-            &hunk_label(hunk, width.saturating_sub(5)),
-            width,
-            theme,
-        ));
+        rendered.push(hunk_divider(&hunk_label(hunk, width.saturating_sub(5)), width, theme));
         let mut old_hl = HighlightLines::new(syntax, syntax_theme);
         let mut new_hl = HighlightLines::new(syntax, syntax_theme);
         for line in &hunk.lines {
             if rendered.full() {
-                rendered.total +=
-                    super::highlight::wrap_spans(&[Span::raw(line.text.as_str())], code_width)
-                        .len();
+                rendered.total += super::highlight::wrap_spans(&[Span::raw(line.text.as_str())], code_width).len();
                 continue;
             }
             let spans = highlighted_diff_line(line, &mut old_hl, &mut new_hl, &assets.syntaxes);
-            for (index, code) in super::highlight::wrap(spans, code_width)
-                .into_iter()
-                .enumerate()
-            {
+            for (index, code) in super::highlight::wrap(spans, code_width).into_iter().enumerate() {
                 rendered.push(component_body(line, code, index, num_w, code_width, theme));
             }
         }
@@ -326,40 +271,21 @@ fn render_file(
         Style::default().fg(theme.border()),
     )));
 }
-
-fn render_narrow_file(
-    rendered: &mut Rows,
-    label: &str,
-    file: &FileDiff,
-    width: u16,
-    theme: &Theme,
-) {
+fn render_narrow_file(rendered: &mut Rows, label: &str, file: &FileDiff, width: u16, theme: &Theme) {
     rendered.push(Line::from(Span::styled(
         truncate_graphemes(label, width),
-        Style::default()
-            .fg(theme.accent())
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(theme.accent()).add_modifier(Modifier::BOLD),
     )));
     let code_width = width.saturating_sub(1);
     for hunk in &file.hunks {
-        rendered.push(Line::from(Span::styled(
-            hunk_label(hunk, width),
-            Style::default().fg(theme.muted()),
-        )));
+        rendered.push(Line::from(Span::styled(hunk_label(hunk, width), Style::default().fg(theme.muted()))));
         for line in &hunk.lines {
             if rendered.full() {
-                rendered.total += if code_width == 0 {
-                    1
-                } else {
-                    hard_wrap(&line.text, code_width).len()
-                };
+                rendered.total += if code_width == 0 { 1 } else { hard_wrap(&line.text, code_width).len() };
                 continue;
             }
             if code_width == 0 {
-                rendered.push(Line::from(Span::styled(
-                    &marker(line.kind)[..1],
-                    marker_style(line.kind, theme),
-                )));
+                rendered.push(Line::from(Span::styled(&marker(line.kind)[..1], marker_style(line.kind, theme))));
                 continue;
             }
             for text in hard_wrap(&line.text, code_width) {
@@ -371,27 +297,12 @@ fn render_narrow_file(
         }
     }
 }
-
 fn hunk_label(hunk: &Hunk, width: u16) -> String {
     let (add, del) = change_counts(hunk.lines.iter());
-    let heading = if hunk.heading.is_empty() {
-        "changes"
-    } else {
-        &hunk.heading
-    };
-    let pos = if hunk.relative_lines {
-        " · relative lines"
-    } else {
-        ""
-    };
-    keep_tail(
-        &format!("{heading}{pos}"),
-        &format!(" · +{add} −{del}"),
-        width,
-        false,
-    )
+    let heading = if hunk.heading.is_empty() { "changes" } else { &hunk.heading };
+    let pos = if hunk.relative_lines { " · relative lines" } else { "" };
+    keep_tail(&format!("{heading}{pos}"), &format!(" · +{add} −{del}"), width, false)
 }
-
 fn keep_tail(head: &str, tail: &str, width: u16, clip_start: bool) -> String {
     let w = usize::from(width);
     let tail_w = unicode::width(tail);
@@ -408,7 +319,6 @@ fn keep_tail(head: &str, tail: &str, width: u16, clip_start: bool) -> String {
     };
     format!("{head}{tail}")
 }
-
 fn change_counts<'a>(lines: impl Iterator<Item = &'a DiffLine>) -> (usize, usize) {
     lines.fold((0, 0), |(add, del), line| match line.kind {
         DiffLineKind::Addition => (add + 1, del),
@@ -416,15 +326,7 @@ fn change_counts<'a>(lines: impl Iterator<Item = &'a DiffLine>) -> (usize, usize
         DiffLineKind::Context => (add, del),
     })
 }
-
-fn framed_rule(
-    left: &'static str,
-    right: &'static str,
-    label: &str,
-    label_style: Style,
-    width: u16,
-    theme: &Theme,
-) -> Line<'static> {
+fn framed_rule(left: &'static str, right: &'static str, label: &str, label_style: Style, width: u16, theme: &Theme) -> Line<'static> {
     let label = truncate_graphemes(label, width.saturating_sub(5));
     let label_w = u16::try_from(unicode::width(&label)).unwrap_or(u16::MAX);
     let fill = width.saturating_sub(label_w.saturating_add(5));
@@ -435,31 +337,19 @@ fn framed_rule(
         Span::styled(format!(" {}{right}", "─".repeat(usize::from(fill))), border),
     ])
 }
-
 pub fn component_header(label: &str, width: u16, theme: &Theme) -> Line<'static> {
     framed_rule(
         "╭─ ",
         "╮",
         label,
-        Style::default()
-            .fg(theme.accent())
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(theme.accent()).add_modifier(Modifier::BOLD),
         width,
         theme,
     )
 }
-
 pub fn hunk_divider(label: &str, width: u16, theme: &Theme) -> Line<'static> {
-    framed_rule(
-        "├─ ",
-        "┤",
-        label,
-        Style::default().fg(theme.muted()),
-        width,
-        theme,
-    )
+    framed_rule("├─ ", "┤", label, Style::default().fg(theme.muted()), width, theme)
 }
-
 pub fn component_body(
     line: &DiffLine,
     code: Vec<Span<'static>>,
@@ -489,14 +379,10 @@ pub fn component_body(
         Span::styled("↪ ", Style::default().fg(theme.muted()))
     });
     spans.extend(code);
-    spans.push(Span::styled(
-        " ".repeat(padding),
-        super::highlight::code_style(),
-    ));
+    spans.push(Span::styled(" ".repeat(padding), super::highlight::code_style()));
     spans.push(Span::styled(" │", border));
     Line::from(spans)
 }
-
 const fn marker(kind: DiffLineKind) -> &'static str {
     match kind {
         DiffLineKind::Context => "  ",
@@ -504,7 +390,6 @@ const fn marker(kind: DiffLineKind) -> &'static str {
         DiffLineKind::Deletion => "- ",
     }
 }
-
 fn marker_style(kind: DiffLineKind, theme: &Theme) -> Style {
     let color = match kind {
         DiffLineKind::Context => theme.muted(),
@@ -513,7 +398,6 @@ fn marker_style(kind: DiffLineKind, theme: &Theme) -> Style {
     };
     Style::default().fg(color).add_modifier(Modifier::BOLD)
 }
-
 pub fn highlighted_diff_line(
     line: &DiffLine,
     old: &mut HighlightLines<'_>,
@@ -529,7 +413,6 @@ pub fn highlighted_diff_line(
         DiffLineKind::Deletion => super::highlight::line(old, &line.text, syntaxes),
     }
 }
-
 fn hard_wrap(text: &str, width: u16) -> Vec<String> {
     super::highlight::wrap(vec![Span::raw(text.to_owned())], width)
         .into_iter()

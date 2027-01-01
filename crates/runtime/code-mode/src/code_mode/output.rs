@@ -1,27 +1,15 @@
 use crate::ToolOutputContent;
-
 const APPROX_BYTES_PER_TOKEN: usize = 3;
-
-pub(super) fn truncate_content(
-    content: Vec<ToolOutputContent>,
-    max_output_tokens: Option<usize>,
-) -> (Vec<ToolOutputContent>, bool) {
+pub(super) fn truncate_content(content: Vec<ToolOutputContent>, max_output_tokens: Option<usize>) -> (Vec<ToolOutputContent>, bool) {
     let Some(budget) = max_output_tokens.filter(|b| *b != usize::MAX) else {
         return (content, false);
     };
-    if content
-        .iter()
-        .all(|item| matches!(item, ToolOutputContent::InputText { .. }))
-    {
+    if content.iter().all(|item| matches!(item, ToolOutputContent::InputText { .. })) {
         return truncate_text_only(content, budget);
     }
     truncate_mixed(content, budget)
 }
-
-fn truncate_text_only(
-    content: Vec<ToolOutputContent>,
-    max_output_tokens: usize,
-) -> (Vec<ToolOutputContent>, bool) {
+fn truncate_text_only(content: Vec<ToolOutputContent>, max_output_tokens: usize) -> (Vec<ToolOutputContent>, bool) {
     let text = content
         .iter()
         .filter_map(|item| match item {
@@ -45,11 +33,7 @@ fn truncate_text_only(
         true,
     )
 }
-
-fn truncate_mixed(
-    content: Vec<ToolOutputContent>,
-    max_output_tokens: usize,
-) -> (Vec<ToolOutputContent>, bool) {
+fn truncate_mixed(content: Vec<ToolOutputContent>, max_output_tokens: usize) -> (Vec<ToolOutputContent>, bool) {
     let mut output = Vec::with_capacity(content.len());
     let mut remaining = max_output_tokens;
     let mut omitted_text = 0_usize;
@@ -98,7 +82,6 @@ fn truncate_mixed(
     }
     (output, truncated || omitted_text > 0 || omitted_audio > 0)
 }
-
 fn truncate_middle_tokens(text: &str, max_tokens: usize) -> String {
     if text.is_empty() {
         return String::new();
@@ -113,9 +96,7 @@ fn truncate_middle_tokens(text: &str, max_tokens: usize) -> String {
     let left = byte_budget / 2;
     let right = byte_budget - left;
     let prefix_end = text.floor_char_boundary(left);
-    let suffix_start = text
-        .ceil_char_boundary(text.len().saturating_sub(right))
-        .max(prefix_end);
+    let suffix_start = text.ceil_char_boundary(text.len().saturating_sub(right)).max(prefix_end);
     format!(
         "{}…{} tokens truncated…{}",
         &text[..prefix_end],
@@ -123,7 +104,6 @@ fn truncate_middle_tokens(text: &str, max_tokens: usize) -> String {
         &text[suffix_start..]
     )
 }
-
 const fn approx_tokens(bytes: usize) -> usize {
     bytes.saturating_add(APPROX_BYTES_PER_TOKEN - 1) / APPROX_BYTES_PER_TOKEN
 }

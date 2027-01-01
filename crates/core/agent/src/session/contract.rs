@@ -2,9 +2,7 @@ use std::{any::Any, fmt, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    HarnessFamily, ModelSelection, NanocodeError, Result, ServiceTier, Thinking, TurnResult,
-};
+use crate::{HarnessFamily, ModelSelection, NanocodeError, Result, ServiceTier, Thinking, TurnResult};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -51,12 +49,7 @@ impl Lineage {
     }
 
     #[must_use]
-    pub fn new(
-        root_session_id: impl Into<String>,
-        parent_session_id: Option<String>,
-        origin: Origin,
-        depth: u32,
-    ) -> Self {
+    pub fn new(root_session_id: impl Into<String>, parent_session_id: Option<String>, origin: Origin, depth: u32) -> Self {
         Self {
             root_session_id: root_session_id.into(),
             parent_session_id,
@@ -141,10 +134,7 @@ impl PartialEq for CheckpointPayload {
 }
 
 impl Serialize for CheckpointPayload {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         match self {
             Self::Tree(tree) => tree.serialize(serializer),
             Self::Json(json) => json.serialize(serializer),
@@ -153,9 +143,7 @@ impl Serialize for CheckpointPayload {
 }
 
 impl<'de> Deserialize<'de> for CheckpointPayload {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         serde_json::Value::deserialize(deserializer).map(Self::Tree)
     }
 }
@@ -209,15 +197,13 @@ impl SessionCheckpoint {
     }
 
     pub fn from_json(json: &str) -> Result<Self> {
-        let checkpoint: Self = serde_json::from_str(json)
-            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
+        let checkpoint: Self = serde_json::from_str(json).map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         checkpoint.validate()?;
         Ok(checkpoint)
     }
 
     pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+        serde_json::to_string(self).map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -231,22 +217,14 @@ impl SessionCheckpoint {
         if self.session_id.trim().is_empty() || self.conversation_id.trim().is_empty() {
             return invalid("session and conversation identities must not be empty".into());
         }
-        if self
-            .turn_id
-            .as_deref()
-            .is_some_and(|turn| turn.trim().is_empty())
-        {
+        if self.turn_id.as_deref().is_some_and(|turn| turn.trim().is_empty()) {
             return invalid("recorded turn identity must not be empty".into());
         }
         self.model
             .validate()
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         if !self.model.supports_thinking(self.thinking) {
-            return invalid(format!(
-                "model {} does not support {} thinking",
-                self.model,
-                self.thinking.as_str()
-            ));
+            return invalid(format!("model {} does not support {} thinking", self.model, self.thinking.as_str()));
         }
         self.model
             .capabilities(crate::ModelTransport::Native)
@@ -402,9 +380,7 @@ impl TurnBoundary {
         Self {
             live: state,
             materialize: Arc::new(move |state| {
-                let state = state
-                    .downcast_ref::<T>()
-                    .expect("turn boundary state type is fixed at construction");
+                let state = state.downcast_ref::<T>().expect("turn boundary state type is fixed at construction");
                 materialize(state)
             }),
         }
@@ -412,9 +388,7 @@ impl TurnBoundary {
 
     #[must_use]
     pub fn portable(checkpoint: SessionCheckpoint) -> Self {
-        Self::live(Arc::new(checkpoint), |checkpoint: &SessionCheckpoint| {
-            Ok(checkpoint.clone())
-        })
+        Self::live(Arc::new(checkpoint), |checkpoint: &SessionCheckpoint| Ok(checkpoint.clone()))
     }
 
     #[must_use]

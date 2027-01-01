@@ -15,27 +15,14 @@ impl SpawnRoute {
             .options
             .selected_thinking()
             .ok_or_else(|| std::io::Error::other("subagent route must select thinking"))?;
-        self.options
-            .validate_harness()
-            .map_err(std::io::Error::other)?;
-        let conflict = if requested
-            .selected_harness()
-            .is_some_and(|family| family != model.family())
-        {
+        self.options.validate_harness().map_err(std::io::Error::other)?;
+        let conflict = if requested.selected_harness().is_some_and(|f| f != model.family()) {
             Some("subagent route conflicts with explicit harness")
-        } else if let (Some(req), Some(sel)) = (
-            requested.selected_reasoning_mode(),
-            self.options.selected_reasoning_mode(),
-        ) && req != sel
+        } else if let (Some(req), Some(sel)) = (requested.selected_reasoning_mode(), self.options.selected_reasoning_mode())
+            && req != sel
         {
             Some("subagent route conflicts with explicit reasoning mode")
-        } else if requested
-            .selected_harness_model()
-            .is_some_and(|value| value != model)
-            || requested
-                .selected_thinking()
-                .is_some_and(|value| value != thinking)
-        {
+        } else if requested.selected_harness_model().is_some_and(|v| v != model) || requested.selected_thinking().is_some_and(|v| v != thinking) {
             Some("subagent route conflicts with explicit override")
         } else if !model.supports_thinking(thinking) {
             Some("subagent route selected unsupported thinking")
@@ -57,9 +44,7 @@ impl SpawnDecision {
     pub(crate) fn validate(&self, requested: SpawnOptions) -> std::io::Result<()> {
         match self {
             Self::Routed(route) => route.validate(requested),
-            Self::Native { reference } if reference.trim().is_empty() => {
-                Err(std::io::Error::other("invalid native subagent choice"))
-            }
+            Self::Native { reference } if reference.trim().is_empty() => Err(std::io::Error::other("invalid native subagent choice")),
             Self::Native { .. } => Ok(()),
         }
     }
@@ -127,11 +112,5 @@ pub trait SpawnRouter: Send + Sync {
         })
     }
 
-    fn bind(
-        &self,
-        parent_session_id: &str,
-        child_session_id: &str,
-        reference: &str,
-        host_context: Option<&str>,
-    ) -> std::io::Result<()>;
+    fn bind(&self, parent_session_id: &str, child_session_id: &str, reference: &str, host_context: Option<&str>) -> std::io::Result<()>;
 }

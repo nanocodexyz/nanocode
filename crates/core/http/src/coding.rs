@@ -40,29 +40,12 @@ struct Checksum {
 }
 
 enum FlatePhase {
-    Header {
-        bytes: [u8; 10],
-        filled: usize,
-    },
-    ExtraLen {
-        flags: u8,
-        bytes: [u8; 2],
-        filled: usize,
-    },
-    Extra {
-        flags: u8,
-        remaining: usize,
-    },
-    CString {
-        flags: u8,
-        comment: bool,
-    },
+    Header { bytes: [u8; 10], filled: usize },
+    ExtraLen { flags: u8, bytes: [u8; 2], filled: usize },
+    Extra { flags: u8, remaining: usize },
+    CString { flags: u8, comment: bool },
     Body(Option<Checksum>),
-    Footer {
-        checksum: Checksum,
-        bytes: [u8; 8],
-        filled: usize,
-    },
+    Footer { checksum: Checksum, bytes: [u8; 8], filled: usize },
     Done,
 }
 
@@ -74,15 +57,9 @@ const fn next_gzip_phase(flags: u8, stage: u8) -> FlatePhase {
             filled: 0,
         }
     } else if stage <= 1 && flags & 0x08 != 0 {
-        FlatePhase::CString {
-            flags,
-            comment: false,
-        }
+        FlatePhase::CString { flags, comment: false }
     } else if stage <= 2 && flags & 0x10 != 0 {
-        FlatePhase::CString {
-            flags,
-            comment: true,
-        }
+        FlatePhase::CString { flags, comment: true }
     } else {
         FlatePhase::Body(Some(Checksum { crc: 0, size: 0 }))
     }
@@ -103,13 +80,7 @@ struct FlateDecoder {
 impl FlateDecoder {
     fn new(coding: FlateCoding) -> Self {
         let (phase, bits) = match coding {
-            FlateCoding::Gzip => (
-                FlatePhase::Header {
-                    bytes: [0; 10],
-                    filled: 0,
-                },
-                -15,
-            ),
+            FlateCoding::Gzip => (FlatePhase::Header { bytes: [0; 10], filled: 0 }, -15),
             FlateCoding::Deflate => (FlatePhase::Body(None), 15),
         };
         Self {
@@ -160,27 +131,17 @@ impl FlateDecoder {
                     self.phase = next_gzip_phase(bytes[3], 0);
                     Ok(())
                 } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Invalid gzip header",
-                    ))
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid gzip header"))
                 }
             }
-            FlatePhase::ExtraLen {
-                flags,
-                bytes,
-                filled,
-            } => {
+            FlatePhase::ExtraLen { flags, bytes, filled } => {
                 consumed = fill(bytes, filled, input);
                 if *filled == 2 {
                     let remaining = usize::from(u16::from_le_bytes(*bytes));
                     self.phase = if remaining == 0 {
                         next_gzip_phase(*flags, 1)
                     } else {
-                        FlatePhase::Extra {
-                            flags: *flags,
-                            remaining,
-                        }
+                        FlatePhase::Extra { flags: *flags, remaining }
                     };
                 }
                 Ok(())
@@ -204,17 +165,14 @@ impl FlateDecoder {
             FlatePhase::Body(checksum) => {
                 let (in0, out0) = (self.inflate.total_in(), self.inflate.total_out());
                 let status = self.inflate.inflate(input, output, InflateFlush::NoFlush);
-                consumed = usize::try_from(self.inflate.total_in() - in0)
-                    .expect("one inflate call reads at most its input slice");
+                consumed = usize::try_from(self.inflate.total_in() - in0).expect("one inflate call reads at most its input slice");
                 match status {
                     Ok(status) => {
-                        written = usize::try_from(self.inflate.total_out().wrapping_sub(out0))
-                            .expect("one inflate call writes at most its output slice");
+                        written =
+                            usize::try_from(self.inflate.total_out().wrapping_sub(out0)).expect("one inflate call writes at most its output slice");
                         if let Some(cs) = checksum.as_mut() {
                             cs.crc = crc32(cs.crc, &output[..written]);
-                            cs.size = cs.size.wrapping_add(
-                                u32::try_from(written).expect("a decoded chunk fits in 32 bits"),
-                            );
+                            cs.size = cs.size.wrapping_add(u32::try_from(written).expect("a decoded chunk fits in 32 bits"));
                         }
                         if status == InflateStatus::StreamEnd {
                             self.phase = match *checksum {
@@ -231,24 +189,14 @@ impl FlateDecoder {
                     Err(_) => Err(io::Error::other("deflate decompression error")),
                 }
             }
-            FlatePhase::Footer {
-                checksum,
-                bytes,
-                filled,
-            } => {
+            FlatePhase::Footer { checksum, bytes, filled } => {
                 consumed = fill(bytes, filled, input);
                 if *filled < 8 {
                     Ok(())
                 } else if bytes[..4] != checksum.crc.to_le_bytes() {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "CRC computed does not match",
-                    ))
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "CRC computed does not match"))
                 } else if bytes[4..] != checksum.size.to_le_bytes() {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "amount of bytes read does not match",
-                    ))
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "amount of bytes read does not match"))
                 } else {
                     self.phase = FlatePhase::Done;
                     Ok(())
@@ -286,72 +234,55 @@ where
     B: AsRef<[u8]>,
     E: Error + Send + Sync + 'static,
 {
-    let state = (
-        Box::pin(source),
-        FlateDecoder::new(coding),
-        None::<(B, usize)>,
-        false,
-        None::<io::Error>,
-    );
-    stream::try_unfold(
-        state,
-        |(mut source, mut decoder, mut pending, mut received, mut failure)| async move {
-            if let Some(err) = failure.take() {
-                return Err(err);
-            }
-            loop {
-                if decoder.is_done() {
-                    return match source.next().await {
-                        Some(Ok(b)) if !b.as_ref().is_empty() => Err(io::Error::other(
-                            "there are extra bytes after body has been decompressed",
-                        )),
-                        Some(Ok(_)) | None => Ok(None),
-                        Some(Err(e)) => Err(io::Error::other(e)),
-                    };
-                }
-                let Some((bytes, offset)) = pending.as_mut() else {
-                    match source.next().await {
-                        Some(Ok(b)) => {
-                            received = true;
-                            pending = Some((b, 0));
-                            continue;
-                        }
-                        Some(Err(e)) => return Err(io::Error::other(e)),
-                        None if received => {
-                            decoder.finish()?;
-                            return Ok(None);
-                        }
-                        None => return Ok(None),
-                    }
+    let state = (Box::pin(source), FlateDecoder::new(coding), None::<(B, usize)>, false, None::<io::Error>);
+    stream::try_unfold(state, |(mut source, mut decoder, mut pending, mut received, mut failure)| async move {
+        if let Some(err) = failure.take() {
+            return Err(err);
+        }
+        loop {
+            if decoder.is_done() {
+                return match source.next().await {
+                    Some(Ok(b)) if !b.as_ref().is_empty() => Err(io::Error::other("there are extra bytes after body has been decompressed")),
+                    Some(Ok(_)) | None => Ok(None),
+                    Some(Err(e)) => Err(io::Error::other(e)),
                 };
-                let input = &bytes.as_ref()[*offset..];
-                let mut output = vec![0; CHUNK_BYTES];
-                let (consumed, written, res) = decoder.decode(input, &mut output);
-                *offset += consumed;
-                if (consumed == input.len() && written < output.len()) || decoder.is_done() {
-                    pending = None;
+            }
+            let Some((bytes, offset)) = pending.as_mut() else {
+                match source.next().await {
+                    Some(Ok(b)) => {
+                        received = true;
+                        pending = Some((b, 0));
+                        continue;
+                    }
+                    Some(Err(e)) => return Err(io::Error::other(e)),
+                    None if received => {
+                        decoder.finish()?;
+                        return Ok(None);
+                    }
+                    None => return Ok(None),
                 }
-                output.truncate(written);
-                match res {
-                    Err(err) if output.is_empty() => return Err(err),
-                    Err(err) => {
-                        failure = Some(err);
-                        return Ok(Some((
-                            output,
-                            (source, decoder, pending, received, failure),
-                        )));
-                    }
-                    Ok(()) if output.is_empty() => {}
-                    Ok(()) => {
-                        return Ok(Some((
-                            output,
-                            (source, decoder, pending, received, failure),
-                        )));
-                    }
+            };
+            let input = &bytes.as_ref()[*offset..];
+            let mut output = vec![0; CHUNK_BYTES];
+            let (consumed, written, res) = decoder.decode(input, &mut output);
+            *offset += consumed;
+            if (consumed == input.len() && written < output.len()) || decoder.is_done() {
+                pending = None;
+            }
+            output.truncate(written);
+            match res {
+                Err(err) if output.is_empty() => return Err(err),
+                Err(err) => {
+                    failure = Some(err);
+                    return Ok(Some((output, (source, decoder, pending, received, failure))));
+                }
+                Ok(()) if output.is_empty() => {}
+                Ok(()) => {
+                    return Ok(Some((output, (source, decoder, pending, received, failure))));
                 }
             }
-        },
-    )
+        }
+    })
 }
 
 fn brotli_stream<S, B, E>(source: S) -> impl Stream<Item = io::Result<Vec<u8>>>
@@ -367,47 +298,39 @@ where
         BrotliStatus::NeedsInput,
         false,
     );
-    stream::try_unfold(
-        state,
-        |(mut source, mut decoder, mut pending, mut status, mut eof)| async move {
-            loop {
-                if status == BrotliStatus::Done {
-                    return Ok(None);
-                }
-                if pending.is_none() && status == BrotliStatus::NeedsInput && !eof {
-                    match source.next().await {
-                        Some(Ok(bytes)) => pending = Some((bytes, 0)),
-                        Some(Err(e)) => return Err(io::Error::other(e)),
-                        None => eof = true,
-                    }
-                }
-                let input = pending
-                    .as_ref()
-                    .map_or(&[][..], |(b, off)| &b.as_ref()[*off..]);
-                let mut output = vec![0; CHUNK_BYTES];
-                let progress = decoder.decompress(input, &mut output).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid Brotli response body")
-                })?;
-                status = progress.status;
-                if let Some((b, off)) = pending.as_mut() {
-                    *off += progress.consumed;
-                    if *off == b.as_ref().len() {
-                        pending = None;
-                    }
-                }
-                if progress.written != 0 {
-                    output.truncate(progress.written);
-                    return Ok(Some((output, (source, decoder, pending, status, eof))));
-                }
-                if eof && status == BrotliStatus::NeedsInput {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated Brotli response body",
-                    ));
+    stream::try_unfold(state, |(mut source, mut decoder, mut pending, mut status, mut eof)| async move {
+        loop {
+            if status == BrotliStatus::Done {
+                return Ok(None);
+            }
+            if pending.is_none() && status == BrotliStatus::NeedsInput && !eof {
+                match source.next().await {
+                    Some(Ok(bytes)) => pending = Some((bytes, 0)),
+                    Some(Err(e)) => return Err(io::Error::other(e)),
+                    None => eof = true,
                 }
             }
-        },
-    )
+            let input = pending.as_ref().map_or(&[][..], |(b, off)| &b.as_ref()[*off..]);
+            let mut output = vec![0; CHUNK_BYTES];
+            let progress = decoder
+                .decompress(input, &mut output)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Brotli response body"))?;
+            status = progress.status;
+            if let Some((b, off)) = pending.as_mut() {
+                *off += progress.consumed;
+                if *off == b.as_ref().len() {
+                    pending = None;
+                }
+            }
+            if progress.written != 0 {
+                output.truncate(progress.written);
+                return Ok(Some((output, (source, decoder, pending, status, eof))));
+            }
+            if eof && status == BrotliStatus::NeedsInput {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated Brotli response body"));
+            }
+        }
+    })
 }
 
 pub fn zstd_stream<S, B, E>(source: S) -> impl Stream<Item = io::Result<Vec<u8>>>
@@ -416,45 +339,34 @@ where
     B: AsRef<[u8]>,
     E: Error + Send + Sync + 'static,
 {
-    let state = (
-        Box::pin(source),
-        StreamingDecoder::default(),
-        ZstdFraming::default(),
-        None::<(B, usize)>,
-    );
-    stream::try_unfold(
-        state,
-        |(mut source, mut decoder, mut framing, mut pending)| async move {
-            loop {
-                if decoder.pending_output_len() != 0 {
-                    return Ok(Some((
-                        decoder.take_output(),
-                        (source, decoder, framing, pending),
-                    )));
-                }
-                if let Some((chunk, offset)) = pending.as_mut() {
-                    let bytes = chunk.as_ref();
-                    if *offset == bytes.len() {
-                        pending = None;
-                        continue;
-                    }
-                    *offset += framing.feed(&bytes[*offset..], &mut decoder)?;
+    let state = (Box::pin(source), StreamingDecoder::default(), ZstdFraming::default(), None::<(B, usize)>);
+    stream::try_unfold(state, |(mut source, mut decoder, mut framing, mut pending)| async move {
+        loop {
+            if decoder.pending_output_len() != 0 {
+                return Ok(Some((decoder.take_output(), (source, decoder, framing, pending))));
+            }
+            if let Some((chunk, offset)) = pending.as_mut() {
+                let bytes = chunk.as_ref();
+                if *offset == bytes.len() {
+                    pending = None;
                     continue;
                 }
-                match source.next().await {
-                    Some(Ok(chunk)) => pending = Some((chunk, 0)),
-                    Some(Err(e)) => return Err(io::Error::other(e)),
-                    None => {
-                        if !framing.header.is_empty() {
-                            decoder.push(&framing.header).map_err(zstd_error)?;
-                        }
-                        decoder.finish().map_err(zstd_error)?;
-                        return Ok(None);
+                *offset += framing.feed(&bytes[*offset..], &mut decoder)?;
+                continue;
+            }
+            match source.next().await {
+                Some(Ok(chunk)) => pending = Some((chunk, 0)),
+                Some(Err(e)) => return Err(io::Error::other(e)),
+                None => {
+                    if !framing.header.is_empty() {
+                        decoder.push(&framing.header).map_err(zstd_error)?;
                     }
+                    decoder.finish().map_err(zstd_error)?;
+                    return Ok(None);
                 }
             }
-        },
-    )
+        }
+    })
 }
 
 #[derive(Default)]
@@ -599,9 +511,7 @@ pub fn decode_flate_response(response: crate::Response) -> crate::Response {
         return undecodable(response);
     }
     match FlateCoding::from_headers(response.headers()) {
-        Some(coding) => replace_body(response, |body| {
-            Box::pin(decoded(flate_stream(coding, body)))
-        }),
+        Some(coding) => replace_body(response, |body| Box::pin(decoded(flate_stream(coding, body)))),
         None => response,
     }
 }
@@ -621,11 +531,7 @@ pub fn decode_response(response: crate::Response) -> crate::Response {
         Ok(v) if v.eq_ignore_ascii_case("br") => false,
         _ => return response,
     };
-    if response
-        .headers()
-        .get(CONTENT_LENGTH)
-        .is_some_and(|v| v == "0")
-    {
+    if response.headers().get(CONTENT_LENGTH).is_some_and(|v| v == "0") {
         return response;
     }
     replace_body(response, |body| {
@@ -658,17 +564,13 @@ fn undecodable(response: crate::Response) -> crate::Response {
     })
 }
 
-fn decoded(
-    stream: impl Stream<Item = io::Result<Vec<u8>>> + Send + 'static,
-) -> impl Stream<Item = crate::client::Result<Bytes>> + Send + 'static {
+fn decoded(stream: impl Stream<Item = io::Result<Vec<u8>>> + Send + 'static) -> impl Stream<Item = crate::client::Result<Bytes>> + Send + 'static {
     stream.map(|chunk| chunk.map(Bytes::from).map_err(crate::Error::body))
 }
 
 fn replace_body(
     mut response: crate::Response,
-    body: impl FnOnce(
-        nanocode_sync::stream::BoxStream<'static, crate::client::Result<Bytes>>,
-    ) -> crate::ResponseStream,
+    body: impl FnOnce(nanocode_sync::stream::BoxStream<'static, crate::client::Result<Bytes>>) -> crate::ResponseStream,
 ) -> crate::Response {
     response.headers_mut().remove(CONTENT_ENCODING);
     response.headers_mut().remove(CONTENT_LENGTH);

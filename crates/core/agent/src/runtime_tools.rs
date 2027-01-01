@@ -39,11 +39,7 @@ impl RuntimeTools {
             .collect()
     }
 
-    pub fn install<T: ToolCollection>(
-        &self,
-        tools: T,
-        handle: &AgentHandle,
-    ) -> Result<T, T::Error> {
+    pub fn install<T: ToolCollection>(&self, tools: T, handle: &AgentHandle) -> Result<T, T::Error> {
         tools.add_shared_tools(self.for_agent(handle))
     }
 }

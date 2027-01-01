@@ -12,7 +12,7 @@ use crate::sim::{Mutation, mutated};
 use crate::usage::{CostStatus, TurnUsage};
 use nanocode_agent_core::events::RunFailure;
 use nanocode_code_mode::contract::{ToolOutputBody, ToolOutputContent};
-use nanocode_platform::Instant;
+
 use nanocode_types::events::{ModelCallBilling, ModelCallCost};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq as _};
 use serde_json::{Value, json, value::RawValue};
@@ -23,13 +23,7 @@ pub(super) fn set_opt<T: Serialize>(obj: &mut Value, key: &str, value: Option<T>
     }
 }
 
-pub(super) fn model_call_timing(
-    replayed: bool,
-    preparation_ns: Option<u64>,
-    total_ns: u64,
-    t: &ResponseTiming,
-    s: &ResponsePipelineStats,
-) -> Value {
+pub(super) fn model_call_timing(replayed: bool, preparation_ns: Option<u64>, total_ns: u64, t: &ResponseTiming, s: &ResponsePipelineStats) -> Value {
     json!({
         "replayed": replayed,
         "preparation_ns": preparation_ns,
@@ -96,10 +90,7 @@ pub(super) struct ToolResultEvent<'a> {
     pub(super) result: &'a ToolOutputBody,
     #[serde(serialize_with = "serialize_event_value")]
     pub(super) structured_result: &'a Value,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_event_metadata"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_event_metadata")]
     pub(super) metadata: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cell: Option<&'a nanocode_code_mode::code_mode::CodeModeCell>,
@@ -197,10 +188,7 @@ impl UsageCost {
         match self {
             Self::Unreported => (None, CostStatus::UsageNotReported),
             Self::Unpriced => (None, CostStatus::Unpriced),
-            Self::Priced {
-                rate_estimated,
-                estimated,
-            } => (
+            Self::Priced { rate_estimated, estimated } => (
                 Some(estimated),
                 if rate_estimated {
                     CostStatus::EstimatedFromUsage
@@ -224,9 +212,8 @@ impl UsageTotals {
             self.reasoning_output_tokens += d.reasoning_tokens;
         }
         self.total_tokens += usage.total_tokens;
-        let estimate = try_estimate_for_model(usage, model, tier).or_else(|| {
-            mutated(Mutation::UnpricedAsZero).then(|| estimate_for_model(usage, model, tier))
-        });
+        let estimate =
+            try_estimate_for_model(usage, model, tier).or_else(|| mutated(Mutation::UnpricedAsZero).then(|| estimate_for_model(usage, model, tier)));
         let additional = estimate.map_or(UsageCost::Unpriced, |estimated| UsageCost::Priced {
             rate_estimated: usage.provider_cost().is_none(),
             estimated,
@@ -271,12 +258,7 @@ impl RunStats {
     }
 
     pub(super) fn turn_usage(&self) -> TurnUsage {
-        let (estimated_cost, cost_status) = self
-            .usage
-            .cost
-            .clone()
-            .merge(self.warmup_usage.cost.clone())
-            .into_parts();
+        let (estimated_cost, cost_status) = self.usage.cost.clone().merge(self.warmup_usage.cost.clone()).into_parts();
         let (u, w) = (&self.usage, &self.warmup_usage);
         TurnUsage::from_reported(crate::usage::ReportedTurnUsage {
             input_tokens: u.input_tokens + w.input_tokens,
@@ -338,9 +320,7 @@ pub(super) struct TerminalPayload<'a> {
     cost_status: CostStatus,
 }
 
-pub(super) fn elapsed_ns(started_at: Instant) -> u64 {
-    duration_ns(started_at.elapsed())
-}
+pub(super) use nanocode_agent_core::backend_common::elapsed_ns;
 
 fn duration_ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
@@ -351,24 +331,10 @@ pub(super) fn display_endpoint(endpoint: &str) -> &str {
 }
 
 fn redact_base64_data_url(url: &str) -> Option<(String, usize)> {
-    let rest = url
-        .get(..5)
-        .filter(|p| p.eq_ignore_ascii_case("data:"))
-        .map(|_| &url[5..])?;
-    let marker = rest
-        .as_bytes()
-        .windows(8)
-        .position(|w| w.eq_ignore_ascii_case(b";base64,"))?;
+    let rest = url.get(..5).filter(|p| p.eq_ignore_ascii_case("data:")).map(|_| &url[5..])?;
+    let marker = rest.as_bytes().windows(8).position(|w| w.eq_ignore_ascii_case(b";base64,"))?;
     let len = rest.len() - marker - 8;
-    (len > 256).then(|| {
-        (
-            format!(
-                "data:{};base64,[omitted base64: {len} bytes]",
-                &rest[..marker]
-            ),
-            len,
-        )
-    })
+    (len > 256).then(|| (format!("data:{};base64,[omitted base64: {len} bytes]", &rest[..marker]), len))
 }
 
 fn base64_source_len(obj: &serde_json::Map<String, Value>) -> Option<usize> {
@@ -385,11 +351,7 @@ fn needs_sanitization(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(needs_sanitization),
         Value::Object(obj) => {
             base64_source_len(obj).is_some()
-                || obj
-                    .get("image_url")
-                    .and_then(Value::as_str)
-                    .and_then(redact_base64_data_url)
-                    .is_some()
+                || obj.get("image_url").and_then(Value::as_str).and_then(redact_base64_data_url).is_some()
                 || obj.values().any(needs_sanitization)
         }
         _ => false,
@@ -398,26 +360,17 @@ fn needs_sanitization(value: &Value) -> bool {
 
 fn sanitize_in_place(value: &mut Value) -> bool {
     match value {
-        Value::Array(items) => items
-            .iter_mut()
-            .fold(false, |acc, i| acc | sanitize_in_place(i)),
+        Value::Array(items) => items.iter_mut().fold(false, |acc, i| acc | sanitize_in_place(i)),
         Value::Object(obj) => {
             let mut changed = false;
             if let Some(len) = base64_source_len(obj)
                 && let Some(src) = obj.get_mut("source").and_then(Value::as_object_mut)
             {
-                src.insert(
-                    "data".into(),
-                    Value::String(format!("[omitted base64: {len} bytes]")),
-                );
+                src.insert("data".into(), Value::String(format!("[omitted base64: {len} bytes]")));
                 src.insert("encoded_bytes".into(), Value::from(len));
                 changed = true;
             }
-            if let Some((redacted, len)) = obj
-                .get("image_url")
-                .and_then(Value::as_str)
-                .and_then(redact_base64_data_url)
-            {
+            if let Some((redacted, len)) = obj.get("image_url").and_then(Value::as_str).and_then(redact_base64_data_url) {
                 obj.insert("image_url".into(), Value::String(redacted));
                 obj.insert("encoded_bytes".into(), Value::from(len));
                 changed = true;
@@ -433,10 +386,7 @@ fn sanitize_in_place(value: &mut Value) -> bool {
     }
 }
 
-fn serialize_event_tool_output<S: Serializer>(
-    output: &&ToolOutputBody,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
+fn serialize_event_tool_output<S: Serializer>(output: &&ToolOutputBody, serializer: S) -> Result<S::Ok, S::Error> {
     match *output {
         ToolOutputBody::Text(text) => text.serialize(serializer),
         ToolOutputBody::Content(items) => {
@@ -470,19 +420,12 @@ fn serialize_event_value<S: Serializer>(value: &&Value, serializer: S) -> Result
     }
 }
 
-fn serialize_event_metadata<S: Serializer>(
-    metadata: &Option<&RawValue>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
+fn serialize_event_metadata<S: Serializer>(metadata: &Option<&RawValue>, serializer: S) -> Result<S::Ok, S::Error> {
     match metadata {
         None => serializer.serialize_none(),
         Some(raw) => {
             if raw.get().len() > 256
-                && raw
-                    .get()
-                    .as_bytes()
-                    .windows(8)
-                    .any(|w| w.eq_ignore_ascii_case(b";base64,"))
+                && raw.get().as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b";base64,"))
                 && let Ok(mut value) = serde_json::from_str::<Value>(raw.get())
                 && sanitize_in_place(&mut value)
             {

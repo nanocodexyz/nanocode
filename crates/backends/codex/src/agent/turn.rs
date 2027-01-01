@@ -177,10 +177,7 @@ impl ExecutionOperation {
     }
 
     pub(super) const fn is_caller(&self) -> bool {
-        matches!(
-            self.kind,
-            OperationKind::Caller | OperationKind::AdmittedCaller
-        )
+        matches!(self.kind, OperationKind::Caller | OperationKind::AdmittedCaller)
     }
 
     pub(super) const fn survives_shutdown(&self) -> bool {

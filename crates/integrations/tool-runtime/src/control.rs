@@ -10,7 +10,6 @@ use std::{
     path::Path,
     time::Duration,
 };
-
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub conversations: usize,
@@ -18,7 +17,6 @@ pub struct Limits {
     pub idle: Duration,
     pub failures: u32,
 }
-
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -29,20 +27,13 @@ impl Default for Limits {
         }
     }
 }
-
 struct Ended(mpsc::UnboundedSender<()>);
 impl Drop for Ended {
     fn drop(&mut self) {
         let _ = self.0.send(());
     }
 }
-
-pub async fn serve<A, F>(
-    path: &Path,
-    limits: Limits,
-    answer: A,
-    mut failed: impl FnMut(&io::Error),
-) -> io::Result<()>
+pub async fn serve<A, F>(path: &Path, limits: Limits, answer: A, mut failed: impl FnMut(&io::Error)) -> io::Result<()>
 where
     A: Fn(String) -> F + Clone + Send + 'static,
     F: Future<Output = String> + Send,
@@ -85,25 +76,15 @@ where
     }
     Ok(())
 }
-
-async fn converse<A: Fn(String) -> F, F: Future<Output = String>>(
-    stream: UnixStream,
-    limits: Limits,
-    answer: A,
-) {
+async fn converse<A: Fn(String) -> F, F: Future<Output = String>>(stream: UnixStream, limits: Limits, answer: A) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     while let Ok(Some(line)) = timeout(limits.idle, read_line(&mut reader, limits.line)).await {
-        if writer
-            .write_all(format!("{}\n", answer(line).await).as_bytes())
-            .await
-            .is_err()
-        {
+        if writer.write_all(format!("{}\n", answer(line).await).as_bytes()).await.is_err() {
             return;
         }
     }
 }
-
 pub async fn read_line(reader: &mut (impl AsyncBufRead + Unpin), max: u64) -> Option<String> {
     let mut line = Vec::new();
     let read = reader.take(max).read_until(b'\n', &mut line).await.ok()?;
@@ -115,21 +96,12 @@ pub async fn read_line(reader: &mut (impl AsyncBufRead + Unpin), max: u64) -> Op
     }
     String::from_utf8(line).ok()
 }
-
-pub fn ask(
-    path: &Path,
-    request: &str,
-    write: Duration,
-    read: Duration,
-    max: u64,
-) -> io::Result<Option<String>> {
+pub fn ask(path: &Path, request: &str, write: Duration, read: Duration, max: u64) -> io::Result<Option<String>> {
     let mut socket = std::os::unix::net::UnixStream::connect(path)?;
     socket.set_read_timeout(Some(read))?;
     socket.set_write_timeout(Some(write))?;
     writeln!(socket, "{request}")?;
     let mut line = String::new();
-    std::io::BufReader::new(socket)
-        .take(max)
-        .read_line(&mut line)?;
+    std::io::BufReader::new(socket).take(max).read_line(&mut line)?;
     Ok(line.ends_with('\n').then_some(line))
 }

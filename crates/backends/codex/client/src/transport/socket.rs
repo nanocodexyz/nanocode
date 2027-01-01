@@ -1,11 +1,13 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+use super::{
+    RetryReceipt, SendOutcome,
+    deflate::{self, InflateStream},
+    idle::STREAM_IDLE_TIMEOUT,
+    wire::{
+        CommonHeaders, HeaderErr, MAX_MESSAGE_BYTES_HEADER, RESPONSES_WEBSOCKETS_BETA, TURN_STATE_HEADER, header_str, turn_state_from_event,
+        write_common_headers,
     },
-    time::Duration,
 };
-
+use crate::client::{EncodedRequest, OpenAiAuthSnapshot, ResponsesError, connector::connect_deflate, monotonic_now_ns};
 use nanocode_executor::TcpStream;
 use nanocode_http::{
     layer::retry,
@@ -14,23 +16,13 @@ use nanocode_http::{
 use nanocode_platform::timeout;
 use nanocode_sync::{FutureExt, SinkExt, StreamExt, mpsc, oneshot};
 use nanocode_websocket::{
-    CloseCode, Error as WebSocketError, Frame, IntoClientRequest, MaybeTlsStream, Message, OpCode,
-    ProtocolError, Utf8Bytes, WebSocketStream,
+    CloseCode, Error as WebSocketError, Frame, IntoClientRequest, MaybeTlsStream, Message, OpCode, ProtocolError, Utf8Bytes, WebSocketStream,
 };
-
-use super::{
-    RetryReceipt, SendOutcome,
-    deflate::{self, InflateStream},
-    idle::STREAM_IDLE_TIMEOUT,
-    wire::{
-        CommonHeaders, HeaderErr, MAX_MESSAGE_BYTES_HEADER, RESPONSES_WEBSOCKETS_BETA,
-        TURN_STATE_HEADER, header_str, turn_state_from_event, write_common_headers,
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
-use crate::client::{
-    EncodedRequest, OpenAiAuthSnapshot, ResponsesError, connector::connect_deflate,
-    monotonic_now_ns,
-};
+use std::time::Duration;
 
 pub(crate) use crate::client::transport::wire::decode_event;
 
@@ -40,10 +32,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 type Socket = WebSocketStream<InflateStream<MaybeTlsStream<TcpStream>>>;
 type WsResult = Result<Message, WebSocketError>;
 type Batch = (Vec<WsResult>, u64, RetryReceipt);
-type Cmd = (
-    Message,
-    oneshot::Sender<Result<SendOutcome, WebSocketError>>,
-);
+type Cmd = (Message, oneshot::Sender<Result<SendOutcome, WebSocketError>>);
 
 pub(crate) struct ConnectionMetadata {
     pub status: u16,
@@ -86,9 +75,7 @@ impl ResponsesSocket {
     ) -> Result<nanocode_http::types::Request<()>, ResponsesError> {
         let mut req = endpoint
             .into_client_request()
-            .map_err(|e| ResponsesError::InvalidUrl {
-                detail: e.to_string(),
-            })?;
+            .map_err(|e| ResponsesError::InvalidUrl { detail: e.to_string() })?;
         let cfg = CommonHeaders {
             bearer: Some(auth.bearer()),
             account_id: auth.account_id(),
@@ -99,26 +86,13 @@ impl ResponsesSocket {
             responses_lite,
         };
         write_common_headers(req.headers_mut(), &cfg).map_err(|(kind, e)| match kind {
-            HeaderErr::Auth(_) => ResponsesError::InvalidAuthorization {
-                detail: e.to_string(),
-            },
-            HeaderErr::Session(_) => ResponsesError::InvalidSessionId {
-                detail: e.to_string(),
-            },
+            HeaderErr::Auth(_) => ResponsesError::InvalidAuthorization { detail: e.to_string() },
+            HeaderErr::Session(_) => ResponsesError::InvalidSessionId { detail: e.to_string() },
         })?;
         let h = req.headers_mut();
-        h.insert(
-            "openai-beta",
-            HeaderValue::from_static(RESPONSES_WEBSOCKETS_BETA),
-        );
-        h.insert(
-            "x-responsesapi-include-timing-metrics",
-            HeaderValue::from_static("true"),
-        );
-        h.insert(
-            header::SEC_WEBSOCKET_EXTENSIONS,
-            HeaderValue::from_static(deflate::OFFER),
-        );
+        h.insert("openai-beta", HeaderValue::from_static(RESPONSES_WEBSOCKETS_BETA));
+        h.insert("x-responsesapi-include-timing-metrics", HeaderValue::from_static("true"));
+        h.insert(header::SEC_WEBSOCKET_EXTENSIONS, HeaderValue::from_static(deflate::OFFER));
         Ok(req)
     }
 
@@ -130,14 +104,7 @@ impl ResponsesSocket {
         turn_state: Option<&str>,
         responses_lite: bool,
     ) -> Result<(Self, ConnectionMetadata), ResponsesError> {
-        let req = Self::build_connect_request(
-            endpoint,
-            auth,
-            session_id,
-            thread_id,
-            turn_state,
-            responses_lite,
-        )?;
+        let req = Self::build_connect_request(endpoint, auth, session_id, thread_id, turn_state, responses_lite)?;
         let (socket, response) = timeout(CONNECT_TIMEOUT, connect_deflate(req))
             .await
             .map_err(|_| ResponsesError::HandshakeTimeout {
@@ -163,10 +130,7 @@ impl ResponsesSocket {
         Ok((sock, meta))
     }
 
-    pub(crate) async fn send(
-        &self,
-        request: EncodedRequest,
-    ) -> Result<SendOutcome, ResponsesError> {
+    pub(crate) async fn send(&self, request: EncodedRequest) -> Result<SendOutcome, ResponsesError> {
         let text = request.into_string();
         if let Some(limit) = self.max_message_bytes
             && text.len() > limit
@@ -181,11 +145,10 @@ impl ResponsesSocket {
                 reconnectable: false,
                 detail: format!("deflate request: {e}"),
             };
-            let payload =
-                nanocode_platform::spawn_blocking(move || deflate::deflate(text.as_bytes()))
-                    .await
-                    .map_err(|e| err(&e))?
-                    .map_err(|e| err(&e))?;
+            let payload = nanocode_platform::spawn_blocking(move || deflate::deflate(text.as_bytes()))
+                .await
+                .map_err(|e| err(&e))?
+                .map_err(|e| err(&e))?;
             nanocode_trace::Span::current().record("request.deflate_bytes", payload.len());
             let mut frame = Frame::message(payload, OpCode::Text, true);
             frame.header_mut().rsv1 = true;
@@ -231,10 +194,7 @@ impl ResponsesSocket {
         Ok(None)
     }
 
-    fn received_text(
-        &mut self,
-        (msg, received_ns, retry_receipt): (WsResult, u64, RetryReceipt),
-    ) -> Result<Option<ReceivedText>, ResponsesError> {
+    fn received_text(&mut self, (msg, received_ns, retry_receipt): (WsResult, u64, RetryReceipt)) -> Result<Option<ReceivedText>, ResponsesError> {
         match msg.map_err(|e| ResponsesError::Receive {
             reconnectable: is_transient_ws(&e),
             detail: e.to_string(),
@@ -252,18 +212,11 @@ impl ResponsesSocket {
             }
             Message::Binary(_) => Err(ResponsesError::UnexpectedBinary),
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(None),
-            Message::Close(Some(f))
-                if f.code == CloseCode::Size && !self.answered.load(Ordering::Acquire) =>
-            {
-                Err(ResponsesError::MessageTooLarge {
-                    detail: format!("closed with code {}: {}", f.code, f.reason),
-                })
-            }
+            Message::Close(Some(f)) if f.code == CloseCode::Size && !self.answered.load(Ordering::Acquire) => Err(ResponsesError::MessageTooLarge {
+                detail: format!("closed with code {}: {}", f.code, f.reason),
+            }),
             Message::Close(frame) => Err(ResponsesError::Closed {
-                detail: frame.map_or_else(
-                    || "without a reason".to_owned(),
-                    |f| format!("with code {}: {}", f.code, f.reason),
-                ),
+                detail: frame.map_or_else(|| "without a reason".to_owned(), |f| format!("with code {}: {}", f.code, f.reason)),
             }),
         }
     }
@@ -326,9 +279,7 @@ impl SocketPump {
                                 None => {}
                             }
                         }
-                        if (!batch.is_empty() && msg_tx.send((batch, ns, receipt)).await.is_err()) || stop {
-                            break;
-                        }
+                        if (!batch.is_empty() && msg_tx.send((batch, ns, receipt)).await.is_err()) || stop { break; }
                     }
                 }
             }
@@ -405,8 +356,7 @@ fn map_handshake_error(error: WebSocketError) -> ResponsesError {
         let diag: Vec<_> = [
             header_str(h, "cf-ray").map(|v| format!("cf-ray={v}")),
             req_id.map(|v| format!("request-id={v}")),
-            header_str(h, "x-openai-authorization-error")
-                .map(|v| format!("authorization-error={v}")),
+            header_str(h, "x-openai-authorization-error").map(|v| format!("authorization-error={v}")),
         ]
         .into_iter()
         .flatten()
@@ -431,9 +381,7 @@ fn is_transient_ws(error: &WebSocketError) -> bool {
         WebSocketError::ConnectionClosed
         | WebSocketError::AlreadyClosed
         | WebSocketError::Protocol(
-            ProtocolError::HandshakeIncomplete
-            | ProtocolError::ResetWithoutClosingHandshake
-            | ProtocolError::SendAfterClosing,
+            ProtocolError::HandshakeIncomplete | ProtocolError::ResetWithoutClosingHandshake | ProtocolError::SendAfterClosing,
         ) => true,
         _ => false,
     }
@@ -441,20 +389,7 @@ fn is_transient_ws(error: &WebSocketError) -> bool {
 
 #[doc(hidden)]
 pub fn socket_headers_for_sim(responses_lite: bool) -> Result<HeaderMap, ResponsesError> {
-    let auth = OpenAiAuthSnapshot::new(
-        crate::client::OpenAiAuthMode::ApiKey,
-        "tok",
-        Option::<&str>::None,
-        false,
-        0,
-    );
-    let req = ResponsesSocket::build_connect_request(
-        "wss://api.openai.com/v1/responses",
-        &auth,
-        "sess",
-        "thread",
-        None,
-        responses_lite,
-    )?;
+    let auth = OpenAiAuthSnapshot::new(crate::client::OpenAiAuthMode::ApiKey, "tok", Option::<&str>::None, false, 0);
+    let req = ResponsesSocket::build_connect_request("wss://api.openai.com/v1/responses", &auth, "sess", "thread", None, responses_lite)?;
     Ok(req.headers().clone())
 }

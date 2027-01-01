@@ -97,11 +97,7 @@ pub struct PersistError {
 
 impl fmt::Display for PersistError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "failed to persist temporary file: {}",
-            self.error
-        )
+        write!(formatter, "failed to persist temporary file: {}", self.error)
     }
 }
 
@@ -122,11 +118,7 @@ fn random_name(prefix: &OsStr) -> io::Result<OsString> {
     Ok(name)
 }
 
-fn create_with<T>(
-    directory: &Path,
-    prefix: &OsStr,
-    mut create: impl FnMut(PathBuf) -> io::Result<T>,
-) -> io::Result<T> {
+fn create_with<T>(directory: &Path, prefix: &OsStr, mut create: impl FnMut(PathBuf) -> io::Result<T>) -> io::Result<T> {
     let absolute;
     let directory = if directory.is_absolute() {
         directory
@@ -143,10 +135,7 @@ fn create_with<T>(
         }
     }
     Err(with_path(
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "too many temporary files exist",
-        ),
+        io::Error::new(io::ErrorKind::AlreadyExists, "too many temporary files exist"),
         directory,
     ))
 }
@@ -173,18 +162,11 @@ impl TemporaryFile {
         Self::create_in(directory, OsStr::new(DEFAULT_PREFIX), None)
     }
 
-    pub fn with_permissions_in(
-        directory: &Path,
-        permissions: Option<&Permissions>,
-    ) -> io::Result<Self> {
+    pub fn with_permissions_in(directory: &Path, permissions: Option<&Permissions>) -> io::Result<Self> {
         Self::create_in(directory, OsStr::new(DEFAULT_PREFIX), permissions)
     }
 
-    pub fn create_in(
-        directory: &Path,
-        prefix: impl AsRef<OsStr>,
-        permissions: Option<&Permissions>,
-    ) -> io::Result<Self> {
+    pub fn create_in(directory: &Path, prefix: impl AsRef<OsStr>, permissions: Option<&Permissions>) -> io::Result<Self> {
         create_with(directory, prefix.as_ref(), |path| {
             let file = open_new(&path, permissions).map_err(|error| with_path(error, &path))?;
             Ok(Self {
@@ -194,11 +176,7 @@ impl TemporaryFile {
         })
     }
 
-    pub fn make_in(
-        directory: &Path,
-        prefix: impl AsRef<OsStr>,
-        mut open: impl FnMut(&Path) -> io::Result<File>,
-    ) -> io::Result<Self> {
+    pub fn make_in(directory: &Path, prefix: impl AsRef<OsStr>, mut open: impl FnMut(&Path) -> io::Result<File>) -> io::Result<Self> {
         create_with(directory, prefix.as_ref(), |path| {
             let file = open(&path)?;
             Ok(Self {
@@ -251,36 +229,26 @@ impl TemporaryFile {
 
 impl Write for TemporaryFile {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.file
-            .write(bytes)
-            .map_err(|error| with_path(error, &self.path))
+        self.file.write(bytes).map_err(|error| with_path(error, &self.path))
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.file
-            .write_all(bytes)
-            .map_err(|error| with_path(error, &self.path))
+        self.file.write_all(bytes).map_err(|error| with_path(error, &self.path))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file
-            .flush()
-            .map_err(|error| with_path(error, &self.path))
+        self.file.flush().map_err(|error| with_path(error, &self.path))
     }
 }
 
 impl Read for TemporaryFile {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.file
-            .read(buffer)
-            .map_err(|error| with_path(error, &self.path))
+        self.file.read(buffer).map_err(|error| with_path(error, &self.path))
     }
 }
 
 impl Seek for TemporaryFile {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.file
-            .seek(position)
-            .map_err(|error| with_path(error, &self.path))
+        self.file.seek(position).map_err(|error| with_path(error, &self.path))
     }
 }

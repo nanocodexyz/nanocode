@@ -1,8 +1,6 @@
 use crate::theme::ColorScheme;
-
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct KeyModifiers(u8);
-
 impl KeyModifiers {
     pub const NONE: Self = Self(0);
     pub const SHIFT: Self = Self(1);
@@ -11,36 +9,29 @@ impl KeyModifiers {
     pub const SUPER: Self = Self(1 << 3);
     pub const HYPER: Self = Self(1 << 4);
     pub const META: Self = Self(1 << 5);
-
     #[must_use]
     pub const fn empty() -> Self {
         Self::NONE
     }
-
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
-
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
-
     pub const fn remove(&mut self, other: Self) {
         self.0 &= !other.0;
     }
-
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
-
     #[must_use]
     pub const fn difference(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
-
     pub const fn set(&mut self, other: Self, value: bool) {
         if value {
             self.0 |= other.0;
@@ -48,68 +39,55 @@ impl KeyModifiers {
             self.0 &= !other.0;
         }
     }
-
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 }
-
 impl std::ops::BitOr for KeyModifiers {
     type Output = Self;
-
     fn bitor(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 }
-
 impl std::ops::BitOrAssign for KeyModifiers {
     fn bitor_assign(&mut self, other: Self) {
         self.0 |= other.0;
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct KeyEventState(u8);
-
 impl KeyEventState {
     pub const NONE: Self = Self(0);
     pub const KEYPAD: Self = Self(1);
     pub const CAPS_LOCK: Self = Self(1 << 1);
     pub const NUM_LOCK: Self = Self(1 << 2);
-
     #[must_use]
     pub const fn empty() -> Self {
         Self::NONE
     }
-
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 }
-
 impl std::ops::BitOr for KeyEventState {
     type Output = Self;
-
     fn bitor(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 }
-
 impl std::ops::BitOrAssign for KeyEventState {
     fn bitor_assign(&mut self, other: Self) {
         self.0 |= other.0;
     }
 }
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum KeyEventKind {
     Press,
     Repeat,
     Release,
 }
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MediaKeyCode {
     Play,
@@ -126,7 +104,6 @@ pub enum MediaKeyCode {
     RaiseVolume,
     MuteVolume,
 }
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ModifierKeyCode {
     LeftShift,
@@ -144,7 +121,6 @@ pub enum ModifierKeyCode {
     IsoLevel3Shift,
     IsoLevel5Shift,
 }
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum KeyCode {
     Backspace,
@@ -174,7 +150,6 @@ pub enum KeyCode {
     Media(MediaKeyCode),
     Modifier(ModifierKeyCode),
 }
-
 #[derive(Clone, Copy, Debug)]
 pub struct KeyEvent {
     pub code: KeyCode,
@@ -182,7 +157,6 @@ pub struct KeyEvent {
     pub kind: KeyEventKind,
     pub state: KeyEventState,
 }
-
 impl KeyEvent {
     #[must_use]
     pub const fn new(code: KeyCode, modifiers: KeyModifiers) -> Self {
@@ -193,19 +167,12 @@ impl KeyEvent {
             state: KeyEventState::NONE,
         }
     }
-
     #[must_use]
     pub const fn new_with_kind(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> Self {
         Self::new_with_kind_and_state(code, modifiers, kind, KeyEventState::NONE)
     }
-
     #[must_use]
-    pub const fn new_with_kind_and_state(
-        code: KeyCode,
-        modifiers: KeyModifiers,
-        kind: KeyEventKind,
-        state: KeyEventState,
-    ) -> Self {
+    pub const fn new_with_kind_and_state(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind, state: KeyEventState) -> Self {
         Self {
             code,
             modifiers,
@@ -214,7 +181,6 @@ impl KeyEvent {
         }
     }
 }
-
 impl KeyEvent {
     const fn normalize_case(mut self) -> Self {
         let KeyCode::Char(c) = self.code else {
@@ -228,7 +194,6 @@ impl KeyEvent {
         self
     }
 }
-
 impl PartialEq for KeyEvent {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -238,15 +203,10 @@ impl PartialEq for KeyEvent {
             state,
         } = self.normalize_case();
         let other = other.normalize_case();
-        code == other.code
-            && modifiers == other.modifiers
-            && kind == other.kind
-            && state == other.state
+        code == other.code && modifiers == other.modifiers && kind == other.kind && state == other.state
     }
 }
-
 impl Eq for KeyEvent {}
-
 impl std::hash::Hash for KeyEvent {
     fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
         let Self {
@@ -261,20 +221,17 @@ impl std::hash::Hash for KeyEvent {
         state.hash(hasher);
     }
 }
-
 impl From<KeyCode> for KeyEvent {
     fn from(code: KeyCode) -> Self {
         Self::new(code, KeyModifiers::empty())
     }
 }
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MouseButton {
     Left,
     Right,
     Middle,
 }
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MouseEventKind {
     Down(MouseButton),
@@ -286,7 +243,6 @@ pub enum MouseEventKind {
     ScrollLeft,
     ScrollRight,
 }
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MouseEvent {
     pub kind: MouseEventKind,
@@ -294,7 +250,6 @@ pub struct MouseEvent {
     pub row: u16,
     pub modifiers: KeyModifiers,
 }
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Event {
     FocusGained,

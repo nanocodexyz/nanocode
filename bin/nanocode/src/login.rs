@@ -1,3 +1,4 @@
+use crate::app::{App, AppEvent};
 use nanocode::{
     antigravity::{AuthMethod, DEFAULT_MODEL},
     claude::{ClaudeHomeLogin, subscription::ClaudeSubscriptionStatus},
@@ -5,27 +6,20 @@ use nanocode::{
 };
 use nanocode_sync::mpsc::{Receiver, UnboundedSender, WeakSender, channel, unbounded_channel};
 use nanocode_tui::transcript::NoticeLevel;
-
-use crate::app::{App, AppEvent};
-
 fn send(tx: &UnboundedSender<AppEvent>, level: NoticeLevel, text: impl Into<String>) {
     drop(tx.send(AppEvent::Notice(level, text.into())));
 }
-
 fn finish(tx: &UnboundedSender<AppEvent>, prefix: &str, result: Result<String, String>) {
     match result {
         Ok(msg) => send(tx, NoticeLevel::Info, msg),
         Err(e) => send(tx, NoticeLevel::Error, format!("{prefix}: {e}")),
     }
 }
-
 impl App {
     pub(crate) fn login(&mut self, argument: &str) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "login", session.id = self.agent.as_ref().map(|a| a.session_id())).entered();
         let trimmed = argument.trim();
-        let (provider, rest) = trimmed
-            .split_once(char::is_whitespace)
-            .unwrap_or((trimmed, ""));
+        let (provider, rest) = trimmed.split_once(char::is_whitespace).unwrap_or((trimmed, ""));
         let (provider, account) = match provider.split_once('@') {
             Some((p, a)) => (p, Some(a.to_owned())),
             None => (provider, None),
@@ -55,10 +49,12 @@ impl App {
                     _ => self.login_google(rest, None),
                 }
             }
-            _ => self.notice(NoticeLevel::Info, "usage: /login codex[@NAME]|claude[@NAME]|google|antigravity|google-ai-plan|vertex|tempo|opencode"),
+            _ => self.notice(
+                NoticeLevel::Info,
+                "usage: /login codex[@NAME]|claude[@NAME]|google|antigravity|google-ai-plan|vertex|tempo|opencode",
+            ),
         }
     }
-
     fn login_pasting(&mut self, login: Pasting, account: Option<String>, callback: &str) {
         let pending = match login {
             Pasting::Codex => &mut self.codex_callbacks,
@@ -76,10 +72,7 @@ impl App {
                 NoticeLevel::Info,
                 format!("{name} sign-in is already running. Finish it in the browser or paste the authorization response with {cmd}."),
             ),
-            (None, false) => self.notice(
-                NoticeLevel::Info,
-                format!("Start a {name} sign-in with {cmd} before pasting a response."),
-            ),
+            (None, false) => self.notice(NoticeLevel::Info, format!("Start a {name} sign-in with {cmd} before pasting a response.")),
             (None, true) => {
                 let (sender, receiver) = channel(1);
                 *pending = Some(sender.downgrade());
@@ -95,12 +88,8 @@ impl App {
             }
         }
     }
-
     fn login_google(&mut self, code: &str, method: Option<AuthMethod>) {
-        let waiting = self
-            .google_codes
-            .as_ref()
-            .and_then(nanocode_sync::mpsc::WeakUnboundedSender::upgrade);
+        let waiting = self.google_codes.as_ref().and_then(nanocode_sync::mpsc::WeakUnboundedSender::upgrade);
         match (waiting, code.is_empty()) {
             (Some(codes), false) => {
                 drop(codes.send(code.to_owned()));
@@ -132,7 +121,6 @@ impl App {
             }
         }
     }
-
     pub(crate) fn pass(&mut self, argument: &str) {
         match self.host.config.clients.answering() {
             Some(answer) => {
@@ -140,13 +128,9 @@ impl App {
                     self.notice(NoticeLevel::Info, format!("pass: {reply}"));
                 }
             }
-            None => self.notice(
-                NoticeLevel::Info,
-                "pass: no MPP service can ask for an email pass in this session",
-            ),
+            None => self.notice(NoticeLevel::Info, "pass: no MPP service can ask for an email pass in this session"),
         }
     }
-
     pub(crate) fn save_defaults(&mut self, argument: &str) {
         if argument.is_empty() && self.starting && self.pending_switch.is_none() {
             self.flash("wait for the session settings to finish applying, then run /default");
@@ -162,16 +146,10 @@ impl App {
         } else {
             argument.split_whitespace().map(str::to_owned).collect()
         };
-        let (clients, home, tx) = (
-            self.host.config.clients.clone(),
-            self.home.clone(),
-            self.tx.clone(),
-        );
+        let (clients, home, tx) = (self.host.config.clients.clone(), self.home.clone(), self.tx.clone());
         let task = async move {
             let report = match selection {
-                Some((m, t, tier, r)) => {
-                    crate::defaults::save_selection(&m, r, t, tier, &clients, &home).await
-                }
+                Some((m, t, tier, r)) => crate::defaults::save_selection(&m, r, t, tier, &clients, &home).await,
                 None => crate::defaults::run(&words, &clients, &home).await,
             };
             finish(
@@ -189,13 +167,11 @@ impl App {
         }
     }
 }
-
 #[derive(Clone, Copy)]
 enum Pasting {
     Codex,
     Claude,
 }
-
 impl Pasting {
     const fn name(self) -> &'static str {
         match self {
@@ -203,7 +179,6 @@ impl Pasting {
             Self::Claude => "Claude",
         }
     }
-
     fn command(self, account: Option<&str>) -> String {
         let p = match self {
             Self::Codex => "codex",
@@ -214,7 +189,6 @@ impl Pasting {
             None => format!("/login {p}"),
         }
     }
-
     fn instructions(self, url: &str, account: Option<&str>) -> String {
         format!(
             "{}\nIf the browser cannot connect to localhost after sign-in, copy its address and paste it here with {} URL.",
@@ -223,19 +197,12 @@ impl Pasting {
         )
     }
 }
-
-async fn codex(
-    tx: &UnboundedSender<AppEvent>,
-    mut callbacks: Receiver<String>,
-    account: Option<String>,
-) -> Result<String, String> {
+async fn codex(tx: &UnboundedSender<AppEvent>, mut callbacks: Receiver<String>, account: Option<String>) -> Result<String, String> {
     let path = match &account {
         Some(a) => chatgpt_account_file(a).map_err(|e| e.to_string()),
         None => chatgpt_auth_file().map_err(|e| e.to_string()),
     }?;
-    let login = ChatGptLogin::start_with_paste_fallback(path)
-        .await
-        .map_err(|e| e.to_string())?;
+    let login = ChatGptLogin::start_with_paste_fallback(path).await.map_err(|e| e.to_string())?;
     let text = if login.requires_paste() {
         format!(
             "{}\nLocal callback ports are unavailable. After sign-in, copy the localhost address from the browser and paste it here with {} URL.",
@@ -255,17 +222,9 @@ async fn codex(
     } else {
         ""
     };
-    Ok(format!(
-        "signed in to ChatGPT as {}{extra}",
-        status.email.unwrap_or(status.account_id)
-    ))
+    Ok(format!("signed in to ChatGPT as {}{extra}", status.email.unwrap_or(status.account_id)))
 }
-
-async fn claude(
-    tx: &UnboundedSender<AppEvent>,
-    mut callbacks: Receiver<String>,
-    account: Option<String>,
-) -> Result<String, String> {
+async fn claude(tx: &UnboundedSender<AppEvent>, mut callbacks: Receiver<String>, account: Option<String>) -> Result<String, String> {
     let login = match &account {
         Some(a) => ClaudeHomeLogin::start_account_with_paste_fallback(a).await,
         None => ClaudeHomeLogin::start_with_paste_fallback().await,
@@ -293,17 +252,13 @@ async fn claude(
         status => Err(format!("ended as {status:?}")),
     }
 }
-
 async fn google(
     tx: &UnboundedSender<AppEvent>,
     host: crate::host::Host,
     method: Option<AuthMethod>,
     model: String,
     next: String,
-    codes: (
-        UnboundedSender<String>,
-        nanocode_sync::mpsc::UnboundedReceiver<String>,
-    ),
+    codes: (UnboundedSender<String>, nanocode_sync::mpsc::UnboundedReceiver<String>),
 ) -> Result<String, String> {
     let mut report = crate::setup::Report::Notices {
         events: tx.clone(),
@@ -317,14 +272,12 @@ async fn google(
         }
         None => crate::setup::login_config(host.config.google.resolved_config().await?),
     };
-    let account = crate::setup::google(&config, &model, &mut report)
-        .await
-        .map_err(|e| e.to_string())?;
+    let account = crate::setup::google(&config, &model, &mut report).await.map_err(|e| e.to_string())?;
     host.reset_google_connection();
     Ok(match config.method {
-        Some(AuthMethod::GoogleAiPlan) => format!(
-            "signed in to the Google AI plan; restart with nanocode -m {model} --google-auth google-ai-plan to use it"
-        ),
+        Some(AuthMethod::GoogleAiPlan) => {
+            format!("signed in to the Google AI plan; restart with nanocode -m {model} --google-auth google-ai-plan to use it")
+        }
         Some(AuthMethod::Antigravity) => format!(
             "signed in to Antigravity; choose {DEFAULT_MODEL} in /model for a new session; restart with --google-auth antigravity to override another Google route"
         ),
@@ -338,34 +291,25 @@ async fn google(
         }
     })
 }
-
 async fn opencode(tx: &UnboundedSender<AppEvent>) -> Result<String, String> {
     let login = crate::opencode_console::DeviceLogin::start().await?;
     send(
         tx,
         NoticeLevel::Info,
-        format!(
-            "{}\nCheck that it shows {}",
-            browse("OpenCode sign-in", login.url()),
-            login.user_code()
-        ),
+        format!("{}\nCheck that it shows {}", browse("OpenCode sign-in", login.url()), login.user_code()),
     );
     login.complete().await?;
     Ok("signed in to OpenCode; restart nanocode to run opencode-go/<model> on your OpenCode Go subscription".to_owned())
 }
-
 pub(crate) fn opens_browser(no_browser: bool) -> bool {
     !no_browser && !crate::extras::over_ssh()
 }
-
 pub(crate) fn browse(page: &str, url: &str) -> String {
     browse_if(page, url, opens_browser(false))
 }
-
 pub(crate) fn browse_if(page: &str, url: &str, open: bool) -> String {
     browser_notice(page, url, open && crate::extras::open_url(url))
 }
-
 pub(crate) fn browser_notice(page: &str, url: &str, opened: bool) -> String {
     if opened {
         format!("Opened {page} in your browser. If it did not appear, visit\n{url}")

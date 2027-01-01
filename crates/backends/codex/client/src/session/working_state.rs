@@ -1,8 +1,6 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use crate::client::{
-    ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, ResponseItem,
-};
+use crate::client::{ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, ResponseItem};
 
 use super::compaction::estimate_item_tokens;
 
@@ -23,10 +21,7 @@ pub struct WorkingStatePolicy {
 #[derive(Debug, Eq, PartialEq)]
 pub enum WorkingStatePolicyError {
     ZeroBudget,
-    RetainAboveBudget {
-        budget_tokens: u64,
-        retain_tokens: u64,
-    },
+    RetainAboveBudget { budget_tokens: u64, retain_tokens: u64 },
 }
 
 impl fmt::Display for WorkingStatePolicyError {
@@ -47,10 +42,7 @@ impl fmt::Display for WorkingStatePolicyError {
 impl std::error::Error for WorkingStatePolicyError {}
 
 impl WorkingStatePolicy {
-    pub const fn new(
-        budget_tokens: u64,
-        retain_tokens: u64,
-    ) -> Result<Self, WorkingStatePolicyError> {
+    pub const fn new(budget_tokens: u64, retain_tokens: u64) -> Result<Self, WorkingStatePolicyError> {
         if budget_tokens == 0 {
             return Err(WorkingStatePolicyError::ZeroBudget);
         }
@@ -86,10 +78,7 @@ pub struct WorkingStateReport {
 }
 
 #[must_use]
-pub fn apply(
-    items: &[ResponseItem],
-    policy: WorkingStatePolicy,
-) -> Option<(Vec<ResponseItem>, WorkingStateReport)> {
+pub fn apply(items: &[ResponseItem], policy: WorkingStatePolicy) -> Option<(Vec<ResponseItem>, WorkingStateReport)> {
     let live: Vec<_> = items
         .iter()
         .enumerate()
@@ -104,8 +93,7 @@ pub fn apply(
         .iter()
         .enumerate()
         .filter_map(|(idx, i)| match i {
-            ResponseItem::FunctionCall { call_id, .. }
-            | ResponseItem::CustomToolCall { call_id, .. } => Some((call_id.as_ref(), idx)),
+            ResponseItem::FunctionCall { call_id, .. } | ResponseItem::CustomToolCall { call_id, .. } => Some((call_id.as_ref(), idx)),
             _ => None,
         })
         .collect();
@@ -132,9 +120,7 @@ pub fn apply(
             call.map_or_else(|| "tool call".to_owned(), describe_call),
             exit.map_or_else(|| "completed".to_owned(), |c| format!("exit {c}"))
         ));
-        if let ResponseItem::FunctionCallOutput { output, .. }
-        | ResponseItem::CustomToolCallOutput { output, .. } = &mut history[idx]
-        {
+        if let ResponseItem::FunctionCallOutput { output, .. } | ResponseItem::CustomToolCallOutput { output, .. } = &mut history[idx] {
             *output = FunctionOutputBody::Text(Arc::from(format!(
                 "{ELIDED_OUTPUT}: {} tokens, {}; see <working_state>]",
                 estimate_item_tokens(&items[idx]),
@@ -200,10 +186,7 @@ pub fn apply(
                 text.push('\n');
             }
             text.push_str(STATE_CLOSE);
-            rebuilt.push(ResponseItem::message(
-                MessageRole::Developer,
-                [ContentItem::input_text(text)],
-            ));
+            rebuilt.push(ResponseItem::message(MessageRole::Developer, [ContentItem::input_text(text)]));
         }
     }
     report.tokens_before = tokens_before;
@@ -221,27 +204,20 @@ fn state_text(item: &ResponseItem) -> Option<&str> {
         return None;
     };
     match content.as_slice() {
-        [ContentItem::InputText { text }]
-            if text.starts_with(STATE_OPEN) && text.ends_with(STATE_CLOSE) =>
-        {
-            Some(text)
-        }
+        [ContentItem::InputText { text }] if text.starts_with(STATE_OPEN) && text.ends_with(STATE_CLOSE) => Some(text),
         _ => None,
     }
 }
 
 fn output_call_id(item: &ResponseItem) -> Option<&str> {
     match item {
-        ResponseItem::FunctionCallOutput { call_id, .. }
-        | ResponseItem::CustomToolCallOutput { call_id, .. } => Some(call_id),
+        ResponseItem::FunctionCallOutput { call_id, .. } | ResponseItem::CustomToolCallOutput { call_id, .. } => Some(call_id),
         _ => None,
     }
 }
 
 fn output_text(item: &ResponseItem) -> String {
-    let (ResponseItem::FunctionCallOutput { output, .. }
-    | ResponseItem::CustomToolCallOutput { output, .. }) = item
-    else {
+    let (ResponseItem::FunctionCallOutput { output, .. } | ResponseItem::CustomToolCallOutput { output, .. }) = item else {
         return String::new();
     };
     match output {
@@ -266,9 +242,7 @@ fn call_text(item: &ResponseItem) -> &str {
 
 fn describe_call(item: &ResponseItem) -> String {
     let (name, text) = match item {
-        ResponseItem::FunctionCall {
-            name, arguments, ..
-        } => {
+        ResponseItem::FunctionCall { name, arguments, .. } => {
             let cmd = serde_json::from_str::<serde_json::Value>(arguments)
                 .ok()
                 .and_then(|v| v.get("cmd")?.as_str().map(str::to_owned));
@@ -277,11 +251,7 @@ fn describe_call(item: &ResponseItem) -> String {
         ResponseItem::CustomToolCall { name, input, .. } => (name, input.to_string()),
         _ => return "tool call".to_owned(),
     };
-    let line = text
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or_default()
-        .trim();
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim();
     let preview: String = line.chars().take(160).collect();
     if preview.len() < line.len() {
         format!("{name}: {preview}…")

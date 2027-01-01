@@ -37,10 +37,7 @@ impl Json {
             Value::String(s) => Self::Str(s.clone()),
             Value::Array(items) => Self::Array(items.iter().map(Self::sorted).collect()),
             Value::Object(map) => {
-                let mut fields: Vec<_> = map
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Self::sorted(v)))
-                    .collect();
+                let mut fields: Vec<_> = map.iter().map(|(k, v)| (k.clone(), Self::sorted(v))).collect();
                 fields.sort_by(|a, b| a.0.cmp(&b.0));
                 Self::Object(fields)
             }
@@ -110,17 +107,11 @@ pub struct InlineData {
 
 impl InlineData {
     pub fn from_data_url(url: &str) -> Option<Self> {
-        let rest = url
-            .get(..5)
-            .filter(|s| s.eq_ignore_ascii_case("data:"))
-            .map(|_| &url[5..])?;
+        let rest = url.get(..5).filter(|s| s.eq_ignore_ascii_case("data:")).map(|_| &url[5..])?;
         let (header, data) = rest.split_once(',')?;
         let mut params = header.split(';');
         let mime = params.next()?.trim();
-        if mime.is_empty()
-            || !params.any(|p| p.trim().eq_ignore_ascii_case("base64"))
-            || data.is_empty()
-        {
+        if mime.is_empty() || !params.any(|p| p.trim().eq_ignore_ascii_case("base64")) || data.is_empty() {
             return None;
         }
         Some(Self {
@@ -210,10 +201,7 @@ fn named_json(id: Option<&str>, name: &str, key: &str, val: &Value, parts: &[Par
     f.push(("name".to_owned(), Json::str(name)));
     f.push((key.to_owned(), Json::sorted(val)));
     if !parts.is_empty() {
-        f.push((
-            "parts".to_owned(),
-            Json::Array(parts.iter().map(Part::to_json).collect()),
-        ));
+        f.push(("parts".to_owned(), Json::Array(parts.iter().map(Part::to_json).collect())));
     }
     Json::Object(f)
 }
@@ -241,12 +229,7 @@ impl Part {
         Self::response_with_parts(name, key, body, Vec::new())
     }
 
-    pub fn response_with_parts(
-        name: impl Into<String>,
-        key: &str,
-        body: impl Into<String>,
-        parts: Vec<Self>,
-    ) -> Self {
+    pub fn response_with_parts(name: impl Into<String>, key: &str, body: impl Into<String>, parts: Vec<Self>) -> Self {
         let response = serde_json::json!({ key: body.into() });
         let fr = FunctionResponse {
             id: None,
@@ -270,17 +253,11 @@ impl Part {
             f.push(("text".into(), Json::str(t)));
         }
         if let Some(d) = &self.inline_data {
-            let obj = Json::object([
-                ("mimeType", Json::str(&d.mime_type)),
-                ("data", Json::str(&d.data)),
-            ]);
+            let obj = Json::object([("mimeType", Json::str(&d.mime_type)), ("data", Json::str(&d.data))]);
             f.push(("inlineData".into(), obj));
         }
         if let Some(c) = &self.function_call {
-            f.push((
-                "functionCall".into(),
-                named_json(c.id.as_deref(), &c.name, "args", &c.args, &[]),
-            ));
+            f.push(("functionCall".into(), named_json(c.id.as_deref(), &c.name, "args", &c.args, &[])));
         }
         if let Some(r) = &self.function_response {
             f.push((
@@ -340,12 +317,7 @@ impl Content {
 }
 
 pub fn merge_parts(chunks: Vec<Part>) -> Vec<Part> {
-    let plain = |p: &Part| {
-        p.function_call.is_none()
-            && p.function_response.is_none()
-            && p.inline_data.is_none()
-            && p.text.is_some()
-    };
+    let plain = |p: &Part| p.function_call.is_none() && p.function_response.is_none() && p.inline_data.is_none() && p.text.is_some();
     let mut out: Vec<Part> = Vec::new();
     for c in chunks {
         if let Some(last) = out.last_mut()
@@ -360,11 +332,7 @@ pub fn merge_parts(chunks: Vec<Part>) -> Vec<Part> {
                 }
                 continue;
             }
-            if c.text.as_deref().is_none_or(str::is_empty)
-                && c.function_call.is_none()
-                && c.inline_data.is_none()
-                && c.thought_signature.is_some()
-            {
+            if c.text.as_deref().is_none_or(str::is_empty) && c.function_call.is_none() && c.inline_data.is_none() && c.thought_signature.is_some() {
                 last.thought_signature = c.thought_signature;
                 continue;
             }
@@ -415,16 +383,11 @@ impl ContentsBody {
     }
 
     fn write_chunk<W: Write>(&self, index: usize, count: usize, out: &mut W) -> io::Result<()> {
-        out.write_all(if index == 0 {
-            self.head.as_bytes()
-        } else {
-            SEP
-        })?;
-        let item = self.contents.get(index).or_else(|| {
-            (index == self.contents.len())
-                .then_some(self.extra.as_ref())
-                .flatten()
-        });
+        out.write_all(if index == 0 { self.head.as_bytes() } else { SEP })?;
+        let item = self
+            .contents
+            .get(index)
+            .or_else(|| (index == self.contents.len()).then_some(self.extra.as_ref()).flatten());
         if let Some(c) = item {
             c.write_json(out)?;
         }
@@ -495,9 +458,7 @@ impl BodySource for Source {
             let mut out = Vec::new();
             if let Err(e) = body.write_chunk(index, count, &mut out) {
                 next = None;
-                return Some(Err(layer::Error::new(format!(
-                    "encode a Gemini request: {e}"
-                ))));
+                return Some(Err(layer::Error::new(format!("encode a Gemini request: {e}"))));
             }
             next = Some(index + 1);
             written += out.len() as u64;
@@ -509,47 +470,15 @@ impl BodySource for Source {
 
 #[derive(Default)]
 pub struct SseDecoder {
-    pending: Vec<u8>,
-    data: String,
-    has_data: bool,
+    inner: nanocode_http::provider::SseDecoder,
 }
 
 impl SseDecoder {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.pending.extend_from_slice(bytes);
-        let mut events = Vec::new();
-        while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
-            let mut line: Vec<u8> = self.pending.drain(..=end).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.line(&String::from_utf8_lossy(&line), &mut events);
-        }
-        events
+        self.inner.push(bytes).into_iter().map(|e| e.data).collect()
     }
 
     pub fn finish(&mut self) -> Vec<String> {
-        let mut events = Vec::new();
-        if !self.pending.is_empty() {
-            let line = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
-            self.line(line.trim_end_matches('\r'), &mut events);
-        }
-        self.line("", &mut events);
-        events
-    }
-
-    fn line(&mut self, line: &str, events: &mut Vec<String>) {
-        if line.is_empty() {
-            if std::mem::take(&mut self.has_data) {
-                events.push(std::mem::take(&mut self.data));
-            }
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            if self.has_data {
-                self.data.push('\n');
-            }
-            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-            self.has_data = true;
-        }
+        self.inner.finish().into_iter().map(|e| e.data).collect()
     }
 }

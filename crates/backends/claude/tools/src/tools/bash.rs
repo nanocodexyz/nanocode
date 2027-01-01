@@ -50,10 +50,7 @@ pub fn exited_line(code: &str) -> String {
 
 #[must_use]
 pub fn closes_output(line: &str) -> bool {
-    line == KILLED_LINE
-        || line
-            .strip_prefix(EXITED_PREFIX)
-            .is_some_and(|c| c.ends_with(']'))
+    line == KILLED_LINE || line.strip_prefix(EXITED_PREFIX).is_some_and(|c| c.ends_with(']'))
 }
 
 #[must_use]
@@ -124,11 +121,7 @@ pub trait BashExecutor: Send + Sync {
     fn has_background_jobs(&self, _session: Option<&SessionEnvironment>) -> bool {
         true
     }
-    fn execute_with_background(
-        &self,
-        request: BashRequest,
-        background: bool,
-    ) -> impl BashFuture<Result<BashExecution, String>> {
+    fn execute_with_background(&self, request: BashRequest, background: bool) -> impl BashFuture<Result<BashExecution, String>> {
         async move {
             if background {
                 return Err("this executor does not support background commands".into());
@@ -160,23 +153,11 @@ impl<E: BashExecutor> ClaudeBash<E> {
     pub async fn execute(&self, name: &str, input: Value) -> Result<String, String> {
         self.execute_in_session(name, input, None).await
     }
-    pub async fn execute_in_session(
-        &self,
-        name: &str,
-        input: Value,
-        session: Option<SessionEnvironment>,
-    ) -> Result<String, String> {
+    pub async fn execute_in_session(&self, name: &str, input: Value, session: Option<SessionEnvironment>) -> Result<String, String> {
         self.execute_call(name, input, session, None).await
     }
-    pub async fn execute_call(
-        &self,
-        name: &str,
-        input: Value,
-        session: Option<SessionEnvironment>,
-        call_id: Option<&str>,
-    ) -> Result<String, String> {
-        self.execute_call_in(name, input, session, call_id, None)
-            .await
+    pub async fn execute_call(&self, name: &str, input: Value, session: Option<SessionEnvironment>, call_id: Option<&str>) -> Result<String, String> {
+        self.execute_call_in(name, input, session, call_id, None).await
     }
 
     pub async fn execute_call_in(
@@ -194,33 +175,19 @@ impl<E: BashExecutor> ClaudeBash<E> {
         if let Some(key) = fields.keys().find(|k| {
             !matches!(
                 k.as_str(),
-                "command"
-                    | "description"
-                    | "timeout"
-                    | "run_in_background"
-                    | "dangerouslyDisableSandbox"
+                "command" | "description" | "timeout" | "run_in_background" | "dangerouslyDisableSandbox"
             )
         }) {
             return Err(format!("unsupported Bash option: {key}"));
         }
-        let opt_bool = |k: &str| {
-            fields
-                .get(k)
-                .map_or(Some(false), Value::as_bool)
-                .ok_or_else(|| format!("invalid {k}"))
-        };
+        let opt_bool = |k: &str| fields.get(k).map_or(Some(false), Value::as_bool).ok_or_else(|| format!("invalid {k}"));
         if opt_bool("dangerouslyDisableSandbox")? {
             return Err("this host does not authorize disabling the sandbox".into());
         }
         let background = opt_bool("run_in_background")?;
-        let command = fields
-            .get("command")
-            .and_then(Value::as_str)
-            .ok_or("missing or invalid command")?;
+        let command = fields.get("command").and_then(Value::as_str).ok_or("missing or invalid command")?;
         if command.trim().is_empty() || command.len() > MAX_COMMAND_BYTES {
-            return Err(format!(
-                "command must be nonblank and at most {MAX_COMMAND_BYTES} bytes"
-            ));
+            return Err(format!("command must be nonblank and at most {MAX_COMMAND_BYTES} bytes"));
         }
         let nested = call_id.is_some_and(|id| id.contains("/code-"));
         if !background
@@ -249,10 +216,7 @@ impl<E: BashExecutor> ClaudeBash<E> {
         } else {
             (DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
         };
-        let requested = fields
-            .get("timeout")
-            .map_or(Some(default), timeout_ms)
-            .ok_or("invalid timeout")?;
+        let requested = fields.get("timeout").map_or(Some(default), timeout_ms).ok_or("invalid timeout")?;
         if requested == 0 {
             return Err("timeout must be at least 1 millisecond".into());
         }
@@ -260,11 +224,7 @@ impl<E: BashExecutor> ClaudeBash<E> {
         let reduced = (requested > maximum && (nested || background)).then(|| {
             format!("The call asked for a timeout of {requested} ms, more than the maximum of {maximum} ms, so the command had the maximum.")
         });
-        let stream_bytes = if nested {
-            NESTED_STREAM_BYTES
-        } else {
-            MAX_STREAM_BYTES
-        };
+        let stream_bytes = if nested { NESTED_STREAM_BYTES } else { MAX_STREAM_BYTES };
         let request = BashRequest {
             command: command.to_owned(),
             description,
@@ -279,12 +239,7 @@ impl<E: BashExecutor> ClaudeBash<E> {
             .executor
             .execute_with_background(request, background)
             .await
-            .map_err(|e| {
-                format!(
-                    "command executor: {}",
-                    &e[..e.floor_char_boundary(MAX_STREAM_BYTES)]
-                )
-            })?;
+            .map_err(|e| format!("command executor: {}", &e[..e.floor_char_boundary(MAX_STREAM_BYTES)]))?;
         let (result, kept) = match execution {
             BashExecution::Completed(result) => (result, None),
             BashExecution::Cut {
@@ -303,9 +258,7 @@ impl<E: BashExecutor> ClaudeBash<E> {
         };
         let kept = kept.as_ref().map(|(file, bytes)| (file.as_str(), *bytes));
         let (stdout, stderr, truncated) = match kept.filter(|_| !nested) {
-            Some((file, bytes)) if result.exit_code == 0 => {
-                (persisted(&result.stdout, file, bytes), result.stderr, true)
-            }
+            Some((file, bytes)) if result.exit_code == 0 => (persisted(&result.stdout, file, bytes), result.stderr, true),
             Some(_) => (result.stdout, result.stderr, true),
             None => bounded_output(&result, stream_bytes, kept),
         };
@@ -314,11 +267,7 @@ impl<E: BashExecutor> ClaudeBash<E> {
 }
 
 #[must_use]
-pub fn bounded_output(
-    result: &BashResult,
-    stream_bytes: usize,
-    kept: Option<(&str, u64)>,
-) -> (String, String, bool) {
+pub fn bounded_output(result: &BashResult, stream_bytes: usize, kept: Option<(&str, u64)>) -> (String, String, bool) {
     let (stdout, stdout_cut) = cap_head_tail(&result.stdout, stream_bytes);
     let (stderr, stderr_cut) = cap_head_tail(&result.stderr, stream_bytes);
     let truncated = result.truncated || stdout_cut || stderr_cut;
@@ -336,23 +285,11 @@ fn with_cut_notice(stream: &str, text: &str, cut: bool, kept: Option<(&str, u64)
         return text.to_owned();
     }
     let rest = match kept {
-        Some((file, bytes)) => format!(
-            "the command printed {bytes} bytes in all, stdout and stderr together, and {file} holds them"
-        ),
-        None => {
-            "the rest was not kept, so send the command's output to a file and read it in parts"
-                .to_owned()
-        }
+        Some((file, bytes)) => format!("the command printed {bytes} bytes in all, stdout and stderr together, and {file} holds them"),
+        None => "the rest was not kept, so send the command's output to a file and read it in parts".to_owned(),
     };
-    let line = if text.is_empty() || text.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    format!(
-        "{text}{line}[{stream} cut after its first {} bytes: {rest}]\n",
-        text.len()
-    )
+    let line = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    format!("{text}{line}[{stream} cut after its first {} bytes: {rest}]\n", text.len())
 }
 
 fn persisted(output: &str, file: &str, bytes: u64) -> String {
@@ -386,25 +323,16 @@ fn leading_sleep(command: &str) -> Option<String> {
     if command[end..].starts_with('&') && !command[end..].starts_with("&&") {
         return None;
     }
-    let seconds = command[..end]
-        .trim()
-        .strip_prefix("sleep")?
-        .strip_prefix(char::is_whitespace)?
-        .trim();
+    let seconds = command[..end].trim().strip_prefix("sleep")?.strip_prefix(char::is_whitespace)?.trim();
     let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
-    if whole.is_empty()
-        || !whole.bytes().all(|b| b.is_ascii_digit())
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-    {
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let seconds: f64 = seconds.parse().ok()?;
     if seconds < BLOCKED_SLEEP_SECONDS {
         return None;
     }
-    let rest = command[end..]
-        .trim_start_matches(['&', '|', ';', '\n', ' ', '\t'])
-        .trim();
+    let rest = command[end..].trim_start_matches(['&', '|', ';', '\n', ' ', '\t']).trim();
     Some(if rest.is_empty() {
         format!("standalone sleep {seconds}")
     } else {
@@ -418,19 +346,13 @@ fn cap_head_tail(value: &str, max: usize) -> (Cow<'_, str>, bool) {
     }
     let marker_reserve = format!("\n...[truncated {} bytes]...\n", value.len()).len();
     if max <= marker_reserve + 8 {
-        return (
-            Cow::Borrowed(&value[..value.floor_char_boundary(max)]),
-            true,
-        );
+        return (Cow::Borrowed(&value[..value.floor_char_boundary(max)]), true);
     }
     let budget = max - marker_reserve;
     let head_end = value.floor_char_boundary(budget / 4);
     let tail_start = value.ceil_char_boundary(value.len().saturating_sub(budget - budget / 4));
     if head_end >= tail_start {
-        return (
-            Cow::Borrowed(&value[..value.floor_char_boundary(max)]),
-            true,
-        );
+        return (Cow::Borrowed(&value[..value.floor_char_boundary(max)]), true);
     }
     let mut out = String::with_capacity(head_end + (value.len() - tail_start) + marker_reserve);
     out.push_str(&value[..head_end]);

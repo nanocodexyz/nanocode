@@ -7,28 +7,27 @@ const BYTES_PER_TOKEN: usize = 4;
 const SELECTED_BYTES_PER_TOKEN: u64 = 128;
 const ALLOW_LARGE_BYTES_PER_TOKEN: u64 = 3;
 const TRUNCATED: &str = "[Truncated: PARTIAL view \u{2014} ";
-const USE_OFFSET_LIMIT: &str = "Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.";
+const USE_OFFSET_LIMIT: &str =
+    "Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.";
 const FITS_WITH_ALLOW_LARGE: &str = " To read it anyway, up to what still fits in your context, call Read again with allow_large: true \u{2014} only if you genuinely need all of it or the user asked for the whole file.";
-const TOO_LARGE_FOR_ROOM: &str = " Even with allow_large, this is more than fits in the context you have left this turn (other large reads in the same turn share that room).";
-const ALLOW_LARGE_UNAVAILABLE: &str =
-    " allow_large is not available where this read runs; read it in parts with offset and limit.";
+const TOO_LARGE_FOR_ROOM: &str =
+    " Even with allow_large, this is more than fits in the context you have left this turn (other large reads in the same turn share that room).";
+const ALLOW_LARGE_UNAVAILABLE: &str = " allow_large is not available where this read runs; read it in parts with offset and limit.";
 const UNCHANGED: &str = "No changes to make: old_string and new_string are exactly the same.";
-const FILE_STATE: &str =
-    " (file state is current in your context \u{2014} no need to Read it back)";
+const FILE_STATE: &str = " (file state is current in your context \u{2014} no need to Read it back)";
 const STALE: &str = " (note: the file had been modified on disk since you last read it \u{2014} the edit applied cleanly, but the file contains other changes not in your context. Read it before edits that depend on surrounding content.)";
 pub const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
-pub const MODIFIED_SINCE_READ: &str = "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.";
+pub const MODIFIED_SINCE_READ: &str =
+    "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.";
 pub const NOT_READ: &str = "File has not been read yet. Read it first before writing to it.";
 
 const BINARY_EXTENSIONS: [&str; 87] = [
-    ".ico", ".tiff", ".tif", ".mp4", ".mov", ".avi", ".mkv", ".webm", ".wmv", ".flv", ".m4v",
-    ".mpeg", ".mpg", ".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".wma", ".aiff", ".opus",
-    ".zip", ".tar", ".gz", ".bz2", ".7z", ".rar", ".xz", ".z", ".tgz", ".iso", ".exe", ".dll",
-    ".so", ".dylib", ".bin", ".o", ".a", ".obj", ".lib", ".app", ".msi", ".deb", ".rpm", ".doc",
-    ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".ttf", ".otf", ".woff",
-    ".woff2", ".eot", ".pyc", ".pyo", ".class", ".jar", ".war", ".ear", ".node", ".wasm", ".rlib",
-    ".sqlite", ".sqlite3", ".db", ".mdb", ".idx", ".psd", ".ai", ".eps", ".sketch", ".fig", ".xd",
-    ".blend", ".3ds", ".max", ".swf", ".fla", ".lockb", ".dat", ".data",
+    ".ico", ".tiff", ".tif", ".mp4", ".mov", ".avi", ".mkv", ".webm", ".wmv", ".flv", ".m4v", ".mpeg", ".mpg", ".mp3", ".wav", ".ogg", ".flac",
+    ".aac", ".m4a", ".wma", ".aiff", ".opus", ".zip", ".tar", ".gz", ".bz2", ".7z", ".rar", ".xz", ".z", ".tgz", ".iso", ".exe", ".dll", ".so",
+    ".dylib", ".bin", ".o", ".a", ".obj", ".lib", ".app", ".msi", ".deb", ".rpm", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods",
+    ".odp", ".ttf", ".otf", ".woff", ".woff2", ".eot", ".pyc", ".pyo", ".class", ".jar", ".war", ".ear", ".node", ".wasm", ".rlib", ".sqlite",
+    ".sqlite3", ".db", ".mdb", ".idx", ".psd", ".ai", ".eps", ".sketch", ".fig", ".xd", ".blend", ".3ds", ".max", ".swf", ".fla", ".lockb", ".dat",
+    ".data",
 ];
 
 const READS_FIRST: &str = "claude-fable-5-1:00 claude-fable-5:00 claude-mythos-5-1:00 claude-mythos-5:00 claude-opus-5-5:00 claude-opus-5:00 claude-opus-4-8:00 claude-opus-4-7:00 claude-opus-4-6:01 claude-opus-4-5:01 claude-opus-4-1:01 claude-opus-4:11 claude-sonnet-5-5:00 claude-sonnet-5:00 claude-sonnet-4-6:00 claude-sonnet-4-5:01 claude-sonnet-4:11 claude-haiku-5-5:00 claude-haiku-4-5:01 claude-3-7-sonnet:01 claude-3-5-sonnet:01 claude-3-5-haiku:01";
@@ -40,16 +39,13 @@ struct ReadLimits {
 }
 
 pub(crate) fn size_text(bytes: u64) -> String {
-    let fmt = |v: f64, unit: &str| format!("{}{unit}", format!("{v:.1}").trim_end_matches(".0"));
+    let f = |v: f64, u: &str| format!("{}{u}", format!("{v:.1}").trim_end_matches(".0"));
     let kb = bytes as f64 / 1024.0;
-    if kb < 1.0 {
-        format!("{bytes} bytes")
-    } else if kb < 1024.0 {
-        fmt(kb, "KB")
-    } else if kb < 1024.0 * 1024.0 {
-        fmt(kb / 1024.0, "MB")
-    } else {
-        fmt(kb / (1024.0 * 1024.0), "GB")
+    match kb {
+        _ if kb < 1.0 => format!("{bytes} bytes"),
+        _ if kb < 1024.0 => f(kb, "KB"),
+        _ if kb < 1_048_576.0 => f(kb / 1024.0, "MB"),
+        _ => f(kb / 1_048_576.0, "GB"),
     }
 }
 
@@ -58,22 +54,12 @@ pub fn pdf_read(path: &Path, bytes: &[u8]) -> Result<String, String> {
         return Err(format!("PDF file is empty: {}", path.display()));
     }
     if bytes.len() as u64 > MAX_PDF_BYTES {
-        return Err(format!(
-            "PDF file exceeds maximum allowed size of {}.",
-            size_text(MAX_PDF_BYTES)
-        ));
+        return Err(format!("PDF exceeds {} limit.", size_text(MAX_PDF_BYTES)));
     }
     if !bytes.starts_with(b"%PDF-") {
-        return Err(format!(
-            "File is not a valid PDF (missing %PDF- header): {}",
-            path.display()
-        ));
+        return Err(format!("Not a valid PDF (no %PDF- header): {}", path.display()));
     }
-    Ok(format!(
-        "PDF file read: {} ({})",
-        path.display(),
-        size_text(bytes.len() as u64)
-    ))
+    Ok(format!("PDF file read: {} ({})", path.display(), size_text(bytes.len() as u64)))
 }
 
 pub fn read<I: Iterator<Item = Result<String, String>>>(
@@ -102,10 +88,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
         .map(|v| v.as_u64().ok_or("invalid limit"))
         .transpose()?
         .filter(|&n| n > 0);
-    let opted = input
-        .get("allow_large")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let opted = input.get("allow_large").and_then(Value::as_bool).unwrap_or(false);
     let defaults = ReadLimits {
         bytes: MAX_READ_BYTES,
         tokens: MAX_READ_TOKENS,
@@ -139,12 +122,8 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
             hint(Some(size), None)
         ));
     }
-    let max_selected = (MAX_READ_TOKENS as u64 * SELECTED_BYTES_PER_TOKEN)
-        .max(raised.filter(|_| opted).map_or(0, |r| r.bytes));
-    let (start, end) = (
-        offset.saturating_sub(1),
-        limit.map(|l| offset.saturating_sub(1).saturating_add(l)),
-    );
+    let max_selected = (MAX_READ_TOKENS as u64 * SELECTED_BYTES_PER_TOKEN).max(raised.filter(|_| opted).map_or(0, |r| r.bytes));
+    let (start, end) = (offset.saturating_sub(1), limit.map(|l| offset.saturating_sub(1).saturating_add(l)));
     let (mut lines, mut selected, mut total) = (Vec::new(), 0_u64, 0_u64);
     for line in open()? {
         let mut line = line?;
@@ -179,18 +158,13 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
         }
         let cap = MAX_READ_TOKENS;
         let reason = if opted && limits.tokens > cap {
-            format!(
-                "allow_large had room for {} tokens this turn",
-                limits.tokens
-            )
+            format!("allow_large had room for {} tokens this turn", limits.tokens)
         } else {
             format!("cap {cap}")
         };
         let per_token = (text.len() as f64 / tokens.max(1) as f64).max(0.5);
         let fits = |s: &str| s.len() as f64 / per_token <= cap as f64;
-        let mut count = ((lines.len() as f64 * cap as f64 / tokens.max(1) as f64 * 0.85).floor()
-            as usize)
-            .clamp(1, lines.len().max(1));
+        let mut count = ((lines.len() as f64 * cap as f64 / tokens.max(1) as f64 * 0.85).floor() as usize).clamp(1, lines.len().max(1));
         let mut page = lines[..count.min(lines.len())].join("\n");
         for _ in 0..6 {
             if fits(&page) || count <= 1 {
@@ -233,8 +207,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
             .collect::<Vec<_>>()
             .join("\n")
     } else if shown >= 1 || total == 0 {
-        "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>"
-            .to_owned()
+        "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>".to_owned()
     } else {
         format!(
             "<system-reminder>Warning: the file exists but is shorter than the provided offset ({first}). The file has {total} lines.</system-reminder>"
@@ -256,10 +229,7 @@ pub fn binary(file_path: &str) -> Option<String> {
 }
 
 pub fn definitions() -> Vec<Value> {
-    ["Read", "Edit", "Write"]
-        .into_iter()
-        .map(crate::upstream::tool_value)
-        .collect()
+    ["Read", "Edit", "Write"].into_iter().map(crate::upstream::tool_value).collect()
 }
 
 pub fn check(name: &str, input: &Value) -> Result<(), String> {
@@ -269,9 +239,7 @@ pub fn check(name: &str, input: &Value) -> Result<(), String> {
         "Edit" => &["file_path", "old_string", "new_string", "replace_all"],
         _ => return Err(format!("unknown workspace tool: {name}")),
     };
-    let fields = input
-        .as_object()
-        .ok_or("workspace input must be an object")?;
+    let fields = input.as_object().ok_or("workspace input must be an object")?;
     if let Some(key) = fields.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(format!("unsupported {name} option: {key}"));
     }
@@ -286,12 +254,7 @@ pub struct Edit<'a> {
 
 impl<'a> Edit<'a> {
     pub fn parse(input: &'a Value) -> Result<Self, String> {
-        let field = |k: &str| {
-            input
-                .get(k)
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("missing or invalid {k}"))
-        };
+        let field = |k: &str| input.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing or invalid {k}"));
         Ok(Self {
             old: field("old_string")?,
             new: field("new_string")?,
@@ -371,12 +334,7 @@ impl<'a> Edit<'a> {
         Some((updated, spans.len()))
     }
 
-    fn replace_exact(
-        &self,
-        content: &str,
-        old: &str,
-        new: &str,
-    ) -> Result<(String, usize), String> {
+    fn replace_exact(&self, content: &str, old: &str, new: &str) -> Result<(String, usize), String> {
         let count = content.matches(old).count();
         if count == 0 {
             let mut msg = format!("String to replace not found in file.\nString: {}", self.old);
@@ -391,14 +349,7 @@ impl<'a> Edit<'a> {
                 self.old
             ));
         }
-        Ok((
-            if self.replace_all {
-                content.replace(old, new)
-            } else {
-                content.replacen(old, new, 1)
-            },
-            count,
-        ))
+        Ok((content.replacen(old, new, if self.replace_all { count } else { 1 }), count))
     }
 }
 
@@ -422,10 +373,7 @@ fn quoted<'c>(content: &'c str, old: &str) -> Option<&'c str> {
         return None;
     }
     let start = normalized.get(..normalized.find(&wanted)?)?.chars().count();
-    let mut offsets = content
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain([content.len()]);
+    let mut offsets = content.char_indices().map(|(i, _)| i).chain([content.len()]);
     let begin = offsets.nth(start)?;
     let end = offsets.nth(old.chars().count() - 1)?;
     content.get(begin..end)
@@ -449,21 +397,14 @@ const fn fuzzy_char(ch: char) -> char {
 }
 
 fn normalize_fuzzy_mapped(text: &str) -> (String, Vec<(usize, usize)>) {
-    let (mut norm, mut spans, mut offset) = (
-        String::with_capacity(text.len()),
-        Vec::with_capacity(text.len()),
-        0,
-    );
+    let (mut norm, mut spans, mut offset) = (String::with_capacity(text.len()), Vec::with_capacity(text.len()), 0);
     for seg in text.split_inclusive('\n') {
         let (raw, has_nl) = seg.strip_suffix('\n').map_or((seg, false), |s| (s, true));
         let body = raw.strip_suffix('\r').unwrap_or(raw);
         for (rel, ch) in body.trim_end_matches(is_horizontal_space).char_indices() {
             let before = norm.len();
             norm.push(fuzzy_char(ch));
-            spans.resize(
-                spans.len() + norm.len() - before,
-                (offset + rel, offset + rel + ch.len_utf8()),
-            );
+            spans.resize(spans.len() + norm.len() - before, (offset + rel, offset + rel + ch.len_utf8()));
         }
         if has_nl {
             norm.push('\n');
@@ -485,11 +426,7 @@ fn line_tokens(line: &str) -> Vec<String> {
         }
         tokens
     };
-    let tokens = collect(
-        &mut line
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .filter(|p| !p.is_empty()),
-    );
+    let tokens = collect(&mut line.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|p| !p.is_empty()));
     if !tokens.is_empty() {
         tokens
     } else {
@@ -513,17 +450,9 @@ fn nearest_excerpt(content: &str, old: &str) -> Option<String> {
             let overlap = target.iter().filter(|t| tokens.contains(t)).count();
             (overlap > 0).then_some((i, overlap))
         })
-        .fold(None, |best: Option<(usize, usize)>, item| {
-            if best.is_none_or(|(_, s)| item.1 > s) {
-                Some(item)
-            } else {
-                best
-            }
-        })?;
+        .max_by_key(|&(_, score)| score)?;
     let window = MAX_LINES.min(lines.len());
-    let start = best_idx
-        .saturating_sub(2)
-        .min(lines.len().saturating_sub(window));
+    let start = best_idx.saturating_sub(2).min(lines.len().saturating_sub(window));
     let mut excerpt = lines[start..(start + window).min(lines.len())]
         .iter()
         .enumerate()
@@ -531,10 +460,7 @@ fn nearest_excerpt(content: &str, old: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join("\n");
     if excerpt.chars().count() > MAX_CHARS {
-        let cut = excerpt
-            .char_indices()
-            .nth(MAX_CHARS - 3)
-            .map_or(excerpt.len(), |(i, _)| i);
+        let cut = excerpt.char_indices().nth(MAX_CHARS - 3).map_or(excerpt.len(), |(i, _)| i);
         excerpt.truncate(cut);
         excerpt.push_str("...");
     }
@@ -554,9 +480,7 @@ pub fn reads_first(model: &str) -> bool {
                     return true;
                 }
                 let rest = &model.as_bytes()[at + name.len()..];
-                !(rest.first() == Some(&b'-')
-                    && rest.get(1).is_some_and(u8::is_ascii_digit)
-                    && !rest.get(2).is_some_and(u8::is_ascii_digit))
+                !(rest.first() == Some(&b'-') && rest.get(1).is_some_and(u8::is_ascii_digit) && !rest.get(2).is_some_and(u8::is_ascii_digit))
             })
         })
         .is_some_and(|(_, flags)| flags.as_bytes()[1] == b'1')
@@ -582,9 +506,7 @@ pub fn edited_with(shown: &str, replace_all: bool, known: Known) -> String {
         Known::Stale => STALE,
     };
     if replace_all {
-        format!(
-            "The file {shown} has been updated. All occurrences were successfully replaced.{note}"
-        )
+        format!("The file {shown} has been updated. All occurrences were successfully replaced.{note}")
     } else {
         format!("The file {shown} has been updated successfully.{note}")
     }

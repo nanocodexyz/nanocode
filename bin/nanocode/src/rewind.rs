@@ -1,20 +1,16 @@
+use crate::app::{App, AppEvent, Overlay, PickerPurpose, Ready, TurnState, apply_tier};
 use nanocode::{ForkRequest, TurnResult};
 use nanocode_tui::picker::{Picker, PickerItem};
-
-use crate::app::{App, AppEvent, Overlay, PickerPurpose, Ready, TurnState, apply_tier};
-
 #[derive(Clone)]
 pub enum Before {
     Start,
     Turn(TurnResult),
 }
-
 #[derive(Clone)]
 pub struct Rewind {
     pub text: String,
     pub before: Before,
 }
-
 impl App {
     pub(crate) fn open_rewind(&mut self) {
         if self.rewinds.is_empty() {
@@ -22,16 +18,11 @@ impl App {
             return;
         }
         let rewinds: Vec<_> = self.rewinds.iter().rev().cloned().collect();
-        let items = rewinds
-            .iter()
-            .map(|r| PickerItem::choice(r.text.replace('\n', " ⏎ ")))
-            .collect();
-        let picker = Picker::new("Rewind to before", items).footer(
-            "enter forks the session before that prompt and puts it in the composer · esc cancel",
-        );
+        let items = rewinds.iter().map(|r| PickerItem::choice(r.text.replace('\n', " ⏎ "))).collect();
+        let picker =
+            Picker::new("Rewind to before", items).footer("enter forks the session before that prompt and puts it in the composer · esc cancel");
         self.overlay = Some(Overlay::Picker(PickerPurpose::Rewind(rewinds), picker));
     }
-
     pub(crate) fn rewind(&mut self, rewind: Rewind) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "rewind", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
         if !matches!(self.turn, TurnState::Idle) || self.starting {
@@ -72,10 +63,7 @@ impl App {
                     }
                 };
                 Ok::<_, crate::host::Error>(Ready {
-                    notice: format!(
-                        "rewound into session {} · the earlier one stays under /resume",
-                        agent.session_id()
-                    ),
+                    notice: format!("rewound into session {} · the earlier one stays under /resume", agent.session_id()),
                     agent,
                     events,
                     model,

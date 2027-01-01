@@ -26,11 +26,7 @@ pub type BodyParts = Pin<Box<dyn Stream<Item = Result<BodyPart, Error>> + Send>>
 pub type BodyParts = Pin<Box<dyn Stream<Item = Result<BodyPart, Error>>>>;
 
 pub trait Layer: Send + Sync + 'static {
-    fn send<'a>(
-        &'a self,
-        request: Request,
-        next: Next<'a>,
-    ) -> BoxFuture<'a, Result<Response, Error>>;
+    fn send<'a>(&'a self, request: Request, next: Next<'a>) -> BoxFuture<'a, Result<Response, Error>>;
 }
 
 pub trait Sender: Send + Sync {
@@ -194,12 +190,7 @@ pub trait BodySource: MaybeSend + MaybeSync + 'static {
     fn open(&self) -> BodyChunks;
 
     fn open_parts(&self) -> BodyParts {
-        Box::pin(self.open().map(|c| {
-            c.map(|bytes| BodyPart {
-                bytes,
-                cache_id: None,
-            })
-        }))
+        Box::pin(self.open().map(|c| c.map(|bytes| BodyPart { bytes, cache_id: None })))
     }
 }
 
@@ -251,9 +242,7 @@ impl RequestBody {
     #[must_use]
     pub fn open(&self) -> BodyChunks {
         match &self.0 {
-            BodyKind::Bytes(b) => Box::pin(nanocode_sync::stream::iter(
-                (!b.is_empty()).then(|| Ok(b.clone())),
-            )),
+            BodyKind::Bytes(b) => Box::pin(nanocode_sync::stream::iter((!b.is_empty()).then(|| Ok(b.clone())))),
             BodyKind::Source(s) => s.open(),
         }
     }
@@ -261,14 +250,12 @@ impl RequestBody {
     #[must_use]
     pub fn open_parts(&self) -> BodyParts {
         match &self.0 {
-            BodyKind::Bytes(b) => {
-                Box::pin(nanocode_sync::stream::iter((!b.is_empty()).then(|| {
-                    Ok(BodyPart {
-                        bytes: b.clone(),
-                        cache_id: None,
-                    })
-                })))
-            }
+            BodyKind::Bytes(b) => Box::pin(nanocode_sync::stream::iter((!b.is_empty()).then(|| {
+                Ok(BodyPart {
+                    bytes: b.clone(),
+                    cache_id: None,
+                })
+            }))),
             BodyKind::Source(s) => s.open_parts(),
         }
     }
@@ -278,17 +265,13 @@ impl RequestBody {
             return Ok(b.clone());
         }
         let length = self.length();
-        let cap = usize::try_from(length)
-            .map_err(|e| Error::new(format!("a {length}-byte request body: {e}")))?;
+        let cap = usize::try_from(length).map_err(|e| Error::new(format!("a {length}-byte request body: {e}")))?;
         let mut out = Vec::with_capacity(cap);
         let mut chunks = self.open();
         while let Some(chunk) = chunks.next().await {
             out.extend_from_slice(&chunk?);
             if out.len() > cap {
-                return Err(Error::new(format!(
-                    "the request body source yielded more than its {length} bytes"
-                ))
-                .unsent(true));
+                return Err(Error::new(format!("the request body source yielded more than its {length} bytes")).unsent(true));
             }
         }
         if out.len() != cap {
@@ -299,18 +282,14 @@ impl RequestBody {
 
     pub async fn head(&self, bytes_max: u64) -> Result<Bytes, Error> {
         let length = self.length();
-        let wanted = usize::try_from(bytes_max.min(length))
-            .map_err(|e| Error::new(format!("a {length}-byte request body: {e}")))?;
+        let wanted = usize::try_from(bytes_max.min(length)).map_err(|e| Error::new(format!("a {length}-byte request body: {e}")))?;
         if let BodyKind::Bytes(b) = &self.0 {
             return Ok(b.slice(..wanted));
         }
         let mut head = Vec::with_capacity(wanted);
         let mut chunks = self.open();
         while head.len() < wanted {
-            let chunk = chunks
-                .next()
-                .await
-                .ok_or_else(|| short(length, head.len() as u64))??;
+            let chunk = chunks.next().await.ok_or_else(|| short(length, head.len() as u64))??;
             let room = wanted - head.len();
             head.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
         }
@@ -319,10 +298,7 @@ impl RequestBody {
 }
 
 fn short(length: u64, read: u64) -> Error {
-    Error::new(format!(
-        "the request body source ended after {read} of its {length} bytes"
-    ))
-    .unsent(true)
+    Error::new(format!("the request body source ended after {read} of its {length} bytes")).unsent(true)
 }
 
 impl Default for RequestBody {
@@ -335,10 +311,7 @@ impl fmt::Debug for RequestBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             BodyKind::Bytes(b) => f.debug_tuple("RequestBody").field(&b.len()).finish(),
-            BodyKind::Source(s) => f
-                .debug_struct("RequestBody")
-                .field("source", &s.length())
-                .finish(),
+            BodyKind::Source(s) => f.debug_struct("RequestBody").field("source", &s.length()).finish(),
         }
     }
 }
@@ -460,8 +433,7 @@ pub mod retry {
 
     #[must_use]
     pub fn patient_delay(delay: Duration, waited: Duration, retries_left: u32) -> Duration {
-        let share =
-            PATIENCE.saturating_sub(waited) / 2_u32.checked_pow(retries_left).unwrap_or(u32::MAX);
+        let share = PATIENCE.saturating_sub(waited) / 2_u32.checked_pow(retries_left).unwrap_or(u32::MAX);
         delay.max(share)
     }
 
@@ -528,8 +500,7 @@ pub mod retry {
     }
 
     fn transient_body(status: u16, body: &str) -> bool {
-        (status == 401 && is_transient_auth_401(body))
-            || (status == 403 && is_cloudflare_waf_html(body))
+        (status == 401 && is_transient_auth_401(body)) || (status == 403 && is_cloudflare_waf_html(body))
     }
 
     #[must_use]
@@ -570,13 +541,7 @@ pub mod retry {
 
     #[must_use]
     pub fn retry_after_ms(headers: &HeaderMap) -> Option<Duration> {
-        let ms: f64 = headers
-            .get(RETRY_AFTER_MS)?
-            .to_str()
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
+        let ms: f64 = headers.get(RETRY_AFTER_MS)?.to_str().ok()?.trim().parse().ok()?;
         Duration::try_from_secs_f64(ms / 1000.0).ok()
     }
 }

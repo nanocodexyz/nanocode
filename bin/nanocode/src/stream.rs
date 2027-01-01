@@ -1,20 +1,17 @@
+use nanocode::agent::events::{AgentEvent, AgentEventKind, TextDeltaRef};
+use serde::Deserialize;
+use serde_json::Value;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io::{self, Write},
 };
-
-use nanocode::agent::events::{AgentEvent, AgentEventKind, TextDeltaRef};
-use serde::Deserialize;
-use serde_json::Value;
-
 #[derive(Eq, PartialEq)]
 enum Block {
     Reasoning(u64),
     Answer(String),
     Notice,
 }
-
 #[derive(Default, Deserialize)]
 struct Payload<'a> {
     #[serde(default, borrow)]
@@ -30,7 +27,6 @@ struct Payload<'a> {
     #[serde(default)]
     observational: Option<Value>,
 }
-
 impl Payload<'_> {
     fn key(&self) -> Cow<'_, str> {
         match (&self.item_id, self.model_call_index) {
@@ -40,13 +36,11 @@ impl Payload<'_> {
         }
     }
 }
-
 struct Pipe {
     call: Option<u64>,
     written: Vec<u8>,
     replay: Option<(Vec<u8>, usize)>,
 }
-
 pub struct Printer<O> {
     answers: O,
     pipe: Option<Pipe>,
@@ -56,7 +50,6 @@ pub struct Printer<O> {
     streamed: HashSet<String>,
     calls: HashMap<String, Option<u64>>,
 }
-
 impl<O: Write> Printer<O> {
     pub fn new(answers: O, terminal: bool) -> Self {
         Self {
@@ -73,7 +66,6 @@ impl<O: Write> Printer<O> {
             calls: HashMap::new(),
         }
     }
-
     pub fn flush(&mut self) -> io::Result<()> {
         if !self.notices.is_empty() {
             let mut stderr = io::stderr().lock();
@@ -83,12 +75,10 @@ impl<O: Write> Printer<O> {
         }
         self.answers.flush()
     }
-
     pub fn event(&mut self, event: &AgentEvent, delta: Option<TextDeltaRef<'_>>) -> io::Result<()> {
         match event.kind {
             AgentEventKind::ModelAttemptRetrying => {
-                let payload =
-                    serde_json::from_str::<Value>(event.payload.get()).unwrap_or_default();
+                let payload = serde_json::from_str::<Value>(event.payload.get()).unwrap_or_default();
                 return self.retrying(&payload);
             }
             AgentEventKind::ReasoningSummaryDelta
@@ -109,42 +99,29 @@ impl<O: Write> Printer<O> {
         };
         let text = payload.text.as_deref().unwrap_or_default();
         match event.kind {
-            AgentEventKind::ReasoningSummaryDelta => self.write(
-                Block::Reasoning(payload.model_call_index.unwrap_or_default()),
-                text,
-            ),
+            AgentEventKind::ReasoningSummaryDelta => self.write(Block::Reasoning(payload.model_call_index.unwrap_or_default()), text),
             AgentEventKind::AssistantDelta => {
                 let key = payload.key();
                 if !self.calls.contains_key(&*key) {
-                    self.calls
-                        .insert(key.clone().into_owned(), payload.model_call_index);
+                    self.calls.insert(key.clone().into_owned(), payload.model_call_index);
                 }
                 self.answer(&key, payload.model_call_index, text)
             }
             AgentEventKind::AssistantMessage if !self.streamed.contains(&*payload.key()) => {
                 self.answer(&payload.key(), payload.model_call_index, text)
             }
-            AgentEventKind::ToolCall => {
-                self.notice(&format!("· {}", payload.tool.as_deref().unwrap_or("tool")))
-            }
-            AgentEventKind::RunError if payload.observational == Some(Value::Bool(true)) => self
-                .notice(&format!(
-                    "warning: {}",
-                    payload
-                        .error
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                )),
+            AgentEventKind::ToolCall => self.notice(&format!("· {}", payload.tool.as_deref().unwrap_or("tool"))),
+            AgentEventKind::RunError if payload.observational == Some(Value::Bool(true)) => self.notice(&format!(
+                "warning: {}",
+                payload.error.as_ref().and_then(Value::as_str).unwrap_or_default()
+            )),
             _ => Ok(()),
         }
     }
-
     pub fn json(&mut self, event: &AgentEvent) -> io::Result<()> {
         serde_json::to_writer(&mut self.answers, event)?;
         self.answers.write_all(b"\n")
     }
-
     pub fn finish(mut self, final_message: &str) -> io::Result<()> {
         self.close()?;
         self.settle()?;
@@ -153,7 +130,6 @@ impl<O: Write> Printer<O> {
         }
         self.flush()
     }
-
     fn retrying(&mut self, payload: &Value) -> io::Result<()> {
         let call = payload["model_call_index"].as_u64();
         let mut shown = false;
@@ -167,10 +143,7 @@ impl<O: Write> Printer<O> {
         let notice = crate::events::retry_notice(payload);
         if let Some(pipe) = &mut self.pipe {
             if pipe.call == call {
-                let prev = pipe
-                    .replay
-                    .take()
-                    .map_or_else(|| std::mem::take(&mut pipe.written), |(s, _)| s);
+                let prev = pipe.replay.take().map_or_else(|| std::mem::take(&mut pipe.written), |(s, _)| s);
                 pipe.written.clear();
                 if !prev.is_empty() {
                     pipe.replay = Some((prev, 0));
@@ -182,14 +155,9 @@ impl<O: Write> Printer<O> {
             }
             return self.notice(&format!("nanocode: {notice}"));
         }
-        let suffix = if shown {
-            "; the partial reply above is discarded"
-        } else {
-            ""
-        };
+        let suffix = if shown { "; the partial reply above is discarded" } else { "" };
         self.notice(&format!("nanocode: {notice}{suffix}"))
     }
-
     fn answer(&mut self, key: &str, call: Option<u64>, text: &str) -> io::Result<()> {
         if text.is_empty() {
             return Ok(());
@@ -210,7 +178,6 @@ impl<O: Write> Printer<O> {
         }
         self.write(Block::Answer(key.to_owned()), text)
     }
-
     fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
         let Some(pipe) = &mut self.pipe else {
             return self.answers.write_all(bytes);
@@ -231,10 +198,8 @@ impl<O: Write> Printer<O> {
             self.diverge()
         }
     }
-
     fn settle(&mut self) -> io::Result<()> {
-        if matches!(self.pipe.as_ref().and_then(|p| p.replay.as_ref()), Some((s, m)) if *m < s.len())
-        {
+        if matches!(self.pipe.as_ref().and_then(|p| p.replay.as_ref()), Some((s, m)) if *m < s.len()) {
             return self.diverge();
         }
         if let Some(pipe) = &mut self.pipe {
@@ -242,28 +207,21 @@ impl<O: Write> Printer<O> {
         }
         Ok(())
     }
-
     fn diverge(&mut self) -> io::Result<()> {
         let Some(pipe) = &mut self.pipe else {
             return Ok(());
         };
-        if pipe
-            .replay
-            .take()
-            .is_some_and(|(shown, _)| !shown.ends_with(b"\n"))
-        {
+        if pipe.replay.take().is_some_and(|(shown, _)| !shown.ends_with(b"\n")) {
             self.answers.write_all(b"\n")?;
         }
-        self.answers.write_all(
-            b"--- nanocode: retried reply; the partial reply above is discarded ---\n",
-        )?;
+        self.answers
+            .write_all(b"--- nanocode: retried reply; the partial reply above is discarded ---\n")?;
         self.answers.write_all(&pipe.written)?;
         writeln!(
             self.notices,
             "nanocode: the retried reply differs from the partial reply above, so it follows a separator line in full"
         )
     }
-
     fn write(&mut self, block: Block, text: &str) -> io::Result<()> {
         if text.is_empty() {
             return Ok(());
@@ -280,13 +238,11 @@ impl<O: Write> Printer<O> {
         self.open = !text.ends_with('\n');
         Ok(())
     }
-
     fn notice(&mut self, line: &str) -> io::Result<()> {
         self.close()?;
         self.block = Some(Block::Notice);
         writeln!(self.notices, "{line}")
     }
-
     fn close(&mut self) -> io::Result<()> {
         match self.block {
             Some(Block::Reasoning(_)) => {

@@ -19,16 +19,7 @@ impl Error for InvalidUri {}
 
 const fn uri_char(byte: u8) -> u8 {
     match byte {
-        b'!'
-        | b'#'
-        | b'$'
-        | b'&'..=b';'
-        | b'='
-        | b'?'..=b'['
-        | b']'
-        | b'_'
-        | b'a'..=b'z'
-        | b'~' => byte,
+        b'!' | b'#' | b'$' | b'&'..=b';' | b'=' | b'?'..=b'[' | b']' | b'_' | b'a'..=b'z' | b'~' => byte,
         _ => 0,
     }
 }
@@ -109,13 +100,9 @@ fn scheme_prefix(source: &[u8]) -> Result<(Option<Scheme>, &[u8]), InvalidUri> {
                 if at > SCHEME_LENGTH_MAX {
                     return Err(InvalidUri("scheme too long"));
                 }
-                return Ok((
-                    Some(Scheme(Cow::Owned(ascii(&source[..at]).into()))),
-                    &source[at + 3..],
-                ));
+                return Ok((Some(Scheme(Cow::Owned(ascii(&source[..at]).into()))), &source[at + 3..]));
             }
-            if !matches!(byte, b'+' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'~')
-            {
+            if !matches!(byte, b'+' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'~') {
                 break;
             }
         }
@@ -169,9 +156,7 @@ impl Authority {
         if authority_end(source)? != source.len() {
             return Err(InvalidUri("invalid uri character"));
         }
-        Ok(Self {
-            data: ascii(source),
-        })
+        Ok(Self { data: ascii(source) })
     }
 
     pub fn from_static(source: &'static str) -> Self {
@@ -179,20 +164,11 @@ impl Authority {
     }
 
     pub fn host(&self) -> &str {
-        let host_port = self
-            .data
-            .rsplit('@')
-            .next()
-            .expect("rsplit yields at least one part");
+        let host_port = self.data.rsplit('@').next().expect("rsplit yields at least one part");
         if host_port.starts_with('[') {
-            &host_port[..=host_port
-                .find(']')
-                .expect("a parsed authority closes its bracket")]
+            &host_port[..=host_port.find(']').expect("a parsed authority closes its bracket")]
         } else {
-            host_port
-                .split(':')
-                .next()
-                .expect("split yields at least one part")
+            host_port.split(':').next().expect("split yields at least one part")
         }
     }
 
@@ -340,8 +316,7 @@ fn scan_path_and_query(source: &[u8]) -> Result<(u16, Option<usize>), InvalidUri
 impl PathAndQuery {
     fn parse(source: &[u8]) -> Result<Self, InvalidUri> {
         let (query, fragment) = scan_path_and_query(source)?;
-        let data = str::from_utf8(&source[..fragment.unwrap_or(source.len())])
-            .map_err(|_| InvalidUri("invalid uri character"))?;
+        let data = str::from_utf8(&source[..fragment.unwrap_or(source.len())]).map_err(|_| InvalidUri("invalid uri character"))?;
         Ok(Self {
             data: Box::from(data),
             query,
@@ -373,11 +348,7 @@ impl PathAndQuery {
     }
 
     pub fn as_str(&self) -> &str {
-        if self.data.is_empty() {
-            "/"
-        } else {
-            &self.data
-        }
+        if self.data.is_empty() { "/" } else { &self.data }
     }
 }
 
@@ -423,8 +394,7 @@ pub struct Uri {
 
 impl Uri {
     pub fn from_static(source: &'static str) -> Self {
-        Self::parse(source.as_bytes())
-            .unwrap_or_else(|e| panic!("static str is not valid URI: {e}"))
+        Self::parse(source.as_bytes()).unwrap_or_else(|e| panic!("static str is not valid URI: {e}"))
     }
 
     fn parse(source: &[u8]) -> Result<Self, InvalidUri> {
@@ -455,9 +425,7 @@ impl Uri {
         };
         Ok(Self {
             scheme,
-            authority: Authority {
-                data: ascii(&rest[..end]),
-            },
+            authority: Authority { data: ascii(&rest[..end]) },
             path_and_query,
         })
     }
@@ -531,9 +499,7 @@ impl From<PathAndQuery> for Uri {
     fn from(path_and_query: PathAndQuery) -> Self {
         Self {
             scheme: None,
-            authority: Authority {
-                data: Box::default(),
-            },
+            authority: Authority { data: Box::default() },
             path_and_query,
         }
     }
@@ -541,10 +507,7 @@ impl From<PathAndQuery> for Uri {
 
 impl PartialEq for Uri {
     fn eq(&self, other: &Self) -> bool {
-        self.scheme() == other.scheme()
-            && self.authority() == other.authority()
-            && self.path() == other.path()
-            && self.query() == other.query()
+        self.scheme() == other.scheme() && self.authority() == other.authority() && self.path() == other.path() && self.query() == other.query()
     }
 }
 impl Eq for Uri {}

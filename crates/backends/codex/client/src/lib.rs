@@ -1,9 +1,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
-compile_error!(
-    "nanocode-backend-codex-client supports native targets and hosted wasm*-unknown-unknown targets; WASI is not yet supported"
-);
+compile_error!("nanocode-backend-codex-client supports native targets and hosted wasm*-unknown-unknown targets; WASI is not yet supported");
 
 use crate as client;
 
@@ -41,35 +39,25 @@ pub use client::session::compaction::auto_compact_token_limit;
 #[doc(hidden)]
 pub use events::{AgentEventKind, EventError, monotonic_now_ns, stream::EventSink};
 pub use nanocode_types::*;
-pub use openai::{
-    CyberAccessProgram, OpenAiError, PromptCacheRetention, PromptCacheTtl, ReasoningSummary,
-};
+pub use openai::{CyberAccessProgram, OpenAiError, PromptCacheRetention, PromptCacheTtl, ReasoningSummary};
 #[doc(hidden)]
 pub use openai::{ModelConfig, PersistentTurnBudget};
 #[doc(hidden)]
 pub use pricing::{CostStatus, EstimatedUsdCost};
 pub use responses::{
-    ContentItem, FunctionOutputBody, FunctionOutputContent, MessagePhase, MessageRole,
-    ResponseEvent, ResponseItem, ResponseItemId, ToolDefinition, Usage,
+    ContentItem, FunctionOutputBody, FunctionOutputContent, MessagePhase, MessageRole, ResponseEvent, ResponseItem, ResponseItemId, ToolDefinition,
+    Usage,
 };
 pub use route::ModelRoute;
-pub use session::{
-    CompletedResponse, Response, ResponseError, ResponseErrorKind, ResponseTurn, Session,
-    SessionBuildError, SessionBuilder,
-};
+pub use session::{CompletedResponse, Response, ResponseError, ResponseErrorKind, ResponseTurn, Session, SessionBuildError, SessionBuilder};
 #[doc(hidden)]
 pub use tower::{
     DefaultResponsesService, ResponsesClient, ResponsesRetryPolicy, ResponsesServiceError,
-    attempt::{
-        ResponsesAttempt, ResponsesAttemptFactory, ResponsesOutput, ResponsesServiceResponse,
-        TransportStats,
-    },
+    attempt::{ResponsesAttempt, ResponsesAttemptFactory, ResponsesOutput, ResponsesServiceResponse, TransportStats},
     service::ResponsesService,
 };
 #[doc(hidden)]
-pub use transport::{
-    EncodedRequest, ResponsesError, ResponsesHistory, ResponsesTransport, RetryAdvice, RetryAfter,
-};
+pub use transport::{EncodedRequest, ResponsesError, ResponsesHistory, ResponsesTransport, RetryAdvice, RetryAfter};
 
 pub(crate) use tower::{attempt, call, middleware, service, service_error, stream};
 #[cfg(not(target_family = "wasm"))]
@@ -81,18 +69,11 @@ pub mod __private {
     pub use crate::client::{
         events::stream::EventSink,
         openai::{
-            CallerServiceFactory, LayeredServiceFactory, ModelConfig, ResponsesServiceFactory,
-            StandardServiceFactory, apply_mode_defaults, validate,
+            CallerServiceFactory, LayeredServiceFactory, ModelConfig, ResponsesServiceFactory, StandardServiceFactory, apply_mode_defaults, validate,
         },
         session::{
-            context::{
-                ContextManager, assign_missing_response_item_id, responses_lite_request_prefix,
-                shared_request_prefix,
-            },
-            state::{
-                ManagedSessionState, ManagedSessionStateError, RejectedRequestRepair,
-                RequestHistory,
-            },
+            context::{ContextManager, assign_missing_response_item_id, responses_lite_request_prefix, shared_request_prefix},
+            state::{ManagedSessionState, ManagedSessionStateError, RejectedRequestRepair, RequestHistory},
         },
         tower::attempt::{ResponsesAttemptFactory, TransportFallback},
         tower::stream::{decode_incomplete_end_turn_for_sim, final_message_for_sim},
@@ -100,9 +81,8 @@ pub mod __private {
 
     pub mod compaction {
         pub use crate::client::session::compaction::{
-            SUMMARIZATION_PROMPT, auto_compact_token_limit, context_window_compact_token_limit,
-            default_auto_compact_token_limit, install_history, local_trigger, remote_compaction,
-            trigger, trigger_for, trim_tool_outputs_to_fit_context_window,
+            SUMMARIZATION_PROMPT, auto_compact_token_limit, context_window_compact_token_limit, default_auto_compact_token_limit, install_history,
+            local_trigger, remote_compaction, trigger, trigger_for, trim_tool_outputs_to_fit_context_window,
         };
     }
 }

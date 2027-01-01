@@ -1,22 +1,17 @@
-use std::{
-    collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering},
-};
-
 use nanocode::agent::events::{AgentEvent, AgentEventKind};
 use nanocode_platform::{Duration, Instant};
 use nanocode_trace::{Span, field::Empty};
 use serde_json::Value;
-
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
 const MS_PER_SECOND: f64 = 1_000.0;
-
 static OMIT_FIRST_EVENT: AtomicBool = AtomicBool::new(false);
-
 #[allow(dead_code)]
 pub fn set_omit_first_event(omit: bool) {
     OMIT_FIRST_EVENT.store(omit, Ordering::SeqCst);
 }
-
 #[derive(Default)]
 pub struct TurnSpans {
     turn: Option<Span>,
@@ -26,7 +21,6 @@ pub struct TurnSpans {
     tool_calls: u64,
     steers: u64,
 }
-
 impl TurnSpans {
     pub fn begin(&mut self, request_id: &str, session_id: Option<&str>) -> Span {
         self.finish(None);
@@ -46,12 +40,9 @@ impl TurnSpans {
         }
         span
     }
-
     pub fn event(&mut self, event: &AgentEvent, session_id: Option<&str>) {
         if self.turn.is_none() {
-            if event.kind != AgentEventKind::RunStarted
-                || !nanocode_trace::enabled!(target: "nanocode", nanocode_trace::Level::INFO)
-            {
+            if event.kind != AgentEventKind::RunStarted || !nanocode_trace::enabled!(target: "nanocode", nanocode_trace::Level::INFO) {
                 return;
             }
             let span = self.begin(&event.request_id, session_id);
@@ -106,10 +97,7 @@ impl TurnSpans {
                     let usage = &payload["usage"];
                     span.record("usage.input_tokens", usage["input_tokens"].as_u64());
                     span.record("usage.output_tokens", usage["output_tokens"].as_u64());
-                    span.record(
-                        "usage.cached_tokens",
-                        usage["input_tokens_details"]["cached_tokens"].as_u64(),
-                    );
+                    span.record("usage.cached_tokens", usage["input_tokens_details"]["cached_tokens"].as_u64());
                     if event.kind == AgentEventKind::ModelCallFailed {
                         span.record("otel.status_code", "ERROR");
                     }
@@ -138,10 +126,7 @@ impl TurnSpans {
             }
             AgentEventKind::ToolResult => {
                 let payload = payload(event);
-                if let Some(span) = payload["call_id"]
-                    .as_str()
-                    .and_then(|call_id| self.tools.remove(call_id))
-                {
+                if let Some(span) = payload["call_id"].as_str().and_then(|call_id| self.tools.remove(call_id)) {
                     let status = payload["status"].as_str().unwrap_or_default();
                     span.record("tool.status", status);
                     span.record("tool.duration_ns", payload["duration_ns"].as_u64());
@@ -162,7 +147,6 @@ impl TurnSpans {
             _ => {}
         }
     }
-
     fn finish(&mut self, outcome: Option<&str>) {
         self.model = None;
         self.tools.clear();
@@ -187,7 +171,6 @@ impl TurnSpans {
         }
     }
 }
-
 fn payload(event: &AgentEvent) -> Value {
     serde_json::from_str(event.payload.get()).unwrap_or(Value::Null)
 }

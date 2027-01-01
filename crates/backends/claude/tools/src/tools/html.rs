@@ -12,11 +12,7 @@ pub(super) enum Space {
 #[derive(Debug)]
 pub(super) enum Data {
     Comment,
-    Element {
-        attributes: Attrs,
-        name: String,
-        space: Space,
-    },
+    Element { attributes: Attrs, name: String, space: Space },
     Text(String),
 }
 
@@ -70,8 +66,7 @@ impl Tree {
     }
 
     pub(super) fn html(&self, node: usize) -> Option<&str> {
-        self.element(node)
-            .and_then(|(n, s)| (s == Space::Html).then_some(n))
+        self.element(node).and_then(|(n, s)| (s == Space::Html).then_some(n))
     }
 
     fn is(&self, node: usize, name: &str) -> bool {
@@ -88,10 +83,7 @@ impl Tree {
 
     pub(super) fn attribute(&self, node: usize, key: &str) -> Option<&str> {
         match &self.nodes[node].data {
-            Data::Element { attributes, .. } => attributes
-                .iter()
-                .find(|(n, _)| n == key)
-                .map(|(_, v)| v.as_str()),
+            Data::Element { attributes, .. } => attributes.iter().find(|(n, _)| n == key).map(|(_, v)| v.as_str()),
             _ => None,
         }
     }
@@ -100,11 +92,7 @@ impl Tree {
         fn collect(tree: &Tree, node: usize, out: &mut String) {
             match &tree.nodes[node].data {
                 Data::Text(t) => out.push_str(t),
-                Data::Element { .. } => {
-                    for &c in &tree.nodes[node].children {
-                        collect(tree, c, out);
-                    }
-                }
+                Data::Element { .. } => tree.nodes[node].children.iter().for_each(|&c| collect(tree, c, out)),
                 Data::Comment => {}
             }
         }
@@ -116,11 +104,7 @@ impl Tree {
     fn insert_text(&mut self, parent: usize, text: &str, before: Option<usize>) {
         let list = &self.nodes[parent].children;
         let prev = match before {
-            Some(r) => list
-                .iter()
-                .position(|&c| c == r)
-                .and_then(|p| p.checked_sub(1))
-                .map(|p| list[p]),
+            Some(r) => list.iter().position(|&c| c == r).and_then(|p| p.checked_sub(1)).map(|p| list[p]),
             None => list.last().copied(),
         };
         if let Some(p) = prev
@@ -176,8 +160,7 @@ enum Entry {
 const SPECIAL: &str = "address applet area article aside base basefont bgsound blockquote body br button caption center col colgroup dd details dir div dl dt embed fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html iframe img input li link listing main marquee menu meta nav noembed noframes noscript object ol p param plaintext pre script section select source style summary table tbody td template textarea tfoot th thead title tr track ul wbr xmp";
 const SCOPE: &str = "applet caption html table td th marquee object template";
 const IMPLIED: &str = "dd dt li menuitem optgroup option p rb rp rt rtc";
-const THOROUGH: &str =
-    "caption colgroup dd dt li optgroup option p rb rp rt rtc tbody td tfoot th thead tr";
+const THOROUGH: &str = "caption colgroup dd dt li optgroup option p rb rp rt rtc tbody td tfoot th thead tr";
 const TABLE_ROWS: &str = "table tbody tfoot thead tr";
 const TABLE_SECTIONS: &str = "tbody tfoot thead";
 const TABLE_CELL_BREAK: &str = "caption col colgroup tbody td tfoot th thead tr";
@@ -192,8 +175,8 @@ const SVG_INT: &str = "foreignobject desc title";
 const SELECT_TABLE: &str = "caption table tbody tfoot thead tr td th";
 const VOID_TAGS: &str = "area br embed img keygen wbr input param source track hr";
 const C1: [u32; 32] = [
-    8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143, 144,
-    8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376,
+    8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143, 144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482,
+    353, 8250, 339, 157, 382, 376,
 ];
 
 fn has(list: &str, name: &str) -> bool {
@@ -210,17 +193,9 @@ const fn is_ws(b: u8) -> bool {
 
 fn read_ident(input: &str, at: &mut usize, stop_eq: bool) -> String {
     let (bytes, first, mut out) = (input.as_bytes(), *at, String::new());
-    while *at < bytes.len()
-        && !is_ws(bytes[*at])
-        && !matches!(bytes[*at], b'/' | b'>')
-        && (!stop_eq || *at == first || bytes[*at] != b'=')
-    {
+    while *at < bytes.len() && !is_ws(bytes[*at]) && !matches!(bytes[*at], b'/' | b'>') && (!stop_eq || *at == first || bytes[*at] != b'=') {
         let ch = input[*at..].chars().next().unwrap_or('\0');
-        out.push(if ch == '\0' {
-            '\u{FFFD}'
-        } else {
-            ch.to_ascii_lowercase()
-        });
+        out.push(if ch == '\0' { '\u{FFFD}' } else { ch.to_ascii_lowercase() });
         *at += ch.len_utf8();
     }
     out
@@ -247,10 +222,10 @@ struct Parser<'a> {
 pub(super) fn parse(html: &str) -> (Tree, usize) {
     let input = html.replace("\r\n", "\n").replace('\r', "\n");
     let mut tree = Tree::default();
-    let mut mk = |name: &str| {
+    let mut mk = |n: &str| {
         tree.create(Data::Element {
             attributes: Vec::new(),
-            name: name.into(),
+            name: n.into(),
             space: Space::Html,
         })
     };
@@ -263,11 +238,7 @@ pub(super) fn parse(html: &str) -> (Tree, usize) {
         tree,
         ..Parser::default()
     };
-    p.dispatch(Token::Start(
-        "x-turndown".into(),
-        vec![("id".into(), "turndown-root".into())],
-        false,
-    ));
+    p.dispatch(Token::Start("x-turndown".into(), vec![("id".into(), "turndown-root".into())], false));
     let wrapper = p.stack.last().copied().unwrap_or(body);
     p.run();
     (p.input, p.position) = ("</x-turndown>", 0);
@@ -287,9 +258,7 @@ impl Parser<'_> {
         let mut text = std::mem::take(&mut self.text);
         if self.skip_newline {
             self.skip_newline = false;
-            if text.starts_with('\n') {
-                text.remove(0);
-            }
+            text.starts_with('\n').then(|| text.remove(0));
             if text.is_empty() {
                 return;
             }
@@ -436,9 +405,10 @@ impl Parser<'_> {
             return self.flush();
         }
         if let Some(cdata) = rest.strip_prefix("[CDATA[")
-            && self.stack.last().is_some_and(|&top| {
-                !matches!(self.tree.element(top), Some((_, Space::Html)) | None)
-            })
+            && self
+                .stack
+                .last()
+                .is_some_and(|&top| !matches!(self.tree.element(top), Some((_, Space::Html)) | None))
         {
             let end = cdata.find("]]>");
             self.text.push_str(&cdata[..end.unwrap_or(cdata.len())]);
@@ -505,16 +475,10 @@ impl Parser<'_> {
                     }
                 }
             }
-            if !attrs.iter().any(|(k, _)| *k == key) {
-                attrs.push((key, val));
-            }
+            (!attrs.iter().any(|(k, _)| *k == key)).then(|| attrs.push((key, val)));
         }
         self.position = at;
-        self.emit(if end {
-            Token::End(name)
-        } else {
-            Token::Start(name, attrs, closing)
-        });
+        self.emit(if end { Token::End(name) } else { Token::Start(name, attrs, closing) });
     }
 
     fn dispatch(&mut self, token: Token) {
@@ -526,28 +490,20 @@ impl Parser<'_> {
         let into = match &token {
             Token::Text(_) => tp || hp,
             Token::Start(tag, ..) => {
-                (tp && tag != "mglyph" && tag != "malignmark")
-                    || (tag == "svg" && space == Space::MathMl && name == "annotation-xml")
-                    || hp
+                (tp && tag != "mglyph" && tag != "malignmark") || (tag == "svg" && space == Space::MathMl && name == "annotation-xml") || hp
             }
             _ => false,
         };
-        if into {
-            self.mode_token(token)
-        } else {
-            self.foreign(token)
-        }
+        if into { self.mode_token(token) } else { self.foreign(token) }
     }
 
     fn integration(&self, node: usize) -> bool {
         match self.tree.element(node) {
             Some((n, Space::Svg)) => has(SVG_INT, n),
-            Some(("annotation-xml", Space::MathMl)) => {
-                self.tree.attribute(node, "encoding").is_some_and(|e| {
-                    e.eq_ignore_ascii_case("text/html")
-                        || e.eq_ignore_ascii_case("application/xhtml+xml")
-                })
-            }
+            Some(("annotation-xml", Space::MathMl)) => self
+                .tree
+                .attribute(node, "encoding")
+                .is_some_and(|e| e.eq_ignore_ascii_case("text/html") || e.eq_ignore_ascii_case("application/xhtml+xml")),
             _ => false,
         }
     }
@@ -556,46 +512,29 @@ impl Parser<'_> {
         match token {
             Token::Text(t) => {
                 let top = self.top();
-                self.tree
-                    .insert_text(top, &t.replace('\0', "\u{FFFD}"), None);
+                self.tree.insert_text(top, &t.replace('\0', "\u{FFFD}"), None);
             }
             Token::Comment => {}
             Token::Start(name, attrs, closing) => {
-                let breakout = has(BREAKOUT, &name)
-                    || (name == "font"
-                        && attrs
-                            .iter()
-                            .any(|(k, _)| matches!(k.as_str(), "color" | "face" | "size")));
+                let breakout = has(BREAKOUT, &name) || (name == "font" && attrs.iter().any(|(k, _)| matches!(k.as_str(), "color" | "face" | "size")));
                 if breakout {
                     loop {
                         self.stack.pop();
                         let top = self.top();
-                        if self.tree.html(top).is_some()
-                            || self.tree.math_text(top)
-                            || self.integration(top)
-                        {
+                        if self.tree.html(top).is_some() || self.tree.math_text(top) || self.integration(top) {
                             break;
                         }
                     }
                     return self.dispatch(Token::Start(name, attrs, closing));
                 }
-                let space = self
-                    .tree
-                    .element(self.top())
-                    .map_or(Space::Html, |(_, s)| s);
+                let space = self.tree.element(self.top()).map_or(Space::Html, |(_, s)| s);
                 self.insert(&name, attrs, space);
-                if closing {
-                    self.stack.pop();
-                }
+                closing.then(|| self.stack.pop());
             }
             Token::End(name) => {
                 let mut i = self.stack.len() - 1;
                 loop {
-                    if self
-                        .tree
-                        .element(self.stack[i])
-                        .is_some_and(|(l, _)| l.eq_ignore_ascii_case(&name))
-                    {
+                    if self.tree.element(self.stack[i]).is_some_and(|(l, _)| l.eq_ignore_ascii_case(&name)) {
                         return self.stack.truncate(i);
                     }
                     if i == 0 {
@@ -614,10 +553,7 @@ impl Parser<'_> {
         let top = self.top();
         if self.foster && self.tree.is_in(top, TABLE_ROWS) {
             let table = self.stack.iter().rposition(|&n| self.tree.is(n, "table"));
-            let tpl = self
-                .stack
-                .iter()
-                .rposition(|&n| self.tree.is(n, "template"));
+            let tpl = self.stack.iter().rposition(|&n| self.tree.is(n, "template"));
             let (parent, before) = match (table, tpl) {
                 (t, Some(p)) if t.is_none_or(|t| p > t) => (self.stack[p], None),
                 (Some(t), _) => match self.tree.nodes[self.stack[t]].parent {
@@ -666,17 +602,14 @@ impl Parser<'_> {
 
     fn raw_element(&mut self, name: &str, attrs: Attrs, state: State) {
         self.html(name, attrs);
-        (self.state, self.until, self.original, self.mode) =
-            (state, name.to_owned(), self.mode, Mode::Text);
+        (self.state, self.until, self.original, self.mode) = (state, name.to_owned(), self.mode, Mode::Text);
     }
 
     fn scan_stack(&self, hit: impl Fn(usize) -> bool, stop: impl Fn(usize) -> bool) -> bool {
         for &n in self.stack.iter().rev() {
-            if hit(n) {
-                return true;
-            }
-            if stop(n) {
-                return false;
+            let (h, s) = (hit(n), stop(n));
+            if h || s {
+                return h;
             }
         }
         false
@@ -696,10 +629,7 @@ impl Parser<'_> {
     }
 
     fn in_table_scope(&self, name: &str) -> bool {
-        self.scan_stack(
-            |n| self.tree.is(n, name),
-            |n| self.tree.is_in(n, "html table template"),
-        )
+        self.scan_stack(|n| self.tree.is(n, name), |n| self.tree.is_in(n, "html table template"))
     }
 
     fn contains(&self, name: &str) -> bool {
@@ -730,9 +660,7 @@ impl Parser<'_> {
     }
 
     fn remove_element(&mut self, node: usize) {
-        if let Some(i) = self.stack.iter().rposition(|&o| o == node) {
-            self.stack.remove(i);
-        }
+        self.stack.iter().rposition(|&o| o == node).map(|i| self.stack.remove(i));
     }
 
     fn clear_to(&mut self, context: &str) {
@@ -755,17 +683,11 @@ impl Parser<'_> {
     }
 
     fn close_p(&mut self) {
-        if self.scoped(|n| self.tree.is(n, "p"), &["button"]) {
-            self.body_end("p".into());
-        }
+        self.scoped(|n| self.tree.is(n, "p"), &["button"]).then(|| self.body_end("p".into()));
     }
 
     fn clear_to_marker(&mut self) {
-        let i = self
-            .formatting
-            .iter()
-            .rposition(|e| matches!(e, Entry::Marker))
-            .unwrap_or(0);
+        let i = self.formatting.iter().rposition(|e| matches!(e, Entry::Marker)).unwrap_or(0);
         self.formatting.truncate(i);
     }
 
@@ -781,9 +703,7 @@ impl Parser<'_> {
     }
 
     fn formatting_index(&self, node: usize) -> Option<usize> {
-        self.formatting
-            .iter()
-            .position(|&e| matches!(e, Entry::Element(o) if o == node))
+        self.formatting.iter().position(|&e| matches!(e, Entry::Element(o) if o == node))
     }
 
     fn push_formatting(&mut self, node: usize) {
@@ -825,10 +745,7 @@ impl Parser<'_> {
         let Entry::Element(node) = self.formatting[index] else {
             return 0;
         };
-        let Data::Element {
-            name, attributes, ..
-        } = &self.tree.nodes[node].data
-        else {
+        let Data::Element { name, attributes, .. } = &self.tree.nodes[node].data else {
             return 0;
         };
         let (name, attributes) = (name.clone(), attributes.clone());
@@ -914,16 +831,9 @@ impl Parser<'_> {
                 self.formatting[found] = Entry::Element(created);
                 self.stack[idx] = created;
                 if last == block {
-                    if let Some(bm) = self
-                        .formatting
-                        .iter()
-                        .position(|e| matches!(e, Entry::Bookmark))
-                    {
-                        self.formatting.remove(bm);
-                    }
-                    let after = self
-                        .formatting_index(created)
-                        .map_or(self.formatting.len(), |a| a + 1);
+                    let bm = self.formatting.iter().position(|e| matches!(e, Entry::Bookmark));
+                    bm.map(|bm| self.formatting.remove(bm));
+                    let after = self.formatting_index(created).map_or(self.formatting.len(), |a| a + 1);
                     self.formatting.insert(after, Entry::Bookmark);
                 }
                 self.tree.attach(created, last, None);
@@ -950,19 +860,10 @@ impl Parser<'_> {
             }
             self.tree.attach(block, created, None);
             self.formatting.remove(entry);
-            if let Some(bm) = self
-                .formatting
-                .iter()
-                .position(|e| matches!(e, Entry::Bookmark))
-            {
-                self.formatting[bm] = Entry::Element(created);
-            }
+            let bm = self.formatting.iter().position(|e| matches!(e, Entry::Bookmark));
+            bm.map(|bm| self.formatting[bm] = Entry::Element(created));
             self.remove_element(formatting);
-            let at = self
-                .stack
-                .iter()
-                .rposition(|&n| n == block)
-                .map_or(self.stack.len(), |a| a + 1);
+            let at = self.stack.iter().rposition(|&n| n == block).map_or(self.stack.len(), |a| a + 1);
             self.stack.insert(at, created);
         }
         true
@@ -979,11 +880,7 @@ impl Parser<'_> {
                             .rev()
                             .take_while(|&&o| !self.tree.is(o, "template"))
                             .any(|&o| self.tree.is(o, "table"));
-                        if in_table {
-                            Mode::SelectInTable
-                        } else {
-                            Mode::Select
-                        }
+                        if in_table { Mode::SelectInTable } else { Mode::Select }
                     }
                     "tr" => Mode::Row,
                     "tbody" | "tfoot" | "thead" => Mode::TableBody,
@@ -1069,10 +966,7 @@ impl Parser<'_> {
     fn caption_or_cell(&mut self, token: Token) {
         let is_cap = self.mode == Mode::Caption;
         let (close_mode, ignored) = if is_cap {
-            (
-                Mode::Table,
-                "body col colgroup html tbody td tfoot th thead tr",
-            )
+            (Mode::Table, "body col colgroup html tbody td tfoot th thead tr")
         } else {
             (Mode::Row, "body caption col colgroup html")
         };
@@ -1089,15 +983,11 @@ impl Parser<'_> {
                     self.mode_token(token);
                 }
             }
-            Token::End(n)
-                if (is_cap && n == "caption") || (!is_cap && matches!(n.as_str(), "td" | "th")) =>
-            {
+            Token::End(n) if (is_cap && n == "caption") || (!is_cap && matches!(n.as_str(), "td" | "th")) => {
                 self.close_block(n, close_mode);
             }
             Token::End(n) if (is_cap && n == "table") || (!is_cap && has(TABLE_ROWS, n)) => {
-                if self.in_table_scope(if is_cap { "caption" } else { n })
-                    && self.close_block(active, close_mode)
-                {
+                if self.in_table_scope(if is_cap { "caption" } else { n }) && self.close_block(active, close_mode) {
                     self.mode_token(token);
                 }
             }
@@ -1111,9 +1001,7 @@ impl Parser<'_> {
             if p.tree.is(p.top(), "colgroup") {
                 p.stack.pop();
                 p.mode = Mode::Table;
-                if let Some(t) = tok {
-                    p.mode_token(t);
-                }
+                tok.map(|t| p.mode_token(t));
             }
         };
         match token {
@@ -1150,18 +1038,14 @@ impl Parser<'_> {
             if is_row {
                 p.in_table_scope("tr")
             } else {
-                ["tbody", "thead", "tfoot"]
-                    .into_iter()
-                    .any(|t| p.in_table_scope(t))
+                ["tbody", "thead", "tfoot"].into_iter().any(|t| p.in_table_scope(t))
             }
         };
         let pop = |p: &mut Self, tok: Option<Token>| {
             p.clear_to(ctx);
             p.stack.pop();
             p.mode = parent_mode;
-            if let Some(t) = tok {
-                p.mode_token(t);
-            }
+            tok.map(|t| p.mode_token(t));
         };
         match token {
             Token::Start(n, attrs, _) if !is_row && n == "tr" => {
@@ -1217,9 +1101,7 @@ impl Parser<'_> {
                     _ => Mode::Body,
                 };
                 self.mode = mode;
-                if let Some(last) = self.templates.last_mut() {
-                    *last = mode;
-                }
+                self.templates.last_mut().map(|last| *last = mode);
                 self.mode_token(token);
             }
             Token::End(ref n) if n == "template" => self.head(token),
@@ -1247,21 +1129,16 @@ impl Parser<'_> {
         match name.as_str() {
             t if has("html body frameset frame head", t) || has(TABLE_CELL_BREAK, t) => {}
             t if has(HEAD_TAGS, t) => self.head(Token::Start(name, attrs, closing)),
-            t if has(BLOCKS, t)
-                || has(HEADINGS, t)
-                || matches!(t, "menu" | "pre" | "listing" | "plaintext") =>
-            {
+            t if has(BLOCKS, t) || has(HEADINGS, t) || matches!(t, "menu" | "pre" | "listing" | "plaintext") => {
                 self.close_p();
-                if (t == "menu" && self.tree.is(self.top(), "menuitem"))
-                    || (has(HEADINGS, t) && self.tree.is_in(self.top(), HEADINGS))
-                {
+                if (t == "menu" && self.tree.is(self.top(), "menuitem")) || (has(HEADINGS, t) && self.tree.is_in(self.top(), HEADINGS)) {
                     self.stack.pop();
                 }
                 self.html(&name, attrs);
-                if t == "plaintext" {
-                    self.state = State::Plaintext;
-                } else if matches!(t, "pre" | "listing") {
-                    self.skip_newline = true;
+                match t {
+                    "plaintext" => self.state = State::Plaintext,
+                    "pre" | "listing" => self.skip_newline = true,
+                    _ => {}
                 }
             }
             "form" => {
@@ -1270,9 +1147,7 @@ impl Parser<'_> {
                 }
                 self.close_p();
                 let node = self.html(&name, attrs);
-                if !self.contains("template") {
-                    self.form = Some(node);
-                }
+                (!self.contains("template")).then(|| self.form = Some(node));
             }
             "li" | "dd" | "dt" => {
                 for &node in self.stack.iter().rev() {
@@ -1286,8 +1161,7 @@ impl Parser<'_> {
                         self.body_end(tag.unwrap_or_default().to_owned());
                         break;
                     }
-                    let special = tag.is_some_and(|t| has(SPECIAL, t))
-                        || (tag.is_none() && self.integration(node));
+                    let special = tag.is_some_and(|t| has(SPECIAL, t)) || (tag.is_none() && self.integration(node));
                     if special && !matches!(tag, Some("address" | "div" | "p")) {
                         break;
                     }
@@ -1305,9 +1179,7 @@ impl Parser<'_> {
                     && let Entry::Element(n) = self.formatting[e]
                 {
                     self.body_end("a".into());
-                    if let Some(i) = self.formatting_index(n) {
-                        self.formatting.remove(i);
-                    }
+                    self.formatting_index(n).map(|i| self.formatting.remove(i));
                     self.remove_element(n);
                 }
                 self.reconstruct();
@@ -1330,9 +1202,7 @@ impl Parser<'_> {
             t if has(VOID_TAGS, t) => {
                 if t == "hr" {
                     self.close_p();
-                    if self.tree.is(self.top(), "menuitem") {
-                        self.stack.pop();
-                    }
+                    self.tree.is(self.top(), "menuitem").then(|| self.stack.pop());
                 } else if !matches!(t, "param" | "source" | "track") {
                     self.reconstruct();
                 }
@@ -1344,23 +1214,14 @@ impl Parser<'_> {
                     self.close_p();
                     self.reconstruct();
                 }
-                let st = if name == "textarea" {
-                    State::Rcdata
-                } else {
-                    State::RawText
-                };
+                let st = if name == "textarea" { State::Rcdata } else { State::RawText };
                 self.raw_element(&name, attrs, st);
-                if name == "textarea" {
-                    self.skip_newline = true;
-                }
+                (name == "textarea").then(|| self.skip_newline = true);
             }
             "select" => {
                 self.reconstruct();
                 self.html(&name, attrs);
-                self.mode = if matches!(
-                    self.mode,
-                    Mode::Table | Mode::Caption | Mode::TableBody | Mode::Row | Mode::Cell
-                ) {
+                self.mode = if matches!(self.mode, Mode::Table | Mode::Caption | Mode::TableBody | Mode::Row | Mode::Cell) {
                     Mode::SelectInTable
                 } else {
                     Mode::Select
@@ -1383,18 +1244,8 @@ impl Parser<'_> {
             }
             "math" | "svg" => {
                 self.reconstruct();
-                self.insert(
-                    &name,
-                    attrs,
-                    if name == "math" {
-                        Space::MathMl
-                    } else {
-                        Space::Svg
-                    },
-                );
-                if closing {
-                    self.stack.pop();
-                }
+                self.insert(&name, attrs, if name == "math" { Space::MathMl } else { Space::Svg });
+                closing.then(|| self.stack.pop());
             }
             _ => {
                 self.reconstruct();
@@ -1404,16 +1255,13 @@ impl Parser<'_> {
     }
 
     fn body_end(&mut self, name: String) {
-        let close_scoped =
-            |p: &mut Self, tag: &str, except: Option<&str>, extra: &[&str], clear: bool| {
-                if p.scoped(|n| p.tree.is(n, tag), extra) {
-                    p.implied(except, false);
-                    p.pop_tag(tag);
-                    if clear {
-                        p.clear_to_marker();
-                    }
-                }
-            };
+        let close_scoped = |p: &mut Self, tag: &str, except: Option<&str>, extra: &[&str], clear: bool| {
+            if p.scoped(|n| p.tree.is(n, tag), extra) {
+                p.implied(except, false);
+                p.pop_tag(tag);
+                clear.then(|| p.clear_to_marker());
+            }
+        };
         match name.as_str() {
             "template" => self.head(Token::End(name)),
             "body" | "html" => {}
@@ -1455,10 +1303,7 @@ impl Parser<'_> {
                         return self.pop_until(|_, n| n == node);
                     }
                     let tag = self.tree.html(node);
-                    if tag.is_some_and(|t| has(SPECIAL, t))
-                        || (tag.is_none() && self.integration(node))
-                        || self.tree.math_text(node)
-                    {
+                    if tag.is_some_and(|t| has(SPECIAL, t)) || (tag.is_none() && self.integration(node)) || self.tree.math_text(node) {
                         return;
                     }
                 }
@@ -1492,9 +1337,7 @@ impl Parser<'_> {
             Token::Start(name, attrs, closing) => match name.as_str() {
                 "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => {
                     self.clear_to("table template html");
-                    if name == "caption" {
-                        self.formatting.push(Entry::Marker);
-                    }
+                    (name == "caption").then(|| self.formatting.push(Entry::Marker));
                     self.html(&name, attrs);
                     self.mode = match name.as_str() {
                         "caption" => Mode::Caption,
@@ -1564,12 +1407,7 @@ impl Parser<'_> {
                 return self.mode_token(token);
             }
         }
-        let in_select = |p: &Self| {
-            p.scan_stack(
-                |n| p.tree.is(n, "select"),
-                |n| !p.tree.is_in(n, "optgroup option"),
-            )
-        };
+        let in_select = |p: &Self| p.scan_stack(|n| p.tree.is(n, "select"), |n| !p.tree.is_in(n, "optgroup option"));
         match token {
             Token::Text(t) => {
                 let t = t.replace('\0', "");
@@ -1581,12 +1419,10 @@ impl Parser<'_> {
             Token::Comment => {}
             Token::Start(ref n, ..) if n == "html" => self.body(token),
             Token::Start(n, attrs, _) if matches!(n.as_str(), "option" | "optgroup") => {
-                if self.tree.is(self.top(), "option") {
-                    self.select(Token::End("option".into()));
-                }
-                if n == "optgroup" && self.tree.is(self.top(), "optgroup") {
-                    self.select(Token::End("optgroup".into()));
-                }
+                let top = self.top();
+                self.tree.is(top, "option").then(|| self.select(Token::End("option".into())));
+                let ok = n == "optgroup" && self.tree.is(self.top(), "optgroup");
+                ok.then(|| self.select(Token::End("optgroup".into())));
                 self.html(&n, attrs);
             }
             Token::Start(n, ..) if n == "select" => self.select(Token::End(n)),
@@ -1596,9 +1432,7 @@ impl Parser<'_> {
                     self.mode_token(token);
                 }
             }
-            Token::Start(ref n, ..) if matches!(n.as_str(), "script" | "template") => {
-                self.head(token)
-            }
+            Token::Start(ref n, ..) if matches!(n.as_str(), "script" | "template") => self.head(token),
             Token::End(n) if matches!(n.as_str(), "option" | "optgroup") => {
                 if n == "optgroup"
                     && let [.., parent, child] = self.stack.as_slice()
@@ -1607,9 +1441,7 @@ impl Parser<'_> {
                 {
                     self.stack.pop();
                 }
-                if self.tree.is(self.top(), &n) {
-                    self.stack.pop();
-                }
+                self.tree.is(self.top(), &n).then(|| self.stack.pop());
             }
             Token::End(ref n) if n == "select" => {
                 if in_select(self) {
@@ -1649,19 +1481,12 @@ fn reference(rest: &str, attribute: bool) -> (String, usize) {
             let start = usize::from(hex) + 1;
             let digits = bytes[start..]
                 .iter()
-                .take_while(|b| {
-                    if hex {
-                        b.is_ascii_hexdigit()
-                    } else {
-                        b.is_ascii_digit()
-                    }
-                })
+                .take_while(|b| if hex { b.is_ascii_hexdigit() } else { b.is_ascii_digit() })
                 .count();
             if digits == 0 {
                 return ("&".into(), 0);
             }
-            let val = u32::from_str_radix(&rest[start..start + digits], if hex { 16 } else { 10 })
-                .unwrap_or(u32::MAX);
+            let val = u32::from_str_radix(&rest[start..start + digits], if hex { 16 } else { 10 }).unwrap_or(u32::MAX);
             let used = start + digits + usize::from(bytes.get(start + digits) == Some(&b';'));
             let ch = match val {
                 0 => '\u{FFFD}',
@@ -1679,12 +1504,7 @@ fn reference(rest: &str, attribute: bool) -> (String, usize) {
             let Some((len, val)) = found else {
                 return ("&".into(), 0);
             };
-            if attribute
-                && !rest[..len].ends_with(';')
-                && bytes
-                    .get(len)
-                    .is_some_and(|b| *b == b'=' || b.is_ascii_alphanumeric())
-            {
+            if attribute && !rest[..len].ends_with(';') && bytes.get(len).is_some_and(|b| *b == b'=' || b.is_ascii_alphanumeric()) {
                 return (format!("&{}", &rest[..len]), len);
             }
             (val.to_owned(), len)

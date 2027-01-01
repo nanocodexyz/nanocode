@@ -8,14 +8,11 @@ use nanocode_http::layer::{BodyChunks, BodySource};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::{
-    ContentItem, FunctionOutputBody, FunctionOutputContent, JsonSchema, ResponseItem,
-    StrictJsonSchema, ToolDefinition,
-};
+use super::{ContentItem, FunctionOutputBody, FunctionOutputContent, JsonSchema, ResponseItem, StrictJsonSchema, ToolDefinition};
 use crate::{
     client::{
-        Model, ModelConfig, PromptCacheRetention, PromptCacheTtl, ReasoningMode,
-        ResponsesTransport, Thinking, pricing::ServiceTier, transport::ResponsesGateway,
+        Model, ModelConfig, PromptCacheRetention, PromptCacheTtl, ReasoningMode, ResponsesTransport, Thinking, pricing::ServiceTier,
+        transport::ResponsesGateway,
     },
     sim::{Mutation, mutated},
 };
@@ -44,23 +41,17 @@ impl SharedPrefix {
     }
 
     fn record(&self, i: usize) -> Option<&Arc<str>> {
-        self.records[i]
-            .get_or_init(|| record(&self.prefix[i]))
-            .as_ref()
+        self.records[i].get_or_init(|| record(&self.prefix[i])).as_ref()
     }
 }
 
-static LAST_PREFIX: nanocode_sync::SwapOption<SharedPrefix> =
-    nanocode_sync::SwapOption::const_empty();
+static LAST_PREFIX: nanocode_sync::SwapOption<SharedPrefix> = nanocode_sync::SwapOption::const_empty();
 
 fn shared_prefix(prefix: &Arc<[ResponseItem]>) -> Arc<SharedPrefix> {
     if prefix.is_empty() {
         return SharedPrefix::new(Arc::clone(prefix));
     }
-    if let Some(last) = LAST_PREFIX
-        .load_full()
-        .filter(|last| Arc::ptr_eq(&last.prefix, prefix))
-    {
+    if let Some(last) = LAST_PREFIX.load_full().filter(|last| Arc::ptr_eq(&last.prefix, prefix)) {
         return last;
     }
     let shared = SharedPrefix::new(Arc::clone(prefix));
@@ -71,12 +62,8 @@ fn shared_prefix(prefix: &Arc<[ResponseItem]>) -> Arc<SharedPrefix> {
 #[doc(hidden)]
 #[must_use]
 pub fn shared_prefix_records(prefix: &Arc<[ResponseItem]>) -> Option<Box<[Arc<str>]>> {
-    let shared = LAST_PREFIX
-        .load_full()
-        .filter(|last| Arc::ptr_eq(&last.prefix, prefix))?;
-    (0..prefix.len())
-        .map(|i| shared.record(i).cloned())
-        .collect()
+    let shared = LAST_PREFIX.load_full().filter(|last| Arc::ptr_eq(&last.prefix, prefix))?;
+    (0..prefix.len()).map(|i| shared.record(i).cloned()).collect()
 }
 
 #[derive(Clone)]
@@ -92,11 +79,7 @@ pub struct RequestProfile {
 
 impl RequestProfile {
     #[must_use]
-    pub fn new(
-        session_id: impl Into<String>,
-        prompt_cache_key: impl Into<String>,
-        prefix: Arc<[ResponseItem]>,
-    ) -> Self {
+    pub fn new(session_id: impl Into<String>, prompt_cache_key: impl Into<String>, prefix: Arc<[ResponseItem]>) -> Self {
         let session_id = session_id.into();
         let shared = shared_prefix(&prefix);
         Self {
@@ -304,10 +287,7 @@ impl ResponseHistory {
         }
         h.commit_tail();
         if !items.is_empty() {
-            h.head = Some(HistorySegment::push(
-                h.head.take(),
-                items.into_boxed_slice(),
-            ));
+            h.head = Some(HistorySegment::push(h.head.take(), items.into_boxed_slice()));
         }
         h
     }
@@ -375,25 +355,14 @@ impl ResponseHistory {
     fn totals_before(&self, end: usize) -> HistoryTotals {
         let committed = self.committed_len();
         if end >= committed {
-            let base = self
-                .head
-                .as_deref()
-                .map(HistorySegment::totals)
-                .unwrap_or_default();
-            return base.add(
-                &self.tail[..(end - committed).min(self.tail.len())],
-                committed,
-            );
+            let base = self.head.as_deref().map(HistorySegment::totals).unwrap_or_default();
+            return base.add(&self.tail[..(end - committed).min(self.tail.len())], committed);
         }
         let mut cur = self.head.as_deref();
         while let Some(seg) = cur {
             let start = seg.start();
             if start <= end {
-                let base = seg
-                    .previous
-                    .as_deref()
-                    .map(HistorySegment::totals)
-                    .unwrap_or_default();
+                let base = seg.previous.as_deref().map(HistorySegment::totals).unwrap_or_default();
                 return base.add(&seg.items[..end - start], start);
             }
             cur = seg.previous.as_deref();
@@ -490,11 +459,7 @@ impl ResponseHistory {
         }
         let mut slices = slices.into_iter();
         let current = slices.next().unwrap_or(&[]).iter();
-        ResponseHistoryIter {
-            slices,
-            current,
-            remaining,
-        }
+        ResponseHistoryIter { slices, current, remaining }
     }
 
     #[must_use]
@@ -612,11 +577,7 @@ pub struct ResponsesInput<'a> {
 
 impl<'a> ResponsesInput<'a> {
     #[must_use]
-    pub const fn new(
-        first: &'a [ResponseItem],
-        second: &'a [ResponseItem],
-        tail: Option<&'a ResponseItem>,
-    ) -> Self {
+    pub const fn new(first: &'a [ResponseItem], second: &'a [ResponseItem], tail: Option<&'a ResponseItem>) -> Self {
         Self {
             first,
             second,
@@ -627,11 +588,7 @@ impl<'a> ResponsesInput<'a> {
     }
 
     #[must_use]
-    pub const fn history(
-        first: &'a [ResponseItem],
-        history: &'a ResponseHistory,
-        tail: Option<&'a ResponseItem>,
-    ) -> Self {
+    pub const fn history(first: &'a [ResponseItem], history: &'a ResponseHistory, tail: Option<&'a ResponseItem>) -> Self {
         Self::history_suffix(first, history, 0, tail)
     }
 
@@ -656,16 +613,8 @@ impl<'a> ResponsesInput<'a> {
         let first = sent.min(self.first.len());
         let second = (sent - first).min(self.second.len());
         Self {
-            first: self
-                .first
-                .get(first..)
-                .filter(|r| !r.is_empty())
-                .unwrap_or(&[]),
-            second: self
-                .second
-                .get(second..)
-                .filter(|r| !r.is_empty())
-                .unwrap_or(&[]),
+            first: self.first.get(first..).filter(|r| !r.is_empty()).unwrap_or(&[]),
+            second: self.second.get(second..).filter(|r| !r.is_empty()).unwrap_or(&[]),
             history: self.history,
             history_start: self.history_start + (sent - first - second),
             tail: self.tail,
@@ -686,9 +635,7 @@ impl<'a> ResponsesInput<'a> {
     pub fn len(self) -> usize {
         self.first.len()
             + self.second.len()
-            + self
-                .history
-                .map_or(0, |h| h.len().saturating_sub(self.history_start))
+            + self.history.map_or(0, |h| h.len().saturating_sub(self.history_start))
             + usize::from(self.tail.is_some())
     }
 
@@ -743,10 +690,7 @@ impl Rewrite {
     }
 
     const fn element(self, item: &ResponseItem) -> RequestResponseItem<'_> {
-        RequestResponseItem {
-            item,
-            rewrite: self,
-        }
+        RequestResponseItem { item, rewrite: self }
     }
 
     fn flags(self) -> usize {
@@ -756,10 +700,7 @@ impl Rewrite {
             | (usize::from(self.top_level_tools) << 3)
     }
 
-    fn measure<'a>(
-        self,
-        items: impl IntoIterator<Item = &'a ResponseItem>,
-    ) -> Result<(u64, u64), serde_json::Error> {
+    fn measure<'a>(self, items: impl IntoIterator<Item = &'a ResponseItem>) -> Result<(u64, u64), serde_json::Error> {
         struct Measure(u64);
         impl std::io::Write for Measure {
             fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -785,17 +726,9 @@ impl Rewrite {
 struct WireMemo(nanocode_sync::SwapOption<(Weak<HistorySegment>, usize, (u64, u64))>);
 
 impl WireMemo {
-    fn committed(
-        &self,
-        head: &Arc<HistorySegment>,
-        rewrite: Rewrite,
-    ) -> Result<(u64, u64), serde_json::Error> {
+    fn committed(&self, head: &Arc<HistorySegment>, rewrite: Rewrite) -> Result<(u64, u64), serde_json::Error> {
         let flags = rewrite.flags();
-        let known = self
-            .0
-            .load_full()
-            .filter(|m| m.1 == flags)
-            .and_then(|m| m.0.upgrade().map(|s| (s, m.2)));
+        let known = self.0.load_full().filter(|m| m.1 == flags).and_then(|m| m.0.upgrade().map(|s| (s, m.2)));
         let mut pending = Vec::new();
         let mut base = (0_u64, 0_u64);
         let mut cur = Some(head);
@@ -813,8 +746,7 @@ impl WireMemo {
             let (n, b) = rewrite.measure(seg.items.iter())?;
             base = (base.0 + n, base.1 + b);
         }
-        self.0
-            .store(Some(Arc::new((Arc::downgrade(head), flags, base))));
+        self.0.store(Some(Arc::new((Arc::downgrade(head), flags, base))));
         Ok(base)
     }
 }
@@ -848,10 +780,7 @@ impl RequestInput<'_> {
                 }
             }
         }
-        let history = self
-            .input
-            .history
-            .map(|h| h.iter_from(self.input.history_start));
+        let history = self.input.history.map(|h| h.iter_from(self.input.history_start));
         for item in self
             .input
             .second
@@ -944,10 +873,7 @@ fn functions_namespace(item: &ResponseItem) -> Option<ResponseItem> {
         index.get_or_insert(rest.len());
     }
     let index = index.filter(|_| !functions.is_empty())?;
-    rest.insert(
-        index,
-        ToolDefinition::namespace(DEFAULT_FUNCTION_NAMESPACE, description, functions),
-    );
+    rest.insert(index, ToolDefinition::namespace(DEFAULT_FUNCTION_NAMESPACE, description, functions));
     Some(ResponseItem::AdditionalTools {
         id: id.clone(),
         role: *role,
@@ -960,9 +886,7 @@ fn image_stats(item: &ResponseItem) -> (usize, bool) {
     match item {
         ResponseItem::Message { content, .. } => {
             for p in content {
-                if let ContentItem::InputImage { detail: d, .. }
-                | ContentItem::InputImageFile { detail: d, .. } = p
-                {
+                if let ContentItem::InputImage { detail: d, .. } | ContentItem::InputImageFile { detail: d, .. } = p {
                     count += 1;
                     detail |= d.is_some();
                 }
@@ -977,9 +901,7 @@ fn image_stats(item: &ResponseItem) -> (usize, bool) {
             ..
         } => {
             for p in c {
-                if let FunctionOutputContent::InputImage { detail: d, .. }
-                | FunctionOutputContent::InputImageFile { detail: d, .. } = p
-                {
+                if let FunctionOutputContent::InputImage { detail: d, .. } | FunctionOutputContent::InputImageFile { detail: d, .. } = p {
                     count += 1;
                     detail |= d.is_some();
                 }
@@ -990,10 +912,7 @@ fn image_stats(item: &ResponseItem) -> (usize, bool) {
     (count, detail)
 }
 
-fn top_level_tools(
-    canonical: ResponsesInput<'_>,
-    custom_tools_as_functions: bool,
-) -> Option<Box<RawValue>> {
+fn top_level_tools(canonical: ResponsesInput<'_>, custom_tools_as_functions: bool) -> Option<Box<RawValue>> {
     let item = canonical
         .first
         .iter()
@@ -1021,11 +940,7 @@ pub fn tool_schemas_canonicalized() -> bool {
 
 #[must_use]
 pub fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
-    if tool_schemas_canonicalized() {
-        sorted(value)
-    } else {
-        value
-    }
+    if tool_schemas_canonicalized() { sorted(value) } else { value }
 }
 
 fn canonicalize_json_schema(schema: &JsonSchema) -> JsonSchema {
@@ -1039,9 +954,7 @@ pub fn canonicalize_tool_definition(mut tool: ToolDefinition) -> ToolDefinition 
     }
     match &mut tool {
         ToolDefinition::Function {
-            parameters,
-            output_schema,
-            ..
+            parameters, output_schema, ..
         } => {
             *parameters = canonicalize_json_schema(parameters);
             if let Some(schema) = output_schema {
@@ -1052,10 +965,7 @@ pub fn canonicalize_tool_definition(mut tool: ToolDefinition) -> ToolDefinition 
             *parameters = canonicalize_json_schema(parameters);
         }
         ToolDefinition::Namespace { tools, .. } => {
-            *tools = std::mem::take(tools)
-                .into_iter()
-                .map(canonicalize_tool_definition)
-                .collect();
+            *tools = std::mem::take(tools).into_iter().map(canonicalize_tool_definition).collect();
         }
         _ => {}
     }
@@ -1065,18 +975,13 @@ pub fn canonicalize_tool_definition(mut tool: ToolDefinition) -> ToolDefinition 
 #[must_use]
 pub fn canonicalize_tool_definitions(tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
     if tool_schemas_canonicalized() {
-        tools
-            .into_iter()
-            .map(canonicalize_tool_definition)
-            .collect()
+        tools.into_iter().map(canonicalize_tool_definition).collect()
     } else {
         tools
     }
 }
 
-fn canonicalize_strict_json_schema(
-    schema: &StrictJsonSchema,
-) -> Result<Box<RawValue>, serde_json::Error> {
+fn canonicalize_strict_json_schema(schema: &StrictJsonSchema) -> Result<Box<RawValue>, serde_json::Error> {
     if !tool_schemas_canonicalized() {
         return to_raw_value(schema);
     }
@@ -1091,10 +996,7 @@ fn sort_tool_parameters(tool: &mut serde_json::Value) {
     if let Some(p) = tool.get_mut("parameters") {
         *p = sorted(p.take());
     }
-    if let Some(nested) = tool
-        .get_mut("tools")
-        .and_then(serde_json::Value::as_array_mut)
-    {
+    if let Some(nested) = tool.get_mut("tools").and_then(serde_json::Value::as_array_mut) {
         for child in nested {
             sort_tool_parameters(child);
         }
@@ -1108,9 +1010,7 @@ fn sorted(value: serde_json::Value) -> serde_json::Value {
             entries.sort_by(|(a, _), (b, _)| a.cmp(b));
             serde_json::Value::Object(entries.into_iter().map(|(k, v)| (k, sorted(v))).collect())
         }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(sorted).collect())
-        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(items.into_iter().map(sorted).collect()),
         other => other,
     }
 }
@@ -1197,20 +1097,11 @@ impl RenderTemplate {
         service_tier: impl Into<ServiceTier>,
         profile: &RequestProfile,
     ) -> Result<Self, serde_json::Error> {
-        let policy = CreatePolicy::new(
-            config.responses_transport,
-            model,
-            thinking,
-            service_tier.into(),
-        );
+        let policy = CreatePolicy::new(config.responses_transport, model, thinking, service_tier.into());
         Self::new(config, policy, profile)
     }
 
-    fn new(
-        cfg: &ModelConfig,
-        p: CreatePolicy,
-        profile: &RequestProfile,
-    ) -> Result<Self, serde_json::Error> {
+    fn new(cfg: &ModelConfig, p: CreatePolicy, profile: &RequestProfile) -> Result<Self, serde_json::Error> {
         let ret = profile.retained_config.as_ref();
         let model = ret.map_or_else(
             || cfg.wire_model_id(p.model),
@@ -1232,11 +1123,7 @@ impl RenderTemplate {
                 .reasoning_summary
                 .filter(|_| !mutated(Mutation::ReasoningSummaryDropped))
                 .map(|s| s.as_str().to_owned())
-                .or_else(|| {
-                    p.model
-                        .requests_reasoning_summary()
-                        .then(|| "auto".to_owned())
-                }),
+                .or_else(|| p.model.requests_reasoning_summary().then(|| "auto".to_owned())),
             lite: p.model.uses_responses_lite(),
             store: ret.map_or(cfg.store_responses, |(_, _, s)| *s),
             max_output_tokens: cfg.max_output_tokens,
@@ -1248,11 +1135,7 @@ impl RenderTemplate {
                 .then(|| cfg.effective_prompt_cache_ttl(p.model, &model))
                 .flatten(),
             verbosity: p.model.supports_verbosity().then(|| "low".to_owned()),
-            format: cfg
-                .strict_json_schema
-                .as_ref()
-                .map(canonicalize_strict_json_schema)
-                .transpose()?,
+            format: cfg.strict_json_schema.as_ref().map(canonicalize_strict_json_schema).transpose()?,
             service_tier: p.service_tier.request_value(p.model).map(str::to_owned),
             session_id: profile.session_id.clone(),
             thread_id: profile.thread_id.clone(),
@@ -1261,10 +1144,7 @@ impl RenderTemplate {
                 .cyber_access_program_for(p.model)
                 .map(|cyber| to_raw_value(&serde_json::json!({ "cyber": cyber })))
                 .transpose()?,
-            provider: gw
-                .and_then(ResponsesGateway::openrouter_provider)
-                .map(to_raw_value)
-                .transpose()?,
+            provider: gw.and_then(ResponsesGateway::openrouter_provider).map(to_raw_value).transpose()?,
             provider_options: gw
                 .and_then(ResponsesGateway::vercel_provider_options)
                 .map(|o| to_raw_value(&o))
@@ -1274,29 +1154,16 @@ impl RenderTemplate {
             custom_tools_as_functions: cfg.sends_custom_tools_as_functions(p.model),
             strip_image_detail: matches!(
                 p.model,
-                Model::Sol
-                    | Model::Terra
-                    | Model::Luna
-                    | Model::Astra
-                    | Model::DaybreakBlue
-                    | Model::DaybreakRed
+                Model::Sol | Model::Terra | Model::Luna | Model::Astra | Model::DaybreakBlue | Model::DaybreakRed
             ),
         })
     }
 
-    pub fn render(
-        &self,
-        canonical: ResponsesInput<'_>,
-        continuation: Option<(&str, usize)>,
-        logical_turn: u64,
-    ) -> Result<String, serde_json::Error> {
+    pub fn render(&self, canonical: ResponsesInput<'_>, continuation: Option<(&str, usize)>, logical_turn: u64) -> Result<String, serde_json::Error> {
         let wire = WireMemo::default();
         let cont = continuation
             .filter(|_| self.store)
-            .map(|(previous_response_id, sent)| Continuation {
-                previous_response_id,
-                sent,
-            });
+            .map(|(previous_response_id, sent)| Continuation { previous_response_id, sent });
         ResponseCreate::from_template(
             Cow::Borrowed(self),
             canonical,
@@ -1380,11 +1247,7 @@ impl Serialize for ResponseCreate<'_> {
             session_id: &t.session_id,
             thread_id: &t.thread_id,
             turn_id: &self.turn_id,
-            request_kind: if self.generate == Some(false) {
-                "prewarm"
-            } else {
-                "turn"
-            },
+            request_kind: if self.generate == Some(false) { "prewarm" } else { "turn" },
             model: &t.model,
             reasoning_effort: &t.reasoning_effort,
         })
@@ -1557,9 +1420,7 @@ fn input_at(frame: &[u8]) -> Result<usize, serde_json::Error> {
     const INPUT: &[u8] = b"\"input\":[";
     memchr::memmem::find(frame, INPUT)
         .map(|at| at + INPUT.len())
-        .ok_or_else(|| {
-            <serde_json::Error as serde::ser::Error>::custom("a Responses request has no input")
-        })
+        .ok_or_else(|| <serde_json::Error as serde::ser::Error>::custom("a Responses request has no input"))
 }
 
 fn utf8_json(bytes: Vec<u8>) -> Result<String, serde_json::Error> {
@@ -1579,12 +1440,7 @@ pub(crate) struct RequestPlan {
 }
 
 impl RequestPlan {
-    fn new(
-        frame: &[u8],
-        at: usize,
-        input: &RequestInput<'_>,
-        memo: &WireMemo,
-    ) -> Result<Option<Self>, serde_json::Error> {
+    fn new(frame: &[u8], at: usize, input: &RequestInput<'_>, memo: &WireMemo) -> Result<Option<Self>, serde_json::Error> {
         let rewrite = input.rewrite;
         let records: Box<[Arc<str>]> = match input.prefix {
             Some(records) => records.into(),
@@ -1638,18 +1494,9 @@ impl RequestPlan {
 
     fn item_slice(&self, chunk: usize) -> Option<&[ResponseItem]> {
         if let Some(seg) = self.segments.get(chunk) {
-            Some(
-                seg.items
-                    .get(if chunk == 0 { self.seg_start } else { 0 }..)
-                    .unwrap_or_default(),
-            )
+            Some(seg.items.get(if chunk == 0 { self.seg_start } else { 0 }..).unwrap_or_default())
         } else if chunk == self.segments.len() {
-            Some(
-                self.hist_tail
-                    .as_ref()
-                    .and_then(|(t, s)| t.get(*s..))
-                    .unwrap_or_default(),
-            )
+            Some(self.hist_tail.as_ref().and_then(|(t, s)| t.get(*s..)).unwrap_or_default())
         } else if chunk == self.segments.len() + 1 {
             Some(self.trailing.as_slice())
         } else {
@@ -1725,11 +1572,7 @@ impl Cursor {
         Ok(more)
     }
 
-    fn write_next(
-        &mut self,
-        plan: &RequestPlan,
-        out: &mut Vec<u8>,
-    ) -> Result<bool, serde_json::Error> {
+    fn write_next(&mut self, plan: &RequestPlan, out: &mut Vec<u8>) -> Result<bool, serde_json::Error> {
         loop {
             match self.stage {
                 Stage::Head => {
@@ -1814,9 +1657,7 @@ impl BodySource for PlanSource {
 
     fn open(&self) -> BodyChunks {
         Box::pin(nanocode_sync::stream::iter(self.0.chunks().map(|chunk| {
-            chunk.map_err(|e| {
-                nanocode_http::layer::Error::new(format!("encode a Responses request: {e}"))
-            })
+            chunk.map_err(|e| nanocode_http::layer::Error::new(format!("encode a Responses request: {e}")))
         })))
     }
 }
@@ -1831,12 +1672,7 @@ pub(crate) struct CreatePolicy {
 }
 
 impl CreatePolicy {
-    pub(crate) const fn new(
-        transport: ResponsesTransport,
-        model: Model,
-        thinking: Thinking,
-        service_tier: ServiceTier,
-    ) -> Self {
+    pub(crate) const fn new(transport: ResponsesTransport, model: Model, thinking: Thinking, service_tier: ServiceTier) -> Self {
         Self {
             transport,
             model,
@@ -1880,10 +1716,7 @@ struct ClientMetadata<'a> {
     responses_lite: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "x-codex-turn-state")]
     turn_state: Option<&'a str>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        rename = "x-codex-turn-metadata"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none", rename = "x-codex-turn-metadata")]
     turn_metadata: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "x-nanocode-hedge")]
     hedge: Option<&'static str>,
@@ -1907,12 +1740,7 @@ fn render_sim_json(
     profile: &RequestProfile,
     tool_choice_none: bool,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    let policy = CreatePolicy::new(
-        ResponsesTransport::Https,
-        model,
-        Thinking::Medium,
-        ServiceTier::default(),
-    );
+    let policy = CreatePolicy::new(ResponsesTransport::Https, model, Thinking::Medium, ServiceTier::default());
     let mut c = ResponseCreate::render(config, policy, canonical, continuation, profile, None)?;
     if tool_choice_none {
         c = c.with_tool_choice_none();

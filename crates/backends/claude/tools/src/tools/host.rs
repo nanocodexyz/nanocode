@@ -17,12 +17,7 @@ pub struct HostContext<'a> {
 
 impl<'a> HostContext<'a> {
     #[must_use]
-    pub const fn new(
-        model: &'a str,
-        session_id: &'a str,
-        call_id: &'a str,
-        max_output_tokens: usize,
-    ) -> Self {
+    pub const fn new(model: &'a str, session_id: &'a str, call_id: &'a str, max_output_tokens: usize) -> Self {
         Self {
             model,
             session_id,
@@ -161,11 +156,7 @@ pub enum HostRequest {
 }
 
 pub trait ClaudeHost: Send + Sync {
-    fn execute(
-        &self,
-        request: HostRequest,
-        context: HostContext<'_>,
-    ) -> impl Future<Output = Result<ToolOutput, String>> + Send;
+    fn execute(&self, request: HostRequest, context: HostContext<'_>) -> impl Future<Output = Result<ToolOutput, String>> + Send;
 }
 
 pub struct ClaudeHostTools<H: ClaudeHost> {
@@ -184,39 +175,25 @@ impl<H: ClaudeHost> ClaudeHostTools<H> {
     pub fn definitions(&self) -> Vec<Value> {
         self.enabled.iter().map(|t| t.definition()).collect()
     }
-    pub async fn execute(
-        &self,
-        name: &str,
-        input: Value,
-        context: HostContext<'_>,
-    ) -> Result<ToolOutput, String> {
+    pub async fn execute(&self, name: &str, input: Value, context: HostContext<'_>) -> Result<ToolOutput, String> {
         let tool = self
             .enabled
             .iter()
             .find(|t| t.name() == name)
             .copied()
             .ok_or_else(|| format!("Claude host tool is unavailable: {name}"))?;
-        if context.session_id().is_empty()
-            || context.call_id().is_empty()
-            || context.turn_id().is_none_or(str::is_empty)
-        {
+        if context.session_id().is_empty() || context.call_id().is_empty() || context.turn_id().is_none_or(str::is_empty) {
             return Err("host tools require real session, turn and call identities".into());
         }
         let request = match tool {
             HostTool::TaskOutput => {
-                let req: TaskOutputRequest = serde_json::from_value(input)
-                    .map_err(|e| format!("invalid Claude host input: {e}"))?;
+                let req: TaskOutputRequest = serde_json::from_value(input).map_err(|e| format!("invalid Claude host input: {e}"))?;
                 if req.timeout > MAX_TASK_OUTPUT_TIMEOUT_MS {
-                    return Err(format!(
-                        "timeout must be 0..{MAX_TASK_OUTPUT_TIMEOUT_MS} milliseconds"
-                    ));
+                    return Err(format!("timeout must be 0..{MAX_TASK_OUTPUT_TIMEOUT_MS} ms"));
                 }
                 HostRequest::TaskOutput(req)
             }
-            HostTool::TaskStop => HostRequest::TaskStop(
-                serde_json::from_value(input)
-                    .map_err(|e| format!("invalid Claude host input: {e}"))?,
-            ),
+            HostTool::TaskStop => HostRequest::TaskStop(serde_json::from_value(input).map_err(|e| format!("invalid Claude host input: {e}"))?),
         };
         self.host.execute(request, context).await
     }
@@ -263,10 +240,7 @@ impl TryFrom<TaskStopInput> for TaskStopRequest {
 }
 
 fn req_str<'a>(value: &'a Value, key: &str, err: &str) -> Result<&'a str, String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| err.into())
+    value.get(key).and_then(Value::as_str).ok_or_else(|| err.into())
 }
 
 fn base64_image(media_type: &str, data: &str) -> ToolResultBlock {
@@ -291,37 +265,25 @@ pub fn mcp_tool_output(result: Value) -> Result<ToolOutput, String> {
             }),
             Some("image") => {
                 let mime = req_str(item, "mimeType", "MCP image omitted mimeType")?;
-                if !matches!(
-                    mime,
-                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                ) {
+                if !matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
                     return Err(format!("MCP image type is unsupported by Claude: {mime}"));
                 }
-                blocks.push(base64_image(
-                    mime,
-                    req_str(item, "data", "MCP image omitted data")?,
-                ));
+                blocks.push(base64_image(mime, req_str(item, "data", "MCP image omitted data")?));
             }
             Some("resource") => {
-                let res = item
-                    .get("resource")
-                    .ok_or("MCP resource omitted resource body")?;
+                let res = item.get("resource").ok_or("MCP resource omitted resource body")?;
                 if let Some(blob) = res.get("blob") {
                     let data = blob.as_str().ok_or("MCP resource blob must be a string")?;
                     let mime = req_str(res, "mimeType", "MCP binary resource omitted mimeType")?;
                     match mime {
-                        "application/pdf" | "text/plain" => {
-                            blocks.push(ToolResultBlock::Document {
-                                file_data: format!("data:{mime};base64,{data}"),
-                            })
-                        }
+                        "application/pdf" | "text/plain" => blocks.push(ToolResultBlock::Document {
+                            file_data: format!("data:{mime};base64,{data}"),
+                        }),
                         "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
                             blocks.push(base64_image(mime, data));
                         }
                         _ => {
-                            return Err(format!(
-                                "MCP binary resource type is unsupported by Claude: {mime}"
-                            ));
+                            return Err(format!("MCP binary resource type is unsupported by Claude: {mime}"));
                         }
                     }
                 } else if res.get("text").and_then(Value::as_str).is_some() {
@@ -344,10 +306,7 @@ pub fn mcp_tool_output(result: Value) -> Result<ToolOutput, String> {
         }
     }
     let mut output = ToolOutput::content(blocks);
-    output.is_error = result
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    output.is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
     output.metadata = result.get("_meta").cloned();
     output.structured_result = Some(result);
     Ok(output)
@@ -362,11 +321,7 @@ pub struct McpToolDefinition {
 
 impl McpToolDefinition {
     #[must_use]
-    pub fn new(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        input_schema: Value,
-    ) -> Self {
+    pub fn new(name: impl Into<String>, description: impl Into<String>, input_schema: Value) -> Self {
         Self {
             name: name.into(),
             description: description.into(),
@@ -378,12 +333,7 @@ impl McpToolDefinition {
 pub trait ClaudeMcpProvider: Send + Sync {
     fn start(&self);
     fn available_definitions(&self) -> Vec<McpToolDefinition>;
-    fn execute(
-        &self,
-        name: &str,
-        input: Value,
-        context: HostContext<'_>,
-    ) -> impl Future<Output = Result<Option<ToolOutput>, String>> + Send;
+    fn execute(&self, name: &str, input: Value, context: HostContext<'_>) -> impl Future<Output = Result<Option<ToolOutput>, String>> + Send;
 }
 
 pub struct ClaudeMcp<P: ClaudeMcpProvider + ?Sized> {
@@ -400,25 +350,22 @@ impl<P: ClaudeMcpProvider + ?Sized> ClaudeMcp<P> {
     }
     pub fn definitions(&self) -> Result<Vec<Value>, String> {
         let mut names = BTreeSet::new();
-        self.provider.available_definitions().into_iter().map(|d| {
-            if !d.name.starts_with("mcp__") || !names.insert(d.name.clone()) {
-                return Err(format!("invalid or duplicate MCP tool name: {}", d.name));
-            }
-            if !d.input_schema.is_object() { return Err("MCP input schema must be an object".into()); }
-            Ok(json!({"name": d.name, "description": d.description, "input_schema": d.input_schema}))
-        }).collect()
+        self.provider
+            .available_definitions()
+            .into_iter()
+            .map(|d| {
+                if !d.name.starts_with("mcp__") || !names.insert(d.name.clone()) {
+                    return Err(format!("invalid or duplicate MCP tool name: {}", d.name));
+                }
+                if !d.input_schema.is_object() {
+                    return Err("MCP input schema must be an object".into());
+                }
+                Ok(json!({"name": d.name, "description": d.description, "input_schema": d.input_schema}))
+            })
+            .collect()
     }
-    pub async fn execute(
-        &self,
-        name: &str,
-        input: Value,
-        context: HostContext<'_>,
-    ) -> Result<ToolOutput, String> {
-        if !self
-            .definitions()?
-            .iter()
-            .any(|d| d["name"].as_str() == Some(name))
-        {
+    pub async fn execute(&self, name: &str, input: Value, context: HostContext<'_>) -> Result<ToolOutput, String> {
+        if !self.definitions()?.iter().any(|d| d["name"].as_str() == Some(name)) {
             return Err(format!("MCP tool is no longer available: {name}"));
         }
         if !input.is_object() {

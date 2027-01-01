@@ -15,11 +15,7 @@ fn ensure(ok: bool, msg: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(unsupported(msg)) }
 }
 
-fn wrap_named(
-    handlers: &mut HashMap<String, Handler>,
-    names: &[&str],
-    mut f: impl FnMut(&str, Handler) -> Handler,
-) {
+fn wrap_named(handlers: &mut HashMap<String, Handler>, names: &[&str], mut f: impl FnMut(&str, Handler) -> Handler) {
     for &name in names {
         if let Some(h) = handlers.get_mut(name) {
             *h = f(name, h.clone());
@@ -34,20 +30,12 @@ fn wrap_hooks(name: &str, mut h: Handler, hooks: &[Arc<dyn crate::ClaudeToolHook
     h
 }
 
-fn run_tool_search(
-    catalog: &[ToolDefinition],
-    input: Value,
-) -> std::result::Result<ClaudeToolReply, String> {
-    let fields = input
-        .as_object()
-        .ok_or("ToolSearch input must be an object")?;
+fn run_tool_search(catalog: &[ToolDefinition], input: Value) -> std::result::Result<ClaudeToolReply, String> {
+    let fields = input.as_object().ok_or("ToolSearch input must be an object")?;
     if fields.keys().any(|k| k != "query" && k != "max_results") {
         return Err("unsupported ToolSearch option".into());
     }
-    let raw_q = fields
-        .get("query")
-        .and_then(Value::as_str)
-        .ok_or("ToolSearch requires query")?;
+    let raw_q = fields.get("query").and_then(Value::as_str).ok_or("ToolSearch requires query")?;
     let query = raw_q.trim();
     if query.is_empty() || query.len() > 512 {
         return Err("ToolSearch query must be 1–512 bytes".into());
@@ -67,10 +55,7 @@ fn run_tool_search(
         .filter(|t| {
             t.defer_loading
                 && sel.map_or_else(
-                    || {
-                        t.name.to_lowercase().contains(&ql)
-                            || t.description.to_lowercase().contains(&ql)
-                    },
+                    || t.name.to_lowercase().contains(&ql) || t.description.to_lowercase().contains(&ql),
                     |s| s == t.name,
                 )
         })
@@ -126,27 +111,19 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
                 let id = "placement-working-directory";
                 r.developer_notices.retain(|(k, _)| k != id);
                 b.initial_developer_notices.retain(|(k, _)| k != id);
-                let msg = format!(
-                    "# Environment update\n - Primary working directory: {}",
-                    b.workspace
-                );
+                let msg = format!("# Environment update\n - Primary working directory: {}", b.workspace);
                 b.initial_developer_notices.push((id.into(), msg));
             }
         }
         if let Some(resolve) = b.hand_environment.take() {
             let dir = b.workspace.clone();
-            b.hand_environment = Some(Arc::new(move |sid| {
-                resolve(sid).map(|e| e.working_directory(dir.clone()))
-            }));
+            b.hand_environment = Some(Arc::new(move |sid| resolve(sid).map(|e| e.working_directory(dir.clone()))));
         }
         if let Some(env) = b.environment.take() {
             b.environment = Some(env.working_directory(b.workspace.clone()));
         }
     }
-    let root_sid = b
-        .lineage
-        .as_ref()
-        .map_or(session_id.as_str(), |l| l.root_session_id.as_str());
+    let root_sid = b.lineage.as_ref().map_or(session_id.as_str(), |l| l.root_session_id.as_str());
     let mut handle = AgentHandle::new(
         Arc::<str>::from(session_id.as_str()),
         ModelSelection::new(HarnessFamily::Claude, b.claude.model.clone()),
@@ -164,16 +141,13 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
         b.client_tool_search |= native.custom_tool_search;
         b.tools.extend(std::mem::take(&mut native.tools));
         b.dynamic_tools.extend(std::mem::take(&mut native.dynamic));
-        b.tools_ready
-            .extend(std::mem::take(&mut native.tools_ready));
+        b.tools_ready.extend(std::mem::take(&mut native.tools_ready));
         native
     } else {
         ClaudeTools::default()
     };
-    let valid_limits = !b.claude.model.trim().is_empty()
-        && b.max_tokens != Some(0)
-        && b.context_window_tokens != 0
-        && b.auto_compact_window_tokens != Some(0);
+    let valid_limits =
+        !b.claude.model.trim().is_empty() && b.max_tokens != Some(0) && b.context_window_tokens != 0 && b.auto_compact_window_tokens != Some(0);
     ensure(valid_limits, "Claude model and max_tokens must be nonempty")?;
     ensure(
         b.max_tokens.is_some() || model_max_tokens(&b.claude.model).is_some(),
@@ -181,32 +155,19 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
     )?;
     let bad_sys = b.system_blocks.as_ref().is_some_and(|bs| {
         bs.is_empty()
-            || bs.iter().any(|x| {
-                x.get("type").and_then(Value::as_str) != Some("text")
-                    || x.get("text").and_then(Value::as_str).is_none()
-            })
+            || bs
+                .iter()
+                .any(|x| x.get("type").and_then(Value::as_str) != Some("text") || x.get("text").and_then(Value::as_str).is_none())
     });
-    ensure(
-        !bad_sys,
-        "system_blocks must be nonempty Claude text blocks",
-    )?;
+    ensure(!bad_sys, "system_blocks must be nonempty Claude text blocks")?;
     if b.upstream_context {
         nanocode_sync::sort::sort_by(&mut b.tools, |(l, _), (r, _)| {
             let lu = crate::upstream::tool_definition(&l.name).is_some();
             let ru = crate::upstream::tool_definition(&r.name).is_some();
-            ru.cmp(&lu).then_with(|| {
-                if lu {
-                    l.name.cmp(&r.name)
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
+            ru.cmp(&lu).then_with(|| if lu { l.name.cmp(&r.name) } else { std::cmp::Ordering::Equal })
         });
     }
-    let server_search = b
-        .server_tools
-        .iter()
-        .any(|t| t.kind.starts_with("tool_search_tool_"));
+    let server_search = b.server_tools.iter().any(|t| t.kind.starts_with("tool_search_tool_"));
     let (mut handlers, mut definitions) = (HashMap::new(), Vec::new());
     for (def, h) in b.tools {
         ensure(
@@ -225,8 +186,7 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
         "custom_tool_search requires a ToolSearch handler",
     )?;
     if b.client_tool_search && !tc.custom_tool_search {
-        let reserved =
-            handlers.contains_key("ToolSearch") || handlers.contains_key("DeferredToolPlaceholder");
+        let reserved = handlers.contains_key("ToolSearch") || handlers.contains_key("DeferredToolPlaceholder");
         ensure(!reserved, "reserved Claude discovery tool name")?;
         let catalog = definitions.clone();
         handlers.insert(
@@ -238,11 +198,7 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
         );
         handlers.insert(
             "DeferredToolPlaceholder".into(),
-            Arc::new(|_, _| {
-                Box::pin(async {
-                    Err("DeferredToolPlaceholder is not callable; use ToolSearch".into())
-                })
-            }),
+            Arc::new(|_, _| Box::pin(async { Err("DeferredToolPlaceholder is not callable; use ToolSearch".into()) })),
         );
         let mk = |name: &str, description: &str, schema: Value| ToolDefinition {
             name: name.into(),
@@ -270,10 +226,7 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
         wrap_named(&mut handlers, &["Bash"], |_, h| repair::bash_handler(h));
     }
     if let Some(adapter) = &b.tools_adapter {
-        ensure(
-            b.server_tools.is_empty(),
-            "client tool adapters cannot wrap server tools",
-        )?;
+        ensure(b.server_tools.is_empty(), "client tool adapters cannot wrap server tools")?;
         let dynamic = std::mem::take(&mut b.dynamic_tools)
             .into_iter()
             .map(|factory| {
@@ -305,12 +258,9 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
             ..ClaudeTools::default()
         };
         let adapted = adapter(catalog)?;
-        (tc.nested_tools, tc.recovery, tc.abandon) =
-            (adapted.nested_tools, adapted.recovery, adapted.abandon);
+        (tc.nested_tools, tc.recovery, tc.abandon) = (adapted.nested_tools, adapted.recovery, adapted.abandon);
         for (def, h) in adapted.tools {
-            let ok = !def.name.is_empty()
-                && def.input_schema.is_object()
-                && handlers.insert(def.name.clone(), h).is_none();
+            let ok = !def.name.is_empty() && def.input_schema.is_object() && handlers.insert(def.name.clone(), h).is_none();
             ensure(ok, "invalid or duplicate adapted Claude tool")?;
             definitions.push(def);
         }
@@ -335,17 +285,13 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
         }
     }
     if let (Some(d), Some(p)) = (b.deadline, b.yield_share) {
-        wrap_named(&mut handlers, &["exec", "wait"], |k, h| {
-            yield_share_handler(k.into(), h, d, p)
-        });
+        wrap_named(&mut handlers, &["exec", "wait"], |k, h| yield_share_handler(k.into(), h, d, p));
     }
     if b.tool_repair {
         wrap_named(&mut handlers, &["exec"], |_, h| repair::exec_handler(h));
     }
     if let Some(floor) = b.yield_floor {
-        wrap_named(&mut handlers, &["exec", "wait"], |k, h| {
-            yield_floor_handler(k.into(), h, floor)
-        });
+        wrap_named(&mut handlers, &["exec", "wait"], |k, h| yield_floor_handler(k.into(), h, floor));
     }
     if let Some(every) = b.stall_nudge {
         let stall = Arc::new(Stall::new(every));
@@ -365,9 +311,7 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
     } else {
         None
     };
-    definitions
-        .iter_mut()
-        .for_each(super::canonicalize_tool_schema);
+    definitions.iter_mut().for_each(super::canonicalize_tool_schema);
     let mut names: HashSet<_> = handlers.keys().map(String::as_str).collect();
     for t in &b.server_tools {
         ensure(
@@ -383,47 +327,24 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
         "Claude session ID must not be empty",
     )?;
     let bad_sid = matches!((&b.session_id, &b.policy), (Some(s), Some(p)) if s != p.state_id());
-    ensure(
-        !bad_sid,
-        "durable Claude session ID must equal the policy state ID",
-    )?;
+    ensure(!bad_sid, "durable Claude session ID must equal the policy state ID")?;
     let restore_span = info_span!(target: "nanocode", "claude.build.restore").entered();
     let mut restored = b.restored.map(|r| *r).unwrap_or_default();
-    restored
-        .developer_notices
-        .extend(std::mem::take(&mut b.initial_developer_notices));
-    let stopped = info_span!(target: "nanocode", "claude.build.stopped").in_scope(|| {
-        stopped_background_notices(
-            &session_id,
-            &restored.conversation.messages,
-            &restored.developer_notices,
-        )
-    });
+    restored.developer_notices.extend(std::mem::take(&mut b.initial_developer_notices));
+    let stopped = info_span!(target: "nanocode", "claude.build.stopped")
+        .in_scope(|| stopped_background_notices(&session_id, &restored.conversation.messages, &restored.developer_notices));
     restored.developer_notices.extend(stopped);
     let kept_prefix = restored
         .context
         .as_ref()
-        .filter(|k| {
-            !mutated(Mutation::BuildMismatchDropsPrefix)
-                || (k.build.is_some() && k.build == crate::environment::build())
-        })
-        .filter(|_| {
-            restored
-                .model
-                .as_deref()
-                .is_none_or(|m| m == b.claude.model)
-        })
-        .and_then(|k| {
-            k.prefix
-                .clone()
-                .or_else(|| k.template.as_deref().and_then(crate::durability::prefix))
-        })
+        .filter(|k| !mutated(Mutation::BuildMismatchDropsPrefix) || (k.build.is_some() && k.build == crate::environment::build()))
+        .filter(|_| restored.model.as_deref().is_none_or(|m| m == b.claude.model))
+        .and_then(|k| k.prefix.clone().or_else(|| k.template.as_deref().and_then(crate::durability::prefix)))
         .filter(|k| durable::is_code_only_catalog(&k.tools) == b.code_only);
     match (&mut restored.context, &mut restored.conversation.deferred) {
         (Some(k), _) if kept_prefix.is_some() => k.prefix.clone_from(&kept_prefix),
         (_, Some(d)) => d.strip_on_restore(),
-        _ => info_span!(target: "nanocode", "claude.build.strip")
-            .in_scope(|| strip_tool_changes(&mut restored.conversation.messages)),
+        _ => info_span!(target: "nanocode", "claude.build.strip").in_scope(|| strip_tool_changes(&mut restored.conversation.messages)),
     }
     let c = &restored.conversation;
     let accepted_turns = u64::from(
@@ -465,23 +386,14 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
     let runtime = runtime.with_lineage(lineage.clone());
     let session_events = runtime.events();
     let system_blocks = b.system_blocks.map(Arc::new).or_else(|| {
-        b.system.is_empty().then(|| {
-            default_system_blocks(
-                b.code_only,
-                &b.claude.model,
-                b.rounds.codesign,
-                b.upstream_context,
-                b.headless,
-            )
-        })
+        b.system
+            .is_empty()
+            .then(|| default_system_blocks(b.code_only, &b.claude.model, b.rounds.codesign, b.upstream_context, b.headless))
     });
     let kept_context = restored.context.clone();
     let mn = &b.claude.model;
     let skip_codesign = b.rounds.codesign
-        && (mn.starts_with("claude-opus-")
-            || mn.starts_with("claude-sonnet-")
-            || mn.starts_with("claude-fable-")
-            || is_openai_model(mn))
+        && (mn.starts_with("claude-opus-") || mn.starts_with("claude-sonnet-") || mn.starts_with("claude-fable-") || is_openai_model(mn))
         && b.rounds.late_finish_check.is_none()
         && b.rounds.finish_check_min_requests.is_none();
     let finish_check = b.finish_check
@@ -511,9 +423,7 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
     }
     #[cfg(not(nanocode_gates_only))]
     match (&b.policy, &memory_budget) {
-        (Some(p), Some(bud)) if p.pages_messages() => wire_cache.plan_bodies(Some(Arc::new(
-            durable::StoredRecords::new(Arc::clone(p), bud.clone()),
-        ))),
+        (Some(p), Some(bud)) if p.pages_messages() => wire_cache.plan_bodies(Some(Arc::new(durable::StoredRecords::new(Arc::clone(p), bud.clone())))),
         _ if b.plan_request_bodies => wire_cache.plan_bodies(None),
         _ => {}
     }
@@ -527,35 +437,20 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
     } else {
         conversation_id.as_str()
     };
-    let client = b
-        .claude
-        .client
-        .bind_subscription_session(&session_id)
-        .with_prompt_cache_key(cache_key);
+    let client = b.claude.client.bind_subscription_session(&session_id).with_prompt_cache_key(cache_key);
     let message_thread = b.message_threads.then(|| {
         let conv = &restored.conversation;
         if !mutated(Mutation::MessageThreadNotRestored)
             && let Some(prev) = conv.previous_message_id.as_ref().filter(|s| !s.is_empty())
-            && let Some(len) = conv
-                .messages
-                .iter()
-                .rposition(|m| m.role() == Role::Assistant)
-                .map(|i| i + 1)
+            && let Some(len) = conv.messages.iter().rposition(|m| m.role() == Role::Assistant).map(|i| i + 1)
         {
             Atom::new(MessageThread::restored(prev.clone(), len))
         } else {
             Atom::default()
         }
     });
-    let one_hr = b.cache_one_hour
-        || (!b.cache_one_hour_explicit
-            && uses_sub
-            && !mutated(Mutation::SubscriptionDropsDefaultOneHourCache));
-    let held = if facts_only {
-        restored.conversation.messages.len()
-    } else {
-        0
-    };
+    let one_hr = b.cache_one_hour || (!b.cache_one_hour_explicit && uses_sub && !mutated(Mutation::SubscriptionDropsDefaultOneHourCache));
+    let held = if facts_only { restored.conversation.messages.len() } else { 0 };
     let rem = if b.rounds.stop_at_target {
         Reminders::stopping_at_target
     } else {
@@ -680,10 +575,7 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
         this: OnceLock::new(),
         context: OnceLock::new(),
         given_context: b.system_context,
-        fixed_date: b
-            .environment
-            .as_ref()
-            .is_some_and(ClaudeEnvironment::fixes_date),
+        fixed_date: b.environment.as_ref().is_some_and(ClaudeEnvironment::fixes_date),
         environment: b.environment,
         kept_context,
         folded_system: b.folded_system,
@@ -721,10 +613,7 @@ pub(super) fn build_inner(mut b: ClaudeBuilder) -> Result<(Arc<State>, Agent, Ag
                 .steering()
                 .run(move |turns| {
                     Box::pin(async move {
-                        let (_, turn) = turns
-                            .iter_mut()
-                            .filter(|(_, t)| t.accepting)
-                            .min_by_key(|(k, _)| k.0)?;
+                        let (_, turn) = turns.iter_mut().filter(|(_, t)| t.accepting).min_by_key(|(k, _)| k.0)?;
                         Some(owner.steer_turn(turn, None, text.into()).await)
                     })
                 })

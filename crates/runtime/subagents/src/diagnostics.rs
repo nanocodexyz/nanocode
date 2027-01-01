@@ -30,12 +30,7 @@ pub struct CompletionError {
 }
 
 impl CompletionError {
-    pub(crate) const fn new(
-        code: CompletionErrorCode,
-        recoverable: bool,
-        message: &'static str,
-        recovery: &'static str,
-    ) -> Self {
+    pub(crate) const fn new(code: CompletionErrorCode, recoverable: bool, message: &'static str, recovery: &'static str) -> Self {
         Self {
             code,
             recoverable,
@@ -50,9 +45,9 @@ impl CompletionError {
         self.details = details
             .into_iter()
             .take(4)
-            .map(|mut detail| {
-                detail.truncate(detail.floor_char_boundary(512));
-                detail
+            .map(|mut d| {
+                d.truncate(d.floor_char_boundary(512));
+                d
             })
             .collect();
         self

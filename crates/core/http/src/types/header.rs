@@ -162,10 +162,7 @@ impl HeaderName {
         );
         let mut at = 0;
         while at < bytes.len() {
-            assert!(
-                lower_token_or_quote(bytes[at]) != 0,
-                "HeaderName::from_static with invalid bytes"
-            );
+            assert!(lower_token_or_quote(bytes[at]) != 0, "HeaderName::from_static with invalid bytes");
             at += 1;
         }
         Self(Cow::Borrowed(source))
@@ -225,8 +222,7 @@ impl_try_from_bytes!(HeaderName, InvalidHeaderName, HeaderName::from_bytes;
     Vec<u8> => |s| &s,
 );
 
-impl_str_eq!(HeaderName, |self, other| self
-    .matches_ignoring_case(other.as_bytes()));
+impl_str_eq!(HeaderName, |self, other| self.matches_ignoring_case(other.as_bytes()));
 impl_simple_error!(InvalidHeaderName, "invalid HTTP header name");
 
 #[derive(Clone)]
@@ -257,10 +253,7 @@ impl HeaderValue {
         let bytes = source.as_bytes();
         let mut at = 0;
         while at < bytes.len() {
-            assert!(
-                is_visible_ascii(bytes[at]),
-                "HeaderValue::from_static with invalid bytes"
-            );
+            assert!(is_visible_ascii(bytes[at]), "HeaderValue::from_static with invalid bytes");
             at += 1;
         }
         Self {
@@ -528,9 +521,7 @@ impl IntoHeaderName for &'static str {
 
 impl<T> Default for HeaderMap<T> {
     fn default() -> Self {
-        Self {
-            buckets: Vec::new(),
-        }
+        Self { buckets: Vec::new() }
     }
 }
 
@@ -552,9 +543,7 @@ impl<T> HeaderMap<T> {
     }
 
     fn position_ignoring_case(&self, key: &[u8]) -> Option<usize> {
-        self.buckets
-            .iter()
-            .position(|b| b.key.matches_ignoring_case(key))
+        self.buckets.iter().position(|b| b.key.matches_ignoring_case(key))
     }
 
     pub fn len(&self) -> usize {
@@ -591,9 +580,7 @@ impl<T> HeaderMap<T> {
 
     pub fn get_all<K: AsHeaderName>(&self, key: K) -> GetAll<'_, T> {
         GetAll {
-            values: key
-                .position(self)
-                .map_or(&[], |at| &self.buckets[at].values),
+            values: key.position(self).map_or(&[], |at| &self.buckets[at].values),
         }
     }
 
@@ -626,9 +613,7 @@ impl<T> HeaderMap<T> {
     }
 
     pub fn values_mut(&mut self) -> ValuesMut<'_, T> {
-        ValuesMut {
-            inner: self.iter_mut(),
-        }
+        ValuesMut { inner: self.iter_mut() }
     }
 
     pub fn drain(&mut self) -> Drain<'_, T> {
@@ -676,16 +661,12 @@ impl<T> HeaderMap<T> {
     }
 
     fn push(&mut self, key: HeaderName, value: T) -> usize {
-        self.buckets.push(Bucket {
-            key,
-            values: vec![value],
-        });
+        self.buckets.push(Bucket { key, values: vec![value] });
         self.buckets.len() - 1
     }
 
     pub fn remove<K: AsHeaderName>(&mut self, key: K) -> Option<T> {
-        key.position(self)
-            .map(|at| self.buckets.swap_remove(at).values.swap_remove(0))
+        key.position(self).map(|at| self.buckets.swap_remove(at).values.swap_remove(0))
     }
 }
 
@@ -752,9 +733,7 @@ impl<T> Extend<(Option<HeaderName>, T)> for HeaderMap<T> {
                     };
                     last = Some(at);
                 }
-                None => self.buckets[last.expect("expected a header name, but got None")]
-                    .values
-                    .push(value),
+                None => self.buckets[last.expect("expected a header name, but got None")].values.push(value),
             }
         }
     }
@@ -908,10 +887,7 @@ impl<'a, T> Iterator for ValuesMut<'a, T> {
     }
 }
 
-fn next_owned<T>(
-    buckets: &mut impl Iterator<Item = Bucket<T>>,
-    current: &mut Option<vec::IntoIter<T>>,
-) -> Option<(Option<HeaderName>, T)> {
+fn next_owned<T>(buckets: &mut impl Iterator<Item = Bucket<T>>, current: &mut Option<vec::IntoIter<T>>) -> Option<(Option<HeaderName>, T)> {
     if let Some(value) = current.as_mut().and_then(Iterator::next) {
         return Some((None, value));
     }

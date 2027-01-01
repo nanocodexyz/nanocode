@@ -3,20 +3,17 @@ pub struct Position {
     pub x: u16,
     pub y: u16,
 }
-
 impl Position {
     #[must_use]
     pub const fn new(x: u16, y: u16) -> Self {
         Self { x, y }
     }
 }
-
 impl From<(u16, u16)> for Position {
     fn from((x, y): (u16, u16)) -> Self {
         Self { x, y }
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Rect {
     pub x: u16,
@@ -24,7 +21,6 @@ pub struct Rect {
     pub width: u16,
     pub height: u16,
 }
-
 impl Rect {
     pub const ZERO: Self = Self {
         x: 0,
@@ -32,7 +28,6 @@ impl Rect {
         width: 0,
         height: 0,
     };
-
     #[must_use]
     pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
         Self {
@@ -42,37 +37,30 @@ impl Rect {
             height: y.saturating_add(height) - y,
         }
     }
-
     #[must_use]
     pub const fn area(self) -> u32 {
         self.width as u32 * self.height as u32
     }
-
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.width == 0 || self.height == 0
     }
-
     #[must_use]
     pub const fn left(self) -> u16 {
         self.x
     }
-
     #[must_use]
     pub const fn right(self) -> u16 {
         self.x.saturating_add(self.width)
     }
-
     #[must_use]
     pub const fn top(self) -> u16 {
         self.y
     }
-
     #[must_use]
     pub const fn bottom(self) -> u16 {
         self.y.saturating_add(self.height)
     }
-
     #[must_use]
     pub fn intersection(self, other: Self) -> Self {
         let (left, top) = (self.x.max(other.x), self.y.max(other.y));
@@ -83,23 +71,13 @@ impl Rect {
             height: self.bottom().min(other.bottom()).saturating_sub(top),
         }
     }
-
     #[must_use]
     pub const fn contains(self, position: Position) -> bool {
-        position.x >= self.x
-            && position.x < self.right()
-            && position.y >= self.y
-            && position.y < self.bottom()
+        position.x >= self.x && position.x < self.right() && position.y >= self.y && position.y < self.bottom()
     }
-
     pub fn rows(self) -> impl DoubleEndedIterator<Item = Self> {
-        (self.top()..self.bottom()).map(move |y| Self {
-            y,
-            height: 1,
-            ..self
-        })
+        (self.top()..self.bottom()).map(move |y| Self { y, height: 1, ..self })
     }
-
     #[must_use]
     pub(crate) const fn indent_x(self, offset: u16) -> Self {
         Self {
@@ -109,7 +87,6 @@ impl Rect {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Alignment {
     #[default]
@@ -117,27 +94,20 @@ pub enum Alignment {
     Center,
     Right,
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Constraint {
     Min(u16),
     Length(u16),
 }
-
 pub struct Layout<const N: usize> {
     constraints: [Constraint; N],
 }
-
 fn distribute(sizes: &mut [f64], indices: &mut Vec<(usize, f64)>, mut budget: f64, floor: bool) {
     while !indices.is_empty() {
         let share = budget / indices.len() as f64;
         let mut locked = false;
         indices.retain(|&(index, bound)| {
-            let fix = if floor {
-                bound >= share
-            } else {
-                bound <= share
-            };
+            let fix = if floor { bound >= share } else { bound <= share };
             if fix {
                 sizes[index] = bound;
                 budget -= bound;
@@ -153,13 +123,11 @@ fn distribute(sizes: &mut [f64], indices: &mut Vec<(usize, f64)>, mut budget: f6
         }
     }
 }
-
 impl<const N: usize> Layout<N> {
     #[must_use]
     pub const fn vertical(constraints: [Constraint; N]) -> Self {
         Self { constraints }
     }
-
     #[must_use]
     pub fn areas(&self, area: Rect) -> [Rect; N] {
         let total = f64::from(area.height);

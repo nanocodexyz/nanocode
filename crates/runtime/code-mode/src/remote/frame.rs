@@ -1,13 +1,10 @@
-use std::borrow::Cow;
-
+use super::{RemoteCatalog, RemoteContext, RemoteFrame, RemoteOperation};
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use serde_json::Value;
-
-use super::{RemoteCatalog, RemoteContext, RemoteFrame, RemoteOperation};
-
+use std::borrow::Cow;
 #[derive(Deserialize)]
 struct Detached {
     session_id: String,
@@ -15,10 +12,8 @@ struct Detached {
     #[serde(default)]
     update: Option<Value>,
 }
-
 #[derive(Deserialize)]
 struct Empty {}
-
 const TYPES: &[&str] = &[
     "catalog",
     "request",
@@ -33,7 +28,6 @@ const TYPES: &[&str] = &[
     "resume",
     "move",
 ];
-
 fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D::Error> {
     macro_rules! decode {
         ($name:ident => $variant:ident { $($(# $attr:tt)* $field:ident: $ty:ty),+ $(,)? }) => {{
@@ -45,7 +39,6 @@ fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D:
             RemoteFrame::$variant { $($field,)+ }
         }};
     }
-
     Ok(match tag {
         "catalog" => RemoteCatalog::deserialize(body)?.into(),
         "request" => decode!(Request => Request {
@@ -86,10 +79,7 @@ fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D:
                     update: update.ok_or_else(|| de::Error::missing_field("update"))?,
                 }
             } else {
-                RemoteFrame::DetachedComplete {
-                    session_id,
-                    origin_call_id,
-                }
+                RemoteFrame::DetachedComplete { session_id, origin_call_id }
             }
         }
         "callback_result" => decode!(CallbackResult => CallbackResult {
@@ -105,16 +95,12 @@ fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D:
         other => return Err(de::Error::unknown_variant(other, TYPES)),
     })
 }
-
 struct FrameVisitor;
-
 impl<'de> Visitor<'de> for FrameVisitor {
     type Value = RemoteFrame;
-
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("a remote frame object")
     }
-
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RemoteFrame, A::Error> {
         let Some(key) = map.next_key::<Cow<'de, str>>()? else {
             return Err(de::Error::missing_field("type"));
@@ -134,7 +120,6 @@ impl<'de> Visitor<'de> for FrameVisitor {
         reordered(&tag, fields).map_err(de::Error::custom)
     }
 }
-
 fn reordered(tag: &str, fields: serde_json::Map<String, Value>) -> Result<RemoteFrame, String> {
     let rest = serde_json::to_string(&Value::Object(fields)).map_err(|e| e.to_string())?;
     let tag = serde_json::to_string(tag).map_err(|e| e.to_string())?;
@@ -151,7 +136,6 @@ fn reordered(tag: &str, fields: serde_json::Map<String, Value>) -> Result<Remote
         }
     })
 }
-
 impl<'de> Deserialize<'de> for RemoteFrame {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_map(FrameVisitor)

@@ -5,8 +5,8 @@ use std::{
 
 use nanocode_agent_core::TurnUsage;
 use nanocode_durability::{
-    Checkpoint, DurableSession, EncodedPayload, Error, Hydrated, PagedWriter, PayloadReader,
-    Prepared, Result, Sequence, SequenceLog, load_sequence, sequence_references,
+    Checkpoint, DurableSession, EncodedPayload, Error, Hydrated, PagedWriter, PayloadReader, Prepared, Result, Sequence, SequenceLog, load_sequence,
+    sequence_references,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -29,11 +29,7 @@ fn raw<T: Serialize + ?Sized>(value: &T) -> Result<Box<RawValue>> {
 
 fn split_response(json: &str, key: &str) -> Result<Option<(Fields, Fields, Box<RawValue>)>> {
     let receipt = fields(json)?;
-    let Some(mut resp) = receipt
-        .get("response")
-        .map(|r| fields(r.get()))
-        .transpose()?
-    else {
+    let Some(mut resp) = receipt.get("response").map(|r| fields(r.get())).transpose()? else {
         return Ok(None);
     };
     let Some(val) = resp.remove(key) else {
@@ -46,12 +42,8 @@ pub(crate) fn prepare_receipt(json: &str) -> Result<EncodedPayload> {
     let Some((mut receipt, mut resp, items)) = split_response(json, "output_items")? else {
         return Ok(EncodedPayload::from_json(json.into()));
     };
-    let items: Vec<Box<RawValue>> =
-        serde_json::from_str(items.get()).map_err(Error::InvalidPayload)?;
-    let records: Vec<_> = items
-        .iter()
-        .map(|i| EncodedPayload::from_json(i.get().into()))
-        .collect();
+    let items: Vec<Box<RawValue>> = serde_json::from_str(items.get()).map_err(Error::InvalidPayload)?;
+    let records: Vec<_> = items.iter().map(|i| EncodedPayload::from_json(i.get().into())).collect();
     let keys: Vec<_> = records.iter().map(EncodedPayload::reference).collect();
     resp.insert("output_records".into(), raw(&keys)?);
     receipt.insert("response".into(), raw(&resp)?);
@@ -62,8 +54,7 @@ pub(crate) async fn restore_receipt(reader: PayloadReader<'_>, json: String) -> 
     let Some((mut receipt, mut resp, keys)) = split_response(&json, "output_records")? else {
         return Ok(json);
     };
-    let keys: Vec<EncodedPayload> =
-        serde_json::from_str(keys.get()).map_err(Error::InvalidPayload)?;
+    let keys: Vec<EncodedPayload> = serde_json::from_str(keys.get()).map_err(Error::InvalidPayload)?;
     let items = reader
         .load_payloads(keys)
         .await?
@@ -91,9 +82,7 @@ fn assistant_text(item: &ResponseItem) -> Option<String> {
         content
             .iter()
             .filter_map(|p| match p {
-                ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
-                    Some(&**text)
-                }
+                ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => Some(&**text),
                 _ => None,
             })
             .collect(),
@@ -110,10 +99,7 @@ fn completion_output(history: &ResponseHistory, output: &ExecutionOutput) -> Res
     let referenced = history
         .iter_rev()
         .next()
-        .filter(|i| {
-            !output.final_message.is_empty()
-                && assistant_text(i).as_deref() == Some(output.final_message.as_str())
-        })
+        .filter(|i| !output.final_message.is_empty() && assistant_text(i).as_deref() == Some(output.final_message.as_str()))
         .map(EncodedPayload::encode)
         .transpose()?;
     match referenced {
@@ -125,23 +111,10 @@ fn completion_output(history: &ResponseHistory, output: &ExecutionOutput) -> Res
     }
 }
 
-pub(crate) async fn restore_output(
-    reader: PayloadReader<'_>,
-    mut output: Value,
-) -> Result<ExecutionOutput> {
-    if let Some(Value::String(key)) = output
-        .as_object_mut()
-        .and_then(|f| f.remove("final_record"))
-    {
-        let item: ResponseItem = reader
-            .load_payload(EncodedPayload::by_key(&key))
-            .await?
-            .decode()?;
-        let text = assistant_text(&item).ok_or_else(|| {
-            Error::InvalidState(format!(
-                "Codex output record {key} is not an assistant message"
-            ))
-        })?;
+pub(crate) async fn restore_output(reader: PayloadReader<'_>, mut output: Value) -> Result<ExecutionOutput> {
+    if let Some(Value::String(key)) = output.as_object_mut().and_then(|f| f.remove("final_record")) {
+        let item: ResponseItem = reader.load_payload(EncodedPayload::by_key(&key)).await?.decode()?;
+        let text = assistant_text(&item).ok_or_else(|| Error::InvalidState(format!("Codex output record {key} is not an assistant message")))?;
         output["final_message"] = Value::String(text);
     }
     serde_json::from_value(output).map_err(Error::InvalidPayload)
@@ -154,19 +127,12 @@ struct Continuation {
     prefix: Sequence,
 }
 
-pub(crate) fn prepare_continuation(
-    value: ExecutionContinuation,
-    known: &HashSet<String>,
-) -> Result<Prepared> {
+pub(crate) fn prepare_continuation(value: ExecutionContinuation, known: &HashSet<String>) -> Result<Prepared> {
     let mut writer = PagedWriter::new(known);
     let history = writer.sequence(&value.history)?;
     let prefix = writer.sequence(&value.prefix)?;
     let state = RawValue::from_string(value.state_json).map_err(Error::InvalidPayload)?;
-    writer.finish(&Continuation {
-        state,
-        history,
-        prefix,
-    })
+    writer.finish(&Continuation { state, history, prefix })
 }
 
 #[derive(Clone)]
@@ -202,11 +168,7 @@ struct Earlier {
     prefix_references: Option<Vec<EncodedPayload>>,
 }
 
-pub(crate) async fn advance_snapshot(
-    reader: PayloadReader<'_>,
-    saved: Snapshot,
-    previous: HydratedSnapshot,
-) -> Result<AdvancedSnapshot> {
+pub(crate) async fn advance_snapshot(reader: PayloadReader<'_>, saved: Snapshot, previous: HydratedSnapshot) -> Result<AdvancedSnapshot> {
     let (_, history, prefix) = previous.snapshot.into_context_parts();
     advance_parts(
         reader,
@@ -221,11 +183,7 @@ pub(crate) async fn advance_snapshot(
     .await
 }
 
-async fn advance_parts(
-    reader: PayloadReader<'_>,
-    saved: Snapshot,
-    mut earlier: Earlier,
-) -> Result<AdvancedSnapshot> {
+async fn advance_parts(reader: PayloadReader<'_>, saved: Snapshot, mut earlier: Earlier) -> Result<AdvancedSnapshot> {
     let mut keys = HashSet::new();
     let refs = sequence_references(reader, saved.history, &mut keys).await?;
     let reused = earlier
@@ -237,11 +195,7 @@ async fn advance_parts(
         .count()
         .min(earlier.history.len());
     earlier.log.truncate(reused);
-    let added = if reused == 0 {
-        refs
-    } else {
-        refs[reused..].to_vec()
-    };
+    let added = if reused == 0 { refs } else { refs[reused..].to_vec() };
     let decoded = added.len();
     let payloads = if added.is_empty() {
         Vec::new()
@@ -265,10 +219,7 @@ async fn advance_parts(
         Some(seq) => {
             let refs = sequence_references(reader, seq, &mut keys).await?;
             match (earlier.prefix, earlier.prefix_references) {
-                (Some(items), Some(kept))
-                    if kept.len() == refs.len()
-                        && kept.iter().zip(&refs).all(|(l, r)| l.key() == r.key()) =>
-                {
+                (Some(items), Some(kept)) if kept.len() == refs.len() && kept.iter().zip(&refs).all(|(l, r)| l.key() == r.key()) => {
                     (Some(items), Some(refs))
                 }
                 _ => {
@@ -314,10 +265,7 @@ impl ContinuationCache {
         self.prefix_log.release();
     }
 
-    pub(crate) fn unpooled_prefix(
-        &mut self,
-        prefix: &Arc<[ResponseItem]>,
-    ) -> Result<Vec<EncodedPayload>> {
+    pub(crate) fn unpooled_prefix(&mut self, prefix: &Arc<[ResponseItem]>) -> Result<Vec<EncodedPayload>> {
         self.sync_prefix(prefix)?;
         Ok(if self.prefix_pooled {
             Vec::new()
@@ -332,37 +280,22 @@ impl ContinuationCache {
     }
 
     fn sync_history(&mut self, history: &ResponseHistory) -> Result<()> {
-        let unchanged = self
-            .history
-            .shared_prefix_len(history)
-            .min(self.history_log.len());
-        self.history_log.sync(
-            unchanged,
-            history.iter_from(unchanged).map(EncodedPayload::encode),
-        )?;
+        let unchanged = self.history.shared_prefix_len(history).min(self.history_log.len());
+        self.history_log
+            .sync(unchanged, history.iter_from(unchanged).map(EncodedPayload::encode))?;
         self.history = history.clone();
         Ok(())
     }
 
     fn sync_prefix(&mut self, prefix: &Arc<[ResponseItem]>) -> Result<()> {
-        static LAST: nanocode_sync::SwapOption<(Arc<[ResponseItem]>, Vec<EncodedPayload>)> =
-            nanocode_sync::SwapOption::const_empty();
+        static LAST: nanocode_sync::SwapOption<(Arc<[ResponseItem]>, Vec<EncodedPayload>)> = nanocode_sync::SwapOption::const_empty();
         if !Arc::ptr_eq(&self.prefix, prefix) || self.prefix_log.len() != prefix.len() {
             let shared = crate::client::responses::shared_prefix_records(prefix);
-            let encoded = match (
-                shared,
-                LAST.load_full().filter(|l| Arc::ptr_eq(&l.0, prefix)),
-            ) {
-                (Some(records), _) => records
-                    .into_iter()
-                    .map(EncodedPayload::from_record)
-                    .collect::<Result<Vec<_>>>()?,
+            let encoded = match (shared, LAST.load_full().filter(|l| Arc::ptr_eq(&l.0, prefix))) {
+                (Some(records), _) => records.into_iter().map(EncodedPayload::from_record).collect::<Result<Vec<_>>>()?,
                 (None, Some(last)) => last.1.clone(),
                 (None, None) => {
-                    let encoded = prefix
-                        .iter()
-                        .map(EncodedPayload::encode)
-                        .collect::<Result<Vec<_>>>()?;
+                    let encoded = prefix.iter().map(EncodedPayload::encode).collect::<Result<Vec<_>>>()?;
                     LAST.store(Some(Arc::new((Arc::clone(prefix), encoded.clone()))));
                     encoded
                 }
@@ -401,10 +334,7 @@ impl ContinuationCache {
     }
 }
 
-pub(crate) fn prepare_cached_snapshot(
-    snap: SessionSnapshot,
-    cache: &mut ContinuationCache,
-) -> Result<EncodedPayload> {
+pub(crate) fn prepare_cached_snapshot(snap: SessionSnapshot, cache: &mut ContinuationCache) -> Result<EncodedPayload> {
     let (head, history, prefix) = snap.into_context_parts();
     cache.snapshot_payload(head, &history, prefix.as_ref())
 }
@@ -416,10 +346,7 @@ pub(crate) fn prepare_cached_completion(
 ) -> Result<(EncodedPayload, Box<RawValue>)> {
     let (head, history, prefix) = snap.into_context_parts();
     let stored = completion_output(&history, output)?;
-    Ok((
-        cache.snapshot_payload(head, &history, prefix.as_ref())?,
-        stored,
-    ))
+    Ok((cache.snapshot_payload(head, &history, prefix.as_ref())?, stored))
 }
 
 pub(crate) fn prepare_cached_continuation(
@@ -441,10 +368,7 @@ pub(crate) fn prepare_cached_continuation(
     )
 }
 
-pub(crate) async fn load_continuation(
-    reader: PayloadReader<'_>,
-    payload: EncodedPayload,
-) -> Result<(ExecutionContinuation, HashSet<String>)> {
+pub(crate) async fn load_continuation(reader: PayloadReader<'_>, payload: EncodedPayload) -> Result<(ExecutionContinuation, HashSet<String>)> {
     let value: Continuation = payload.decode()?;
     let mut keys = HashSet::new();
     let cont = ExecutionContinuation {
@@ -455,14 +379,8 @@ pub(crate) async fn load_continuation(
     Ok((cont, keys))
 }
 
-pub(crate) async fn continuation_history(
-    reader: PayloadReader<'_>,
-    mut cont: Value,
-) -> Result<Vec<Value>> {
-    let history = cont
-        .as_object_mut()
-        .and_then(|m| m.remove("history"))
-        .unwrap_or(Value::Null);
+pub(crate) async fn continuation_history(reader: PayloadReader<'_>, mut cont: Value) -> Result<Vec<Value>> {
+    let history = cont.as_object_mut().and_then(|m| m.remove("history")).unwrap_or(Value::Null);
     load_sequence(
         reader,
         serde_json::from_value(history).map_err(Error::InvalidPayload)?,
@@ -478,38 +396,20 @@ pub(crate) struct Snapshot {
     prefix: Option<Sequence>,
 }
 
-pub(crate) fn prepare_snapshot(
-    value: SessionSnapshot,
-    known: &HashSet<String>,
-) -> Result<Prepared> {
+pub(crate) fn prepare_snapshot(value: SessionSnapshot, known: &HashSet<String>) -> Result<Prepared> {
     let (head, history, prefix) = value.into_context_parts();
     let mut writer = PagedWriter::new(known);
     let history = writer.sequence_iter(&history)?;
-    let prefix = prefix
-        .as_deref()
-        .map(|items| writer.sequence(items))
-        .transpose()?;
-    writer.finish(&Snapshot {
-        head,
-        history,
-        prefix,
-    })
+    let prefix = prefix.as_deref().map(|items| writer.sequence(items)).transpose()?;
+    writer.finish(&Snapshot { head, history, prefix })
 }
 
-pub(crate) async fn restore_cached_snapshot(
-    reader: PayloadReader<'_>,
-    saved: Snapshot,
-    cache: &mut ContinuationCache,
-) -> Result<SessionSnapshot> {
-    let prefix_references = (!cache.prefix.is_empty()
-        && cache.prefix_log.len() == cache.prefix.len())
-    .then(|| cache.prefix_log.items().to_vec());
+pub(crate) async fn restore_cached_snapshot(reader: PayloadReader<'_>, saved: Snapshot, cache: &mut ContinuationCache) -> Result<SessionSnapshot> {
+    let prefix_references = (!cache.prefix.is_empty() && cache.prefix_log.len() == cache.prefix.len()).then(|| cache.prefix_log.items().to_vec());
     let earlier = Earlier {
         history: std::mem::take(&mut cache.history),
         log: std::mem::take(&mut cache.history_log),
-        prefix: prefix_references
-            .as_ref()
-            .map(|_| Arc::clone(&cache.prefix)),
+        prefix: prefix_references.as_ref().map(|_| Arc::clone(&cache.prefix)),
         prefix_references,
     };
     let adv = advance_parts(reader, saved, earlier).await?;
@@ -532,10 +432,7 @@ pub(crate) fn preloaded_snapshot(
     };
     let (snap, cache) = match hydrated.and_then(Hydrated::take::<HydratedSnapshot>) {
         Some(h) => h.into_resumed(),
-        None => (
-            SessionSnapshot::deserialize(value?).ok()?,
-            ContinuationCache::default(),
-        ),
+        None => (SessionSnapshot::deserialize(value?).ok()?, ContinuationCache::default()),
     };
     if let Some(records) = records {
         return Some((snap, Arc::unwrap_or_clone(records), cache));
@@ -545,36 +442,23 @@ pub(crate) fn preloaded_snapshot(
     let mut writer = PagedWriter::new(&known);
     let saved = Snapshot {
         history: writer.sequence_iter(&history).ok()?,
-        prefix: prefix
-            .as_ref()
-            .map(|i| writer.sequence(i))
-            .transpose()
-            .ok()?,
+        prefix: prefix.as_ref().map(|i| writer.sequence(i)).transpose().ok()?,
         head,
     };
     let prepared = writer.finish(&saved).ok()?;
-    prepared.payload.matches_key(key).then(|| {
-        (
-            saved.head.with_context(history, prefix),
-            prepared.keys,
-            cache,
-        )
-    })
+    prepared
+        .payload
+        .matches_key(key)
+        .then(|| (saved.head.with_context(history, prefix), prepared.keys, cache))
 }
 
-pub(crate) async fn load_resumed(
-    reader: PayloadReader<'_>,
-    saved: Snapshot,
-) -> Result<(SessionSnapshot, HashSet<String>, ContinuationCache)> {
+pub(crate) async fn load_resumed(reader: PayloadReader<'_>, saved: Snapshot) -> Result<(SessionSnapshot, HashSet<String>, ContinuationCache)> {
     let (hydrated, keys) = load_hydrated_with_keys(reader, saved).await?;
     let (snap, cache) = hydrated.into_resumed();
     Ok((snap, keys, cache))
 }
 
-pub(crate) async fn load_hydrated_with_keys(
-    reader: PayloadReader<'_>,
-    saved: Snapshot,
-) -> Result<(HydratedSnapshot, HashSet<String>)> {
+pub(crate) async fn load_hydrated_with_keys(reader: PayloadReader<'_>, saved: Snapshot) -> Result<(HydratedSnapshot, HashSet<String>)> {
     let adv = advance_parts(reader, saved, Earlier::default()).await?;
     Ok((adv.hydrated, adv.keys))
 }
@@ -582,34 +466,20 @@ pub(crate) async fn load_hydrated_with_keys(
 pub trait DurableSessionExt {
     fn agent_snapshot(&self) -> impl Future<Output = Result<Option<SessionSnapshot>>>;
 
-    fn agent_continuation(
-        &self,
-        operation_id: &str,
-    ) -> impl Future<Output = Result<Option<ExecutionContinuation>>>;
+    fn agent_continuation(&self, operation_id: &str) -> impl Future<Output = Result<Option<ExecutionContinuation>>>;
 }
 
 impl DurableSessionExt for DurableSession {
     async fn agent_snapshot(&self) -> Result<Option<SessionSnapshot>> {
         match self.latest_checkpoint().await? {
-            Some(payload) => Ok(Some(
-                load_hydrated_with_keys(self.into(), payload.decode()?)
-                    .await?
-                    .0
-                    .snapshot,
-            )),
+            Some(payload) => Ok(Some(load_hydrated_with_keys(self.into(), payload.decode()?).await?.0.snapshot)),
             None => Ok(None),
         }
     }
 
-    async fn agent_continuation(
-        &self,
-        operation_id: &str,
-    ) -> Result<Option<ExecutionContinuation>> {
+    async fn agent_continuation(&self, operation_id: &str) -> Result<Option<ExecutionContinuation>> {
         let state = self.state().await?;
-        let Some(reference) = state
-            .operation(operation_id)
-            .and_then(|o| o.continuation.as_ref())
-        else {
+        let Some(reference) = state.operation(operation_id).and_then(|o| o.continuation.as_ref()) else {
             return Ok(None);
         };
         let payload = self.resolve(reference).await?;

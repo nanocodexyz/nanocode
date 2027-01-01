@@ -51,9 +51,7 @@ impl RetryDelay {
 #[cfg(target_family = "wasm")]
 impl std::fmt::Debug for RetryDelay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RetryDelay")
-            .field("host_configured", &self.0.is_some())
-            .finish()
+        f.debug_struct("RetryDelay").field("host_configured", &self.0.is_some()).finish()
     }
 }
 
@@ -111,10 +109,7 @@ impl ResponsesRetryPolicy {
         }
     }
 
-    pub(crate) const fn with_standard_transport_fallback(
-        mut self,
-        transport: ResponsesTransport,
-    ) -> Self {
+    pub(crate) const fn with_standard_transport_fallback(mut self, transport: ResponsesTransport) -> Self {
         self.standard_transport = Some(transport);
         self
     }
@@ -133,11 +128,7 @@ impl ResponsesRetryPolicy {
         let Err(failure) = result.as_ref() else {
             return false;
         };
-        let (phase, g, message) = (
-            failure.phase,
-            failure.connection_generation,
-            failure.source.to_string(),
-        );
+        let (phase, g, message) = (failure.phase, failure.connection_generation, failure.source.to_string());
         let payload = AttemptRetrying {
             phase: request.kind,
             model_call_index: request.call_index,
@@ -153,62 +144,33 @@ impl ResponsesRetryPolicy {
             connection_generation: g,
             error: &message,
         };
-        if let Err(err) = request
-            .observer
-            .emit(AgentEventKind::ModelAttemptRetrying, payload)
-        {
+        if let Err(err) = request.observer.emit(AgentEventKind::ModelAttemptRetrying, payload) {
             *result = Err(SvcErr::event(err, FailurePhase::Output, g));
             return false;
         }
         true
     }
 
-    fn wait_future(
-        &self,
-        request: &ResponsesAttempt,
-        deadline: Option<RetryAfter>,
-        local_delay: Duration,
-    ) -> RetryFuture {
-        request
-            .observer
-            .stats
-            .response_retries
-            .fetch_add(1, Ordering::Relaxed);
+    fn wait_future(&self, request: &ResponsesAttempt, deadline: Option<RetryAfter>, local_delay: Duration) -> RetryFuture {
+        request.observer.stats.response_retries.fetch_add(1, Ordering::Relaxed);
         let runtime = self.delay.clone();
         let thread_id = request.profile.thread_id().to_owned();
         let stats = Arc::clone(&request.observer.stats);
         Box::pin(async move {
             let started = Instant::now();
-            runtime
-                .wait(
-                    thread_id,
-                    deadline.map_or(local_delay, RetryAfter::remaining_delay),
-                )
-                .await;
-            stats
-                .retry_backoff_duration_ns
-                .fetch_add(elapsed_ns(started), Ordering::Relaxed);
+            runtime.wait(thread_id, deadline.map_or(local_delay, RetryAfter::remaining_delay)).await;
+            stats.retry_backoff_duration_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
         })
     }
 
-    fn retry_attempt(
-        &mut self,
-        request: &mut ResponsesAttempt,
-        result: &mut Result<ResponsesServiceResponse, SvcErr>,
-    ) -> Option<RetryFuture> {
+    fn retry_attempt(&mut self, request: &mut ResponsesAttempt, result: &mut Result<ResponsesServiceResponse, SvcErr>) -> Option<RetryFuture> {
         request.limit_attempts(self.max_attempts);
         let failure = result.as_ref().err()?;
-        let checkpoint_missing = failure.is_checkpoint_missing()
-            && request.previous_response_id().is_some()
-            && !mutated(Mutation::CheckpointMissingNoFallback);
+        let checkpoint_missing =
+            failure.is_checkpoint_missing() && request.previous_response_id().is_some() && !mutated(Mutation::CheckpointMissingNoFallback);
         let advice = failure.retry_advice;
         let err = failure.responses_error();
-        if err.is_some_and(|e| {
-            e.retry_refused()
-                || e.is_terminal_provider_error()
-                || e.is_empty_incomplete()
-                || e.cut_output().is_some()
-        }) {
+        if err.is_some_and(|e| e.retry_refused() || e.is_terminal_provider_error() || e.is_empty_incomplete() || e.cut_output().is_some()) {
             return None;
         }
         let deadline = err.and_then(ResponsesError::retry_after);
@@ -216,12 +178,7 @@ impl ResponsesRetryPolicy {
         let fallback_reason = match err {
             Some(ResponsesError::HandshakeRejected { status: 426, .. }) => Some("upgrade_required"),
             Some(ResponsesError::MessageTooLarge { .. }) => Some("message_too_large"),
-            _ if !warmup_or_connect
-                && advice.is_some()
-                && request.attempt >= request.max_attempts =>
-            {
-                Some("retry_exhausted")
-            }
+            _ if !warmup_or_connect && advice.is_some() && request.attempt >= request.max_attempts => Some("retry_exhausted"),
             _ => None,
         };
         if let Some(reason) = fallback_reason
@@ -241,25 +198,13 @@ impl ResponsesRetryPolicy {
             if warmup_or_connect {
                 return None;
             }
-            let replay = if !self.store_responses
-                || mutated(Mutation::StoredWsRenewalDropsContinuation)
-                || request.previous_response_id().is_none()
-            {
+            let replay = if !self.store_responses || mutated(Mutation::StoredWsRenewalDropsContinuation) || request.previous_response_id().is_none() {
                 "full_history"
             } else {
                 "incremental"
             };
             let delay = deadline.map_or(Duration::ZERO, RetryAfter::remaining_delay);
-            if !Self::emit_retry(
-                request,
-                result,
-                1,
-                "websocket_fallback",
-                delay,
-                deadline.is_some(),
-                false,
-                replay,
-            ) {
+            if !Self::emit_retry(request, result, 1, "websocket_fallback", delay, deadline.is_some(), false, replay) {
                 return None;
             }
             request.prepare_transport_fallback(self.store_responses);
@@ -269,16 +214,8 @@ impl ResponsesRetryPolicy {
             return None;
         }
         let patient = !checkpoint_missing && err.is_some_and(ResponsesError::is_patient);
-        let server_delay = advice
-            .and_then(|a| a.server_delay)
-            .map(RetryAfter::remaining_delay);
-        let backoff = || {
-            retry_delay(
-                request.attempt,
-                request.call_index,
-                request.profile.thread_id(),
-            )
-        };
+        let server_delay = advice.and_then(|a| a.server_delay).map(RetryAfter::remaining_delay);
+        let backoff = || retry_delay(request.attempt, request.call_index, request.profile.thread_id());
         let delay = if checkpoint_missing {
             Duration::ZERO
         } else if patient {
@@ -295,22 +232,10 @@ impl ResponsesRetryPolicy {
             advice.map_or("unknown", |a| a.class)
         };
         let server_req = advice.is_some_and(|a| a.server_delay.is_some());
-        let new_socket = self.standard_transport.is_some_and(|t| {
-            matches!(
-                request.effective_transport(t),
-                ResponsesTransport::WebSocket
-            )
-        });
-        if !Self::emit_retry(
-            request,
-            result,
-            request.attempt + 1,
-            class,
-            delay,
-            server_req,
-            new_socket,
-            "full_history",
-        ) {
+        let new_socket = self
+            .standard_transport
+            .is_some_and(|t| matches!(request.effective_transport(t), ResponsesTransport::WebSocket));
+        if !Self::emit_retry(request, result, request.attempt + 1, class, delay, server_req, new_socket, "full_history") {
             return None;
         }
         nanocode_trace::warn!(
@@ -327,15 +252,7 @@ impl ResponsesRetryPolicy {
         if !request.prepare_retry(patient, delay) {
             return None;
         }
-        Some(
-            self.wait_future(
-                request,
-                (!(checkpoint_missing || patient))
-                    .then_some(deadline)
-                    .flatten(),
-                delay,
-            ),
-        )
+        Some(self.wait_future(request, (!(checkpoint_missing || patient)).then_some(deadline).flatten(), delay))
     }
 }
 
@@ -348,11 +265,7 @@ impl Default for ResponsesRetryPolicy {
 impl Policy<ResponsesAttempt, ResponsesServiceResponse, SvcErr> for ResponsesRetryPolicy {
     type Future = RetryFuture;
 
-    fn retry(
-        &mut self,
-        request: &mut ResponsesAttempt,
-        result: &mut Result<ResponsesServiceResponse, SvcErr>,
-    ) -> Option<Self::Future> {
+    fn retry(&mut self, request: &mut ResponsesAttempt, result: &mut Result<ResponsesServiceResponse, SvcErr>) -> Option<Self::Future> {
         let stall = result
             .as_ref()
             .err()
@@ -371,25 +284,13 @@ impl Policy<ResponsesAttempt, ResponsesServiceResponse, SvcErr> for ResponsesRet
         if !matches!(request.kind, Kind::Generation)
             || request.reconnects >= STREAM_MAX_RETRIES
             || !failure.responses_error().is_some_and(|e| {
-                !e.is_terminal_provider_error()
-                    && !e.is_empty_incomplete()
-                    && e.cut_output().is_none()
-                    && e.retry_advice().is_some()
+                !e.is_terminal_provider_error() && !e.is_empty_incomplete() && e.cut_output().is_none() && e.retry_advice().is_some()
             })
         {
             return None;
         }
         let delay = Duration::from_millis(200 * 2_u64.pow(request.reconnects));
-        if !Self::emit_retry(
-            request,
-            result,
-            1,
-            "reconnect",
-            delay,
-            false,
-            true,
-            "full_history",
-        ) {
+        if !Self::emit_retry(request, result, 1, "reconnect", delay, false, true, "full_history") {
             return None;
         }
         request.prepare_reconnect();

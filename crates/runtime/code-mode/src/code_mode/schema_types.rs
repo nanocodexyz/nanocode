@@ -1,14 +1,10 @@
-use std::collections::BTreeMap;
-
-use serde_json::{Map, Value};
-
 use super::normalize_identifier;
-
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 const MAX_LOCAL_REF_EXPANSIONS_PER_PATH: usize = 2;
 const MAX_TOTAL_LOCAL_REF_EXPANSIONS: usize = 32;
 const MAX_RENDERED_SCHEMA_BYTES: usize = 16_000;
 const MAX_RENDER_WORK_BYTES: usize = MAX_RENDERED_SCHEMA_BYTES * 4;
-
 pub fn render_json_schema_to_typescript(schema: &Value) -> String {
     let rendered = Renderer::new(schema).render(schema);
     if rendered.len() > MAX_RENDERED_SCHEMA_BYTES {
@@ -17,7 +13,6 @@ pub fn render_json_schema_to_typescript(schema: &Value) -> String {
         rendered
     }
 }
-
 struct Renderer<'a> {
     root: &'a Value,
     nested_depth: usize,
@@ -26,7 +21,6 @@ struct Renderer<'a> {
     remaining_work: usize,
     exhausted: bool,
 }
-
 impl<'a> Renderer<'a> {
     const fn new(root: &'a Value) -> Self {
         Self {
@@ -38,7 +32,6 @@ impl<'a> Renderer<'a> {
             exhausted: false,
         }
     }
-
     fn consume(&mut self, bytes: usize) -> bool {
         if bytes > self.remaining_work {
             self.exhausted = true;
@@ -48,17 +41,10 @@ impl<'a> Renderer<'a> {
             true
         }
     }
-
     fn push_line(&mut self, lines: &mut Vec<String>, line: String) -> bool {
         self.consume(line.len()).then(|| lines.push(line)).is_some()
     }
-
-    fn join_items<T>(
-        &mut self,
-        items: impl IntoIterator<Item = T>,
-        sep: &str,
-        mut f: impl FnMut(&mut Self, T) -> Option<String>,
-    ) -> Option<String> {
+    fn join_items<T>(&mut self, items: impl IntoIterator<Item = T>, sep: &str, mut f: impl FnMut(&mut Self, T) -> Option<String>) -> Option<String> {
         let mut out = Vec::new();
         for item in items {
             if self.exhausted {
@@ -72,13 +58,11 @@ impl<'a> Renderer<'a> {
         }
         (!out.is_empty()).then(|| out.join(sep))
     }
-
     fn render(&mut self, schema: &Value) -> String {
         if self.exhausted {
             return "unknown".into();
         }
-        let enters = !std::ptr::eq(schema, self.root)
-            && schema.as_object().is_some_and(|m| m.contains_key("$id"));
+        let enters = !std::ptr::eq(schema, self.root) && schema.as_object().is_some_and(|m| m.contains_key("$id"));
         if enters {
             self.nested_depth += 1;
         }
@@ -90,13 +74,8 @@ impl<'a> Renderer<'a> {
         if enters {
             self.nested_depth -= 1;
         }
-        if self.consume(rendered.len()) {
-            rendered
-        } else {
-            "unknown".into()
-        }
+        if self.consume(rendered.len()) { rendered } else { "unknown".into() }
     }
-
     fn render_map(&mut self, map: &Map<String, Value>) -> String {
         if self.exhausted {
             return "unknown".into();
@@ -121,8 +100,7 @@ impl<'a> Renderer<'a> {
         }
         for key in ["anyOf", "oneOf"] {
             if let Some(variants) = map.get(key).and_then(Value::as_array)
-                && let Some(joined) =
-                    self.join_items(variants, " | ", |this, v| Some(this.render(v)))
+                && let Some(joined) = self.join_items(variants, " | ", |this, v| Some(this.render(v)))
             {
                 return joined;
             }
@@ -130,21 +108,16 @@ impl<'a> Renderer<'a> {
         if let Some(variants) = map.get("allOf").and_then(Value::as_array)
             && let Some(joined) = self.join_items(variants, " & ", |this, v| {
                 let s = this.render(v);
-                Some(if s.contains(" | ") {
-                    format!("({s})")
-                } else {
-                    s
-                })
+                Some(if s.contains(" | ") { format!("({s})") } else { s })
             })
         {
             return joined;
         }
         if let Some(schema_type) = map.get("type") {
             if let Some(types) = schema_type.as_array()
-                && let Some(joined) =
-                    self.join_items(types.iter().filter_map(Value::as_str), " | ", |this, ty| {
-                        Some(this.render_type_keyword(map, ty))
-                    })
+                && let Some(joined) = self.join_items(types.iter().filter_map(Value::as_str), " | ", |this, ty| {
+                    Some(this.render_type_keyword(map, ty))
+                })
             {
                 return joined;
             }
@@ -152,10 +125,7 @@ impl<'a> Renderer<'a> {
                 return self.render_type_keyword(map, ty);
             }
         }
-        if ["properties", "additionalProperties", "required"]
-            .iter()
-            .any(|k| map.contains_key(*k))
-        {
+        if ["properties", "additionalProperties", "required"].iter().any(|k| map.contains_key(*k)) {
             return self.render_object(map);
         }
         if map.contains_key("items") || map.contains_key("prefixItems") {
@@ -163,34 +133,30 @@ impl<'a> Renderer<'a> {
         }
         "unknown".into()
     }
-
     fn render_ref(&mut self, map: &Map<String, Value>) -> String {
         let referenced = if self.nested_depth > 0 {
             None
         } else {
-            map.get("$ref")
-                .and_then(Value::as_str)
-                .and_then(local_json_pointer)
-                .and_then(|pointer| {
-                    let active = self.active_refs.get(&pointer).copied().unwrap_or(0);
-                    if active >= MAX_LOCAL_REF_EXPANSIONS_PER_PATH || self.remaining_refs == 0 {
-                        return Some("unknown".into());
-                    }
-                    let target = if pointer.is_empty() {
-                        Some(self.root)
-                    } else {
-                        self.root.pointer(&pointer)
-                    }?;
-                    self.remaining_refs -= 1;
-                    self.active_refs.insert(pointer.clone(), active + 1);
-                    let rendered = self.render(target);
-                    if active == 0 {
-                        self.active_refs.remove(&pointer);
-                    } else {
-                        self.active_refs.insert(pointer, active);
-                    }
-                    Some(rendered)
-                })
+            map.get("$ref").and_then(Value::as_str).and_then(local_json_pointer).and_then(|pointer| {
+                let active = self.active_refs.get(&pointer).copied().unwrap_or(0);
+                if active >= MAX_LOCAL_REF_EXPANSIONS_PER_PATH || self.remaining_refs == 0 {
+                    return Some("unknown".into());
+                }
+                let target = if pointer.is_empty() {
+                    Some(self.root)
+                } else {
+                    self.root.pointer(&pointer)
+                }?;
+                self.remaining_refs -= 1;
+                self.active_refs.insert(pointer.clone(), active + 1);
+                let rendered = self.render(target);
+                if active == 0 {
+                    self.active_refs.remove(&pointer);
+                } else {
+                    self.active_refs.insert(pointer, active);
+                }
+                Some(rendered)
+            })
         }
         .unwrap_or_else(|| "unknown".into());
         if self.exhausted {
@@ -211,7 +177,6 @@ impl<'a> Renderer<'a> {
             _ => format!("({referenced}) & ({sibling})"),
         }
     }
-
     fn render_type_keyword(&mut self, map: &Map<String, Value>, schema_type: &str) -> String {
         match schema_type {
             "string" | "boolean" | "null" => schema_type.into(),
@@ -221,28 +186,18 @@ impl<'a> Renderer<'a> {
             _ => "unknown".into(),
         }
     }
-
     fn render_array(&mut self, map: &Map<String, Value>) -> String {
         if let Some(items) = map.get("items") {
             let item = self.render(items);
-            return if self.exhausted {
-                "unknown".into()
-            } else {
-                format!("Array<{item}>")
-            };
+            return if self.exhausted { "unknown".into() } else { format!("Array<{item}>") };
         }
         if let Some(items) = map.get("prefixItems").and_then(Value::as_array)
             && let Some(joined) = self.join_items(items, ", ", |this, item| Some(this.render(item)))
         {
-            return if self.exhausted {
-                "unknown".into()
-            } else {
-                format!("[{joined}]")
-            };
+            return if self.exhausted { "unknown".into() } else { format!("[{joined}]") };
         }
         "unknown[]".into()
     }
-
     fn render_object(&mut self, map: &Map<String, Value>) -> String {
         let required: Vec<&str> = map
             .get("required")
@@ -250,17 +205,12 @@ impl<'a> Renderer<'a> {
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         let empty = Map::new();
-        let props = map
-            .get("properties")
-            .and_then(Value::as_object)
-            .unwrap_or(&empty);
+        let props = map.get("properties").and_then(Value::as_object).unwrap_or(&empty);
         let mut sorted: Vec<_> = props.iter().collect();
         sorted.sort_unstable_by_key(|(name, _)| *name);
-        let multiline = sorted.iter().any(|(_, v)| {
-            v.get("description")
-                .and_then(Value::as_str)
-                .is_some_and(|d| !d.is_empty())
-        });
+        let multiline = sorted
+            .iter()
+            .any(|(_, v)| v.get("description").and_then(Value::as_str).is_some_and(|d| !d.is_empty()));
         let indent = if multiline { "  " } else { "" };
         let mut lines = Vec::new();
         if multiline && !self.push_line(&mut lines, "{".into()) {
@@ -269,9 +219,7 @@ impl<'a> Renderer<'a> {
         for (name, value) in sorted {
             if multiline && let Some(desc) = value.get("description").and_then(Value::as_str) {
                 for line in desc.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    if line.len().saturating_add(5) > self.remaining_work
-                        || !self.push_line(&mut lines, format!("  // {line}"))
-                    {
+                    if line.len().saturating_add(5) > self.remaining_work || !self.push_line(&mut lines, format!("  // {line}")) {
                         return "unknown".into();
                     }
                 }
@@ -280,21 +228,14 @@ impl<'a> Renderer<'a> {
                 self.exhausted = true;
                 return "unknown".into();
             }
-            let opt = if required.contains(&name.as_str()) {
-                ""
-            } else {
-                "?"
-            };
+            let opt = if required.contains(&name.as_str()) { "" } else { "?" };
             let prop_name = if !name.is_empty() && normalize_identifier(name) == *name {
                 name.clone()
             } else {
-                serde_json::to_string(name)
-                    .unwrap_or_else(|_| format!("\"{}\"", name.replace('"', "\\\"")))
+                serde_json::to_string(name).unwrap_or_else(|_| format!("\"{}\"", name.replace('"', "\\\"")))
             };
             let prop_ty = self.render(value);
-            if self.exhausted
-                || !self.push_line(&mut lines, format!("{indent}{prop_name}{opt}: {prop_ty};"))
-            {
+            if self.exhausted || !self.push_line(&mut lines, format!("{indent}{prop_name}{opt}: {prop_ty};")) {
                 return "unknown".into();
             }
         }
@@ -321,7 +262,6 @@ impl<'a> Renderer<'a> {
             format!("{{ {} }}", lines.join(" "))
         }
     }
-
     fn render_literal(&mut self, value: &Value) -> String {
         if literal_upper_bound(value) > self.remaining_work {
             self.exhausted = true;
@@ -331,7 +271,6 @@ impl<'a> Renderer<'a> {
         }
     }
 }
-
 const SCHEMA_KEYWORDS: &[&str] = &[
     "const",
     "enum",
@@ -345,7 +284,6 @@ const SCHEMA_KEYWORDS: &[&str] = &[
     "items",
     "prefixItems",
 ];
-
 fn local_json_pointer(reference: &str) -> Option<String> {
     let bytes = reference.strip_prefix('#')?.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -364,16 +302,13 @@ fn local_json_pointer(reference: &str) -> Option<String> {
     let pointer = String::from_utf8(out).ok()?;
     (pointer.is_empty() || pointer.starts_with('/')).then_some(pointer)
 }
-
 fn literal_upper_bound(value: &Value) -> usize {
     match value {
         Value::Null | Value::Bool(true) => 4,
         Value::Bool(false) => 5,
         Value::Number(n) => n.to_string().len(),
         Value::String(s) => s.len().saturating_mul(6).saturating_add(2),
-        Value::Array(items) => items.iter().fold(2, |n, v| {
-            n.saturating_add(1).saturating_add(literal_upper_bound(v))
-        }),
+        Value::Array(items) => items.iter().fold(2, |n, v| n.saturating_add(1).saturating_add(literal_upper_bound(v))),
         Value::Object(map) => map.iter().fold(2, |n, (k, v)| {
             n.saturating_add(4)
                 .saturating_add(k.len().saturating_mul(6))
