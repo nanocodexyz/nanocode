@@ -459,6 +459,7 @@ default_table='
 1 canary_antigravity_close_skipped canary:8 --scenario antigravity_durable --mutation antigravity_close_skipped
 1 canary_antigravity_cells_outlive_turn canary:8 --scenario antigravity_durable --mutation antigravity_cells_outlive_turn
 1 canary_antigravity_code_output_unbounded canary:8 --scenario antigravity_durable --mutation antigravity_code_output_unbounded
+1 canary_antigravity_code_output_capped canary:8 --scenario antigravity_durable --mutation antigravity_code_output_capped
 1 canary_antigravity_steps_repeat canary:8 --scenario antigravity_durable --mutation antigravity_steps_repeat
 1 canary_antigravity_steer_boundary_per_process canary:8 --scenario antigravity_durable --mutation antigravity_steer_boundary_per_process
 1 canary_antigravity_run_steered_missing canary:8 --scenario antigravity_durable --mutation antigravity_run_steered_missing
@@ -1043,6 +1044,7 @@ default_table='
 1 canary_wire_parity_claude_refused_pdf canary:4 --scenario wire_parity --mutation claude_refused_pdf_recovery_skipped
 1 canary_wire_parity_antigravity_refused_pdf canary:4 --scenario wire_parity --mutation antigravity_refused_pdf_recovery_skipped
 1 canary_wire_parity_antigravity_finish_recovery canary:4 --scenario wire_parity --mutation antigravity_finish_recovery_skipped
+1 canary_wire_parity_antigravity_output_limit_retry canary:4 --scenario wire_parity --mutation antigravity_output_limit_retry_uses_continuation
 1 canary_wire_parity_subagent_inherits_fast_mode canary:8 --scenario wire_parity --mutation subagent_inherits_fast_mode
 1 canary_wire_parity_subagent_inherits_one_hour_cache canary:8 --scenario wire_parity --mutation subagent_inherits_one_hour_cache
 1 canary_wire_parity_custom_endpoint_path_doubled canary:4 --scenario wire_parity --mutation custom_endpoint_path_doubled
@@ -1192,6 +1194,15 @@ default_table='
 1 canary_freehand_spend_cap_ignored canary:16 --scenario freehand --mutation spend_cap_ignored
 1 canary_freehand_status_line_omitted canary:16 --scenario freehand --mutation status_line_omitted
 1 canary_freehand_open_call_unsettled canary:16 --scenario freehand --mutation open_call_unsettled
+2 grok pass --scenario grok
+1 grok_twice pass --scenario grok --twice
+1 canary_grok_store_not_false canary:16 --scenario grok --mutation store_not_false
+1 canary_grok_reasoning_encrypted_dropped canary:16 --scenario grok --mutation reasoning_encrypted_dropped
+1 canary_grok_compaction_summary_leaked canary:16 --scenario grok --mutation compaction_summary_leaked
+1 canary_grok_compaction_usage_not_counted canary:16 --scenario grok --mutation compaction_usage_not_counted
+1 canary_grok_prompt_cache_key_omitted canary:16 --scenario grok --mutation prompt_cache_key_omitted
+1 canary_grok_tool_schema_name_mismatch canary:16 --scenario grok --mutation tool_schema_name_mismatch
+1 canary_grok_user_query_unwrapped canary:16 --scenario grok --mutation user_query_unwrapped
 2 cold_resume_wire pass --scenario cold_resume_wire
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
 1 canary_cold_resume_wire_gate_initial_thinking_dropped canary:4 --scenario cold_resume_wire --mutation gate_initial_thinking_dropped
