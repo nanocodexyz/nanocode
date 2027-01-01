@@ -2,7 +2,7 @@ import os, re, subprocess, sys
 
 ROOT = os.getcwd()
 SIM = os.path.join(os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target")), "release", "nanocode-sim")
-ROW = re.compile(r"^(\w+/\w+)\s+([\d.]+)M\s+(\d+)\s+([\d.]+)M\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s+([\d.]+)M\s+([\d.]+)\s+(\w+)\s+(.*)$")
+ROW = re.compile(r"^(\w+/\w+)\s+([\d.]+)M\s+(\d+)\s+([\d.]+)M\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s+([\d.]+)M\s+([\d.]+)\s+\d+\s+(?:\d+|-)\s+(\w+)\s+(.*)$")
 
 subprocess.run(["cargo", "build", "--locked", "--release", "-p", "nanocode-sim"], check=True, stdout=sys.stderr)
 out = subprocess.run([SIM, "--memory"], check=False, capture_output=True, text=True)
