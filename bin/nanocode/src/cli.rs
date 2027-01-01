@@ -354,17 +354,21 @@ const TIERS: [Choice; 3] = [
     Choice::new("ultrafast"),
 ];
 
+const MODEL: Argument = Argument::value("model", "MODEL", Parser::Text)
+    .short('m')
+    .long("model")
+    .env("NANOCODE_MODEL")
+    .help(
+        "Model id or alias (see 'nanocode models'); tempo/<model> runs it on the Tempo gateway, paid from your Tempo wallet; defaults to claude-opus-5-5 at xhigh thinking, or to what nc default saved",
+    );
+
+const ROOT_MODEL: Group = Group::new(&[MODEL]);
+const SUBCOMMAND_MODEL: Group = Group::new(&[MODEL.global()]);
+
 const SESSION: Group = Group::new(&[
     Argument::positional("prompt", "PROMPT", Parser::Text)
         .allow_hyphen_values()
         .help("Prompt to send as soon as the session is ready"),
-    Argument::value("model", "MODEL", Parser::Text)
-        .short('m')
-        .long("model")
-        .env("NANOCODE_MODEL")
-        .help(
-            "Model id or alias (see 'nanocode models'); tempo/<model> runs it on the Tempo gateway, paid from your Tempo wallet; defaults to claude-opus-5-5 at xhigh thinking, or to what nc default saved",
-        ),
     Argument::value("harness", "HARNESS", Parser::Choice(&HarnessArg::CHOICES))
         .long("harness")
         .help(
@@ -927,7 +931,7 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
     .long_about(
         "Interactive coding agent for Codex and Claude. Run without a subcommand to open the terminal interface; 'nc' is an alias of 'nanocode'.",
     )
-    .groups(&[SESSION, GATEWAY, GOOGLE, REMOTE, ObservabilityOutputArgs::ARGUMENTS])
+    .groups(&[ROOT_MODEL, SESSION, GATEWAY, GOOGLE, REMOTE, ObservabilityOutputArgs::ARGUMENTS])
     .subcommands(&[
         arguments::Command::new("hand")
             .aliases(&[Alias::visible("runner")])
@@ -941,12 +945,15 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
             .about(
                 "Run an Agent Client Protocol (ACP) v1 JSON-RPC server over stdio backed by the persistent runtime and gate log",
             )
-            .groups(&[SESSION, GATEWAY, GOOGLE, REMOTE]),
+            .groups(&[SUBCOMMAND_MODEL, SESSION, GATEWAY, GOOGLE, REMOTE]),
         arguments::Command::new("exec")
             .about(
                 "Run one prompt without the terminal interface, streaming the reply to stdout and reasoning summaries and tool calls to stderr",
             )
-            .groups(&[SESSION, ATTEMPTS, ESCALATION, EXEC_AUTH, EXEC_OUTPUT, GATEWAY, GOOGLE, REMOTE]),
+            .groups(&[
+                SUBCOMMAND_MODEL, SESSION, ATTEMPTS, ESCALATION, EXEC_AUTH, EXEC_OUTPUT,
+                GATEWAY, GOOGLE, REMOTE,
+            ]),
         arguments::Command::new("models")
             .about("List models per harness with thinking levels and speed tiers")
             .groups(&[Group::new(&[Argument::flag("all")
