@@ -6,9 +6,11 @@ use std::{
     time::Duration,
 };
 
+use nanocode_credential_pool::{Credential, CredentialFuture, Pool};
+
 #[cfg(not(target_family = "wasm"))]
 mod chatgpt;
-mod pool;
+mod oauth;
 mod subscription;
 
 #[cfg(not(target_family = "wasm"))]
@@ -26,7 +28,6 @@ pub use subscription::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenAiAuthMode {
     ApiKey,
-
     ChatGpt,
 }
 
@@ -119,9 +120,8 @@ impl OpenAiAuthSnapshot {
 }
 
 impl fmt::Debug for OpenAiAuthSnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OpenAiAuthSnapshot")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiAuthSnapshot")
             .field("mode", &self.mode)
             .field("bearer", &"[redacted]")
             .field("account_id", &self.account_id)
@@ -134,39 +134,45 @@ impl fmt::Debug for OpenAiAuthSnapshot {
 #[derive(Clone, Debug)]
 pub enum OpenAiAuthError {
     Empty,
-
     Unavailable(Arc<str>),
-
     AccountChanged,
-
     LoginRequired(Arc<str>),
-
     Refresh(Arc<str>),
 }
 
-impl std::fmt::Display for OpenAiAuthError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for OpenAiAuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => formatter.write_str("OpenAI credentials are empty"),
-            Self::Unavailable(value) => {
-                write!(formatter, "OpenAI credentials are unavailable: {value}")
-            }
+            Self::Empty => f.write_str("OpenAI credentials are empty"),
+            Self::Unavailable(v) => write!(f, "OpenAI credentials are unavailable: {v}"),
             Self::AccountChanged => {
-                formatter.write_str("the stored ChatGPT account changed while the agent was active")
+                f.write_str("the stored ChatGPT account changed while the agent was active")
             }
-            Self::LoginRequired(value) => write!(
-                formatter,
-                "ChatGPT authorization must be refreshed by logging in again: {value}"
-            ),
-            Self::Refresh(value) => write!(
-                formatter,
-                "failed to refresh ChatGPT authorization: {value}"
-            ),
+            Self::LoginRequired(v) => {
+                write!(
+                    f,
+                    "ChatGPT authorization must be refreshed by logging in again: {v}"
+                )
+            }
+            Self::Refresh(v) => write!(f, "failed to refresh ChatGPT authorization: {v}"),
         }
     }
 }
 
 impl std::error::Error for OpenAiAuthError {}
+
+pub(super) fn unavailable(e: impl fmt::Display) -> OpenAiAuthError {
+    OpenAiAuthError::Unavailable(Arc::from(e.to_string()))
+}
+
+pub(super) fn login_required(msg: impl Into<Arc<str>>) -> OpenAiAuthError {
+    OpenAiAuthError::LoginRequired(msg.into())
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn refresh_err(e: impl fmt::Display) -> OpenAiAuthError {
+    OpenAiAuthError::Refresh(Arc::from(e.to_string()))
+}
 
 #[cfg(not(target_family = "wasm"))]
 pub type OpenAiAuthFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -176,14 +182,11 @@ pub type OpenAiAuthFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 #[doc(hidden)]
 pub trait OpenAiAuthSource: Send + Sync {
     fn validate(&self) -> Result<(), OpenAiAuthError>;
-
     fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>>;
-
     fn recover_unauthorized(
         &self,
         rejected: &OpenAiAuthSnapshot,
     ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>>;
-
     fn recover_throttled(
         &self,
         _rejected: &OpenAiAuthSnapshot,
@@ -201,44 +204,45 @@ pub struct OpenAiAuth {
 }
 
 impl OpenAiAuth {
+    fn new(mode: OpenAiAuthMode, source: Arc<dyn OpenAiAuthSource>, gateway_managed: bool) -> Self {
+        Self {
+            mode,
+            source,
+            gateway_managed,
+        }
+    }
+
     #[must_use]
     pub fn api_key(api_key: impl Into<Arc<str>>) -> Self {
-        let source = ApiKeyAuth {
-            api_key: api_key.into(),
-        };
-        Self {
-            mode: OpenAiAuthMode::ApiKey,
-            source: Arc::new(source),
-            gateway_managed: false,
-        }
+        Self::new(
+            OpenAiAuthMode::ApiKey,
+            Arc::new(ApiKeyAuth(api_key.into())),
+            false,
+        )
     }
 
     #[doc(hidden)]
     #[must_use]
     pub fn managed_api_key(source: Arc<dyn OpenAiAuthSource>) -> Self {
-        Self {
-            mode: OpenAiAuthMode::ApiKey,
-            source,
-            gateway_managed: false,
-        }
+        Self::new(OpenAiAuthMode::ApiKey, source, false)
     }
 
     #[must_use]
     pub fn gateway_managed() -> Self {
-        Self {
-            mode: OpenAiAuthMode::ApiKey,
-            source: Arc::new(GatewayManagedAuth(OpenAiAuthMode::ApiKey)),
-            gateway_managed: true,
-        }
+        Self::new(
+            OpenAiAuthMode::ApiKey,
+            Arc::new(GatewayManagedAuth(OpenAiAuthMode::ApiKey)),
+            true,
+        )
     }
 
     #[must_use]
     pub fn host_managed_chatgpt() -> Self {
-        Self {
-            mode: OpenAiAuthMode::ChatGpt,
-            source: Arc::new(GatewayManagedAuth(OpenAiAuthMode::ChatGpt)),
-            gateway_managed: true,
-        }
+        Self::new(
+            OpenAiAuthMode::ChatGpt,
+            Arc::new(GatewayManagedAuth(OpenAiAuthMode::ChatGpt)),
+            true,
+        )
     }
 
     #[must_use]
@@ -264,11 +268,7 @@ impl OpenAiAuth {
     #[doc(hidden)]
     #[must_use]
     pub fn managed_chatgpt(source: Arc<dyn OpenAiAuthSource>) -> Self {
-        Self {
-            mode: OpenAiAuthMode::ChatGpt,
-            source,
-            gateway_managed: false,
-        }
+        Self::new(OpenAiAuthMode::ChatGpt, source, false)
     }
 
     #[must_use]
@@ -301,32 +301,27 @@ impl OpenAiAuth {
 
     pub fn pool(members: Vec<Self>, cooldown: Duration) -> Result<Self, OpenAiAuthError> {
         let Some(mode) = members.first().map(Self::mode) else {
-            return Err(OpenAiAuthError::Unavailable(Arc::from(
-                nanocode_credential_pool::EmptyPool.to_string(),
-            )));
+            return Err(unavailable(nanocode_credential_pool::EmptyPool));
         };
-        if members.iter().any(|member| member.mode != mode) {
-            return Err(OpenAiAuthError::Unavailable(Arc::from(
+        if members.iter().any(|m| m.mode != mode) {
+            return Err(unavailable(
                 "a credential pool cannot mix API keys and ChatGPT logins",
-            )));
+            ));
         }
         if members.iter().any(Self::is_gateway_managed) {
-            return Err(OpenAiAuthError::Unavailable(Arc::from(
+            return Err(unavailable(
                 "a credential pool cannot hold gateway-managed credentials",
-            )));
+            ));
         }
-        Ok(Self {
-            mode,
-            source: Arc::new(pool::OpenAiAuthPool::new(members, cooldown)?),
-            gateway_managed: false,
-        })
+        let pool = Pool::new(members.into_iter().map(PoolMember).collect(), cooldown)
+            .map_err(unavailable)?;
+        Ok(Self::new(mode, Arc::new(OpenAiAuthPool(pool)), false))
     }
 }
 
 impl fmt::Debug for OpenAiAuth {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OpenAiAuth")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiAuth")
             .field("mode", &self.mode)
             .field("gateway_managed", &self.gateway_managed)
             .finish_non_exhaustive()
@@ -345,9 +340,77 @@ impl From<&str> for OpenAiAuth {
     }
 }
 
+struct PoolMember(OpenAiAuth);
+
+impl Credential for PoolMember {
+    type Issued = OpenAiAuthSnapshot;
+    type Error = OpenAiAuthError;
+
+    fn issue(&self) -> CredentialFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>> {
+        self.0.source.snapshot()
+    }
+
+    fn fingerprint(issued: &OpenAiAuthSnapshot) -> Result<&[u8], OpenAiAuthError> {
+        if issued.sends_bearer() {
+            Ok(issued.bearer().as_bytes())
+        } else {
+            Err(unavailable("a pooled credential issued no bearer"))
+        }
+    }
+
+    fn recover_unauthorized<'a>(
+        &'a self,
+        rejected: &'a OpenAiAuthSnapshot,
+    ) -> CredentialFuture<'a, Result<bool, OpenAiAuthError>> {
+        Box::pin(async move { self.0.recover_unauthorized(rejected).await.map(|()| true) })
+    }
+}
+
+struct OpenAiAuthPool(Pool<PoolMember>);
+
+impl OpenAiAuthSource for OpenAiAuthPool {
+    fn validate(&self) -> Result<(), OpenAiAuthError> {
+        let mut first = None;
+        for member in self.0.members() {
+            match member.0.validate() {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    first.get_or_insert(err);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>> {
+        Box::pin(async move { self.0.issue().await.map_err(unavailable) })
+    }
+
+    fn recover_unauthorized(
+        &self,
+        rejected: &OpenAiAuthSnapshot,
+    ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
+        let rejected = rejected.clone();
+        Box::pin(async move {
+            self.0
+                .recover_unauthorized(&rejected)
+                .await?
+                .then_some(())
+                .ok_or_else(|| login_required("no pooled credential can replace the rejected one"))
+        })
+    }
+
+    fn recover_throttled(
+        &self,
+        rejected: &OpenAiAuthSnapshot,
+        wait: Option<Duration>,
+    ) -> OpenAiAuthFuture<'_, Result<bool, OpenAiAuthError>> {
+        Box::pin(ready(Ok(self.0.throttled(rejected, wait))))
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 const CHATGPT_AUTH_FILE: &str = "auth.json";
-
 #[cfg(not(target_family = "wasm"))]
 const CHATGPT_ACCOUNTS_DIR: &str = "chatgpt-accounts";
 
@@ -366,76 +429,61 @@ pub fn chatgpt_account_file(name: &str) -> std::io::Result<std::path::PathBuf> {
             "a ChatGPT account name uses only letters, digits, '-' and '_'",
         ));
     }
-    Ok(chatgpt_accounts_dir()?.join(format!("{name}.json")))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn chatgpt_accounts_dir() -> std::io::Result<std::path::PathBuf> {
     Ok(nanocode_home::AgentHome::from_env()
         .map_err(std::io::Error::other)?
         .nanocode_home()
-        .join(CHATGPT_ACCOUNTS_DIR))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn chatgpt_accounts(
-    directory: &std::path::Path,
-) -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut accounts = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "json")
-            && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
-            && nanocode_credential_pool::is_account_name(name)
-        {
-            accounts.push((name.to_owned(), path));
-        }
-    }
-    accounts.sort_unstable();
-    Ok(accounts)
+        .join(CHATGPT_ACCOUNTS_DIR)
+        .join(format!("{name}.json")))
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn load_chatgpt_home(home: Option<std::path::PathBuf>) -> Result<OpenAiAuth, OpenAiAuthError> {
-    let unavailable =
-        |error: &dyn fmt::Display| OpenAiAuthError::Unavailable(Arc::from(error.to_string()));
     let explicit =
         home.is_some() && !crate::sim::mutated(crate::sim::Mutation::ExplicitLoginSymlinkFollowed);
     let (home, hint) = match home {
         Some(home) => (home, "check the selected ChatGPT credentials directory"),
         None => (
             nanocode_home::AgentHome::from_env()
-                .map_err(|error| unavailable(&error))?
+                .map_err(unavailable)?
                 .nanocode_home()
                 .to_path_buf(),
             "sign in with /login codex",
         ),
     };
-    let path = home.join(CHATGPT_AUTH_FILE);
-    let directory = home.join(CHATGPT_ACCOUNTS_DIR);
-    if explicit && (path.is_symlink() || directory.is_symlink()) {
+    let (path, dir) = (
+        home.join(CHATGPT_AUTH_FILE),
+        home.join(CHATGPT_ACCOUNTS_DIR),
+    );
+    if explicit && (path.is_symlink() || dir.is_symlink()) {
         return Err(unavailable(
-            &"use the directory containing the original ChatGPT login files",
+            "use the directory containing the original ChatGPT login files",
         ));
     }
-    let accounts = chatgpt_accounts(&directory).map_err(|error| unavailable(&error))?;
-    if explicit && accounts.iter().any(|(_, path)| path.is_symlink()) {
+    let mut accounts = Vec::new();
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let p = entry.map_err(unavailable)?.path();
+                if p.extension().is_some_and(|e| e == "json")
+                    && let Some(name) = p.file_stem().and_then(|s| s.to_str())
+                    && nanocode_credential_pool::is_account_name(name)
+                {
+                    accounts.push((name.to_owned(), p));
+                }
+            }
+            accounts.sort_unstable();
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(unavailable(err)),
+    }
+    if explicit && accounts.iter().any(|(_, p)| p.is_symlink()) {
         return Err(unavailable(
-            &"use original ChatGPT account files instead of symbolic links",
+            "use original ChatGPT account files instead of symbolic links",
         ));
     }
     let default = chatgpt::load_file(path.clone(), explicit);
     if accounts.is_empty() {
-        return default.map_err(|error| {
-            OpenAiAuthError::LoginRequired(Arc::from(format!("{error}; {hint}")))
-        });
+        return default.map_err(|err| login_required(format!("{err}; {hint}")));
     }
     let mut members = Vec::with_capacity(accounts.len() + 1);
     match default {
@@ -445,8 +493,8 @@ fn load_chatgpt_home(home: Option<std::path::PathBuf>) -> Result<OpenAiAuth, Ope
         }
         Err(_) => {}
     }
-    for (name, path) in accounts {
-        match chatgpt::load_file(path, explicit) {
+    for (name, p) in accounts {
+        match chatgpt::load_file(p, explicit) {
             Ok(auth) => members.push(auth),
             Err(error) => {
                 nanocode_trace::warn!(target: "nanocode_codex", account = %name, error = %error, "skipping a ChatGPT account login");
@@ -454,9 +502,9 @@ fn load_chatgpt_home(home: Option<std::path::PathBuf>) -> Result<OpenAiAuth, Ope
         }
     }
     match members.len() {
-        0 => Err(OpenAiAuthError::LoginRequired(Arc::from(format!(
+        0 => Err(login_required(format!(
             "no ChatGPT login could be loaded; {hint}"
-        )))),
+        ))),
         1 => Ok(members.remove(0)),
         _ => OpenAiAuth::pool(members, nanocode_credential_pool::UNHINTED_COOLDOWN),
     }
@@ -477,7 +525,7 @@ impl ChatGptHomeAuth {
                 let home = self.home.clone();
                 nanocode_platform::spawn_blocking(move || load_chatgpt_home(home))
                     .await
-                    .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?
+                    .map_err(unavailable)?
             })
             .await
     }
@@ -532,21 +580,17 @@ impl OpenAiAuthSource for GatewayManagedAuth {
         &self,
         _rejected: &OpenAiAuthSnapshot,
     ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
-        Box::pin(ready(Err(OpenAiAuthError::LoginRequired(Arc::from(
-            match self.0 {
-                OpenAiAuthMode::ApiKey => "the gateway rejected its configured credentials",
-                OpenAiAuthMode::ChatGpt => "the host transport rejected its ChatGPT authorization",
-            },
-        )))))
+        Box::pin(ready(Err(login_required(match self.0 {
+            OpenAiAuthMode::ApiKey => "the gateway rejected its configured credentials",
+            OpenAiAuthMode::ChatGpt => "the host transport rejected its ChatGPT authorization",
+        }))))
     }
 }
 
-struct ApiKeyAuth {
-    api_key: Arc<str>,
-}
+struct ApiKeyAuth(Arc<str>);
 
-impl std::fmt::Debug for ApiKeyAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ApiKeyAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiKeyAuth")
             .field("api_key", &"[REDACTED]")
             .finish()
@@ -555,7 +599,7 @@ impl std::fmt::Debug for ApiKeyAuth {
 
 impl OpenAiAuthSource for ApiKeyAuth {
     fn validate(&self) -> Result<(), OpenAiAuthError> {
-        if self.api_key.trim().is_empty() {
+        if self.0.trim().is_empty() {
             Err(OpenAiAuthError::Empty)
         } else {
             Ok(())
@@ -563,24 +607,22 @@ impl OpenAiAuthSource for ApiKeyAuth {
     }
 
     fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>> {
-        let result = self.validate().map(|()| {
+        let res = self.validate().map(|()| {
             OpenAiAuthSnapshot::new(
                 OpenAiAuthMode::ApiKey,
-                Arc::clone(&self.api_key),
+                Arc::clone(&self.0),
                 None::<Arc<str>>,
                 false,
                 0,
             )
         });
-        Box::pin(ready(result))
+        Box::pin(ready(res))
     }
 
     fn recover_unauthorized(
         &self,
         _rejected: &OpenAiAuthSnapshot,
     ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
-        Box::pin(ready(Err(OpenAiAuthError::LoginRequired(Arc::from(
-            "the API key was rejected",
-        )))))
+        Box::pin(ready(Err(login_required("the API key was rejected"))))
     }
 }

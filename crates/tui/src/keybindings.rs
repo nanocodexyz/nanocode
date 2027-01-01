@@ -20,8 +20,6 @@ pub struct Section {
     pub bindings: &'static [Binding],
 }
 
-const TAB_SEPARATOR: &str = " · ";
-
 pub fn render(
     sections: &[Section],
     selected: usize,
@@ -37,23 +35,21 @@ pub fn render(
         section = sections[selected].title
     )
     .entered();
-    let bindings = || sections.iter().flat_map(|section| section.bindings);
-    let keys_width = bindings()
-        .map(|binding| unicode::width(binding.keys))
-        .max()
-        .unwrap_or(0);
-    let action_width = bindings()
-        .map(|binding| unicode::width(binding.action))
-        .max()
-        .unwrap_or(0);
-    let rows = sections
+    let (keys_w, action_w) = sections
         .iter()
-        .map(|section| section.bindings.len())
-        .max()
-        .unwrap_or(0);
-    let width = u16::try_from(keys_width + action_width + 7).unwrap_or(u16::MAX);
-    let height = u16::try_from(rows + 4).unwrap_or(u16::MAX);
-    let popup = overlay::centered(area, width, height);
+        .flat_map(|s| s.bindings)
+        .fold((0, 0), |(k, a), b| {
+            (
+                k.max(unicode::width(b.keys)),
+                a.max(unicode::width(b.action)),
+            )
+        });
+    let rows = sections.iter().map(|s| s.bindings.len()).max().unwrap_or(0);
+    let popup = overlay::centered(
+        area,
+        u16::try_from(keys_w + action_w + 7).unwrap_or(u16::MAX),
+        u16::try_from(rows + 4).unwrap_or(u16::MAX),
+    );
     let inner = overlay::frame(
         popup,
         buffer,
@@ -65,18 +61,18 @@ pub fn render(
         tabs(sections, selected, usize::from(inner.width), theme),
         Line::default(),
     ];
-    lines.extend(sections[selected].bindings.iter().map(|binding| {
+    lines.extend(sections[selected].bindings.iter().map(|b| {
         Line::from(vec![
             Span::styled(
-                format!(" {:width$}  ", binding.keys, width = keys_width),
+                format!(" {:keys_w$}  ", b.keys),
                 Style::default()
                     .fg(theme.accent())
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 unicode::ellipsize(
-                    binding.action,
-                    usize::from(inner.width).saturating_sub(keys_width + 3),
+                    b.action,
+                    usize::from(inner.width).saturating_sub(keys_w + 3),
                 ),
                 Style::default().fg(theme.text()),
             ),
@@ -92,9 +88,9 @@ fn tabs(sections: &[Section], selected: usize, width: usize, theme: &Theme) -> L
     let other = Style::default().fg(theme.muted());
     let total = sections
         .iter()
-        .map(|section| unicode::width(section.title))
+        .map(|s| unicode::width(s.title))
         .sum::<usize>()
-        + unicode::width(TAB_SEPARATOR) * sections.len().saturating_sub(1)
+        + 3 * sections.len().saturating_sub(1)
         + 1;
     if total > width {
         return Line::from(vec![
@@ -103,13 +99,13 @@ fn tabs(sections: &[Section], selected: usize, width: usize, theme: &Theme) -> L
         ]);
     }
     let mut spans = vec![Span::raw(" ")];
-    for (index, section) in sections.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::styled(TAB_SEPARATOR, other));
+    for (i, s) in sections.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", other));
         }
         spans.push(Span::styled(
-            section.title,
-            if index == selected { chosen } else { other },
+            s.title,
+            if i == selected { chosen } else { other },
         ));
     }
     Line::from(spans)

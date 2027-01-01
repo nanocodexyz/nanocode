@@ -1,5 +1,5 @@
 use super::*;
-use nanocode_agent_core::backend::{created, created_batch};
+use nanocode_agent_core::backend::{BackendFuture, created, created_batch};
 
 pub(super) struct OpenAiAgentFactory {
     pub(super) commands: mpsc::WeakSender<Command>,
@@ -7,8 +7,22 @@ pub(super) struct OpenAiAgentFactory {
     pub(super) conversation_id: Arc<str>,
 }
 
+impl OpenAiAgentFactory {
+    fn snapshot(&self) -> BackendFuture<Result<ChildState>> {
+        let commands = self.commands.upgrade();
+        let shutdown = self.shutdown.clone();
+        Box::pin(async move {
+            let commands = commands.ok_or(NanocodeError::AgentStopped)?;
+            request_command(&commands, &shutdown, |result| Command::ChildSnapshot {
+                result,
+            })
+            .await
+        })
+    }
+}
+
 impl super::backend::AgentFactory for OpenAiAgentFactory {
-    fn ensure_available(&self, _parent: AgentHandle) -> super::backend::BackendFuture<Result<()>> {
+    fn ensure_available(&self, _parent: AgentHandle) -> BackendFuture<Result<()>> {
         let available = self.shutdown.is_running()
             && self
                 .commands
@@ -22,12 +36,13 @@ impl super::backend::AgentFactory for OpenAiAgentFactory {
             }
         })
     }
+
     fn spawn(
         &self,
         _parent: AgentHandle,
         options: SpawnOptions,
         host_context: Option<Arc<str>>,
-    ) -> super::backend::BackendFuture<Result<(Agent, AgentEvents)>> {
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let commands = self.commands.upgrade();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
@@ -41,61 +56,53 @@ impl super::backend::AgentFactory for OpenAiAgentFactory {
                 ));
             }
             let commands = commands.ok_or(NanocodeError::AgentStopped)?;
-            created(
-                request_spawn_with_host_context(&commands, &shutdown, options, host_context).await,
-            )
-            .await
+            let spawned = request_command(&commands, &shutdown, |result| Command::Spawn {
+                restore: None,
+                options,
+                host_context,
+                result,
+            })
+            .await;
+            created(spawned).await
         })
     }
+
     fn spawn_many(
         &self,
         _parent: AgentHandle,
         count: usize,
         observer: Arc<dyn Fn(&str) + Send + Sync>,
         host_context: Option<Arc<str>>,
-    ) -> super::backend::BackendFuture<Result<Vec<(Agent, AgentEvents)>>> {
+    ) -> BackendFuture<Result<Vec<(Agent, AgentEvents)>>> {
         let commands = self.commands.upgrade();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
             let commands = commands.ok_or(NanocodeError::AgentStopped)?;
-            created_batch(
-                request_spawn_many(&commands, &shutdown, count, Some(observer), host_context).await,
-            )
-            .await
+            let spawned = request_command(&commands, &shutdown, |result| Command::SpawnBatch {
+                count,
+                observer: Some(observer),
+                host_context,
+                result,
+            })
+            .await;
+            created_batch(spawned).await
         })
     }
+
     fn settings(
         &self,
         _parent: AgentHandle,
-    ) -> super::backend::BackendFuture<Result<(crate::ModelSelection, Thinking)>> {
-        let commands = self.commands.upgrade();
-        let shutdown = self.shutdown.clone();
+    ) -> BackendFuture<Result<(crate::ModelSelection, Thinking)>> {
+        let snapshot = self.snapshot();
         Box::pin(async move {
-            let commands = commands.ok_or(NanocodeError::AgentStopped)?;
-            let snapshot = request_command(&commands, &shutdown, |result| Command::ChildSnapshot {
-                result,
-            })
-            .await?;
-            Ok((
-                crate::ModelSelection::Codex(snapshot.model),
-                snapshot.thinking,
-            ))
+            let s = snapshot.await?;
+            Ok((crate::ModelSelection::Codex(s.model), s.thinking))
         })
     }
-    fn reasoning_mode(
-        &self,
-        _parent: AgentHandle,
-    ) -> super::backend::BackendFuture<Result<ReasoningMode>> {
-        let commands = self.commands.upgrade();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            let commands = commands.ok_or(NanocodeError::AgentStopped)?;
-            let snapshot = request_command(&commands, &shutdown, |result| Command::ChildSnapshot {
-                result,
-            })
-            .await?;
-            Ok(snapshot.reasoning_mode)
-        })
+
+    fn reasoning_mode(&self, _parent: AgentHandle) -> BackendFuture<Result<ReasoningMode>> {
+        let snapshot = self.snapshot();
+        Box::pin(async move { Ok(snapshot.await?.reasoning_mode) })
     }
 
     fn restore(
@@ -103,7 +110,7 @@ impl super::backend::AgentFactory for OpenAiAgentFactory {
         _parent: AgentHandle,
         checkpoint: SessionCheckpoint,
         host_context: Option<Arc<str>>,
-    ) -> super::backend::BackendFuture<Result<(Agent, AgentEvents)>> {
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let commands = self.commands.upgrade();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
@@ -122,11 +129,12 @@ impl super::backend::AgentFactory for OpenAiAgentFactory {
             created(restored).await
         })
     }
+
     fn fork(
         &self,
         _parent: AgentHandle,
         request: ForkRequest,
-    ) -> super::backend::BackendFuture<Result<(Agent, AgentEvents)>> {
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let commands = self.commands.upgrade();
         let shutdown = self.shutdown.clone();
         let conversation_id = Arc::clone(&self.conversation_id);
@@ -161,37 +169,6 @@ pub(super) async fn request_fork(
         point,
         session_id,
         policy,
-        result,
-    })
-    .await
-}
-
-async fn request_spawn_with_host_context(
-    commands: &mpsc::Sender<Command>,
-    shutdown: &DriverShutdown,
-    options: SpawnOptions,
-    host_context: Option<Arc<str>>,
-) -> Result<(Agent, AgentEvents)> {
-    request_command(commands, shutdown, |result| Command::Spawn {
-        restore: None,
-        options,
-        host_context,
-        result,
-    })
-    .await
-}
-
-async fn request_spawn_many(
-    commands: &mpsc::Sender<Command>,
-    shutdown: &DriverShutdown,
-    count: usize,
-    observer: Option<Arc<SpawnObserver>>,
-    host_context: Option<Arc<str>>,
-) -> Result<Vec<(Agent, AgentEvents)>> {
-    request_command(commands, shutdown, |result| Command::SpawnBatch {
-        count,
-        observer,
-        host_context,
         result,
     })
     .await

@@ -1,813 +1,646 @@
 use super::*;
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn attach_started<'a>(
-    reg: &'a Arc<Registry>,
-    root_session_id: &'a str,
-    id: AgentId,
-    agent: Agent,
-    events: nanocode_agent_core::AgentEvents,
-    model: Option<nanocode_agent_core::ModelSelection>,
-    thinking: Option<nanocode_agent_core::Thinking>,
-    reasoning_mode: nanocode_agent_core::ReasoningMode,
-    schema: String,
-) -> RegistryFuture<'a, std::io::Result<()>> {
-    Box::pin(async move {
-        let checkpoint = if reg.store_for(root_session_id).is_some() {
-            match agent.checkpoint().await {
-                Ok(snapshot) => Some(snapshot),
-                Err(error) => {
-                    let _ = agent.shutdown().await;
-                    return Err(std::io::Error::other(error));
+impl Registry {
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_started<'a>(
+        self: &'a Arc<Self>,
+        root: &'a str,
+        id: AgentId,
+        agent: Agent,
+        events: AgentEvents,
+        model: Option<ModelSelection>,
+        thinking: Option<Thinking>,
+        reasoning_mode: ReasoningMode,
+        schema: String,
+    ) -> RegistryFuture<'a, IoResult<()>> {
+        Box::pin(async move {
+            let checkpoint = if self.store_for(root).is_some() {
+                match agent.checkpoint().await {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(error) => {
+                        let _ = agent.shutdown().await;
+                        return Err(Error::other(error));
+                    }
                 }
-            }
-        } else {
-            None
-        };
-        let registry = Arc::clone(reg);
-        let root = root_session_id.to_owned();
-        let updates = reg.updates.clone();
-        let (start, ready) = oneshot::channel();
-        let attached = reg
-            .state
-            .call(move |state| {
-                let Some(session) = state
-                    .scopes
-                    .get_mut(&root)
-                    .and_then(|scope| scope.sessions.get_mut(&id))
-                    .filter(|session| {
-                        matches!(session.status, AgentStatus::Pending)
-                            && matches!(session.stored_runtime, StoredRuntime::Unstarted(_))
-                    })
-                else {
-                    return Err(agent);
-                };
-                let contract = match &session.stored_runtime {
-                    StoredRuntime::Unstarted(unstarted) if unstarted.assign => {
-                        harness::Contract::Pending {
+            } else {
+                None
+            };
+            let reg = Arc::clone(self);
+            let updates = self.updates.clone();
+            let (start, ready) = oneshot::channel();
+            let attached = self
+                .with_state(root, move |state, root| {
+                    let Some(s) = state
+                        .scopes
+                        .get_mut(root)
+                        .and_then(|sc| sc.sessions.get_mut(&id))
+                        .filter(|s| {
+                            matches!(s.status, AgentStatus::Pending)
+                                && matches!(s.stored_runtime, StoredRuntime::Unstarted(_))
+                        })
+                    else {
+                        return Err(agent);
+                    };
+                    let contract = match &s.stored_runtime {
+                        StoredRuntime::Unstarted(u) if u.assign => harness::Contract::Pending {
                             assignment: Some(crate::model::agent_prompt(
                                 id,
-                                &session.descriptor.task,
-                                session.descriptor.budget_usd,
+                                &s.descriptor.task,
+                                s.descriptor.budget_usd,
                             )),
-                        }
-                    }
-                    StoredRuntime::Unstarted(unstarted)
-                        if unstarted.reopened
-                            && !crate::sim::mutated(crate::sim::Mutation::FactsReopenPending) =>
-                    {
-                        harness::Contract::Delivered
-                    }
-                    _ => harness::Contract::Pending { assignment: None },
-                };
-                session.descriptor.model = model;
-                session.descriptor.thinking = thinking;
-                session.descriptor.reasoning_mode = reasoning_mode;
-                let event_task = forward_events(
-                    root.clone(),
-                    id,
-                    session.descriptor.parent,
-                    events,
-                    ready,
-                    Arc::downgrade(&registry),
-                    updates,
-                );
-                let (harness, harness_task) = harness::spawn(
-                    root.clone(),
-                    id,
-                    session.descriptor.context(),
-                    agent,
-                    registry.capacity.clone(),
-                    Arc::downgrade(&registry),
-                    schema,
-                    contract,
-                );
-                if let Some(snapshot) = checkpoint {
-                    registry.record_checkpoint(&root, id, &session.marks, snapshot);
-                }
-                session.residency = Residency::Resident(harness);
-                session.harness_task = Some(harness_task);
-                session.event_task = Some(event_task);
-                session.stored_runtime = StoredRuntime::None;
-                Ok(Arc::clone(&session.marks))
-            })
-            .await;
-        match attached {
-            Ok(marks) => {
-                let _ = start.send((0, marks));
-                reg.changed();
-                Ok(())
-            }
-            Err(agent) => {
-                let _ = agent.shutdown().await;
-                Err(std::io::Error::other(format!(
-                    "subagent {id} was stopped before it started"
-                )))
-            }
-        }
-    })
-}
-
-#[inline(never)]
-pub(super) fn harness_turn_finished<'a>(
-    reg: &'a Arc<Registry>,
-    root_session_id: &'a str,
-    id: AgentId,
-    result: AgentResult<TurnResult>,
-) -> RegistryFuture<'a, ()> {
-    Box::pin(async move {
-        let registry = Arc::clone(reg);
-        let root = root_session_id.to_owned();
-        let finished = reg
-            .state
-            .call(move |state| {
-                let root_session_id = root.as_str();
-                let session = state
-                    .scopes
-                    .get_mut(root_session_id)
-                    .and_then(|scope| scope.sessions.get_mut(&id))?;
-                let turn = session.turn.take()?;
-                let settled = turn.revision;
-                let submitted_output = match turn.stage {
-                    TurnStage::Submitted(output) => Some(output),
-                    TurnStage::Working | TurnStage::Steering => None,
-                };
-                if matches!(result, Err(NanocodeError::TurnStopped))
-                    && submitted_output.is_none()
-                    && !matches!(session.status, AgentStatus::Closing | AgentStatus::Closed)
-                {
-                    return Some((
-                        session.status.clone(),
-                        None,
-                        None,
-                        false,
-                        Arc::clone(&session.marks),
-                    ));
-                }
-
-                session.resume_attempts = 0;
-                session.in_flight_calls = Vec::new();
-                session.in_flight_omitted = 0;
-                session.in_flight_progress = durable::OmittedProgress::default();
-                if let Ok(TurnResult {
-                    usage: Some(usage), ..
-                }) = &result
-                {
-                    session.usage.record(usage);
-                }
-                let follow_up_output = session.follow_up_output.take();
-                let kept =
-                    result.is_ok() && submitted_output.is_none() && follow_up_output.is_some();
-
-                if let Some(output) = &submitted_output {
-                    session.last_output = Some(output.clone());
-                }
-                if matches!(session.status, AgentStatus::Closing | AgentStatus::Closed) {
-                    session.status.clone()
-                } else {
-                    match result {
-                        Ok(turn_result) => {
-                            let output = submitted_output.or(follow_up_output).or_else(|| {
-                                super::accept_final_message(
-                                    &session.output_validator,
-                                    &session.output_schema,
-                                    &turn_result.final_message,
-                                )
-                            });
-                            complete_session(session, output)
-                        }
-                        Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped)
-                            if submitted_output.is_none() =>
-                        {
-                            AgentStatus::Interrupted
-                        }
-                        Err(error) => match submitted_output {
-                            Some(output) => complete_session(session, Some(output)),
-                            None => AgentStatus::Failed {
-                                error: error.to_string(),
-                            },
                         },
-                    }
-                }
-                .clone_into(&mut session.status);
-
-                let harness = session
-                    .harness()
-                    .cloned()
-                    .filter(|_| registry.begin_pending_checkpoint(root_session_id));
-                let unread = session
-                    .completion
-                    .revision()
-                    .filter(|_| kept && session.settled_revision.is_some())
-                    .filter(|_| !crate::sim::mutated(crate::sim::Mutation::KeptRedelivered));
-                let delivered = (session.settled_revision == Some(settled)
-                    || (kept && session.settled_revision.is_some()))
-                    && session.completion == Completion::None;
-                let wakes = session.status.wakes_parent() && session.descriptor.parent.is_none();
-                let completion = match unread {
-                    Some(revision) => wakes.then_some(revision),
-                    None => {
-                        session.settled_revision = Some(settled);
-                        let completion = (wakes && !delivered).then_some(settled);
-                        if let Some(revision) = completion {
-                            session.settle_completion(revision);
+                        StoredRuntime::Unstarted(u)
+                            if u.reopened && !mutated(Mutation::FactsReopenPending) =>
+                        {
+                            harness::Contract::Delivered
                         }
-                        completion
+                        _ => harness::Contract::Pending { assignment: None },
+                    };
+                    s.descriptor.model = model;
+                    s.descriptor.thinking = thinking;
+                    s.descriptor.reasoning_mode = reasoning_mode;
+                    let event_task = forward_events(
+                        root.to_owned(),
+                        id,
+                        s.descriptor.parent,
+                        events,
+                        ready,
+                        Arc::downgrade(&reg),
+                        updates,
+                    );
+                    let (harness, harness_task) = harness::spawn(
+                        root.to_owned(),
+                        id,
+                        s.descriptor.context(),
+                        agent,
+                        reg.capacity.clone(),
+                        Arc::downgrade(&reg),
+                        schema,
+                        contract,
+                    );
+                    if let Some(snapshot) = checkpoint {
+                        reg.record_checkpoint(root, id, &s.marks, snapshot);
                     }
-                };
-                Some((
-                    session.status.clone(),
+                    s.residency = Residency::Resident(harness);
+                    s.harness_task = Some(harness_task);
+                    s.event_task = Some(event_task);
+                    s.stored_runtime = StoredRuntime::None;
+                    Ok(Arc::clone(&s.marks))
+                })
+                .await;
+            match attached {
+                Ok(marks) => {
+                    let _ = start.send((0, marks));
+                    self.changed();
+                    Ok(())
+                }
+                Err(agent) => {
+                    let _ = agent.shutdown().await;
+                    Err(Error::other(format!(
+                        "subagent {id} was stopped before it started"
+                    )))
+                }
+            }
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn harness_turn_finished<'a>(
+        self: &'a Arc<Self>,
+        root: &'a str,
+        id: AgentId,
+        result: AgentResult<TurnResult>,
+    ) -> RegistryFuture<'a, ()> {
+        Box::pin(async move {
+            let reg = Arc::clone(self);
+            let root_owned = root.to_owned();
+            let finished = self
+                .with_session(root, id, move |s| {
+                    let turn = s.turn.take()?;
+                    let settled = turn.revision;
+                    let submitted = match turn.stage {
+                        TurnStage::Submitted(output) => Some(output),
+                        TurnStage::Working | TurnStage::Steering => None,
+                    };
+                    if matches!(result, Err(NanocodeError::TurnStopped))
+                        && submitted.is_none()
+                        && !matches!(s.status, AgentStatus::Closing | AgentStatus::Closed)
+                    {
+                        return Some((s.status.clone(), None, None, false, Arc::clone(&s.marks)));
+                    }
+                    s.resume_attempts = 0;
+                    s.in_flight_calls.clear();
+                    s.in_flight_omitted = 0;
+                    s.in_flight_progress = durable::OmittedProgress::default();
+                    if let Ok(TurnResult {
+                        usage: Some(usage), ..
+                    }) = &result
+                    {
+                        s.usage.record(usage);
+                    }
+                    let follow_up = s.follow_up_output.take();
+                    let kept = result.is_ok() && submitted.is_none() && follow_up.is_some();
+                    if let Some(output) = &submitted {
+                        s.last_output = Some(output.clone());
+                    }
+                    if !matches!(s.status, AgentStatus::Closing | AgentStatus::Closed) {
+                        s.status = match result {
+                            Ok(tr) => {
+                                let output = submitted.or(follow_up).or_else(|| {
+                                    accept_final_message(
+                                        &s.output_validator,
+                                        &s.output_schema,
+                                        &tr.final_message,
+                                    )
+                                });
+                                complete_session(s, output)
+                            }
+                            Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped)
+                                if submitted.is_none() =>
+                            {
+                                AgentStatus::Interrupted
+                            }
+                            Err(e) => match submitted {
+                                Some(output) => complete_session(s, Some(output)),
+                                None => AgentStatus::Failed {
+                                    error: e.to_string(),
+                                },
+                            },
+                        };
+                    }
+                    let harness = s
+                        .harness()
+                        .cloned()
+                        .filter(|_| reg.begin_pending_checkpoint(&root_owned));
+                    let unread = s
+                        .completion
+                        .revision()
+                        .filter(|_| kept && s.settled_revision.is_some())
+                        .filter(|_| !mutated(Mutation::KeptRedelivered));
+                    let delivered = (s.settled_revision == Some(settled)
+                        || (kept && s.settled_revision.is_some()))
+                        && s.completion == Completion::None;
+                    let wakes = s.status.wakes_parent() && s.descriptor.parent.is_none();
+                    let completion = match unread {
+                        Some(rev) => wakes.then_some(rev),
+                        None => {
+                            s.settled_revision = Some(settled);
+                            let completion = (wakes && !delivered).then_some(settled);
+                            if let Some(rev) = completion {
+                                s.settle_completion(rev);
+                            }
+                            completion
+                        }
+                    };
+                    Some((
+                        s.status.clone(),
+                        completion,
+                        harness,
+                        true,
+                        Arc::clone(&s.marks),
+                    ))
+                })
+                .await
+                .flatten();
+            let Some((status, completion, harness, settled, lane)) = finished else {
+                return;
+            };
+            self.enqueue_status(
+                root,
+                id,
+                lane,
+                OrderedJob::Settle {
+                    status,
                     completion,
                     harness,
-                    true,
-                    Arc::clone(&session.marks),
-                ))
-            })
-            .await;
-        let Some((status, completion, harness, settled, lane)) = finished else {
-            return;
-        };
-        reg.enqueue_status(
-            root_session_id,
-            id,
-            lane,
-            OrderedJob::Settle {
-                status,
-                completion,
-                harness,
-            },
-        );
-        reg.changed();
-        if !settled {
-            return;
-        }
-        let registry = Arc::clone(reg);
-        let root_session_id = root_session_id.to_owned();
-        let locks = registry.scope_locks(&root_session_id);
-        if !locks.evicting.start() {
-            return;
-        }
-        drop(platform::spawn(async move {
-            loop {
-                registry.enforce_resident_limit(&root_session_id).await;
-                if locks.evicting.finish() {
-                    break;
-                }
+                },
+            );
+            self.changed();
+            if !settled {
+                return;
             }
-        }));
-    })
-}
+            let reg = Arc::clone(self);
+            let root = root.to_owned();
+            let locks = reg.scope_locks(&root);
+            if !locks.evicting.start() {
+                return;
+            }
+            drop(platform::spawn(async move {
+                loop {
+                    reg.enforce_resident_limit(&root).await;
+                    if locks.evicting.finish() {
+                        break;
+                    }
+                }
+            }));
+        })
+    }
 
-#[inline(never)]
-pub(super) fn launch_initial_turn<'a>(
-    reg: &'a Arc<Registry>,
-    root_session_id: &'a str,
-    id: AgentId,
-    prompt: String,
-    capacity: TurnCapacity,
-) -> RegistryFuture<'a, std::io::Result<()>> {
-    Box::pin(async move {
-        let root = root_session_id.to_owned();
-        let harness = reg
-            .state
-            .call(move |state| state.harness_in_scope(&root, id))
-            .await?;
-        harness.start(prompt, capacity).await
-    })
-}
+    #[inline(never)]
+    pub(crate) fn launch_initial_turn<'a>(
+        self: &'a Arc<Self>,
+        root: &'a str,
+        id: AgentId,
+        prompt: String,
+        capacity: TurnCapacity,
+    ) -> RegistryFuture<'a, IoResult<()>> {
+        Box::pin(async move {
+            let harness = self
+                .with_state(root, move |s, r| s.harness_in_scope(r, id))
+                .await?;
+            harness.start(prompt, capacity).await
+        })
+    }
 
-#[inline(never)]
-pub(super) fn wake<'a>(
-    reg: &'a Arc<Registry>,
-    root_session_id: &'a str,
-    id: AgentId,
-) -> RegistryFuture<'a, ()> {
-    Box::pin(async move {
-        let root = root_session_id.to_owned();
-        let asleep = reg
-            .state
-            .call(move |state| {
-                state
-                    .scopes
-                    .get(&root)
-                    .and_then(|scope| scope.sessions.get(&id))
-                    .is_some_and(|session| session.hibernated.is_some())
-            })
-            .await;
-        if !asleep {
-            return;
-        }
-        if let Err(error) = reg
-            .rehydrate(root_session_id, id, MessagePurpose::Coordinate)
-            .instrument(nanocode_trace::info_span!(
-                "subagent.wake",
-                session.root_id = root_session_id
-            ))
-            .await
-        {
-            nanocode_trace::warn!(%id, %error, "could not wake a hibernated subagent");
-            let failure = format!("agent {id} could not wake: {error}");
-            reg.settle_hibernated(
-                root_session_id,
-                &[id],
-                || NanocodeError::InvalidRequest(failure.clone()),
-                &failure,
-            )
-            .await;
-        }
-    })
-}
+    #[inline(never)]
+    pub(super) fn wake<'a>(
+        self: &'a Arc<Self>,
+        root: &'a str,
+        id: AgentId,
+    ) -> RegistryFuture<'a, ()> {
+        Box::pin(async move {
+            let asleep = self
+                .with_session(root, id, |s| s.hibernated.is_some())
+                .await
+                .unwrap_or(false);
+            if !asleep {
+                return;
+            }
+            if let Err(error) = self
+                .rehydrate(root, id, MessagePurpose::Coordinate)
+                .instrument(info_span!("subagent.wake", session.root_id = root))
+                .await
+            {
+                warn!(%id, %error, "could not wake a hibernated subagent");
+                let failure = format!("agent {id} could not wake: {error}");
+                self.settle_hibernated(
+                    root,
+                    &[id],
+                    || NanocodeError::InvalidRequest(failure.clone()),
+                    &failure,
+                )
+                .await;
+            }
+        })
+    }
 
-#[inline(never)]
-pub(super) fn stop_and_close<'a>(
-    reg: &'a Registry,
-    root_session_id: String,
-    ids: Vec<AgentId>,
-    harnesses: Vec<HarnessHandle>,
-    detach: bool,
-) -> RegistryFuture<'a, std::io::Result<Vec<AgentSummary>>> {
-    Box::pin(async move {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let deadline = nanocode_platform::now() + AGENT_STOP_TIMEOUT;
-        let closing_result = reg.close_harnesses(harnesses, deadline).await;
-        if let Some(registry) = reg.shared() {
-            registry
-                .settle_hibernated(
-                    &root_session_id,
+    #[inline(never)]
+    pub(super) fn stop_and_close<'a>(
+        &'a self,
+        root: String,
+        ids: Vec<AgentId>,
+        harnesses: Vec<HarnessHandle>,
+        detach: bool,
+    ) -> RegistryFuture<'a, IoResult<Vec<AgentSummary>>> {
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let deadline = nanocode_platform::now() + AGENT_STOP_TIMEOUT;
+            let _closing = self.close_harnesses(harnesses, deadline).await;
+            if let Some(reg) = self.shared() {
+                reg.settle_hibernated(
+                    &root,
                     &ids,
                     || NanocodeError::TurnStopped,
                     "message cancelled because the agent closed",
                 )
                 .await;
-        }
-        if reg
-            .wait_until_inactive(&root_session_id, &ids, deadline)
-            .await
-            .is_err()
-        {
-            let root = root_session_id.clone();
-            let closing = ids.clone();
-            reg.state
-                .call(move |state| {
-                    if let Some(scope) = state.scopes.get_mut(&root) {
-                        for id in &closing {
-                            if let Some(session) = scope.sessions.get_mut(id) {
-                                session.turn = None;
-                            }
+            }
+            if self
+                .wait_until_inactive(&root, &ids, deadline)
+                .await
+                .is_err()
+            {
+                let closing = ids.clone();
+                self.with_scope(&root, move |scope| {
+                    for id in &closing {
+                        if let Some(s) = scope.sessions.get_mut(id) {
+                            s.turn = None;
                         }
                     }
                 })
                 .await;
-        }
-
-        drop(closing_result);
-        let (
-            ClosedSessions {
-                summaries,
-                harness_tasks,
-                event_tasks,
-            },
-            released,
-        ) = {
-            let root = root_session_id.clone();
+            }
             let closing = ids.clone();
-            reg.state
-                .call(move |state| {
-                    let closed = state.finish_close(&root, &closing)?;
-                    let released = state
-                        .scopes
-                        .get(&root)
-                        .is_some_and(|scope| scope.life.released());
-                    Ok::<_, std::io::Error>((closed, released))
-                })
-                .await?
-        };
-        for summary in summaries.iter().filter(|_| !released) {
-            let update = AgentUpdate::Status {
-                id: summary.agent_id,
-                status: AgentStatus::Closed,
-            };
-            reg.coordinate(&root_session_id, &update);
-            let _ = send_update(&reg.updates, &root_session_id, update, detach);
-        }
-        let closed_sessions = {
-            let root = root_session_id.clone();
-            let closing = ids.clone();
-            reg.state
-                .call(move |state| {
-                    state
-                        .scopes
-                        .get(&root)
-                        .map(|scope| {
+            let (
+                ClosedSessions {
+                    summaries,
+                    harness_tasks,
+                    event_tasks,
+                },
+                released,
+                closed_sessions,
+            ) = self
+                .with_state(&root, move |state, root| -> IoResult<_> {
+                    let closed = state.finish_close(root, &closing)?;
+                    let scope = state.scopes.get(root);
+                    let released = scope.is_some_and(|s| s.life.released());
+                    let sessions = scope
+                        .map(|s| {
                             closing
                                 .iter()
                                 .filter_map(|id| {
-                                    scope
-                                        .sessions
-                                        .get(id)
-                                        .map(|session| session.descriptor.session_id.clone())
+                                    s.sessions.get(id).map(|c| c.descriptor.session_id.clone())
                                 })
                                 .collect::<Vec<_>>()
                         })
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    Ok((closed, released, sessions))
                 })
-                .await
-        };
-        reg.session_handles.update(|handles| {
-            for session in &closed_sessions {
-                handles.remove(session);
+                .await?;
+            for summary in summaries.iter().filter(|_| !released) {
+                let update = AgentUpdate::Status {
+                    id: summary.agent_id,
+                    status: AgentStatus::Closed,
+                };
+                self.coordinate(&root, &update);
+                let _ = send_update(&self.updates, &root, update, detach);
             }
-        });
-        reg.changed();
-        reg.wait_for_tasks(harness_tasks, deadline, "subagent harnesses")
-            .await?;
-        reg.wait_for_tasks(event_tasks, deadline, "subagent event streams")
-            .await?;
-        Ok(summaries)
-    })
-}
-
-#[inline(never)]
-pub(super) fn close_batch<'a>(
-    reg: &'a Registry,
-    root_session_id: &'a str,
-    ids: Vec<AgentId>,
-) -> RegistryFuture<'a, std::io::Result<()>> {
-    Box::pin(async move {
-        let root = root_session_id.to_owned();
-        if reg
-            .state
-            .call(move |state| {
-                state
-                    .scopes
-                    .get(&root)
-                    .is_some_and(|scope| scope.life.closing())
-            })
-            .await
-        {
-            return Ok(());
-        }
-        let mut errors = Vec::new();
-        for id in ids.into_iter().rev() {
-            if let Err(error) = reg.close(root_session_id, id).await {
-                errors.push(format!("subagent {id}: {error}"));
-            }
-        }
-        if reg.store_for(root_session_id).is_some()
-            && let Err(error) = reg.persist_durably(root_session_id).await
-        {
-            errors.push(format!("persisting startup cleanup: {error}"));
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(errors.join("; ")))
-        }
-    })
-}
-
-#[inline(never)]
-pub(super) fn close<'a>(
-    reg: &'a Registry,
-    session_id: &'a str,
-    id: AgentId,
-) -> RegistryFuture<'a, std::io::Result<Vec<AgentSummary>>> {
-    Box::pin(async move {
-        reg.await_restored(session_id).await?;
-        let warm = reg.warm_subtree(session_id, id).await?;
-        let session = session_id.to_owned();
-        reg.in_scope_order(session_id, Footprint::Agent(id), move |registry| {
-            close_in_order(registry, session, id, warm)
-        })
-        .await?
-    })
-}
-
-#[inline(never)]
-fn close_in_order(
-    reg: Arc<Registry>,
-    session_id: String,
-    id: AgentId,
-    warm: Option<Warm>,
-) -> RegistryFuture<'static, Staged<std::io::Result<Vec<AgentSummary>>>> {
-    Box::pin(async move {
-        let paused = reg.pause_messages(&session_id).await;
-        let requested = reg
-            .state
-            .call(move |state| state.request_close(&session_id, id))
-            .await;
-        let CloseRequest {
-            root_session_id,
-            ids,
-            harnesses,
-            status_updates,
-        } = match requested {
-            Ok(requested) => requested,
-            Err(error) => return Staged::Done(Err(error)),
-        };
-        for (id, status, lane) in status_updates {
-            reg.enqueue_status(&root_session_id, id, lane, OrderedJob::Status(status));
-        }
-        reg.changed();
-        Staged::Stopping(Box::pin(async move {
-            let _paused = paused;
-            let _warm = warm;
-            stop_closed(&reg, root_session_id, id, ids, harnesses).await
-        }))
-    })
-}
-
-#[inline(never)]
-fn stop_closed(
-    reg: &Registry,
-    root_session_id: String,
-    id: AgentId,
-    ids: Vec<AgentId>,
-    harnesses: Vec<HarnessHandle>,
-) -> RegistryFuture<'_, std::io::Result<Vec<AgentSummary>>> {
-    Box::pin(async move {
-        let summaries = reg
-            .stop_and_close(root_session_id.clone(), ids, harnesses, false)
-            .await?;
-        let root = root_session_id.clone();
-        let frozen = reg
-            .state
-            .call(move |state| {
-                state
-                    .scopes
-                    .get(&root)
-                    .is_some_and(|scope| scope.life.frozen())
-            })
-            .await;
-        if reg.store_for(&root_session_id).is_some() && !frozen {
-            reg.persist_durably(&root_session_id)
-                .await
-                .map_err(|error| {
-                    std::io::Error::new(
-                        error.kind(),
-                        format!("agent {id} closed, but its closure is not durable yet: {error}"),
-                    )
-                })?;
-        }
-        Ok(summaries)
-    })
-}
-
-#[inline(never)]
-pub(super) fn hibernated<'a>(
-    reg: &'a Arc<Registry>,
-    root_session_id: &'a str,
-    id: AgentId,
-    stored: StoredRuntime,
-    hibernated: Hibernated,
-    lock: Claimed,
-) -> RegistryFuture<'a, ()> {
-    Box::pin(async move {
-        let finished = hibernated.call.finished();
-        let root = root_session_id.to_owned();
-        let asleep = reg
-            .state
-            .call(move |state| {
-                let session = state
-                    .scopes
-                    .get_mut(&root)
-                    .and_then(|scope| scope.sessions.get_mut(&id))?;
-                session.residency = Residency::Evicted;
-                session.stored_runtime = stored;
-                session.hibernated = Some(hibernated);
-                session.hibernations += 1;
-                drop(session.harness_task.take());
-                drop(session.event_task.take());
-                Some((
-                    session.descriptor.session_id.clone(),
-                    session.turn.as_ref().is_some_and(|turn| turn.interrupted),
-                ))
-            })
-            .await;
-        let interrupted = asleep.as_ref().is_some_and(|(_, interrupted)| *interrupted);
-        if let Some((session_id, _)) = asleep {
-            reg.session_handles.update(|handles| {
-                handles.remove(&session_id);
+            self.session_handles.update(|handles| {
+                for s in &closed_sessions {
+                    handles.remove(s);
+                }
             });
-            if let Some(released) = Option::clone(&reg.session_released.get()) {
-                released(&session_id);
-            }
-        }
-        drop(lock);
-        reg.changed();
-        let registry = Arc::downgrade(reg);
-        let root = root_session_id.to_owned();
-        let capacity = reg.capacity.clone();
-        drop(platform::spawn(async move {
-            if !interrupted {
-                finished.await;
-                let granted = capacity.acquire(Waiter::Resident).await;
-                let Some(registry) = registry.upgrade() else {
-                    return;
-                };
-                let scoped = root.clone();
-                registry
-                    .state
-                    .call(move |state| {
-                        if let Some(hibernated) = state
-                            .scopes
-                            .get_mut(&scoped)
-                            .and_then(|scope| scope.sessions.get_mut(&id))
-                            .and_then(|session| session.hibernated.as_mut())
-                        {
-                            hibernated.capacity = Some(granted);
-                        }
-                    })
-                    .await;
-            }
-            if let Some(registry) = registry.upgrade() {
-                Box::pin(registry.wake(&root, id)).await;
-            }
-        }));
-    })
-}
+            self.changed();
+            self.wait_for_tasks(harness_tasks, deadline, "subagent harnesses")
+                .await?;
+            self.wait_for_tasks(event_tasks, deadline, "subagent event streams")
+                .await?;
+            Ok(summaries)
+        })
+    }
 
-#[inline(never)]
-pub(super) fn evict<'a>(
-    reg: &'a Registry,
-    root_session_id: &'a str,
-    eviction: ResidentEviction,
-) -> RegistryFuture<'a, bool> {
-    Box::pin(async move {
-        let ResidentEviction {
-            id,
-            harness,
-            marks,
-            _lock,
-        } = eviction;
-        let snapshot = if reg.store_for(root_session_id).is_some()
-            && reg.journal_holds_conversation(root_session_id, &marks)
-        {
-            Ok(None)
-        } else {
-            harness.snapshot().await.map(Some)
-        };
-        match snapshot {
-            Ok(snapshot) => {
-                let stored = match snapshot {
-                    None => None,
-                    Some(snapshot)
-                        if reg.store_for(root_session_id).is_some()
-                            && reg.record_checkpoint(
-                                root_session_id,
-                                id,
-                                &marks,
-                                snapshot.clone(),
-                            ) =>
-                    {
-                        None
+    #[inline(never)]
+    pub(super) fn close_batch<'a>(
+        &'a self,
+        root: &'a str,
+        ids: Vec<AgentId>,
+    ) -> RegistryFuture<'a, IoResult<()>> {
+        Box::pin(async move {
+            if self
+                .with_scope(root, |s| s.life.closing())
+                .await
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+            let mut errors = Vec::new();
+            for id in ids.into_iter().rev() {
+                if let Err(e) = self.close(root, id).await {
+                    errors.push(format!("subagent {id}: {e}"));
+                }
+            }
+            if self.store_for(root).is_some()
+                && let Err(e) = self.persist_durably(root).await
+            {
+                errors.push(format!("persisting startup cleanup: {e}"));
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::other(errors.join("; ")))
+            }
+        })
+    }
+
+    #[inline(never)]
+    pub fn close<'a>(
+        &'a self,
+        session_id: &'a str,
+        id: AgentId,
+    ) -> RegistryFuture<'a, IoResult<Vec<AgentSummary>>> {
+        Box::pin(async move {
+            self.await_restored(session_id).await?;
+            let warm = self.warm_subtree(session_id, id).await?;
+            let session = session_id.to_owned();
+            self.in_scope_order(session_id, Footprint::Agent(id), move |reg| {
+                Box::pin(async move {
+                    let paused = reg.pause_messages(&session).await;
+                    let requested = reg
+                        .state
+                        .call(move |state| state.request_close(&session, id))
+                        .await;
+                    let CloseRequest {
+                        root_session_id: root,
+                        ids,
+                        harnesses,
+                        status_updates,
+                    } = match requested {
+                        Ok(req) => req,
+                        Err(e) => return Staged::Done(Err(e)),
+                    };
+                    for (id, status, lane) in status_updates {
+                        reg.enqueue_status(&root, id, lane, OrderedJob::Status(status));
                     }
-                    Some(snapshot) => Some(snapshot),
-                };
-                let root = root_session_id.to_owned();
-                reg.state
-                    .call(move |state| {
-                        if let Some(session) = state
-                            .scopes
-                            .get_mut(&root)
-                            .and_then(|scope| scope.sessions.get_mut(&id))
-                        {
-                            session.stored_runtime = stored
-                                .map_or(StoredRuntime::Journaled, |stored| {
-                                    StoredRuntime::Checkpoint(Box::new(stored))
-                                });
+                    reg.changed();
+                    Staged::Stopping(Box::pin(async move {
+                        let _guards = (paused, warm);
+                        let summaries = reg
+                            .stop_and_close(root.clone(), ids, harnesses, false)
+                            .await?;
+                        let frozen = reg
+                            .with_scope(&root, |s| s.life.frozen())
+                            .await
+                            .unwrap_or(false);
+                        if reg.store_for(&root).is_some() && !frozen {
+                            reg.persist_durably(&root).await.map_err(|e| {
+                                Error::new(
+                                    e.kind(),
+                                    format!(
+                                        "agent {id} closed, but its closure is not durable yet: {e}"
+                                    ),
+                                )
+                            })?;
                         }
-                    })
-                    .await;
-            }
-            Err(_) => {
-                let root = root_session_id.to_owned();
-                reg.state
-                    .call(move |state| {
-                        if let Some(session) = state
-                            .scopes
-                            .get_mut(&root)
-                            .and_then(|scope| scope.sessions.get_mut(&id))
-                        {
-                            session.residency = Residency::Resident(harness);
-                        }
-                    })
-                    .await;
-                return false;
-            }
-        }
-        reg.changed();
-        if harness.close().await.is_err() {
-            reg.harness_closed(root_session_id, id).await;
-        }
-
-        let root = root_session_id.to_owned();
-        let tasks = reg
-            .state
-            .call(move |state| {
-                let session = state
-                    .scopes
-                    .get_mut(&root)
-                    .and_then(|scope| scope.sessions.get_mut(&id));
-                session.map(|session| (session.harness_task.take(), session.event_task.take()))
+                        Ok(summaries)
+                    }))
+                })
             })
-            .await;
-        if let Some((harness_task, event_task)) = tasks {
-            if let Some(task) = harness_task {
-                let _ = task.await;
+            .await?
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn hibernated<'a>(
+        self: &'a Arc<Self>,
+        root: &'a str,
+        id: AgentId,
+        stored: StoredRuntime,
+        hibernated: Hibernated,
+        lock: Claimed,
+    ) -> RegistryFuture<'a, ()> {
+        Box::pin(async move {
+            let finished = hibernated.call.finished();
+            let asleep = self
+                .with_session(root, id, move |s| {
+                    s.residency = Residency::Evicted;
+                    s.stored_runtime = stored;
+                    s.hibernated = Some(hibernated);
+                    s.hibernations += 1;
+                    drop(s.harness_task.take());
+                    drop(s.event_task.take());
+                    (
+                        s.descriptor.session_id.clone(),
+                        s.turn.as_ref().is_some_and(|t| t.interrupted),
+                    )
+                })
+                .await;
+            let interrupted = asleep.as_ref().is_some_and(|(_, i)| *i);
+            if let Some((session_id, _)) = asleep {
+                self.session_handles.update(|h| {
+                    h.remove(&session_id);
+                });
+                if let Some(released) = Option::clone(&self.session_released.get()) {
+                    released(&session_id);
+                }
             }
-            if let Some(task) = event_task {
-                let _ = task.await;
+            drop(lock);
+            self.changed();
+            let reg = Arc::downgrade(self);
+            let root = root.to_owned();
+            let capacity = self.capacity.clone();
+            drop(platform::spawn(async move {
+                if !interrupted {
+                    finished.await;
+                    let granted = capacity.acquire(Waiter::Resident).await;
+                    let Some(reg) = reg.upgrade() else {
+                        return;
+                    };
+                    reg.with_session(&root, id, move |s| {
+                        if let Some(h) = s.hibernated.as_mut() {
+                            h.capacity = Some(granted);
+                        }
+                    })
+                    .await;
+                }
+                if let Some(reg) = reg.upgrade() {
+                    Box::pin(reg.wake(&root, id)).await;
+                }
+            }));
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn evict<'a>(
+        &'a self,
+        root: &'a str,
+        eviction: ResidentEviction,
+    ) -> RegistryFuture<'a, bool> {
+        Box::pin(async move {
+            let ResidentEviction {
+                id,
+                harness,
+                marks,
+                _lock,
+            } = eviction;
+            let snapshot = if self.store_for(root).is_some()
+                && self.journal_holds_conversation(root, &marks)
+            {
+                Ok(None)
+            } else {
+                harness.snapshot().await.map(Some)
+            };
+            match snapshot {
+                Ok(snapshot) => {
+                    let stored = match snapshot {
+                        None => None,
+                        Some(s)
+                            if self.store_for(root).is_some()
+                                && self.record_checkpoint(root, id, &marks, s.clone()) =>
+                        {
+                            None
+                        }
+                        Some(s) => Some(s),
+                    };
+                    self.with_session(root, id, move |s| {
+                        s.stored_runtime = stored.map_or(StoredRuntime::Journaled, |c| {
+                            StoredRuntime::Checkpoint(Box::new(c))
+                        });
+                    })
+                    .await;
+                }
+                Err(_) => {
+                    self.with_session(root, id, move |s| {
+                        s.residency = Residency::Resident(harness);
+                    })
+                    .await;
+                    return false;
+                }
             }
-        }
-        true
-    })
+            self.changed();
+            if harness.close().await.is_err() {
+                self.harness_closed(root, id).await;
+            }
+            if let Some((ht, et)) = self
+                .with_session(root, id, |s| (s.harness_task.take(), s.event_task.take()))
+                .await
+            {
+                if let Some(t) = ht {
+                    let _ = t.await;
+                }
+                if let Some(t) = et {
+                    let _ = t.await;
+                }
+            }
+            true
+        })
+    }
 }
 
-#[inline(never)]
-pub(super) fn close_all<'a>(
-    this: &'a SubagentControl,
-    root_session_id: &'a str,
-) -> RegistryFuture<'a, std::io::Result<()>> {
-    Box::pin(async move { this.registry.close_all(root_session_id).await.map(drop) })
-}
+impl SubagentControl {
+    pub async fn close_all(&self, root: &str) -> IoResult<()> {
+        self.registry.close_all(root).await.map(drop)
+    }
 
-#[inline(never)]
-pub(super) fn deferred_resume<'a>(
-    this: &'a SubagentControl,
-    root_session_id: &'a str,
-) -> RegistryFuture<'a, std::io::Result<Vec<AgentId>>> {
-    Box::pin(async move {
-        this.registry.await_restored(root_session_id).await?;
-        Ok(this
+    pub async fn deferred_resume(&self, root: &str) -> IoResult<Vec<AgentId>> {
+        self.registry.await_restored(root).await?;
+        Ok(self
             .registry
             .deferred_resume
-            .read(|deferred| {
-                deferred
-                    .get(root_session_id)
-                    .map(|ids| ids.iter().copied().collect())
-            })
+            .read(|d| d.get(root).map(|ids| ids.iter().copied().collect()))
             .unwrap_or_default())
-    })
-}
+    }
 
-#[inline(never)]
-pub(super) fn resume_restored<'a>(
-    this: &'a SubagentControl,
-    root_session_id: &'a str,
-) -> RegistryFuture<'a, std::io::Result<Resumed>> {
-    Box::pin(async move {
-        this.registry.await_restored(root_session_id).await?;
-        let mut ids = Vec::new();
-        this.registry.deferred_resume.update(|deferred| {
-            ids = deferred
-                .remove(root_session_id)
-                .map(|ids| ids.into_iter().collect())
-                .unwrap_or_default();
-        });
-        let work = this.registry.take_deferred_work(root_session_id);
+    pub async fn resume_restored(&self, root: &str) -> IoResult<Resumed> {
+        self.registry.await_restored(root).await?;
+        let ids: Vec<_> = self
+            .registry
+            .deferred_resume
+            .update(|d| d.remove(root))
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default();
+        let work = self.registry.take_deferred_work(root);
         let results = if ids.is_empty() {
             Vec::new()
         } else {
-            this.registry.pending_resume.update(|pending| {
-                pending
-                    .entry(root_session_id.to_owned())
+            self.registry.pending_resume.update(|p| {
+                p.entry(root.to_owned())
                     .or_default()
                     .extend(ids.iter().copied());
             });
-            this.registry.changed();
-            this.registry.resume_interrupted(root_session_id).await
+            self.registry.changed();
+            self.registry.resume_interrupted(root).await
         };
         if let Some(work) = work {
-            this.registry
-                .start_restored_work(root_session_id, work)
-                .await;
+            self.registry.start_restored_work(root, work).await;
         }
         Ok(results)
-    })
-}
+    }
 
-#[inline(never)]
-pub(super) fn discard_restored<'a>(
-    this: &'a SubagentControl,
-    root_session_id: &'a str,
-) -> RegistryFuture<'a, std::io::Result<()>> {
-    Box::pin(async move {
-        this.registry.await_restored(root_session_id).await?;
-        let mut ids = std::collections::BTreeSet::new();
-        this.registry.deferred_resume.update(|deferred| {
-            ids = deferred
-                .remove(root_session_id)
-                .map(|ids| ids.into_iter().collect())
-                .unwrap_or_default();
-        });
-        let messages = match this.registry.take_deferred_work(root_session_id) {
+    pub async fn discard_restored(&self, root: &str) -> IoResult<()> {
+        self.registry.await_restored(root).await?;
+        let mut ids: BTreeSet<AgentId> = self
+            .registry
+            .deferred_resume
+            .update(|d| d.remove(root))
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default();
+        let messages = match self.registry.take_deferred_work(root) {
             Some(work) => {
                 ids.extend(work.unstarted);
-                ids.extend(work.messages.iter().map(|message| message.to));
+                ids.extend(work.messages.iter().map(|m| m.to));
                 work.messages
             }
             None => Vec::new(),
@@ -815,14 +648,14 @@ pub(super) fn discard_restored<'a>(
         let closed = if ids.is_empty() {
             Ok(())
         } else {
-            this.registry
-                .close_batch(root_session_id, ids.into_iter().collect())
+            self.registry
+                .close_batch(root, ids.into_iter().collect())
                 .await
         };
         for message in messages {
-            this.registry
+            self.registry
                 .message_failed(
-                    root_session_id,
+                    root,
                     message.id,
                     format!(
                         "message {} was discarded with restored agent {}",
@@ -832,15 +665,9 @@ pub(super) fn discard_restored<'a>(
                 .await;
         }
         closed
-    })
-}
+    }
 
-#[inline(never)]
-pub(super) fn cancel_all<'a>(
-    this: &'a SubagentControl,
-    root_session_id: &'a str,
-) -> RegistryFuture<'a, ()> {
-    Box::pin(async move {
-        this.registry.cancel_all(root_session_id).await;
-    })
+    pub async fn cancel_all(&self, root: &str) {
+        self.registry.cancel_all(root).await;
+    }
 }

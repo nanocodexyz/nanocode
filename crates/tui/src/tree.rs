@@ -68,10 +68,7 @@ impl AgentTree {
 
     #[must_use]
     pub fn listed(&self) -> usize {
-        self.nodes
-            .iter()
-            .filter(|node| node.status.is_listed())
-            .count()
+        self.nodes.iter().filter(|n| n.status.is_listed()).count()
     }
 
     #[must_use]
@@ -80,11 +77,7 @@ impl AgentTree {
     }
 
     pub fn upsert(&mut self, node: TreeNode) {
-        match self
-            .nodes
-            .iter_mut()
-            .find(|existing| existing.id == node.id)
-        {
+        match self.nodes.iter_mut().find(|n| n.id == node.id) {
             Some(existing) => *existing = node,
             None => self.nodes.push(node),
         }
@@ -97,37 +90,35 @@ impl AgentTree {
     pub fn update(&mut self, id: &str, update: impl FnOnce(&mut TreeNode)) -> bool {
         self.nodes
             .iter_mut()
-            .find(|node| node.id == id)
+            .find(|n| n.id == id)
             .map(update)
             .is_some()
     }
 
     #[must_use]
     pub fn active(&self) -> usize {
-        self.nodes
-            .iter()
-            .filter(|node| node.status.is_active())
-            .count()
+        self.nodes.iter().filter(|n| n.status.is_active()).count()
     }
 
     #[must_use]
     pub fn ordered(&self) -> Vec<(usize, Vec<bool>, &TreeNode)> {
         let mut ordered = Vec::new();
-        let roots =
-            self.nodes
-                .iter()
-                .filter(|node| node.status.is_listed())
-                .filter(|node| {
-                    node.parent.as_ref().is_none_or(|parent| {
-                        !self.nodes.iter().any(|candidate| {
-                            &candidate.id == parent && candidate.status.is_listed()
-                        })
+        let roots: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.status.is_listed()
+                    && n.parent.as_ref().is_none_or(|p| {
+                        !self
+                            .nodes
+                            .iter()
+                            .any(|c| &c.id == p && c.status.is_listed())
                     })
-                })
-                .collect::<Vec<_>>();
+            })
+            .collect();
         let count = roots.len();
-        for (index, root) in roots.into_iter().enumerate() {
-            self.visit(root, Vec::new(), index + 1 == count, &mut ordered);
+        for (i, root) in roots.into_iter().enumerate() {
+            self.visit(root, Vec::new(), i + 1 == count, &mut ordered);
         }
         ordered
     }
@@ -135,26 +126,23 @@ impl AgentTree {
     fn visit<'a>(
         &'a self,
         node: &'a TreeNode,
-        ancestors: Vec<bool>,
+        mut guides: Vec<bool>,
         last: bool,
         ordered: &mut Vec<(usize, Vec<bool>, &'a TreeNode)>,
     ) {
-        let mut guides = ancestors.clone();
+        let depth = guides.len();
         guides.push(last);
-        ordered.push((ancestors.len(), guides.clone(), node));
-        let children = self
+        ordered.push((depth, guides.clone(), node));
+        let children: Vec<_> = self
             .nodes
             .iter()
-            .filter(|child| {
-                child.status.is_listed() && child.parent.as_deref() == Some(node.id.as_str())
-            })
-            .collect::<Vec<_>>();
+            .filter(|c| c.status.is_listed() && c.parent.as_deref() == Some(node.id.as_str()))
+            .collect();
         let count = children.len();
-        for (index, child) in children.into_iter().enumerate() {
-            if ordered.iter().any(|(_, _, seen)| seen.id == child.id) {
-                continue;
+        for (i, child) in children.into_iter().enumerate() {
+            if !ordered.iter().any(|(_, _, seen)| seen.id == child.id) {
+                self.visit(child, guides.clone(), i + 1 == count, ordered);
             }
-            self.visit(child, guides.clone(), index + 1 == count, ordered);
         }
     }
 
@@ -167,12 +155,13 @@ impl AgentTree {
             .enumerate()
             .map(|(row, (_, guides, node))| {
                 let mut prefix = String::new();
-                for (depth, last) in guides.iter().enumerate() {
-                    if depth + 1 == guides.len() {
-                        prefix.push_str(if *last { "└─ " } else { "├─ " });
-                    } else {
-                        prefix.push_str(if *last { "   " } else { "│  " });
-                    }
+                for (d, &last) in guides.iter().enumerate() {
+                    prefix.push_str(match (d + 1 == guides.len(), last) {
+                        (true, true) => "└─ ",
+                        (true, false) => "├─ ",
+                        (false, true) => "   ",
+                        (false, false) => "│  ",
+                    });
                 }
                 let (icon, color) = match node.status {
                     NodeStatus::Pending | NodeStatus::Running => (SPINNER_SLOT, theme.accent()),

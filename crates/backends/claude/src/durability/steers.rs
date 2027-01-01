@@ -1,89 +1,51 @@
 use std::{collections::BTreeSet, ops::RangeInclusive};
 
-use nanocode_agent_core::{NanocodeError, Result as AgentResult, SteerReceiptStatus};
+use nanocode_agent_core::{Result as AgentResult, SteerReceiptStatus};
 use nanocode_durability::{
     BeginStep, DurableOwner, EncodedPayload, Error, StepRecovery, agent_error,
-    facts::{Fact, Input, InputKind},
+    facts::{COMPLETION_REQUEST_PREFIX, InputKind},
 };
 use serde_json::{Value, value::RawValue};
 
-use super::{ClaudeFacts, fold::SteerReceipt};
-
-const MODEL_STEP: &str = "model";
-const MODEL_CALL: &str = "model_call";
-
-fn raw(json: &str) -> AgentResult<Box<RawValue>> {
-    serde_json::from_str(json).map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
-}
-
-fn same(held: &str, input_json: &str) -> bool {
-    held == input_json
-        || serde_json::from_str::<Value>(held)
-            .ok()
-            .zip(serde_json::from_str::<Value>(input_json).ok())
-            .is_some_and(|(held, input)| held == input)
-}
-
-enum Held {
-    Placed(String),
-    Unplaced(String),
-    Seen,
-}
-
-async fn held(facts: &ClaudeFacts, message_id: &str) -> AgentResult<Option<Held>> {
-    if crate::sim::mutated(crate::sim::Mutation::FactsSteerFoldIgnored) {
-        return Ok(None);
-    }
-    let message_id_owned = message_id.to_owned();
-    let message_id = message_id.to_owned();
-    let folded = facts
-        .read(move |fold| {
-            fold.steer(&message_id).map(|receipt| match receipt {
-                SteerReceipt::Placed(input) => Held::Placed(input.to_owned()),
-                SteerReceipt::Unplaced(input) => Held::Unplaced(input.to_owned()),
-            })
-        })
-        .await?;
-    if folded.is_some() {
-        return Ok(folded);
-    }
-    let seen = facts
-        .holds(InputKind::Steer {
-            message_id: Some(message_id_owned),
-        })
-        .await?;
-    Ok(seen.then_some(Held::Seen))
-}
-
-async fn read(facts: &ClaudeFacts, message_id: &str) -> AgentResult<bool> {
-    if !facts.reconciles()
-        || message_id.starts_with(nanocode_durability::facts::COMPLETION_REQUEST_PREFIX)
-    {
-        return Ok(held(facts, message_id).await?.is_some());
-    }
-    facts
-        .holds(InputKind::Steer {
-            message_id: Some(message_id.to_owned()),
-        })
-        .await
-}
-
-async fn journaled(
-    owner: &DurableOwner,
-    message_id: &str,
-    input_json: &str,
-) -> AgentResult<SteerReceiptStatus> {
-    owner
-        .steer_receipt(message_id.to_owned(), &raw(input_json)?)
-        .await
-        .map_err(agent_error)
-}
+use super::{
+    ClaudeFacts,
+    common::{
+        HeldSteer, held_receipt_status, held_steer, raw_input, same_json, steer_input_fact,
+        write_steer_fact,
+    },
+};
 
 const fn unheld(status: SteerReceiptStatus) -> bool {
     matches!(
         status,
         SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown
     )
+}
+
+async fn resolve_journal(
+    owner: &DurableOwner,
+    message_id: &str,
+    identity_json: &str,
+    input_json: &str,
+) -> AgentResult<(SteerReceiptStatus, Box<RawValue>, Box<RawValue>)> {
+    let input = raw_input(input_json)?;
+    let mut journal = owner
+        .steer_receipt(message_id.to_owned(), &input)
+        .await
+        .map_err(agent_error)?;
+    let mut identity = input.clone();
+    if journal == SteerReceiptStatus::Different && identity_json != input_json {
+        let legacy_raw = raw_input(identity_json)?;
+        let legacy = owner
+            .steer_receipt(message_id.to_owned(), &legacy_raw)
+            .await
+            .map_err(agent_error)?;
+        if legacy != SteerReceiptStatus::Different {
+            journal = legacy;
+            identity = legacy_raw;
+        }
+    }
+    Ok((journal, identity, input))
 }
 
 pub(super) async fn receipt(
@@ -93,24 +55,14 @@ pub(super) async fn receipt(
     identity_json: String,
     input_json: String,
 ) -> AgentResult<SteerReceiptStatus> {
-    let mut journal = journaled(owner, &message_id, &input_json).await?;
-    if journal == SteerReceiptStatus::Different && identity_json != input_json {
-        let legacy = journaled(owner, &message_id, &identity_json).await?;
-        if legacy != SteerReceiptStatus::Different {
-            journal = legacy;
-        }
-    }
+    let (journal, _, _) = resolve_journal(owner, &message_id, &identity_json, &input_json).await?;
     if !unheld(journal) {
         return Ok(journal);
     }
-    Ok(match held(facts, &message_id).await? {
-        Some(Held::Placed(held) | Held::Unplaced(held)) if same(&held, &input_json) => {
-            SteerReceiptStatus::Accepted
-        }
-        Some(Held::Seen) => SteerReceiptStatus::Accepted,
-        Some(_) => SteerReceiptStatus::Different,
-        None => SteerReceiptStatus::Absent,
-    })
+    Ok(held_receipt_status(
+        held_steer(facts, &message_id).await?,
+        &input_json,
+    ))
 }
 
 pub(super) async fn carry(
@@ -121,41 +73,34 @@ pub(super) async fn carry(
 ) -> AgentResult<Vec<Option<(u32, u32)>>> {
     let mut carried = Vec::with_capacity(steers.len());
     for (message_id, identity_json, input_json) in steers {
-        match held(facts, &message_id).await? {
-            Some(Held::Placed(held) | Held::Unplaced(held)) if !same(&held, &input_json) => {
+        match held_steer(facts, &message_id).await? {
+            Some(HeldSteer::Placed(h) | HeldSteer::Unplaced(h)) if !same_json(&h, &input_json) => {
                 return Err(agent_error(Error::SteerConflict { message_id }));
             }
-            Some(Held::Placed(_) | Held::Seen)
+            Some(HeldSteer::Placed(_) | HeldSteer::Seen)
                 if !crate::sim::mutated(crate::sim::Mutation::FactsPlacedSteerCarried) =>
             {
                 carried.push(None);
                 continue;
             }
-            Some(Held::Placed(_) | Held::Unplaced(_) | Held::Seen) | None => {}
+            _ => {}
         }
-        let mut journal = journaled(owner, &message_id, &input_json).await?;
-        let input = raw(&input_json)?;
-        let mut identity = input.clone();
-        if journal == SteerReceiptStatus::Different && identity_json != input_json {
-            let legacy = journaled(owner, &message_id, &identity_json).await?;
-            if legacy != SteerReceiptStatus::Different {
-                journal = legacy;
-                identity = raw(&identity_json)?;
-            }
-        }
+        let (journal, identity, input) =
+            resolve_journal(owner, &message_id, &identity_json, &input_json).await?;
         if !unheld(journal) {
             let mut known = owner
                 .carry_steers(operation_id.clone(), &[(message_id, identity, input)])
                 .await
                 .map_err(agent_error)?;
             carried.push(known.pop().flatten());
-            continue;
+        } else {
+            carried.push(
+                owner
+                    .accept_identified_steer_at(operation_id.clone(), message_id, 0, &input, &input)
+                    .await
+                    .map_err(agent_error)?,
+            );
         }
-        let accepted = owner
-            .accept_identified_steer_at(operation_id.clone(), message_id, 0, &input, &input)
-            .await
-            .map_err(agent_error)?;
-        carried.push(accepted);
     }
     Ok(carried)
 }
@@ -172,13 +117,13 @@ pub(super) async fn consume(owner: &DurableOwner, operation_id: &str) -> AgentRe
         .filter_map(|steer| steer.state.model_call_index)
         .collect();
     for call in calls {
-        let step_id = format!("{MODEL_STEP}-{call}");
+        let step_id = format!("model-{call}");
         let begun = owner
             .admit_step(
                 operation_id.to_owned(),
                 Vec::new(),
                 step_id.clone(),
-                MODEL_CALL.to_owned(),
+                "model_call".to_owned(),
                 EncodedPayload::encode(&Value::Null).map_err(agent_error)?,
                 StepRecovery::Rerun,
             )
@@ -201,26 +146,7 @@ pub(super) async fn write(
     value: Box<RawValue>,
     after: u32,
 ) -> AgentResult<()> {
-    if message_id.starts_with(nanocode_durability::facts::COMPLETION_REQUEST_PREFIX)
-        || held(facts, &message_id).await?.is_some()
-    {
-        return Ok(());
-    }
-    facts
-        .commit(Fact::Input(Input {
-            turn,
-            kind: InputKind::Steer {
-                message_id: Some(message_id),
-            },
-            value,
-            metadata: raw(&serde_json::json!({ nanocode_durability::facts::PENDING_AFTER: after, nanocode_durability::facts::MOVED: true }).to_string())?,
-            hand: None,
-            first: None,
-            session_id: None,
-            item_id: None,
-        }))
-        .await?;
-    Ok(())
+    write_steer_fact(facts, turn, message_id, value, after).await
 }
 
 pub(super) async fn bind(
@@ -248,23 +174,26 @@ pub(super) async fn bind(
         let Some(message_id) = steer.state.message_id else {
             continue;
         };
-        if read(facts, &message_id).await? {
+        let seen = if !facts.reconciles() || message_id.starts_with(COMPLETION_REQUEST_PREFIX) {
+            held_steer(facts, &message_id).await?.is_some()
+        } else {
+            facts
+                .holds(InputKind::Steer {
+                    message_id: Some(message_id.clone()),
+                })
+                .await?
+        };
+        if seen {
             continue;
         }
-        let value = raw(steer.state.input.json().map_err(agent_error)?)?;
+        let value = raw_input(steer.state.input.json().map_err(agent_error)?)?;
         facts
-            .commit(Fact::Input(Input {
-                turn: operation_id.clone(),
-                kind: InputKind::Steer {
-                    message_id: Some(message_id),
-                },
+            .commit(steer_input_fact(
+                operation_id.clone(),
+                message_id,
                 value,
-                metadata: raw("null")?,
-                hand: None,
-                first: None,
-                session_id: None,
-                item_id: None,
-            }))
+                raw_input("null")?,
+            ))
             .await?;
     }
     Ok(())

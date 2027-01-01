@@ -1,5 +1,6 @@
 use super::*;
-use crate::agent::execution::ExecutionFuture;
+use crate::ErrorExt as _;
+use crate::agent::execution::{ExecutionFuture, SteerDelivery};
 use crate::client::events::RunFailure;
 use crate::client::transport::layer::origin;
 use nanocode_agent_config::configuration::run_failure;
@@ -7,16 +8,83 @@ use nanocode_agent_config::configuration::run_failure;
 impl ModelRun {
     fn start_timing(&mut self) {
         self.started_at = Instant::now();
-        self.operation_started_at = nanocode_platform::system_time()
+        self.x.operation_started_at = nanocode_platform::system_time()
             .duration_since(UNIX_EPOCH)
             .ok();
-        self.elapsed_before_attempt = Duration::ZERO;
+        self.x.elapsed_before_attempt = Duration::ZERO;
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Manual compaction carries turn settings and instructions"
-    )]
+    fn begin_run(
+        &mut self,
+        task: &Prompt,
+        workspace: Option<&str>,
+        thinking: Thinking,
+        service_tier: ServiceTier,
+    ) -> Result<()> {
+        self.thinking = thinking;
+        self.service_tier = service_tier;
+        self.start_timing();
+        self.stats = RunStats::default();
+        self.events.emit(
+            AgentEventKind::RunStarted,
+            json!({
+                "mode": "openai_model",
+                "model": self.model.as_str(),
+                "reasoning_mode": self.config.reasoning_mode.as_str(),
+                "effort": self.thinking.as_str(),
+                "transport": self.config.responses_transport.as_str(),
+                "orchestration": ModelConfig::orchestration(),
+                "websocket_url": display_endpoint(self.responses_endpoint()),
+                "workspace": self.context_source.working_directory().or(workspace),
+                "instruction_bytes": task.text_bytes(),
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn emit_run_error(&self, error: &NanocodeError) -> Result<()> {
+        self.events.emit(
+            AgentEventKind::RunError,
+            json!({ "message": error.to_string() }),
+        )?;
+        Ok(())
+    }
+
+    fn finish_turn_usage(&mut self) -> TurnUsage {
+        self.record_transport();
+        let usage = self.stats.turn_usage();
+        record_turn_usage(&nanocode_trace::Span::current(), &usage);
+        usage
+    }
+
+    fn finish_session(
+        &mut self,
+        session: ModelSessionState,
+        preserve_delta: bool,
+    ) -> ModelCheckpoint {
+        let checkpoint = session.checkpoint(preserve_delta, self.global_instructions.clone());
+        self.session = Some(session);
+        checkpoint
+    }
+
+    async fn append_user_prompt(
+        &mut self,
+        conversation: &mut ConversationState,
+        task: &Prompt,
+    ) -> Result<()> {
+        let user_content = self
+            .x
+            .images
+            .prepare_user_input(&task.instruction)
+            .await
+            .map_err(nanocode_durability::agent_store_error)?;
+        conversation
+            .managed
+            .append(prompt_messages(task, user_content));
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
     pub(crate) async fn compact(
         &mut self,
         requested_workspace: Option<Arc<str>>,
@@ -47,10 +115,7 @@ impl ModelRun {
         outcome
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Manual compaction carries turn settings and instructions"
-    )]
+    #[expect(clippy::too_many_arguments)]
     async fn compact_inner(
         &mut self,
         requested_workspace: Option<Arc<str>>,
@@ -66,7 +131,7 @@ impl ModelRun {
         self.service_tier = service_tier;
         self.start_timing();
         self.stats = RunStats::default();
-        self.transport_baseline = self.transport_stats.snapshot();
+        self.x.transport_baseline = self.transport_stats.snapshot();
         let restored = self
             .restore_execution(requested_workspace.as_deref(), logical_turn)
             .await?;
@@ -85,103 +150,62 @@ impl ModelRun {
         };
         session.factory = session.factory.for_logical_turn(logical_turn);
         if let Err(error) = session.validate_workspace(requested_workspace.as_deref()) {
-            let checkpoint =
-                Self::checkpoint_from_session(&session, false, self.global_instructions.clone());
-            self.session = Some(session);
+            let checkpoint = self.finish_session(session, false);
             return Ok(ModelCompactOutcome::Failed { error, checkpoint });
         }
         session
             .conversation
             .prepare_request_policy(self.continuation_policy());
-
         if !resumed {
             self.retain_execution(&mut session, ExecutionPhase::Compact)
                 .await?;
         }
-        let active_context_tokens = session.conversation.active_context_tokens();
-        let auto_compact_token_limit = self
+        let active_tokens = session.conversation.managed.active_context_tokens();
+        let limit = self
             .auto_compact_token_limit()
             .unwrap_or(self.config.context_window_tokens);
         let compacted = {
-            let compaction = self.perform_compaction(
+            let fut = self.perform_compaction(
                 self.stats.model_calls,
                 session.conversation.managed.compaction_request(),
-                active_context_tokens,
-                auto_compact_token_limit,
+                active_tokens,
+                limit,
                 &session.factory,
                 self.compaction_effort(&session.conversation.reasoning),
                 instructions,
             );
-            let mut compaction = std::pin::pin!(compaction);
+            let mut fut = std::pin::pin!(fut);
             nanocode_sync::select! {
                 _ = &mut *cancel => None,
-                outcome = &mut compaction => Some(outcome),
+                outcome = &mut fut => Some(outcome),
             }
         };
         let Some(compacted) = compacted else {
-            session.conversation.reset_for_full_request();
-            let checkpoint =
-                Self::checkpoint_from_session(&session, false, self.global_instructions.clone());
-            self.session = Some(session);
-            return Ok(ModelCompactOutcome::Cancelled(checkpoint));
+            session.conversation.managed.reset_for_full_request();
+            return Ok(ModelCompactOutcome::Cancelled(
+                self.finish_session(session, false),
+            ));
         };
-        let CompactionOutcome {
-            item,
-            context,
-            status,
-            usage,
-            server_reasoning_included,
-            announced,
-        } = match compacted {
-            Ok(compacted) => compacted,
+        let outcome = match compacted {
+            Ok(outcome) => outcome,
             Err(error) => {
                 session
                     .conversation
                     .managed
                     .repair_rejected_request(error.rejected_request_repair());
-                session.conversation.reset_for_full_request();
-                let checkpoint = Self::checkpoint_from_session(
-                    &session,
-                    false,
-                    self.global_instructions.clone(),
-                );
-                self.session = Some(session);
+                session.conversation.managed.reset_for_full_request();
+                let checkpoint = self.finish_session(session, false);
                 return Ok(ModelCompactOutcome::Failed { error, checkpoint });
             }
         };
-        session
-            .conversation
-            .observe_server_reasoning(server_reasoning_included);
-        session
-            .conversation
-            .install_pre_turn_compaction(item, session.factory.profile().prefix());
-        session.conversation.append(context);
-        super::facts::fact_compaction(
-            self.execution_steps.as_ref(),
-            logical_turn,
-            self.defaults,
-            &sent_history(
-                &session.conversation.managed.generation_request(),
-                self.model,
-                &self.config,
-            ),
-            false,
-            super::facts::CompactionFact {
-                model: self.model.as_str(),
-                status: &status,
-                usage: usage.as_ref(),
-            },
-        )
-        .await?;
-        self.announce_compaction(&announced, &status, usage.as_ref())?;
-        session.conversation.commit_tail();
+        self.apply_compaction(&mut session, CompactionPhase::PreTurn, false, outcome)
+            .await?;
+        session.conversation.managed.commit_tail();
         session.context.require_full_reinjection();
         session.preserve_inherited_delta = false;
-        session.conversation.force_compaction = false;
-        let checkpoint =
-            Self::checkpoint_from_session(&session, false, self.global_instructions.clone());
-        self.session = Some(session);
-        Ok(ModelCompactOutcome::Completed(checkpoint))
+        Ok(ModelCompactOutcome::Completed(
+            self.finish_session(session, false),
+        ))
     }
 
     pub(crate) fn emit_cancelled_before_start(
@@ -192,42 +216,10 @@ impl ModelRun {
         service_tier: ServiceTier,
         error: &NanocodeError,
     ) -> Result<()> {
-        self.thinking = thinking;
-        self.service_tier = service_tier;
-        self.start_timing();
-        self.stats = RunStats::default();
-        self.events.emit(
-            AgentEventKind::RunStarted,
-            RunStarted {
-                mode: "openai_model",
-                model: self.model.as_str(),
-                reasoning_mode: self.config.reasoning_mode.as_str(),
-                effort: self.thinking.as_str(),
-                transport: self.config.responses_transport.as_str(),
-                orchestration: ModelConfig::orchestration(),
-                websocket_url: display_endpoint(self.responses_endpoint()),
-                workspace: self.context_source.working_directory().or(workspace),
-                instruction_bytes: task.text_bytes(),
-            },
-        )?;
-        let message = error.to_string();
-        self.events
-            .emit(AgentEventKind::RunError, RunError { message: &message })?;
-        let usage = self.stats.turn_usage();
-        record_turn_usage(&nanocode_trace::Span::current(), &usage);
-        self.events.emit(
-            AgentEventKind::RunFailed,
-            terminal_payload(
-                ("cancelled", Some(run_failure(error))),
-                self.started_at.elapsed(),
-                &self.config,
-                self.model,
-                self.thinking,
-                &self.stats,
-                &usage,
-            ),
-        )?;
-        Ok(())
+        self.begin_run(task, workspace, thinking, service_tier)?;
+        self.emit_run_error(error)?;
+        record_turn_usage(&nanocode_trace::Span::current(), &self.stats.turn_usage());
+        self.emit_terminal("cancelled", Some(run_failure(error)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -248,27 +240,8 @@ impl ModelRun {
         ) {
             return Ok(());
         }
-        self.thinking = thinking;
-        self.service_tier = service_tier;
-        self.start_timing();
-        self.stats = RunStats::default();
-        self.events.emit(
-            AgentEventKind::RunStarted,
-            RunStarted {
-                mode: "openai_model",
-                model: self.model.as_str(),
-                reasoning_mode: self.config.reasoning_mode.as_str(),
-                effort: self.thinking.as_str(),
-                transport: self.config.responses_transport.as_str(),
-                orchestration: ModelConfig::orchestration(),
-                websocket_url: display_endpoint(self.responses_endpoint()),
-                workspace: self.context_source.working_directory().or(workspace),
-                instruction_bytes: task.text_bytes(),
-            },
-        )?;
-        let message = error.to_string();
-        self.events
-            .emit(AgentEventKind::RunError, RunError { message: &message })?;
+        self.begin_run(task, workspace, thinking, service_tier)?;
+        self.emit_run_error(error)?;
         self.emit_terminal("failed", Some(run_failure(error)))
     }
 
@@ -286,34 +259,13 @@ impl ModelRun {
         execution_steps: Option<ExecutionSteps>,
     ) -> Result<ModelTurnOutcome> {
         self.execution_steps = execution_steps;
-        self.instruction_revision = task.instruction_revision();
-        self.thinking = thinking;
-        self.service_tier = service_tier;
-        self.start_timing();
-        self.stats = RunStats::default();
-        self.turn_compaction = TurnCompaction::default();
+        self.x.instruction_revision = task.instruction_revision();
+        self.x.turn_compaction = TurnCompaction::default();
         if let Some(tools) = &self.active_tools {
             tools.begin_turn();
         }
-        self.transport_baseline = self.transport_stats.snapshot();
-        self.events.emit(
-            AgentEventKind::RunStarted,
-            RunStarted {
-                mode: "openai_model",
-                model: self.model.as_str(),
-                reasoning_mode: self.config.reasoning_mode.as_str(),
-                effort: self.thinking.as_str(),
-                transport: self.config.responses_transport.as_str(),
-                orchestration: ModelConfig::orchestration(),
-                websocket_url: display_endpoint(self.responses_endpoint()),
-                workspace: self
-                    .context_source
-                    .working_directory()
-                    .or(workspace.as_deref()),
-                instruction_bytes: task.text_bytes(),
-            },
-        )?;
-
+        self.x.transport_baseline = self.transport_stats.snapshot();
+        self.begin_run(&task, workspace.as_deref(), thinking, service_tier)?;
         let configured = (Arc::clone(&self.config), self.model);
         let origin = origin::Origin {
             context: self.host_context.clone(),
@@ -330,30 +282,24 @@ impl ModelRun {
         let outcome = origin.scope(execution).await;
         self.restore_runtime(configured, logical_turn)?;
         match outcome {
-            Ok(ModelTaskOutcome::Completed(message)) => {
+            Ok(ModelTaskOutcome::Completed(final_message)) => {
                 self.terminate_turn_cells().await;
-                self.record_transport();
-                let usage = self.stats.turn_usage();
-                record_turn_usage(&nanocode_trace::Span::current(), &usage);
+                let usage = self.finish_turn_usage();
                 let checkpoint = self.commit_checkpoint()?;
                 Ok(ModelTurnOutcome::Completed(CompletedModelTurn {
-                    final_message: message,
+                    final_message,
                     usage,
                     checkpoint,
                 }))
             }
             Ok(ModelTaskOutcome::Cancelled(kind)) => {
                 self.terminate_turn_cells().await;
+                let settled = self.settled_aborts().await?;
                 let checkpoint = self
-                    .commit_cancelled_checkpoint(kind == CancelKind::User)
+                    .commit_interrupted_checkpoint(settled, kind == CancelKind::User)
                     .await?;
-                let error = NanocodeError::TurnCancelled;
-                let message = error.to_string();
-                self.events
-                    .emit(AgentEventKind::RunError, RunError { message: &message })?;
-                self.record_transport();
-                let usage = self.stats.turn_usage();
-                record_turn_usage(&nanocode_trace::Span::current(), &usage);
+                self.emit_run_error(&NanocodeError::TurnCancelled)?;
+                self.finish_turn_usage();
                 Ok(ModelTurnOutcome::Cancelled(checkpoint))
             }
             Err(error) => {
@@ -383,22 +329,17 @@ impl ModelRun {
                 let checkpoint = if self.active_tool_calls.is_empty() {
                     self.detach_turn_cells().await;
                     self.finish_active_tool_batch_wall();
-
                     if let Some(session) = &mut self.session {
                         session
                             .conversation
                             .managed
                             .repair_rejected_request(error.rejected_request_repair());
-                        session.conversation.commit_interrupted();
+                        session.conversation.managed.commit_interrupted();
                         session.preserve_inherited_delta = false;
                     }
-                    self.session.as_ref().map(|session| {
-                        Self::checkpoint_from_session(
-                            session,
-                            false,
-                            self.global_instructions.clone(),
-                        )
-                    })
+                    self.session
+                        .as_ref()
+                        .map(|s| s.checkpoint(false, self.global_instructions.clone()))
                 } else {
                     let terminal = !matches!(error, NanocodeError::TurnStopped)
                         && !matches!(
@@ -415,16 +356,12 @@ impl ModelRun {
                 if context_overflow && checkpoint.is_some() {
                     super::facts::fact_context_overflow(
                         self.execution_steps.as_ref(),
-                        self.defaults,
+                        self.x.defaults,
                     )
                     .await?;
                 }
-                let message = error.to_string();
-                self.events
-                    .emit(AgentEventKind::RunError, RunError { message: &message })?;
-                self.record_transport();
-                let usage = self.stats.turn_usage();
-                record_turn_usage(&nanocode_trace::Span::current(), &usage);
+                self.emit_run_error(&error)?;
+                self.finish_turn_usage();
                 match checkpoint {
                     Some(checkpoint) => Ok(ModelTurnOutcome::Failed { error, checkpoint }),
                     None => Err(error),
@@ -437,8 +374,7 @@ impl ModelRun {
         let Some(tools) = &self.active_tools else {
             return;
         };
-        let events = self.events.clone();
-        let indices = self.tool_call_indices.clone();
+        let (events, indices) = (self.events.clone(), self.tool_call_indices.clone());
         tools
             .detach_turn_with_updates(&mut |origin| {
                 Box::new(DetachedNestedToolEvents::new(
@@ -462,7 +398,7 @@ impl ModelRun {
         tools.cancel_turn_with_updates(&mut observer).await;
         let terminated = std::mem::take(&mut observer.terminated);
         drop(observer);
-        self.terminated_cell_output.extend(terminated);
+        self.x.terminated_cell_output.extend(terminated);
     }
 
     fn append_notice(
@@ -473,13 +409,13 @@ impl ModelRun {
     ) -> Result<()> {
         self.events.emit(
             AgentEventKind::ContextNotice,
-            ContextNotice {
-                after_model_call_index: call_index,
-                role: "user",
-                text,
-            },
+            json!({
+                "after_model_call_index": call_index,
+                "role": "user",
+                "text": text,
+            }),
         )?;
-        conversation.append([context_notice(text)]);
+        conversation.managed.append([context_notice(text)]);
         Ok(())
     }
 
@@ -498,7 +434,8 @@ impl ModelRun {
             kind,
             terminal_payload(
                 (status, failure),
-                self.elapsed_before_attempt
+                self.x
+                    .elapsed_before_attempt
                     .saturating_add(self.started_at.elapsed()),
                 &self.config,
                 self.model,
@@ -510,7 +447,7 @@ impl ModelRun {
         Ok(())
     }
 
-    pub(super) async fn prepare_follow_on_turn(
+    async fn prepare_follow_on_turn(
         &mut self,
         session: &mut ModelSessionState,
         task: &Prompt,
@@ -518,36 +455,30 @@ impl ModelRun {
         fork_snapshots: &watch::Sender<Option<ModelCheckpoint>>,
     ) -> Result<Option<CancelKind>> {
         let compacted = {
-            let compaction = self.maybe_compact(
+            let fut = self.maybe_compact(
                 self.stats.model_calls,
                 session,
                 fork_snapshots,
                 CompactionPhase::PreTurn,
             );
-            let mut compaction = std::pin::pin!(compaction);
+            let mut fut = std::pin::pin!(fut);
             nanocode_sync::select! {
                 kind = &mut *cancel => Err(kind.unwrap_or(CancelKind::Stop)),
-                outcome = &mut compaction => Ok(outcome?),
+                outcome = &mut fut => Ok(outcome?),
             }
         };
         let compacted = match compacted {
             Ok(compacted) => compacted,
             Err(kind) => {
-                let user_content = self
-                    .images
-                    .prepare_user_input(&task.instruction)
-                    .await
-                    .map_err(nanocode_durability::agent_store_error)?;
-                session
-                    .conversation
-                    .append(prompt_messages(task, user_content));
+                self.append_user_prompt(&mut session.conversation, task)
+                    .await?;
                 return Ok(Some(kind));
             }
         };
         if compacted || session.preserve_inherited_delta {
             session.preserve_inherited_delta = false;
         } else {
-            session.conversation.clear_delta();
+            session.conversation.managed.clear_delta();
         }
         if compacted {
             session.context.require_full_reinjection();
@@ -559,8 +490,8 @@ impl ModelRun {
         );
         let canonical_context = current_context.full_item();
         let host_instructions = self.config.host_instructions();
-        if let Some(update) = session.context.update(current_context) {
-            if update.full {
+        match session.context.update(current_context) {
+            Some(update) if update.full => {
                 session.conversation.append_canonical_context(
                     developer_context(
                         &self.config,
@@ -578,8 +509,12 @@ impl ModelRun {
                         &self.config,
                         self.thinking,
                     ));
-            } else {
-                session.conversation.append([update.item]);
+            }
+            update => {
+                if let Some(update) = update {
+                    session.conversation.managed.append([update.item]);
+                }
+                session.conversation.canonical_context = Arc::new(canonical_context);
                 if session
                     .context
                     .observe_host_instructions(&host_instructions)
@@ -587,38 +522,17 @@ impl ModelRun {
                 {
                     session
                         .conversation
+                        .managed
                         .append([host_context(host_instructions)]);
                 }
-                session
-                    .conversation
-                    .set_canonical_context(canonical_context);
-            }
-        } else {
-            session
-                .conversation
-                .set_canonical_context(canonical_context);
-            if session
-                .context
-                .observe_host_instructions(&host_instructions)
-                && !host_instructions.is_empty()
-            {
-                session
-                    .conversation
-                    .append([host_context(host_instructions)]);
             }
         }
-        let user_content = self
-            .images
-            .prepare_user_input(&task.instruction)
-            .await
-            .map_err(nanocode_durability::agent_store_error)?;
-        session
-            .conversation
-            .append(prompt_messages(task, user_content));
+        self.append_user_prompt(&mut session.conversation, task)
+            .await?;
         Ok(None)
     }
 
-    pub(super) async fn execute_task(
+    async fn execute_task(
         &mut self,
         task: Prompt,
         requested_workspace: Option<Arc<str>>,
@@ -631,11 +545,9 @@ impl ModelRun {
             .restore_execution(requested_workspace.as_deref(), logical_turn)
             .await?;
         let resumed = restored.is_some();
-        let phase;
-        let mut session = if let Some((session, saved_phase)) = restored {
-            phase = saved_phase;
+        let (mut session, phase) = if let Some((session, saved_phase)) = restored {
             self.session = None;
-            session
+            (session, saved_phase)
         } else if let Some(mut session) = self.session.take() {
             session.factory = session.factory.for_logical_turn(logical_turn);
             if let Err(error) = session.validate_workspace(requested_workspace.as_deref()) {
@@ -645,23 +557,22 @@ impl ModelRun {
             session
                 .conversation
                 .prepare_request_policy(self.continuation_policy());
-            phase = ExecutionPhase::PrepareTurn;
-            session
+            (session, ExecutionPhase::PrepareTurn)
         } else {
             let workspace = requested_workspace.map_or_else(
                 || self.context_source.resolve_workspace(None),
-                |workspace| Ok(workspace.to_string()),
+                |w| Ok(w.to_string()),
             )?;
             let selected_agents_md = self
                 .context_source
                 .project_instructions(&workspace)
                 .map(Arc::<str>::from);
             let (tools, factory) = self.session_tools(&workspace)?;
-            let tool_control = tools.control();
-            tool_control.begin_turn();
-            self.active_tools = Some(tool_control);
-            let factory = factory.for_logical_turn(logical_turn);
+            let control = tools.control();
+            control.begin_turn();
+            self.active_tools = Some(control);
             let user_content = self
+                .x
                 .images
                 .prepare_user_input(&task.instruction)
                 .await
@@ -670,7 +581,7 @@ impl ModelRun {
             context.observe_host_instructions(&self.config.host_instructions());
             context
                 .observe_persistent_mode(persistent_mode_instructions(&self.config, self.thinking));
-            let context_snapshot = context.capture(
+            let snapshot = context.capture(
                 &tools.context_directory(),
                 &tools.context_shell(),
                 self.context_source.execution_environment(),
@@ -680,46 +591,43 @@ impl ModelRun {
                 self.thinking,
                 &task,
                 user_content,
-                &context_snapshot,
+                &snapshot,
                 tools.contains("spawn_agent"),
             );
-            let mut pending = std::mem::take(&mut self.pending_developer_messages);
+            let mut pending = std::mem::take(&mut self.x.pending_developer_messages);
             for item in &mut pending {
                 assign_missing_response_item_id(item);
             }
             let client_authored = pending
                 .iter()
-                .filter_map(|item| item.id().map(ToString::to_string))
+                .filter_map(|i| i.id().map(ToString::to_string))
                 .collect();
             history.splice(2..2, pending);
-            context.establish(context_snapshot);
+            context.establish(snapshot);
             let mut conversation = ConversationState::new(history)?;
             conversation
                 .managed
                 .restore_client_authored(client_authored);
+            conversation.prepare_request_policy(self.continuation_policy());
             let mut session = ModelSessionState {
                 workspace,
                 tools,
-                factory,
+                factory: factory.for_logical_turn(logical_turn),
                 conversation,
                 context,
                 preserve_inherited_delta: false,
             };
-            session
-                .conversation
-                .prepare_request_policy(self.continuation_policy());
             Self::publish_fork_snapshot(
                 &mut session,
                 fork_snapshots,
                 self.global_instructions.as_ref(),
             );
-            phase = ExecutionPhase::Warmup;
-            session
+            (session, ExecutionPhase::Warmup)
         };
 
         if !resumed {
             if phase == ExecutionPhase::Warmup && !self.sends_warmup() {
-                session.conversation.commit_tail();
+                session.conversation.managed.commit_tail();
             } else {
                 self.retain_execution(&mut session, phase).await?;
             }
@@ -748,22 +656,19 @@ impl ModelRun {
                     self.config.supports_reasoning_effort_updates(self.model),
                 );
                 let warmup = {
-                    let warmup = self.perform_warmup(&session.factory, request_effort);
-                    let mut warmup = std::pin::pin!(warmup);
+                    let fut = self.perform_warmup(&session.factory, request_effort);
+                    let mut fut = std::pin::pin!(fut);
                     nanocode_sync::select! {
                         kind = &mut *cancel => Err(kind.unwrap_or(CancelKind::Stop)),
-                        outcome = &mut warmup => Ok(outcome),
+                        outcome = &mut fut => Ok(outcome),
                     }
                 };
-                let warmup = match warmup {
-                    Ok(warmup) => warmup,
+                match warmup {
                     Err(kind) => {
                         self.session = Some(session);
                         return Ok(ModelTaskOutcome::Cancelled(kind));
                     }
-                };
-                match warmup {
-                    Ok(outcome) => {
+                    Ok(Ok(outcome)) => {
                         if outcome.baseline_established {
                             session.conversation.reasoning.pin(
                                 self.model,
@@ -773,27 +678,25 @@ impl ModelRun {
                         }
                         session
                             .conversation
+                            .managed
                             .observe_server_reasoning(outcome.server_reasoning_included);
-                        if let Some(response_id) = outcome.response_id {
-                            session.conversation.set_previous_response_id(response_id);
+                        if let Some(id) = outcome.response_id {
+                            session.conversation.managed.set_previous_response_id(id);
                         } else {
-                            session.conversation.reset_for_full_request();
+                            session.conversation.managed.reset_for_full_request();
                             self.stats.last_response_id = None;
                         }
                     }
-                    Err(error)
-                        if error
-                            .responses_error()
-                            .is_some_and(|source| source.is_misalignment_policy_violation()) =>
+                    Ok(Err(error))
+                        if error.responses_error().is_some()
+                            && !error
+                                .responses_error()
+                                .is_some_and(ResponsesError::is_misalignment_policy_violation) =>
                     {
-                        self.session = Some(session);
-                        return Err(error);
-                    }
-                    Err(error) if error.responses_error().is_some() => {
-                        session.conversation.reset_for_full_request();
+                        session.conversation.managed.reset_for_full_request();
                         self.stats.last_response_id = None;
                     }
-                    Err(error) => {
+                    Ok(Err(error)) => {
                         self.session = Some(session);
                         return Err(error);
                     }
@@ -808,16 +711,16 @@ impl ModelRun {
         }
 
         let outcome = {
-            let task = self.drive_session(
+            let fut = self.drive_session(
                 &mut session,
                 steering,
                 resumed && phase == ExecutionPhase::Generate,
                 fork_snapshots,
             );
-            let mut task = std::pin::pin!(task);
+            let mut fut = std::pin::pin!(fut);
             nanocode_sync::select! {
                 kind = &mut *cancel => Err(kind.unwrap_or(CancelKind::Stop)),
-                outcome = &mut task => Ok(outcome),
+                outcome = &mut fut => Ok(outcome),
             }
         };
         self.session = Some(session);
@@ -836,7 +739,7 @@ impl ModelRun {
         }
     }
 
-    pub(super) fn commit_checkpoint(&mut self) -> Result<ModelCheckpoint> {
+    fn commit_checkpoint(&mut self) -> Result<ModelCheckpoint> {
         let session = self
             .session
             .as_mut()
@@ -846,37 +749,41 @@ impl ModelRun {
         if self.stats.last_response_id.is_some() && !session.preserve_inherited_delta {
             session.conversation.commit()?;
         } else {
-            session.conversation.commit_tail();
+            session.conversation.managed.commit_tail();
         }
-        Ok(Self::checkpoint_from_session(
-            session,
+        Ok(session.checkpoint(
             session.preserve_inherited_delta,
             self.global_instructions.clone(),
         ))
     }
 
-    pub(super) async fn commit_interrupted_checkpoint(
+    async fn commit_interrupted_checkpoint(
         &mut self,
         mut settled: HashMap<String, ResponseItem>,
         settle_facts: bool,
     ) -> Result<ModelCheckpoint> {
         let mut aborted_outputs = Vec::with_capacity(self.active_tool_calls.len());
-        let mut terminated = std::mem::take(&mut self.terminated_cell_output);
+        let mut terminated = std::mem::take(&mut self.x.terminated_cell_output);
         let settle_unknown =
             settle_facts && !crate::sim::mutated(crate::sim::Mutation::CancelLeavesToolUnsettled);
         for call in std::mem::take(&mut self.active_tool_calls) {
-            let completed = call.completion.take();
-            if let Some(completed) = completed {
+            if let Some(completed) = call.completion.take() {
                 aborted_outputs.extend(self.finish_completed_tool_call(completed, &call.progress)?);
                 continue;
             }
-            let active_nested_tool_calls = self.finish_active_tool_progress(&call.progress);
-            for nested_call in active_nested_tool_calls {
-                let started_after_ns = nested_call.started_after_ns(call.started_at);
+            for (nested_id, nested_tool, nested_started) in
+                self.finish_active_tool_progress(&call.progress)
+            {
+                let started_after_ns = u64::try_from(
+                    nested_started
+                        .saturating_duration_since(call.started_at)
+                        .as_nanos(),
+                )
+                .unwrap_or(u64::MAX);
                 self.emit_cancelled_tool_result(
-                    &nested_call.call_id,
-                    &nested_call.tool,
-                    nested_call.started_at,
+                    &nested_id,
+                    &nested_tool,
+                    nested_started,
                     Some(started_after_ns),
                     false,
                     None,
@@ -888,7 +795,7 @@ impl ModelRun {
                 .iter()
                 .position(|(origin, _)| *origin == call.call_id)
             {
-                Some(index) => Some(terminated.remove(index).1),
+                Some(i) => Some(terminated.remove(i).1),
                 None if call.name == "wait" && !terminated.is_empty() => {
                     Some(terminated.remove(0).1)
                 }
@@ -933,11 +840,7 @@ impl ModelRun {
             } else {
                 output
             };
-            aborted_outputs.push(match call.kind {
-                CodeCallKind::Custom => custom_tool_output(call.call_id, output),
-                CodeCallKind::Function => function_tool_output(call.call_id, output),
-                CodeCallKind::ToolSearch => tool_search_output(call.call_id.clone(), Vec::new()),
-            });
+            aborted_outputs.push(tool_output(call.kind, call.call_id, &output));
         }
         self.finish_active_tool_batch_wall();
         let session = self
@@ -946,50 +849,22 @@ impl ModelRun {
             .ok_or(NanocodeError::InvalidAttemptState {
                 detail: "interrupted turn did not have a model session",
             })?;
-        session.conversation.append(aborted_outputs);
-        session.conversation.append([turn_aborted()]);
-        session.conversation.commit_interrupted();
-        Ok(Self::checkpoint_from_session(
-            session,
-            false,
-            self.global_instructions.clone(),
-        ))
-    }
-
-    async fn commit_cancelled_checkpoint(&mut self, settle_facts: bool) -> Result<ModelCheckpoint> {
-        let settled = self.settled_aborts().await?;
-        self.commit_interrupted_checkpoint(settled, settle_facts)
-            .await
+        session.conversation.managed.append(aborted_outputs);
+        session.conversation.managed.append([turn_aborted()]);
+        session.conversation.managed.commit_interrupted();
+        Ok(session.checkpoint(false, self.global_instructions.clone()))
     }
 
     async fn settled_aborts(&mut self) -> Result<HashMap<String, ResponseItem>> {
-        let open = self
-            .active_tool_calls
-            .iter()
-            .map(|call| call.call_id.clone())
-            .collect::<Vec<_>>();
         let Some(steps) = self.execution_steps.clone() else {
             return Ok(HashMap::new());
         };
-        let tools = self.session.as_ref().map(|session| &session.tools);
-        super::facts::settled_aborts(&steps, tools, open).await
-    }
-
-    pub(super) fn checkpoint_from_session(
-        session: &ModelSessionState,
-        preserve_inherited_delta: bool,
-        global_instructions: Option<Arc<str>>,
-    ) -> ModelCheckpoint {
-        ModelCheckpoint {
-            workspace: session.workspace.clone(),
-            provider_session_id: Arc::from(session.factory.profile().session_id()),
-            conversation: session.conversation.clone(),
-            request_prefix: session.factory.profile().shared_prefix(),
-            prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
-            preserve_inherited_delta,
-            global_instructions,
-            context_baseline: session.context.baseline(),
-        }
+        let open = self
+            .active_tool_calls
+            .iter()
+            .map(|c| c.call_id.clone())
+            .collect();
+        super::facts::settled_aborts(&steps, self.session.as_ref().map(|s| &s.tools), open).await
     }
 
     pub(super) fn publish_fork_snapshot(
@@ -997,24 +872,8 @@ impl ModelRun {
         snapshots: &watch::Sender<Option<ModelCheckpoint>>,
         global_instructions: Option<&Arc<str>>,
     ) {
-        session.conversation.commit_tail();
-        snapshots.send_replace(Some(Self::live_checkpoint(session, global_instructions)));
-    }
-
-    fn live_checkpoint(
-        session: &ModelSessionState,
-        global_instructions: Option<&Arc<str>>,
-    ) -> ModelCheckpoint {
-        ModelCheckpoint {
-            workspace: session.workspace.clone(),
-            provider_session_id: Arc::from(session.factory.profile().session_id()),
-            conversation: session.conversation.clone(),
-            request_prefix: session.factory.profile().shared_prefix(),
-            prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
-            preserve_inherited_delta: true,
-            global_instructions: global_instructions.cloned(),
-            context_baseline: session.context.baseline(),
-        }
+        session.conversation.managed.commit_tail();
+        snapshots.send_replace(Some(session.checkpoint(true, global_instructions.cloned())));
     }
 
     fn append_persistent_context(
@@ -1025,7 +884,7 @@ impl ModelRun {
         let current = persistent_mode_instructions(&self.config, self.thinking);
         let previous = session.context.observe_persistent_mode(current.clone());
         if let Some(item) = persistent_mode_update(previous.as_deref(), current.as_deref()) {
-            session.conversation.append([item]);
+            session.conversation.managed.append([item]);
         }
         let phase = if new_turn {
             BudgetPhase::Start
@@ -1033,7 +892,7 @@ impl ModelRun {
             BudgetPhase::Continue
         };
         if let Some(item) = self.turn_budget(&session.conversation, phase)? {
-            session.conversation.append([item]);
+            session.conversation.managed.append([item]);
         }
         Ok(())
     }
@@ -1043,7 +902,7 @@ impl ModelRun {
         conversation: &ConversationState,
         phase: BudgetPhase,
     ) -> Result<Option<ResponseItem>> {
-        let Some(budget) = ModelConfig::persistent_turn_budget(self.model).filter(|_| self.root)
+        let Some(budget) = ModelConfig::persistent_turn_budget(self.model).filter(|_| self.x.root)
         else {
             return Ok(None);
         };
@@ -1056,7 +915,7 @@ impl ModelRun {
         )
     }
 
-    pub(super) async fn drive_session(
+    async fn drive_session(
         &mut self,
         session: &mut ModelSessionState,
         steering: TurnSteering,
@@ -1068,7 +927,7 @@ impl ModelRun {
         }
         let TurnSteering {
             receiver: steers,
-            retained: retained_steers,
+            retained,
             mut preempt,
             instant_tool_steering,
             model_call_index,
@@ -1076,28 +935,28 @@ impl ModelRun {
         } = steering;
 
         let next_call = self.stats.model_calls + 1;
-        let mut pending_steers = retained_steers
+        let mut pending_steers: VecDeque<_> = retained
             .into_iter()
-            .filter(|steer| {
-                !resumed
-                    || !steer
-                        .model_call_index
-                        .is_some_and(|index| index <= next_call)
-            })
-            .collect::<VecDeque<_>>();
+            .filter(|s| !resumed || !s.model_call_index.is_some_and(|i| i <= next_call))
+            .collect();
         model_call_index.store(next_call, std::sync::atomic::Ordering::Release);
         self.prompt_cache.publish_live(None);
-        let mut first_batch = true;
-        let mut reprompted = false;
-        let mut refusal_nudged = false;
-        let mut incomplete_nudged = false;
+        let (mut first_batch, mut reprompted, mut refusal_nudged, mut incomplete_nudged) =
+            (true, false, false, false);
         let mut finish_check = FinishCheck::Due;
-        let mut persistence_final = None;
+        let mut persistence_final: Option<String> = None;
         let mut commentary_only_loops = 0_usize;
         let mut acted = resumed;
         loop {
             let call_index = self.stats.model_calls + 1;
-            if !first_batch || !resumed {
+            let mut admitted = None;
+            if first_batch && resumed {
+                session.conversation.reasoning.pin(
+                    self.model,
+                    self.thinking,
+                    self.config.supports_reasoning_effort_updates(self.model),
+                );
+            } else {
                 let delivered = self.stats.steers;
                 model_call_index.store(call_index, std::sync::atomic::Ordering::Release);
                 pending_steers.extend(steers.drain());
@@ -1107,26 +966,14 @@ impl ModelRun {
                     persistence_final = None;
                     session.tools.control().settle_preempt();
                 }
-            }
-
-            if first_batch && resumed {
-                session.conversation.reasoning.pin(
-                    self.model,
-                    self.thinking,
-                    self.config.supports_reasoning_effort_updates(self.model),
-                );
-            }
-            let mut admitted = None;
-            if !first_batch || !resumed {
                 let history_len = session.conversation.managed.history().len();
-                let update = session.conversation.reasoning.sampling_update(
+                if let Some(update) = session.conversation.reasoning.sampling_update(
                     self.model,
                     self.thinking,
                     self.config.supports_reasoning_effort_updates(self.model),
                     history_len,
-                );
-                if let Some(update) = update {
-                    session.conversation.append([update]);
+                ) {
+                    session.conversation.managed.append([update]);
                 }
                 self.append_persistent_context(session, first_batch && !resumed)?;
                 admitted = self.retain_before_model_call(session, call_index).await?;
@@ -1171,11 +1018,8 @@ impl ModelRun {
             let has_refusal = output_items.iter().any(|item| {
                 matches!(
                     item,
-                    ResponseItem::Message {
-                        role: MessageRole::Assistant,
-                        content,
-                        ..
-                    } if content.iter().any(|part| matches!(part, ContentItem::Refusal { .. }))
+                    ResponseItem::Message { role: MessageRole::Assistant, content, .. }
+                        if content.iter().any(|p| matches!(p, ContentItem::Refusal { .. }))
                 )
             });
             let has_commentary = output_items.iter().any(|item| {
@@ -1195,7 +1039,7 @@ impl ModelRun {
                 has_commentary,
                 &mut commentary_only_loops,
             );
-            let previous_history = session.conversation.shared_history();
+            let previous_history = session.conversation.managed.shared_history();
             session
                 .conversation
                 .managed
@@ -1213,55 +1057,38 @@ impl ModelRun {
                 previous_history.iter(),
                 session.conversation.managed.history(),
             );
-            if self.turn_compaction == TurnCompaction::AwaitingRelief
+            if self.x.turn_compaction == TurnCompaction::AwaitingRelief
                 && self
                     .auto_compact_token_limit()
-                    .is_some_and(|limit| session.conversation.active_context_tokens() < limit)
+                    .is_some_and(|l| session.conversation.managed.active_context_tokens() < l)
             {
-                self.turn_compaction = TurnCompaction::Ready;
+                self.x.turn_compaction = TurnCompaction::Ready;
             }
-            let checked_final = if code_calls.is_empty() && end_turn == Some(false) {
-                None
-            } else {
-                finish_check.answer()
-            };
-            let nudged_final = if code_calls.is_empty() && end_turn == Some(false) {
-                None
-            } else {
-                persistence_final.take()
-            };
+            let continuing_commentary = code_calls.is_empty() && end_turn == Some(false);
+            let checked_final = (!continuing_commentary)
+                .then(|| finish_check.answer())
+                .flatten();
+            let nudged_final = (!continuing_commentary)
+                .then(|| persistence_final.take())
+                .flatten();
             acted |= !code_calls.is_empty();
 
             if code_calls.is_empty() {
-                if end_turn == Some(false) {
-                    session.conversation.clear_delta();
-                    self.maybe_compact(
-                        call_index,
-                        session,
-                        fork_snapshots,
-                        CompactionPhase::MidTurn,
-                    )
-                    .await?;
-                    continue;
-                }
-                loop {
-                    let mut live_steers = VecDeque::new();
-                    while let Some(steer) = pending_steers.pop_front() {
-                        if steer.delivery.get() != crate::agent::execution::SteerDelivery::Withdrawn
-                        {
-                            live_steers.push_back(steer);
+                if !continuing_commentary {
+                    loop {
+                        pending_steers.retain(|s| s.delivery.get() != SteerDelivery::Withdrawn);
+                        let queued = steers.drain();
+                        if queued.is_empty() {
+                            break;
                         }
+                        pending_steers.extend(queued);
                     }
-                    pending_steers = live_steers;
-                    let queued = steers.drain();
-                    if queued.is_empty() {
-                        break;
-                    }
-                    pending_steers.extend(queued);
                 }
-                if !pending_steers.is_empty() {
-                    persistence_final = None;
-                    session.conversation.clear_delta();
+                if continuing_commentary || !pending_steers.is_empty() {
+                    if !continuing_commentary {
+                        persistence_final = None;
+                    }
+                    session.conversation.managed.clear_delta();
                     self.maybe_compact(
                         call_index,
                         session,
@@ -1271,31 +1098,28 @@ impl ModelRun {
                     .await?;
                     continue;
                 }
-                let message = final_message.filter(|message| !message.trim().is_empty());
-                let nudged_final = match nudged_final {
-                    Some(nudged_final)
-                        if !crate::sim::mutated(crate::sim::Mutation::NudgeReplyReplacesFinal) =>
-                    {
-                        nanocode_trace::info!(
-                            target: "nanocode",
-                            model_call_index = call_index,
-                            "persistence notice answered without further work; keeping the final message before it"
-                        );
-                        return Ok(nudged_final);
-                    }
-                    nudged_final => nudged_final,
-                };
-                if message.is_none()
-                    && let Some(checked_final) = checked_final.or(nudged_final)
+                let message = final_message.filter(|m| !m.trim().is_empty());
+                if let Some(nudged) = &nudged_final
+                    && !crate::sim::mutated(crate::sim::Mutation::NudgeReplyReplacesFinal)
                 {
-                    nanocode_trace::info!(
+                    info!(
+                        target: "nanocode",
+                        model_call_index = call_index,
+                        "persistence notice answered without further work; keeping the final message before it"
+                    );
+                    return Ok(nudged.clone());
+                }
+                if message.is_none()
+                    && let Some(kept) = checked_final.or(nudged_final)
+                {
+                    info!(
                         target: "nanocode",
                         model_call_index = call_index,
                         "completion notice answered with an empty reply; keeping the final message before it"
                     );
-                    return Ok(checked_final);
+                    return Ok(kept);
                 }
-                if self.config.headless_tuning()
+                let notice = if self.config.headless_tuning()
                     && !refusal_nudged
                     && (has_refusal
                         || message
@@ -1304,105 +1128,77 @@ impl ModelRun {
                 {
                     refusal_nudged = true;
                     persistence_final = message;
-                    nanocode_trace::info!(
+                    info!(
                         target: "nanocode",
                         model_call_index = call_index,
                         has_refusal,
                         "headless turn ended with a refusal in an authorized sandbox; continuing once"
                     );
-                    session.conversation.clear_delta();
-                    self.append_notice(
-                        &mut session.conversation,
-                        call_index,
-                        nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE,
-                    )?;
-                    continue;
-                }
-                if self.config.headless_tuning()
+                    Some(nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE.to_owned())
+                } else if self.config.headless_tuning()
                     && !incomplete_nudged
                     && message
                         .as_deref()
-                        .is_some_and(|message| self.persistence_nudge.matches(message))
+                        .is_some_and(|m| self.x.persistence_nudge.matches(m))
                 {
                     incomplete_nudged = true;
                     persistence_final = message;
-                    nanocode_trace::info!(
+                    info!(
                         target: "nanocode",
                         model_call_index = call_index,
                         "headless turn ended with a message that admits incomplete work; continuing once"
                     );
-                    session.conversation.clear_delta();
-                    self.append_notice(
-                        &mut session.conversation,
-                        call_index,
-                        nanocode_tool_host::deadline::PERSISTENCE_NUDGE,
-                    )?;
-                    continue;
-                }
-                if message.is_none() && !reprompted {
+                    Some(nanocode_tool_host::deadline::PERSISTENCE_NUDGE.to_owned())
+                } else if message.is_none() && !reprompted {
                     reprompted = true;
-                    session.conversation.clear_delta();
-                    self.append_notice(
-                        &mut session.conversation,
-                        call_index,
-                        empty_response(&self.tools),
-                    )?;
-                    continue;
-                }
-                if self.config.headless_tuning()
+                    Some(empty_response(&self.tools).to_owned())
+                } else if self.config.headless_tuning()
                     && self.config.finish_check
-                    && self.finish_check
+                    && self.x.finish_check
                     && acted
                     && matches!(finish_check, FinishCheck::Due)
-                    && self
-                        .deadline
-                        .as_ref()
-                        .is_some_and(|reminders| !reminders.last_passed())
+                    && self.x.deadline.as_ref().is_some_and(|r| !r.last_passed())
                 {
                     finish_check = FinishCheck::Asked(message);
-                    session.conversation.clear_delta();
-                    self.append_notice(
-                        &mut session.conversation,
-                        call_index,
-                        &if self.config.persist_finish {
-                            nanocode_tool_host::deadline::persisting_finish_notice(
-                                self.deadline.as_ref(),
-                                false,
-                            )
-                        } else {
-                            nanocode_tool_host::deadline::finish_notice(
-                                self.deadline.as_ref(),
-                                false,
-                            )
-                        },
-                    )?;
+                    Some(if self.config.persist_finish {
+                        nanocode_tool_host::deadline::persisting_finish_notice(
+                            self.x.deadline.as_ref(),
+                            false,
+                        )
+                    } else {
+                        nanocode_tool_host::deadline::finish_notice(self.x.deadline.as_ref(), false)
+                    })
+                } else {
+                    if message.is_none() {
+                        nanocode_trace::warn!(
+                            target: "nanocode",
+                            model_call_index = call_index,
+                            "turn ended without a final message or exec call after the empty-response reprompt"
+                        );
+                    }
+                    return Ok(message.unwrap_or_default());
+                };
+                if let Some(notice) = notice {
+                    session.conversation.managed.clear_delta();
+                    self.append_notice(&mut session.conversation, call_index, &notice)?;
                     continue;
                 }
-                if message.is_none() {
-                    nanocode_trace::warn!(
-                        target: "nanocode",
-                        model_call_index = call_index,
-                        "turn ended without a final message or exec call after the empty-response reprompt"
-                    );
-                }
-                return Ok(message.unwrap_or_default());
             }
 
-            session.conversation.clear_delta();
-            self.prompt_cache.publish_live(Some(Self::live_checkpoint(
-                session,
-                self.global_instructions.as_ref(),
-            )));
+            session.conversation.managed.clear_delta();
+            self.prompt_cache.publish_live(Some(
+                session.checkpoint(true, self.global_instructions.clone()),
+            ));
             let history = code_calls
                 .iter()
-                .any(|call| call.name == "exec")
+                .any(|c| c.name == "exec")
                 .then(|| session.exec_history());
             {
                 let tool_control = session.tools.control();
                 if !crate::sim::mutated(crate::sim::Mutation::SamplingSteerPreemptsCell) {
                     preempt.mark_unchanged();
                 }
-                let tools = self.execute_model_tools(
+                let fut = self.execute_model_tools(
                     &session.tools,
                     &mut session.conversation,
                     call_index,
@@ -1410,17 +1206,15 @@ impl ModelRun {
                     history,
                     session.factory.profile().turn_id(),
                 );
-                let mut tools = std::pin::pin!(tools);
+                let mut fut = std::pin::pin!(fut);
                 loop {
                     nanocode_sync::select! {
-                        outcome = &mut tools => { outcome?; break; }
+                        outcome = &mut fut => { outcome?; break; }
                         changed = preempt.changed(), if instant_tool_steering => {
-                            if changed.is_err() { break tools.await?; }
-
-                            let pending = steers.any(|steer| {
-                                steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending
-                            });
-                            if pending && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits) {
+                            if changed.is_err() { break fut.await?; }
+                            if steers.any(|s| s.delivery.get() == SteerDelivery::Pending)
+                                && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits)
+                            {
                                 tool_control.preempt_turn().await;
                             }
                         }
@@ -1430,11 +1224,9 @@ impl ModelRun {
             self.prompt_cache.publish_live(None);
             if ending.requested()
                 && pending_steers.is_empty()
-                && !steers.any(|steer| {
-                    steer.delivery.get() != crate::agent::execution::SteerDelivery::Withdrawn
-                })
+                && !steers.any(|s| s.delivery.get() != SteerDelivery::Withdrawn)
             {
-                nanocode_trace::info!(
+                info!(
                     target: "nanocode",
                     model_call_index = call_index,
                     "turn ended after its tool batch at its owner's request"
@@ -1444,6 +1236,7 @@ impl ModelRun {
                 return Ok(String::new());
             }
             if let Some(notice) = self
+                .x
                 .deadline
                 .as_ref()
                 .and_then(nanocode_tool_host::deadline::Reminders::notice)
@@ -1460,25 +1253,23 @@ impl ModelRun {
         }
     }
 
-    pub(super) async fn drain_steers(
+    async fn drain_steers(
         &mut self,
         conversation: &mut ConversationState,
         pending_steers: &mut VecDeque<QueuedSteer>,
         model_call_index: u32,
     ) -> Result<()> {
-        if let Some(bound) = pending_steers
-            .front()
-            .and_then(|steer| steer.model_call_index)
+        if let Some(bound) = pending_steers.front().and_then(|s| s.model_call_index)
             && bound < model_call_index
         {
             return Err(NanocodeError::InvalidExecutionPolicy(format!(
                 "retained steer was bound to model call {bound}, reached {model_call_index}"
             )));
         }
-        while pending_steers.front().is_some_and(|steer| {
-            steer.model_call_index == Some(model_call_index)
-                || (steer.model_call_index.is_none()
-                    && steer.accepted_after_model_call_index < model_call_index)
+        while pending_steers.front().is_some_and(|s| {
+            s.model_call_index == Some(model_call_index)
+                || (s.model_call_index.is_none()
+                    && s.accepted_after_model_call_index < model_call_index)
         }) {
             let steer = pending_steers
                 .pop_front()
@@ -1502,30 +1293,23 @@ impl ModelRun {
                 );
             }
             if let Some(revision) = steer.prompt.instruction_revision() {
-                self.instruction_revision = Some(revision);
+                self.x.instruction_revision = Some(revision);
             }
             let instruction_bytes = steer.prompt.text_bytes();
-            let user_content = self
-                .images
-                .prepare_user_input(&steer.prompt.instruction)
-                .await
-                .map_err(nanocode_durability::agent_store_error)?;
-            conversation.append(prompt_messages(&steer.prompt, user_content));
+            self.append_user_prompt(conversation, &steer.prompt).await?;
             self.stats.steers += 1;
-            self.events.emit(
-                AgentEventKind::RunSteered,
-                RunSteered {
-                    steer_index: self.stats.steers,
-                    instruction_bytes,
-                    message_id: steer.message_id.as_deref(),
-                },
-            )?;
+            let mut payload = json!({
+                "steer_index": self.stats.steers,
+                "instruction_bytes": instruction_bytes,
+            });
+            if let Some(id) = steer.message_id.as_deref() {
+                payload["message_id"] = Value::String(id.to_owned());
+            }
+            self.events.emit(AgentEventKind::RunSteered, payload)?;
         }
         Ok(())
     }
 }
-
-use crate::ErrorExt as _;
 
 enum FinishCheck {
     Due,
@@ -1546,18 +1330,16 @@ impl FinishCheck {
     }
 }
 
-const MAX_CONSECUTIVE_COMMENTARY_LOOPS: usize = 4;
-
 const fn resolve_commentary_end_turn(
     end_turn: Option<bool>,
     has_code_calls: bool,
     has_final_message: bool,
     has_commentary: bool,
-    commentary_only_loops: &mut usize,
+    loops: &mut usize,
 ) -> Option<bool> {
     if !has_code_calls && !has_final_message && has_commentary {
-        if *commentary_only_loops < MAX_CONSECUTIVE_COMMENTARY_LOOPS {
-            *commentary_only_loops += 1;
+        if *loops < 4 {
+            *loops += 1;
             return Some(false);
         }
         return match end_turn {
@@ -1565,7 +1347,7 @@ const fn resolve_commentary_end_turn(
             other => other,
         };
     }
-    *commentary_only_loops = 0;
+    *loops = 0;
     end_turn
 }
 
@@ -1592,7 +1374,6 @@ mod tests {
             None
         );
         assert_eq!(loops, 4);
-
         assert_eq!(
             resolve_commentary_end_turn(None, true, false, true, &mut loops),
             None

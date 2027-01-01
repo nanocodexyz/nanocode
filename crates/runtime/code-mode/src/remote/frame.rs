@@ -6,43 +6,7 @@ use serde::{
 };
 use serde_json::Value;
 
-use super::{
-    HandCapability, HandEnvironment, HandHostInfo, RemoteContext, RemoteFrame, RemoteOperation,
-};
-use crate::ToolDefinition;
-
-#[derive(Deserialize)]
-struct Catalog {
-    definitions: Vec<ToolDefinition>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    workspace: Option<String>,
-    #[serde(default)]
-    runtime_id: Option<String>,
-    #[serde(default)]
-    max_frame_bytes: Option<usize>,
-    #[serde(default)]
-    resumable: bool,
-    #[serde(default)]
-    tool_selection: bool,
-    #[serde(default)]
-    cancels_calls: bool,
-    #[serde(default)]
-    caches_local_tools: bool,
-    #[serde(default)]
-    job_notices: bool,
-    #[serde(default)]
-    environment: Option<HandEnvironment>,
-    #[serde(default)]
-    capabilities: Vec<HandCapability>,
-    #[serde(default)]
-    tools_only: bool,
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
-    host: Option<HandHostInfo>,
-}
+use super::{RemoteCatalog, RemoteContext, RemoteFrame, RemoteOperation};
 
 #[derive(Deserialize)]
 struct Request {
@@ -80,8 +44,9 @@ struct Callback {
 }
 
 #[derive(Deserialize)]
-struct Id {
+struct CallbackResult {
     id: u64,
+    result: Result<Value, String>,
 }
 
 #[derive(Deserialize)]
@@ -93,9 +58,8 @@ struct Detached {
 }
 
 #[derive(Deserialize)]
-struct CallbackResult {
+struct Id {
     id: u64,
-    result: Result<Value, String>,
 }
 
 #[derive(Deserialize)]
@@ -104,12 +68,12 @@ struct Ids {
 }
 
 #[derive(Deserialize)]
-struct Empty {}
-
-#[derive(Deserialize)]
 struct Pending {
     pending: Vec<u64>,
 }
+
+#[derive(Deserialize)]
+struct Empty {}
 
 const TYPES: &[&str] = &[
     "catalog",
@@ -128,113 +92,66 @@ const TYPES: &[&str] = &[
 
 fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D::Error> {
     Ok(match tag {
-        "catalog" => {
-            let Catalog {
-                definitions,
-                name,
-                workspace,
-                runtime_id,
-                max_frame_bytes,
-                resumable,
-                tool_selection,
-                cancels_calls,
-                caches_local_tools,
-                job_notices,
-                environment,
-                capabilities,
-                tools_only,
-                version,
-                host,
-            } = Catalog::deserialize(body)?;
-            RemoteFrame::Catalog {
-                definitions,
-                name,
-                workspace,
-                runtime_id,
-                max_frame_bytes,
-                resumable,
-                tool_selection,
-                cancels_calls,
-                caches_local_tools,
-                job_notices,
-                environment,
-                capabilities,
-                tools_only,
-                version,
-                host,
-            }
-        }
+        "catalog" => RemoteCatalog::deserialize(body)?.into(),
         "request" => {
-            let Request {
-                id,
-                operation,
-                max_frame_bytes,
-                resumable,
-                extend_yield,
-            } = Request::deserialize(body)?;
+            let r = Request::deserialize(body)?;
             RemoteFrame::Request {
-                id,
-                operation,
-                max_frame_bytes,
-                resumable,
-                extend_yield,
+                id: r.id,
+                operation: r.operation,
+                max_frame_bytes: r.max_frame_bytes,
+                resumable: r.resumable,
+                extend_yield: r.extend_yield,
             }
         }
         "reply" => {
-            let Reply { id, result } = Reply::deserialize(body)?;
-            RemoteFrame::Reply { id, result }
+            let r = Reply::deserialize(body)?;
+            RemoteFrame::Reply {
+                id: r.id,
+                result: r.result,
+            }
         }
         "update" => {
-            let Update { id, update } = Update::deserialize(body)?;
-            RemoteFrame::Update { id, update }
+            let u = Update::deserialize(body)?;
+            RemoteFrame::Update {
+                id: u.id,
+                update: u.update,
+            }
         }
         "callback" => {
-            let Callback {
-                id,
-                name,
-                input,
-                freeform,
-                context,
-                hand,
-            } = Callback::deserialize(body)?;
+            let c = Callback::deserialize(body)?;
             RemoteFrame::Callback {
-                id,
-                name,
-                input,
-                freeform,
-                context,
-                hand,
+                id: c.id,
+                name: c.name,
+                input: c.input,
+                freeform: c.freeform,
+                context: c.context,
+                hand: c.hand,
             }
         }
         "callback_cancel" => RemoteFrame::CallbackCancel {
             id: Id::deserialize(body)?.id,
         },
         "detached_update" => {
-            let Detached {
-                session_id,
-                origin_call_id,
-                update,
-            } = Detached::deserialize(body)?;
+            let d = Detached::deserialize(body)?;
             RemoteFrame::DetachedUpdate {
-                session_id,
-                origin_call_id,
-                update: update.ok_or_else(|| de::Error::missing_field("update"))?,
+                session_id: d.session_id,
+                origin_call_id: d.origin_call_id,
+                update: d.update.ok_or_else(|| de::Error::missing_field("update"))?,
             }
         }
         "detached_complete" => {
-            let Detached {
-                session_id,
-                origin_call_id,
-                ..
-            } = Detached::deserialize(body)?;
+            let d = Detached::deserialize(body)?;
             RemoteFrame::DetachedComplete {
-                session_id,
-                origin_call_id,
+                session_id: d.session_id,
+                origin_call_id: d.origin_call_id,
             }
         }
         "callback_result" => {
-            let CallbackResult { id, result } = CallbackResult::deserialize(body)?;
-            RemoteFrame::CallbackResult { id, result }
+            let r = CallbackResult::deserialize(body)?;
+            RemoteFrame::CallbackResult {
+                id: r.id,
+                result: r.result,
+            }
         }
         "ack" => RemoteFrame::Ack {
             ids: Ids::deserialize(body)?.ids,
@@ -269,8 +186,8 @@ impl<'de> Visitor<'de> for FrameVisitor {
         }
         let mut fields = serde_json::Map::new();
         fields.insert(key.into_owned(), map.next_value()?);
-        while let Some((key, value)) = map.next_entry::<String, Value>()? {
-            fields.insert(key, value);
+        while let Some((k, v)) = map.next_entry::<String, Value>()? {
+            fields.insert(k, v);
         }
         let Some(Value::String(tag)) = fields.remove("type") else {
             return Err(de::Error::missing_field("type"));
@@ -280,17 +197,17 @@ impl<'de> Visitor<'de> for FrameVisitor {
 }
 
 fn reordered(tag: &str, fields: serde_json::Map<String, Value>) -> Result<RemoteFrame, String> {
-    let rest = serde_json::to_string(&Value::Object(fields)).map_err(|error| error.to_string())?;
-    let tag = serde_json::to_string(tag).map_err(|error| error.to_string())?;
-    let text = match rest.strip_prefix('{').filter(|rest| *rest != "}") {
+    let rest = serde_json::to_string(&Value::Object(fields)).map_err(|e| e.to_string())?;
+    let tag = serde_json::to_string(tag).map_err(|e| e.to_string())?;
+    let text = match rest.strip_prefix('{').filter(|r| *r != "}") {
         Some(rest) => format!(r#"{{"type":{tag},{rest}"#),
         None => format!(r#"{{"type":{tag}}}"#),
     };
     serde_json::from_str(&text).map_err(|error| {
         let message = error.to_string();
-        let position = format!(" at line {} column {}", error.line(), error.column());
-        match message.strip_suffix(&position) {
-            Some(message) if error.line() != 0 => message.to_owned(),
+        let pos = format!(" at line {} column {}", error.line(), error.column());
+        match message.strip_suffix(&pos) {
+            Some(stripped) if error.line() != 0 => stripped.to_owned(),
             _ => message,
         }
     })

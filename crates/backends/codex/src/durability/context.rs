@@ -5,8 +5,8 @@ use std::{
 
 use nanocode_agent_core::TurnUsage;
 use nanocode_durability::{
-    EncodedPayload, Error, PagedWriter, PayloadReader, Prepared, Result, Sequence, SequenceLog,
-    load_sequence, sequence_references,
+    Checkpoint, DurableSession, EncodedPayload, Error, Hydrated, PagedWriter, PayloadReader,
+    Prepared, Result, Sequence, SequenceLog, load_sequence, sequence_references,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -27,43 +27,39 @@ fn raw<T: Serialize + ?Sized>(value: &T) -> Result<Box<RawValue>> {
     serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload)
 }
 
-pub(crate) fn prepare_receipt(json: &str) -> Result<EncodedPayload> {
-    let mut receipt = fields(json)?;
-    let Some(mut response) = receipt
+fn split_response(json: &str, key: &str) -> Result<Option<(Fields, Fields, Box<RawValue>)>> {
+    let receipt = fields(json)?;
+    let Some(mut resp) = receipt
         .get("response")
-        .map(|response| fields(response.get()))
+        .map(|r| fields(r.get()))
         .transpose()?
     else {
-        return Ok(EncodedPayload::from_json(json.into()));
+        return Ok(None);
     };
-    let Some(items) = response.remove("output_items") else {
+    let Some(val) = resp.remove(key) else {
+        return Ok(None);
+    };
+    Ok(Some((receipt, resp, val)))
+}
+
+pub(crate) fn prepare_receipt(json: &str) -> Result<EncodedPayload> {
+    let Some((mut receipt, mut resp, items)) = split_response(json, "output_items")? else {
         return Ok(EncodedPayload::from_json(json.into()));
     };
     let items: Vec<Box<RawValue>> =
         serde_json::from_str(items.get()).map_err(Error::InvalidPayload)?;
-    let records = items
+    let records: Vec<_> = items
         .iter()
-        .map(|item| EncodedPayload::from_json(item.get().into()))
-        .collect::<Vec<_>>();
-    let keys = records
-        .iter()
-        .map(EncodedPayload::reference)
-        .collect::<Vec<_>>();
-    response.insert("output_records".into(), raw(&keys)?);
-    receipt.insert("response".into(), raw(&response)?);
+        .map(|i| EncodedPayload::from_json(i.get().into()))
+        .collect();
+    let keys: Vec<_> = records.iter().map(EncodedPayload::reference).collect();
+    resp.insert("output_records".into(), raw(&keys)?);
+    receipt.insert("response".into(), raw(&resp)?);
     Ok(EncodedPayload::encode(&receipt)?.with_payloads(records))
 }
 
 pub(crate) async fn restore_receipt(reader: PayloadReader<'_>, json: String) -> Result<String> {
-    let mut receipt = fields(&json)?;
-    let Some(mut response) = receipt
-        .get("response")
-        .map(|response| fields(response.get()))
-        .transpose()?
-    else {
-        return Ok(json);
-    };
-    let Some(keys) = response.remove("output_records") else {
+    let Some((mut receipt, mut resp, keys)) = split_response(&json, "output_records")? else {
         return Ok(json);
     };
     let keys: Vec<EncodedPayload> =
@@ -72,12 +68,13 @@ pub(crate) async fn restore_receipt(reader: PayloadReader<'_>, json: String) -> 
         .load_payloads(keys)
         .await?
         .iter()
-        .map(|item| item.json().map(str::to_owned))
+        .map(|i| i.json().map(str::to_owned))
         .collect::<Result<Vec<_>>>()?;
-    let items =
-        RawValue::from_string(format!("[{}]", items.join(","))).map_err(Error::InvalidPayload)?;
-    response.insert("output_items".into(), items);
-    receipt.insert("response".into(), raw(&response)?);
+    resp.insert(
+        "output_items".into(),
+        RawValue::from_string(format!("[{}]", items.join(","))).map_err(Error::InvalidPayload)?,
+    );
+    receipt.insert("response".into(), raw(&resp)?);
     serde_json::to_string(&receipt).map_err(Error::InvalidPayload)
 }
 
@@ -93,7 +90,7 @@ fn assistant_text(item: &ResponseItem) -> Option<String> {
     Some(
         content
             .iter()
-            .filter_map(|part| match part {
+            .filter_map(|p| match p {
                 ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
                     Some(&**text)
                 }
@@ -113,9 +110,9 @@ fn completion_output(history: &ResponseHistory, output: &ExecutionOutput) -> Res
     let referenced = history
         .iter_rev()
         .next()
-        .filter(|item| {
+        .filter(|i| {
             !output.final_message.is_empty()
-                && assistant_text(item).as_deref() == Some(output.final_message.as_str())
+                && assistant_text(i).as_deref() == Some(output.final_message.as_str())
         })
         .map(EncodedPayload::encode)
         .transpose()?;
@@ -134,7 +131,7 @@ pub(crate) async fn restore_output(
 ) -> Result<ExecutionOutput> {
     if let Some(Value::String(key)) = output
         .as_object_mut()
-        .and_then(|fields| fields.remove("final_record"))
+        .and_then(|f| f.remove("final_record"))
     {
         let item: ResponseItem = reader
             .load_payload(EncodedPayload::by_key(&key))
@@ -164,33 +161,12 @@ pub(crate) fn prepare_continuation(
     let mut writer = PagedWriter::new(known);
     let history = writer.sequence(&value.history)?;
     let prefix = writer.sequence(&value.prefix)?;
-    let state = RawValue::from_string(value.state_json)
-        .map_err(nanocode_durability::Error::InvalidPayload)?;
+    let state = RawValue::from_string(value.state_json).map_err(Error::InvalidPayload)?;
     writer.finish(&Continuation {
         state,
         history,
         prefix,
     })
-}
-
-fn loaded_history(
-    base: &ResponseHistory,
-    log: &mut SequenceLog,
-    payloads: Vec<EncodedPayload>,
-) -> Result<ResponseHistory> {
-    let mut entries = Vec::with_capacity(payloads.len());
-    let keep = log.len();
-    for payload in payloads {
-        log.push(payload.reference())?;
-        entries.push(payload.decode::<ResponseItem>()?);
-    }
-    log.release();
-    let history = if keep == 0 {
-        ResponseHistory::loaded(entries)
-    } else {
-        base.extended_loaded(keep, entries)
-    };
-    Ok(history)
 }
 
 #[derive(Clone)]
@@ -218,55 +194,7 @@ pub(crate) struct AdvancedSnapshot {
     pub(crate) decoded: usize,
 }
 
-async fn load_items(
-    reader: PayloadReader<'_>,
-    references: &[EncodedPayload],
-) -> Result<Vec<ResponseItem>> {
-    if references.is_empty() {
-        return Ok(Vec::new());
-    }
-    reader
-        .load_payloads(references.to_vec())
-        .await?
-        .iter()
-        .map(EncodedPayload::decode)
-        .collect()
-}
-
-fn same_keys(left: &[EncodedPayload], right: &[EncodedPayload]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(left, right)| left.key() == right.key())
-}
-
-pub(crate) async fn advance_snapshot(
-    reader: PayloadReader<'_>,
-    saved: Snapshot,
-    previous: HydratedSnapshot,
-) -> Result<AdvancedSnapshot> {
-    let keys = HashSet::new();
-    let HydratedSnapshot {
-        snapshot,
-        history: log,
-        prefix: previous_prefix_references,
-    } = previous;
-    let (_, previous_history, previous_prefix) = snapshot.into_context_parts();
-    advance_parts(
-        reader,
-        saved,
-        Earlier {
-            history: previous_history,
-            log,
-            prefix: previous_prefix,
-            prefix_references: previous_prefix_references,
-        },
-        keys,
-    )
-    .await
-}
-
+#[derive(Default)]
 struct Earlier {
     history: ResponseHistory,
     log: SequenceLog,
@@ -274,46 +202,87 @@ struct Earlier {
     prefix_references: Option<Vec<EncodedPayload>>,
 }
 
+pub(crate) async fn advance_snapshot(
+    reader: PayloadReader<'_>,
+    saved: Snapshot,
+    previous: HydratedSnapshot,
+) -> Result<AdvancedSnapshot> {
+    let (_, history, prefix) = previous.snapshot.into_context_parts();
+    advance_parts(
+        reader,
+        saved,
+        Earlier {
+            history,
+            log: previous.history,
+            prefix,
+            prefix_references: previous.prefix,
+        },
+    )
+    .await
+}
+
 async fn advance_parts(
     reader: PayloadReader<'_>,
     saved: Snapshot,
-    earlier: Earlier,
-    mut keys: HashSet<String>,
+    mut earlier: Earlier,
 ) -> Result<AdvancedSnapshot> {
-    let references = sequence_references(reader, saved.history, &mut keys).await?;
-    let Earlier {
-        history: previous_history,
-        mut log,
-        prefix: previous_prefix,
-        prefix_references: previous_prefix_references,
-    } = earlier;
-    let reused = log
+    let mut keys = HashSet::new();
+    let refs = sequence_references(reader, saved.history, &mut keys).await?;
+    let reused = earlier
+        .log
         .items()
         .iter()
-        .zip(&references)
-        .take_while(|(kept, reference)| kept.key() == reference.key())
+        .zip(&refs)
+        .take_while(|(k, r)| k.key() == r.key())
         .count()
-        .min(previous_history.len());
-    log.truncate(reused);
-    let added: Vec<_> = references[reused..].to_vec();
+        .min(earlier.history.len());
+    earlier.log.truncate(reused);
+    let added = if reused == 0 {
+        refs
+    } else {
+        refs[reused..].to_vec()
+    };
     let decoded = added.len();
     let payloads = if added.is_empty() {
         Vec::new()
     } else {
         reader.take_payloads(added).await?
     };
-    let history = loaded_history(&previous_history, &mut log, payloads)?;
+    let keep = earlier.log.len();
+    let mut entries = Vec::with_capacity(payloads.len());
+    for payload in payloads {
+        earlier.log.push(payload.reference())?;
+        entries.push(payload.decode::<ResponseItem>()?);
+    }
+    earlier.log.release();
+    let history = if keep == 0 {
+        ResponseHistory::loaded(entries)
+    } else {
+        earlier.history.extended_loaded(keep, entries)
+    };
     let (prefix, prefix_references) = match saved.prefix {
         None => (None, None),
-        Some(sequence) => {
-            let references = sequence_references(reader, sequence, &mut keys).await?;
-            match (previous_prefix, previous_prefix_references) {
-                (Some(items), Some(kept)) if same_keys(&kept, &references) => {
-                    (Some(items), Some(references))
+        Some(seq) => {
+            let refs = sequence_references(reader, seq, &mut keys).await?;
+            match (earlier.prefix, earlier.prefix_references) {
+                (Some(items), Some(kept))
+                    if kept.len() == refs.len()
+                        && kept.iter().zip(&refs).all(|(l, r)| l.key() == r.key()) =>
+                {
+                    (Some(items), Some(refs))
                 }
                 _ => {
-                    let items = load_items(reader, &references).await?;
-                    (Some(Arc::from(items)), Some(references))
+                    let items = if refs.is_empty() {
+                        Vec::new()
+                    } else {
+                        reader
+                            .load_payloads(refs.clone())
+                            .await?
+                            .iter()
+                            .map(EncodedPayload::decode)
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    (Some(Arc::from(items)), Some(refs))
                 }
             }
         }
@@ -321,7 +290,7 @@ async fn advance_parts(
     Ok(AdvancedSnapshot {
         hydrated: HydratedSnapshot {
             snapshot: saved.head.with_context(history, prefix),
-            history: log,
+            history: earlier.log,
             prefix: prefix_references,
         },
         keys,
@@ -350,10 +319,11 @@ impl ContinuationCache {
         prefix: &Arc<[ResponseItem]>,
     ) -> Result<Vec<EncodedPayload>> {
         self.sync_prefix(prefix)?;
-        if self.prefix_pooled {
-            return Ok(Vec::new());
-        }
-        Ok(self.prefix_log.frontier().cloned().collect())
+        Ok(if self.prefix_pooled {
+            Vec::new()
+        } else {
+            self.prefix_log.frontier().cloned().collect()
+        })
     }
 
     pub(crate) fn prefix_pooled(&mut self) {
@@ -381,7 +351,7 @@ impl ContinuationCache {
             let shared = crate::client::responses::shared_prefix_records(prefix);
             let encoded = match (
                 shared,
-                LAST.load_full().filter(|last| Arc::ptr_eq(&last.0, prefix)),
+                LAST.load_full().filter(|l| Arc::ptr_eq(&l.0, prefix)),
             ) {
                 (Some(records), _) => records
                     .into_iter()
@@ -403,49 +373,53 @@ impl ContinuationCache {
         }
         Ok(())
     }
+
+    fn finish<T: Serialize>(&self, value: &T, with_prefix: bool) -> Result<EncodedPayload> {
+        let mut children: Vec<_> = self.history_log.frontier().cloned().collect();
+        if with_prefix {
+            children.extend(self.prefix_log.frontier().cloned());
+        }
+        Ok(EncodedPayload::encode(value)?.with_payloads(children))
+    }
+
+    fn snapshot_payload(
+        &mut self,
+        head: SessionSnapshotHead,
+        history: &ResponseHistory,
+        prefix: Option<&Arc<[ResponseItem]>>,
+    ) -> Result<EncodedPayload> {
+        self.sync_history(history)?;
+        if let Some(p) = prefix {
+            self.sync_prefix(p)?;
+        }
+        let saved = Snapshot {
+            head,
+            history: self.history_log.sequence(),
+            prefix: prefix.map(|_| self.prefix_log.sequence()),
+        };
+        self.finish(&saved, prefix.is_some())
+    }
 }
 
 pub(crate) fn prepare_cached_snapshot(
-    snapshot: SessionSnapshot,
+    snap: SessionSnapshot,
     cache: &mut ContinuationCache,
 ) -> Result<EncodedPayload> {
-    let (head, history, prefix) = snapshot.into_context_parts();
-    cached_parts(head, &history, prefix.as_ref(), cache)
+    let (head, history, prefix) = snap.into_context_parts();
+    cache.snapshot_payload(head, &history, prefix.as_ref())
 }
 
 pub(crate) fn prepare_cached_completion(
-    snapshot: SessionSnapshot,
+    snap: SessionSnapshot,
     output: &ExecutionOutput,
     cache: &mut ContinuationCache,
 ) -> Result<(EncodedPayload, Box<RawValue>)> {
-    let (head, history, prefix) = snapshot.into_context_parts();
+    let (head, history, prefix) = snap.into_context_parts();
     let stored = completion_output(&history, output)?;
     Ok((
-        cached_parts(head, &history, prefix.as_ref(), cache)?,
+        cache.snapshot_payload(head, &history, prefix.as_ref())?,
         stored,
     ))
-}
-
-fn cached_parts(
-    head: SessionSnapshotHead,
-    history: &ResponseHistory,
-    prefix: Option<&Arc<[ResponseItem]>>,
-    cache: &mut ContinuationCache,
-) -> Result<EncodedPayload> {
-    cache.sync_history(history)?;
-    if let Some(prefix) = prefix {
-        cache.sync_prefix(prefix)?;
-    }
-    let payload = EncodedPayload::encode(&Snapshot {
-        head,
-        history: cache.history_log.sequence(),
-        prefix: prefix.map(|_| cache.prefix_log.sequence()),
-    })?;
-    let mut children = cache.history_log.frontier().cloned().collect::<Vec<_>>();
-    if prefix.is_some() {
-        children.extend(cache.prefix_log.frontier().cloned());
-    }
-    Ok(payload.with_payloads(children))
 }
 
 pub(crate) fn prepare_cached_continuation(
@@ -456,21 +430,15 @@ pub(crate) fn prepare_cached_continuation(
 ) -> Result<EncodedPayload> {
     cache.sync_history(history)?;
     cache.sync_prefix(prefix)?;
-    let state =
-        RawValue::from_string(state_json).map_err(nanocode_durability::Error::InvalidPayload)?;
-    let payload = EncodedPayload::encode(&Continuation {
-        state,
-        history: cache.history_log.sequence(),
-        prefix: cache.prefix_log.sequence(),
-    })?;
-    Ok(payload.with_payloads(
-        cache
-            .history_log
-            .frontier()
-            .chain(cache.prefix_log.frontier())
-            .cloned()
-            .collect(),
-    ))
+    let state = RawValue::from_string(state_json).map_err(Error::InvalidPayload)?;
+    cache.finish(
+        &Continuation {
+            state,
+            history: cache.history_log.sequence(),
+            prefix: cache.prefix_log.sequence(),
+        },
+        true,
+    )
 }
 
 pub(crate) async fn load_continuation(
@@ -479,26 +447,28 @@ pub(crate) async fn load_continuation(
 ) -> Result<(ExecutionContinuation, HashSet<String>)> {
     let value: Continuation = payload.decode()?;
     let mut keys = HashSet::new();
-    let continuation = ExecutionContinuation {
+    let cont = ExecutionContinuation {
         state_json: value.state.get().to_owned(),
         history: load_sequence(reader, value.history, &mut keys).await?,
         prefix: load_sequence(reader, value.prefix, &mut keys).await?,
     };
-    Ok((continuation, keys))
-}
-
-#[derive(Deserialize)]
-struct ContinuationHistory {
-    history: Sequence,
+    Ok((cont, keys))
 }
 
 pub(crate) async fn continuation_history(
     reader: PayloadReader<'_>,
-    continuation: serde_json::Value,
-) -> Result<Vec<serde_json::Value>> {
-    let value: ContinuationHistory =
-        serde_json::from_value(continuation).map_err(nanocode_durability::Error::InvalidPayload)?;
-    load_sequence(reader, value.history, &mut HashSet::new()).await
+    mut cont: Value,
+) -> Result<Vec<Value>> {
+    let history = cont
+        .as_object_mut()
+        .and_then(|m| m.remove("history"))
+        .unwrap_or(Value::Null);
+    load_sequence(
+        reader,
+        serde_json::from_value(history).map_err(Error::InvalidPayload)?,
+        &mut HashSet::new(),
+    )
+    .await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -513,39 +483,17 @@ pub(crate) fn prepare_snapshot(
     known: &HashSet<String>,
 ) -> Result<Prepared> {
     let (head, history, prefix) = value.into_context_parts();
-    prepare_parts(head, &history, prefix.as_deref(), known)
-}
-
-fn prepare_parts(
-    head: SessionSnapshotHead,
-    history: &ResponseHistory,
-    prefix: Option<&[ResponseItem]>,
-    known: &HashSet<String>,
-) -> Result<Prepared> {
     let mut writer = PagedWriter::new(known);
-    let history = writer.sequence_iter(history)?;
-    let prefix = prefix.map(|items| writer.sequence(items)).transpose()?;
+    let history = writer.sequence_iter(&history)?;
+    let prefix = prefix
+        .as_deref()
+        .map(|items| writer.sequence(items))
+        .transpose()?;
     writer.finish(&Snapshot {
         head,
         history,
         prefix,
     })
-}
-
-pub(crate) async fn load_snapshot(
-    reader: PayloadReader<'_>,
-    payload: EncodedPayload,
-) -> Result<SessionSnapshot> {
-    restore_snapshot(reader, payload.decode()?).await
-}
-
-pub(crate) async fn restore_snapshot(
-    reader: PayloadReader<'_>,
-    saved: Snapshot,
-) -> Result<SessionSnapshot> {
-    load_snapshot_with_keys(reader, saved)
-        .await
-        .map(|(snapshot, _)| snapshot)
 }
 
 pub(crate) async fn restore_cached_snapshot(
@@ -564,65 +512,54 @@ pub(crate) async fn restore_cached_snapshot(
             .map(|_| Arc::clone(&cache.prefix)),
         prefix_references,
     };
-    let advanced = advance_parts(reader, saved, earlier, HashSet::new()).await?;
-    let snapshot = advanced.hydrated.snapshot;
-    cache.history = snapshot.shared_history().clone();
-    cache.history_log = advanced.hydrated.history;
-    Ok(snapshot)
+    let adv = advance_parts(reader, saved, earlier).await?;
+    let snap = adv.hydrated.snapshot;
+    cache.history = snap.shared_history().clone();
+    cache.history_log = adv.hydrated.history;
+    Ok(snap)
 }
 
 pub(crate) fn preloaded_snapshot(
-    checkpoint: nanocode_durability::Checkpoint,
+    cp: Checkpoint,
     records: Option<Arc<HashSet<String>>>,
-    hydrated: Option<nanocode_durability::Hydrated>,
+    hydrated: Option<Hydrated>,
     key: &str,
 ) -> Option<(SessionSnapshot, HashSet<String>, ContinuationCache)> {
-    let hydrated = hydrated.or_else(|| checkpoint.hydrated().cloned());
-    let checkpoint = match checkpoint {
-        nanocode_durability::Checkpoint::Value(value) => Some(value),
-        nanocode_durability::Checkpoint::Typed { .. } => None,
+    let hydrated = hydrated.or_else(|| cp.hydrated().cloned());
+    let value = match cp {
+        Checkpoint::Value(v) => Some(v),
+        Checkpoint::Typed { .. } => None,
     };
-    let (snapshot, cache) =
-        match hydrated.and_then(nanocode_durability::Hydrated::take::<HydratedSnapshot>) {
-            Some(hydrated) => hydrated.into_resumed(),
-            None => (
-                SessionSnapshot::deserialize(checkpoint?).ok()?,
-                ContinuationCache::default(),
-            ),
-        };
+    let (snap, cache) = match hydrated.and_then(Hydrated::take::<HydratedSnapshot>) {
+        Some(h) => h.into_resumed(),
+        None => (
+            SessionSnapshot::deserialize(value?).ok()?,
+            ContinuationCache::default(),
+        ),
+    };
     if let Some(records) = records {
-        return Some((snapshot, Arc::unwrap_or_clone(records), cache));
+        return Some((snap, Arc::unwrap_or_clone(records), cache));
     }
-    let (head, history, prefix) = snapshot.into_context_parts();
+    let (head, history, prefix) = snap.into_context_parts();
     let known = HashSet::new();
     let mut writer = PagedWriter::new(&known);
     let saved = Snapshot {
         history: writer.sequence_iter(&history).ok()?,
         prefix: prefix
             .as_ref()
-            .map(|items| writer.sequence(items))
+            .map(|i| writer.sequence(i))
             .transpose()
             .ok()?,
         head,
     };
     let prepared = writer.finish(&saved).ok()?;
-    if !prepared.payload.matches_key(key) {
-        return None;
-    }
-    Some((
-        saved.head.with_context(history, prefix),
-        prepared.keys,
-        cache,
-    ))
-}
-
-pub(crate) async fn load_snapshot_with_keys(
-    reader: PayloadReader<'_>,
-    saved: Snapshot,
-) -> Result<(SessionSnapshot, HashSet<String>)> {
-    load_hydrated_with_keys(reader, saved)
-        .await
-        .map(|(hydrated, keys)| (hydrated.snapshot, keys))
+    prepared.payload.matches_key(key).then(|| {
+        (
+            saved.head.with_context(history, prefix),
+            prepared.keys,
+            cache,
+        )
+    })
 }
 
 pub(crate) async fn load_resumed(
@@ -630,37 +567,52 @@ pub(crate) async fn load_resumed(
     saved: Snapshot,
 ) -> Result<(SessionSnapshot, HashSet<String>, ContinuationCache)> {
     let (hydrated, keys) = load_hydrated_with_keys(reader, saved).await?;
-    let (snapshot, cache) = hydrated.into_resumed();
-    Ok((snapshot, keys, cache))
+    let (snap, cache) = hydrated.into_resumed();
+    Ok((snap, keys, cache))
 }
 
 pub(crate) async fn load_hydrated_with_keys(
     reader: PayloadReader<'_>,
     saved: Snapshot,
 ) -> Result<(HydratedSnapshot, HashSet<String>)> {
-    let mut keys = HashSet::new();
-    let references = sequence_references(reader, saved.history, &mut keys).await?;
-    let payloads = if references.is_empty() {
-        Vec::new()
-    } else {
-        reader.take_payloads(references).await?
-    };
-    let mut log = SequenceLog::default();
-    let history = loaded_history(&ResponseHistory::default(), &mut log, payloads)?;
-    let (prefix, prefix_references) = match saved.prefix {
-        Some(sequence) => {
-            let references = sequence_references(reader, sequence, &mut keys).await?;
-            let items = load_items(reader, &references).await?;
-            (Some(Arc::from(items)), Some(references))
+    let adv = advance_parts(reader, saved, Earlier::default()).await?;
+    Ok((adv.hydrated, adv.keys))
+}
+
+pub trait DurableSessionExt {
+    fn agent_snapshot(&self) -> impl Future<Output = Result<Option<SessionSnapshot>>>;
+
+    fn agent_continuation(
+        &self,
+        operation_id: &str,
+    ) -> impl Future<Output = Result<Option<ExecutionContinuation>>>;
+}
+
+impl DurableSessionExt for DurableSession {
+    async fn agent_snapshot(&self) -> Result<Option<SessionSnapshot>> {
+        match self.latest_checkpoint().await? {
+            Some(payload) => Ok(Some(
+                load_hydrated_with_keys(self.into(), payload.decode()?)
+                    .await?
+                    .0
+                    .snapshot,
+            )),
+            None => Ok(None),
         }
-        None => (None, None),
-    };
-    Ok((
-        HydratedSnapshot {
-            snapshot: saved.head.with_context(history, prefix),
-            history: log,
-            prefix: prefix_references,
-        },
-        keys,
-    ))
+    }
+
+    async fn agent_continuation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<ExecutionContinuation>> {
+        let state = self.state().await?;
+        let Some(reference) = state
+            .operation(operation_id)
+            .and_then(|o| o.continuation.as_ref())
+        else {
+            return Ok(None);
+        };
+        let payload = self.resolve(reference).await?;
+        Ok(Some(load_continuation(self.into(), payload).await?.0))
+    }
 }

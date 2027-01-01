@@ -17,14 +17,6 @@ pub enum Field<'a> {
     Text(&'a str),
 }
 
-impl<'a> Field<'a> {
-    const fn text(self) -> &'a str {
-        match self {
-            Self::Name(text) | Self::Text(text) => text,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Match {
     pub tier: Tier,
@@ -41,65 +33,68 @@ impl Match {
 #[must_use]
 pub fn find(query: &str, fields: &[Field<'_>]) -> Option<Match> {
     assert!(!fields.is_empty());
-    let query = query.trim().chars().collect::<Vec<_>>();
+    let query: Vec<_> = query.trim().chars().collect();
     if query.is_empty() {
         return Some(Match {
             tier: Tier::Exact,
             field: 0,
         });
     }
-    let fields = fields
+    let fields: Vec<_> = fields
         .iter()
-        .map(|field| (*field, field.text().chars().collect::<Vec<_>>()))
-        .collect::<Vec<_>>();
+        .map(|&f| {
+            let (Field::Name(t) | Field::Text(t)) = f;
+            (matches!(f, Field::Name(_)), t.chars().collect::<Vec<_>>())
+        })
+        .collect();
     whole(&query, &fields).or_else(|| words(&query, &fields))
 }
 
 #[must_use]
 pub fn nearest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let word = word.to_lowercase().chars().collect::<Vec<_>>();
+    let word: Vec<_> = word.to_lowercase().chars().collect();
     let mut best: Option<(&str, usize)> = None;
     for candidate in candidates {
-        let distance = edits(&word, &candidate.to_lowercase().chars().collect::<Vec<_>>());
-        if distance <= SUGGESTION_EDITS_MAX && best.is_none_or(|(_, best)| distance < best) {
-            best = Some((candidate, distance));
+        let right: Vec<_> = candidate.to_lowercase().chars().collect();
+        let d = edits(&word, &right);
+        if d <= SUGGESTION_EDITS_MAX && best.is_none_or(|(_, b)| d < b) {
+            best = Some((candidate, d));
         }
     }
-    best.map(|(candidate, _)| candidate)
+    best.map(|(c, _)| c)
 }
 
 fn edits(left: &[char], right: &[char]) -> usize {
-    let mut previous = (0..=right.len()).collect::<Vec<_>>();
-    let mut current = vec![0; right.len() + 1];
-    for (row, left) in left.iter().enumerate() {
-        current[0] = row + 1;
-        for (column, right) in right.iter().enumerate() {
-            let substitution = previous[column] + usize::from(left != right);
-            current[column + 1] = (previous[column + 1] + 1)
-                .min(current[column] + 1)
-                .min(substitution);
+    let mut prev: Vec<_> = (0..=right.len()).collect();
+    let mut curr = vec![0; right.len() + 1];
+    for (row, &l) in left.iter().enumerate() {
+        curr[0] = row + 1;
+        for (col, &r) in right.iter().enumerate() {
+            curr[col + 1] = (prev[col + 1] + 1)
+                .min(curr[col] + 1)
+                .min(prev[col] + usize::from(l != r));
         }
-        std::mem::swap(&mut previous, &mut current);
+        std::mem::swap(&mut prev, &mut curr);
     }
-    previous[right.len()]
+    prev[right.len()]
 }
 
-fn whole(query: &[char], fields: &[(Field<'_>, Vec<char>)]) -> Option<Match> {
+fn whole(query: &[char], fields: &[(bool, Vec<char>)]) -> Option<Match> {
     let mut best: Option<Match> = None;
-    for (index, (field, text)) in fields.iter().enumerate() {
-        let tier = match field {
-            Field::Name(_) if starts_with(text, query) => {
-                if text.len() == query.len() {
-                    Tier::Exact
-                } else {
-                    Tier::Prefix
-                }
+    for (field, (is_name, text)) in fields.iter().enumerate() {
+        let tier = if *is_name && starts_with(text, query) {
+            if text.len() == query.len() {
+                Tier::Exact
+            } else {
+                Tier::Prefix
             }
-            _ if contains(text, query) => Tier::Substring,
-            _ => continue,
+        } else if contains(text, query) {
+            Tier::Substring
+        } else {
+            continue;
         };
-        if best.is_none_or(|best| tier > best.tier) {
-            best = Some(Match { tier, field: index });
+        if best.is_none_or(|b| tier > b.tier) {
+            best = Some(Match { tier, field });
         }
         if tier == Tier::Exact {
             break;
@@ -108,23 +103,41 @@ fn whole(query: &[char], fields: &[(Field<'_>, Vec<char>)]) -> Option<Match> {
     best
 }
 
-fn words(query: &[char], fields: &[(Field<'_>, Vec<char>)]) -> Option<Match> {
+fn words(query: &[char], fields: &[(bool, Vec<char>)]) -> Option<Match> {
     let mut found = Match {
         tier: Tier::Words,
         field: usize::MAX,
     };
     let mut saw_word = false;
-    for word in query.split(|character| character.is_whitespace()) {
-        let letters = word
-            .iter()
-            .copied()
-            .filter(|character| word_char(*character))
-            .collect::<Vec<_>>();
+    for word in query.split(|c| c.is_whitespace()) {
+        let letters: Vec<_> = word.iter().copied().filter(|&c| word_char(c)).collect();
         if letters.is_empty() {
             continue;
         }
         saw_word = true;
-        let matched = word_match(word, &letters, word.len() == query.len(), fields)?;
+        let whole_query = word.len() == query.len();
+        let matched = fields
+            .iter()
+            .position(|(is_name, text)| {
+                if *is_name {
+                    contains_run(text, &letters)
+                } else {
+                    !whole_query && contains(text, word)
+                }
+            })
+            .map(|field| Match {
+                tier: Tier::Words,
+                field,
+            })
+            .or_else(|| {
+                fields
+                    .iter()
+                    .position(|(is_name, text)| *is_name && word_start_subseq(text, &letters))
+                    .map(|field| Match {
+                        tier: Tier::Fuzzy,
+                        field,
+                    })
+            })?;
         if matched.tier == Tier::Fuzzy {
             found.tier = Tier::Fuzzy;
         }
@@ -133,89 +146,51 @@ fn words(query: &[char], fields: &[(Field<'_>, Vec<char>)]) -> Option<Match> {
     saw_word.then_some(found)
 }
 
-fn word_match(
-    word: &[char],
-    letters: &[char],
-    whole_query: bool,
-    fields: &[(Field<'_>, Vec<char>)],
-) -> Option<Match> {
-    let run = fields.iter().position(|(field, text)| match field {
-        Field::Name(_) => contains_run(text, letters),
-        Field::Text(_) => !whole_query && contains(text, word),
-    });
-    if let Some(field) = run {
-        return Some(Match {
-            tier: Tier::Words,
-            field,
-        });
-    }
-    fields
-        .iter()
-        .position(|(field, text)| {
-            matches!(field, Field::Name(_)) && word_start_subsequence(text, letters)
-        })
-        .map(|field| Match {
-            tier: Tier::Fuzzy,
-            field,
-        })
+const fn word_char(c: char) -> bool {
+    !c.is_ascii() || c.is_ascii_alphanumeric()
 }
 
-const fn word_char(character: char) -> bool {
-    !character.is_ascii() || character.is_ascii_alphanumeric()
-}
-
-fn same(left: char, right: char) -> bool {
-    left == right || left.to_lowercase().eq(right.to_lowercase())
+fn same(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
 }
 
 fn starts_with(text: &[char], prefix: &[char]) -> bool {
-    text.len() >= prefix.len()
-        && text
-            .iter()
-            .zip(prefix)
-            .all(|(left, right)| same(*left, *right))
+    text.len() >= prefix.len() && text.iter().zip(prefix).all(|(&a, &b)| same(a, b))
 }
 
 fn contains(text: &[char], needle: &[char]) -> bool {
-    needle.is_empty()
-        || text
-            .windows(needle.len())
-            .any(|window| starts_with(window, needle))
+    needle.is_empty() || text.windows(needle.len()).any(|w| starts_with(w, needle))
 }
 
 fn contains_run(text: &[char], letters: &[char]) -> bool {
-    (0..text.len()).any(|start| same(text[start], letters[0]) && run_at(text, start, letters))
-}
-
-fn run_at(text: &[char], start: usize, letters: &[char]) -> bool {
-    let mut position = start;
-    for letter in letters {
-        while position < text.len() && !word_char(text[position]) {
-            position += 1;
-        }
-        if position == text.len() || !same(text[position], *letter) {
+    (0..text.len()).any(|start| {
+        if !same(text[start], letters[0]) {
             return false;
         }
-        position += 1;
-    }
-    true
+        let mut pos = start;
+        for &letter in letters {
+            while pos < text.len() && !word_char(text[pos]) {
+                pos += 1;
+            }
+            if pos == text.len() || !same(text[pos], letter) {
+                return false;
+            }
+            pos += 1;
+        }
+        true
+    })
 }
 
-fn word_start(text: &[char], position: usize) -> bool {
-    word_char(text[position])
-        && (position == 0
-            || !word_char(text[position - 1])
-            || text[position - 1].is_ascii_digit() != text[position].is_ascii_digit())
-}
-
-fn word_start_subsequence(text: &[char], letters: &[char]) -> bool {
-    let Some(anchor) = (0..text.len())
-        .find(|position| word_start(text, *position) && same(text[*position], letters[0]))
-    else {
+fn word_start_subseq(text: &[char], letters: &[char]) -> bool {
+    let Some(anchor) = (0..text.len()).find(|&p| {
+        word_char(text[p])
+            && (p == 0
+                || !word_char(text[p - 1])
+                || text[p - 1].is_ascii_digit() != text[p].is_ascii_digit())
+            && same(text[p], letters[0])
+    }) else {
         return false;
     };
     let mut rest = text[anchor + 1..].iter();
-    letters[1..]
-        .iter()
-        .all(|letter| rest.any(|character| same(*character, *letter)))
+    letters[1..].iter().all(|&l| rest.any(|&c| same(c, l)))
 }

@@ -1,8 +1,12 @@
-use nanocode_tools::ToolDefinition;
+use std::sync::{Arc, OnceLock};
+
+use nanocode_sync::SwapOption;
+use nanocode_tools::{ToolCallFuture, ToolDefinition};
 use nanocode_types::responses::CustomToolFormat;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-pub use super::plan::UpdatePlanTool;
+use super::{Tool, ToolContext, ToolInput, ToolOutput, ToolResult};
 
 const APPLY_PATCH_GRAMMAR: &str = include_str!("apply_patch/apply_patch.lark");
 const CODE_MODE_MAX_OUTPUT_TOKENS: &str =
@@ -12,13 +16,9 @@ const CODE_MODE_MAX_OUTPUT_TOKENS: &str =
 #[serde(rename_all = "snake_case")]
 pub enum StandardTool {
     ExecCommand,
-
     WriteStdin,
-
     UpdatePlan,
-
     ApplyPatch,
-
     ViewImage,
 }
 
@@ -36,8 +36,7 @@ impl StandardTool {
 
     #[must_use]
     pub fn definition(self) -> ToolDefinition {
-        static DEFINITIONS: [std::sync::OnceLock<ToolDefinition>; 5] =
-            [const { std::sync::OnceLock::new() }; 5];
+        static DEFINITIONS: [OnceLock<ToolDefinition>; 5] = [const { OnceLock::new() }; 5];
         DEFINITIONS[self as usize]
             .get_or_init(|| self.build_definition())
             .clone()
@@ -65,209 +64,192 @@ impl StandardTool {
     }
 
     fn build_definition(self) -> ToolDefinition {
+        let name = self.name();
         match self {
-            Self::ExecCommand => exec_command_definition(self.name()),
-            Self::WriteStdin => write_stdin_definition(self.name()),
-            Self::UpdatePlan => update_plan_definition(self.name()),
+            Self::ExecCommand => ToolDefinition::function(
+                name,
+                "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
+                nanocode_tools::json_schema!({
+                    "type": "object",
+                    "properties": {
+                        "cmd": { "type": "string", "description": "Shell command to execute." },
+                        "justification": { "type": "string", "description": "User-facing approval question for `require_escalated`; omit otherwise." },
+                        "workdir": { "type": "string", "description": "Working directory for the command. Defaults to the turn cwd." },
+                        "shell": { "type": "string", "description": "Shell binary to launch. Defaults to the user's default shell." },
+                        "login": { "type": "boolean", "description": "Request login-shell startup. Omit to inherit." },
+                        "tty": { "type": "boolean", "description": "True allocates a PTY for the command; false or omitted uses plain pipes." },
+                        "yield_time_ms": { "type": "number", "description": "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms." },
+                        "max_output_tokens": { "type": "number", "description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy." },
+                        "prefix_rule": { "type": "array", "description": "Reusable approval prefix for `cmd`, only with `sandbox_permissions: \"require_escalated\"`; for example [\"git\", \"pull\"].", "items": { "type": "string" } },
+                        "sandbox_permissions": { "type": "string", "description": "Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.", "enum": ["use_default", "require_escalated"] }
+                    },
+                    "required": ["cmd"],
+                    "additionalProperties": false
+                }),
+            )
+            .with_output_schema(unified_exec_output_schema()),
+            Self::WriteStdin => ToolDefinition::function(
+                name,
+                "Writes characters to an existing unified exec session and returns recent output.",
+                nanocode_tools::json_schema!({
+                    "type": "object",
+                    "properties": {
+                        "session_id": { "type": "number", "description": "Identifier of the running unified exec session." },
+                        "chars": { "type": "string", "description": "Bytes to write to stdin. Defaults to empty, which polls without writing." },
+                        "yield_time_ms": { "type": "number", "description": "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default." },
+                        "max_output_tokens": { "type": "number", "description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy." }
+                    },
+                    "required": ["session_id"],
+                    "additionalProperties": false
+                }),
+            )
+            .with_output_schema(unified_exec_output_schema()),
+            Self::UpdatePlan => ToolDefinition::function(
+                name,
+                "Updates the task plan.\nProvide an optional explanation and a list of plan items, each with a step and status.\nAt most one step can be in_progress at a time.\n",
+                nanocode_tools::json_schema!({
+                    "type": "object",
+                    "properties": {
+                        "explanation": { "type": "string", "description": "Optional explanation for this plan update." },
+                        "plan": {
+                            "type": "array",
+                            "description": "The list of steps",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "step": { "type": "string", "description": "Task step text." },
+                                    "status": { "type": "string", "enum": ["pending", "in_progress", "completed"], "description": "Step status." }
+                                },
+                                "required": ["step", "status"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["plan"],
+                    "additionalProperties": false
+                }),
+            ),
             Self::ApplyPatch => ToolDefinition::custom(
-                self.name(),
+                name,
                 "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
                 CustomToolFormat::grammar("lark", APPLY_PATCH_GRAMMAR),
             ),
-            Self::ViewImage => view_image_definition(self.name()),
+            Self::ViewImage => ToolDefinition::function(
+                name,
+                "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.",
+                nanocode_tools::json_schema!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Local filesystem path to an image file." },
+                        "detail": { "type": "string", "enum": ["high", "original"], "description": "Image detail level. Defaults to `high`; use `original` to preserve exact resolution." }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            )
+            .with_output_schema(nanocode_tools::json_schema!({
+                "type": "object",
+                "properties": {
+                    "image_url": { "type": "string", "description": "Data URL for the loaded image." },
+                    "detail": { "type": "string", "enum": ["high", "original"], "description": "Image detail hint returned by view_image. Returns `high` for default resized behavior or `original` when original resolution is preserved." }
+                },
+                "required": ["image_url", "detail"],
+                "additionalProperties": false
+            })),
         }
     }
-}
-
-fn exec_command_definition(name: &'static str) -> ToolDefinition {
-    ToolDefinition::function(
-        name,
-        "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
-        nanocode_tools::json_schema!({
-            "type": "object",
-            "properties": {
-                "cmd": { "type": "string", "description": "Shell command to execute." },
-                "justification": {
-                    "type": "string",
-                    "description": "User-facing approval question for `require_escalated`; omit otherwise."
-                },
-                "workdir": {
-                    "type": "string",
-                    "description": "Working directory for the command. Defaults to the turn cwd."
-                },
-                "shell": {
-                    "type": "string",
-                    "description": "Shell binary to launch. Defaults to the user's default shell."
-                },
-                "login": {
-                    "type": "boolean",
-                    "description": "Request login-shell startup. Omit to inherit."
-                },
-                "tty": {
-                    "type": "boolean",
-                    "description": "True allocates a PTY for the command; false or omitted uses plain pipes."
-                },
-                "yield_time_ms": {
-                    "type": "number",
-                    "description": "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."
-                },
-                "max_output_tokens": {
-                    "type": "number",
-                    "description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
-                },
-                "prefix_rule": {
-                    "type": "array",
-                    "description": "Reusable approval prefix for `cmd`, only with `sandbox_permissions: \"require_escalated\"`; for example [\"git\", \"pull\"].",
-                    "items": { "type": "string" }
-                },
-                "sandbox_permissions": {
-                    "type": "string",
-                    "description": "Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.",
-                    "enum": ["use_default", "require_escalated"]
-                }
-            },
-            "required": ["cmd"],
-            "additionalProperties": false
-        }),
-    )
-    .with_output_schema(unified_exec_output_schema())
-}
-
-fn write_stdin_definition(name: &'static str) -> ToolDefinition {
-    ToolDefinition::function(
-        name,
-        "Writes characters to an existing unified exec session and returns recent output.",
-        nanocode_tools::json_schema!({
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "number",
-                    "description": "Identifier of the running unified exec session."
-                },
-                "chars": {
-                    "type": "string",
-                    "description": "Bytes to write to stdin. Defaults to empty, which polls without writing."
-                },
-                "yield_time_ms": {
-                    "type": "number",
-                    "description": "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default."
-                },
-                "max_output_tokens": {
-                    "type": "number",
-                    "description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
-                }
-            },
-            "required": ["session_id"],
-            "additionalProperties": false
-        }),
-    )
-    .with_output_schema(unified_exec_output_schema())
-}
-
-fn update_plan_definition(name: &'static str) -> ToolDefinition {
-    ToolDefinition::function(
-        name,
-        "Updates the task plan.\nProvide an optional explanation and a list of plan items, each with a step and status.\nAt most one step can be in_progress at a time.\n",
-        nanocode_tools::json_schema!({
-            "type": "object",
-            "properties": {
-                "explanation": {
-                    "type": "string",
-                    "description": "Optional explanation for this plan update."
-                },
-                "plan": {
-                    "type": "array",
-                    "description": "The list of steps",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "step": { "type": "string", "description": "Task step text." },
-                            "status": {
-                                "type": "string",
-                                "enum": ["pending", "in_progress", "completed"],
-                                "description": "Step status."
-                            }
-                        },
-                        "required": ["step", "status"],
-                        "additionalProperties": false
-                    }
-                }
-            },
-            "required": ["plan"],
-            "additionalProperties": false
-        }),
-    )
-}
-
-fn view_image_definition(name: &'static str) -> ToolDefinition {
-    ToolDefinition::function(
-        name,
-        "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.",
-        nanocode_tools::json_schema!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Local filesystem path to an image file."
-                },
-                "detail": {
-                    "type": "string",
-                    "enum": ["high", "original"],
-                    "description": "Image detail level. Defaults to `high`; use `original` to preserve exact resolution."
-                }
-            },
-            "required": ["path"],
-            "additionalProperties": false
-        }),
-    )
-    .with_output_schema(nanocode_tools::json_schema!({
-        "type": "object",
-        "properties": {
-            "image_url": {
-                "type": "string",
-                "description": "Data URL for the loaded image."
-            },
-            "detail": {
-                "type": "string",
-                "enum": ["high", "original"],
-                "description": "Image detail hint returned by view_image. Returns `high` for default resized behavior or `original` when original resolution is preserved."
-            }
-        },
-        "required": ["image_url", "detail"],
-        "additionalProperties": false
-    }))
 }
 
 fn unified_exec_output_schema() -> nanocode_types::responses::JsonSchema {
     nanocode_tools::json_schema!({
         "type": "object",
         "properties": {
-            "chunk_id": {
-                "type": "string",
-                "description": "Chunk identifier included when the response reports one."
-            },
-            "wall_time_seconds": {
-                "type": "number",
-                "description": "Elapsed wall time spent waiting for output in seconds."
-            },
-            "exit_code": {
-                "type": "number",
-                "description": "Process exit code when the command finished during this call."
-            },
-            "session_id": {
-                "type": "number",
-                "description": "Session identifier to pass to write_stdin when the process is still running."
-            },
-            "original_token_count": {
-                "type": "number",
-                "description": "Approximate token count before output truncation."
-            },
-            "output": {
-                "type": "string",
-                "description": "Command output text, possibly truncated."
-            }
+            "chunk_id": { "type": "string", "description": "Chunk identifier included when the response reports one." },
+            "wall_time_seconds": { "type": "number", "description": "Elapsed wall time spent waiting for output in seconds." },
+            "exit_code": { "type": "number", "description": "Process exit code when the command finished during this call." },
+            "session_id": { "type": "number", "description": "Session identifier to pass to write_stdin when the process is still running." },
+            "original_token_count": { "type": "number", "description": "Approximate token count before output truncation." },
+            "output": { "type": "string", "description": "Command output text, possibly truncated." }
         },
         "required": ["wall_time_seconds", "output"],
         "additionalProperties": false
     })
+}
+
+pub struct UpdatePlanTool {
+    current: SwapOption<UpdatePlanArgs>,
+}
+
+impl UpdatePlanTool {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            current: SwapOption::const_empty(),
+        }
+    }
+}
+
+impl Default for UpdatePlanTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Tool for UpdatePlanTool {
+    fn definition(&self) -> ToolDefinition {
+        StandardTool::UpdatePlan.definition()
+    }
+
+    fn execute<'a, 'b, 'c>(
+        &'a self,
+        input: ToolInput,
+        _context: ToolContext<'b>,
+    ) -> ToolCallFuture<'c, ToolResult>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        Box::pin(async move {
+            let plan = input.decode_json::<UpdatePlanArgs>()?;
+            nanocode_trace::debug!(
+                explanation = ?plan.explanation,
+                step_count = plan.plan.len(),
+                "updating plan"
+            );
+            for (index, item) in plan.plan.iter().enumerate() {
+                nanocode_trace::debug!(
+                    index,
+                    step = item.step,
+                    status = ?item.status,
+                    "updated plan item"
+                );
+            }
+            self.current.store(Some(Arc::new(plan)));
+            Ok(ToolOutput::text("Plan updated").with_structured_result(json!({})))
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdatePlanArgs {
+    #[serde(default)]
+    explanation: Option<String>,
+    plan: Vec<PlanItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanItem {
+    step: String,
+    status: PlanStatus,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PlanStatus {
+    Pending,
+    InProgress,
+    Completed,
 }

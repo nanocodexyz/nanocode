@@ -1,9 +1,9 @@
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
-use crate::client::EventError;
 use serde::Serialize;
 
-use crate::client::{ResponsesError, RetryAdvice};
+use crate::client::{EventError, ResponsesAttempt, ResponsesError, RetryAdvice, RetryAfter};
+use ResponsesServiceErrorSource as Src;
 
 #[derive(Debug)]
 pub struct ResponsesServiceError {
@@ -18,7 +18,7 @@ pub struct ResponsesServiceError {
 
 impl ResponsesServiceError {
     const fn new(
-        source: ResponsesServiceErrorSource,
+        source: Src,
         phase: FailurePhase,
         class: &'static str,
         retry_advice: Option<RetryAdvice>,
@@ -50,58 +50,37 @@ impl ResponsesServiceError {
 
     pub(crate) fn throttled_on_first_event(&self) -> Option<Option<Duration>> {
         match self.responses_error() {
-            Some(error @ ResponsesError::Api { .. }) if self.first_event => error.throttled_for(),
+            Some(err @ ResponsesError::Api { .. }) if self.first_event => err.throttled_for(),
             _ => None,
         }
     }
 
-    pub(crate) fn responses(
-        source: ResponsesError,
-        phase: FailurePhase,
-        connection_generation: u32,
-    ) -> Self {
-        let class = source.class();
-        let retry_advice = source.retry_advice();
-        Self::new(
-            ResponsesServiceErrorSource::Responses(source),
-            phase,
-            class,
-            retry_advice,
-            connection_generation,
-        )
+    pub(crate) fn responses(source: ResponsesError, phase: FailurePhase, g: u32) -> Self {
+        let (class, advice) = (source.class(), source.retry_advice());
+        Self::new(Src::Responses(source), phase, class, advice, g)
     }
 
-    pub(crate) const fn event(
-        source: EventError,
-        phase: FailurePhase,
-        connection_generation: u32,
-    ) -> Self {
-        Self::new(
-            ResponsesServiceErrorSource::Event(source),
-            phase,
-            "output",
-            None,
-            connection_generation,
-        )
+    pub(crate) const fn event(source: EventError, phase: FailurePhase, g: u32) -> Self {
+        Self::new(Src::Event(source), phase, "output", None, g)
     }
 
     pub(crate) const fn invalid_attempt_state(
         detail: &'static str,
         phase: FailurePhase,
-        connection_generation: u32,
+        g: u32,
     ) -> Self {
         Self::new(
-            ResponsesServiceErrorSource::InvalidAttemptState { detail },
+            Src::InvalidAttemptState { detail },
             phase,
             "protocol",
             None,
-            connection_generation,
+            g,
         )
     }
 
     pub(crate) const fn invalid_compaction(count: usize) -> Self {
         Self::new(
-            ResponsesServiceErrorSource::InvalidCompactionOutput { count },
+            Src::InvalidCompactionOutput { count },
             FailurePhase::Completion,
             "protocol",
             None,
@@ -114,30 +93,26 @@ impl ResponsesServiceError {
         self
     }
 
-    pub(crate) fn with_request_input(self, request: &crate::client::ResponsesAttempt) -> Self {
-        match self.source {
-            ResponsesServiceErrorSource::Responses(source) => {
-                let source = source.with_request_input(request.input_items());
-                let class = source.class();
-                let retry_advice = if matches!(source, ResponsesError::InvalidToolSchema { .. }) {
-                    None
-                } else {
-                    self.retry_advice
-                };
-                Self::new(
-                    ResponsesServiceErrorSource::Responses(source),
-                    self.phase,
-                    class,
-                    retry_advice,
-                    self.connection_generation,
-                )
-            }
-            _ => self,
-        }
+    pub(crate) fn with_request_input(self, request: &ResponsesAttempt) -> Self {
+        let Src::Responses(source) = self.source else {
+            return self;
+        };
+        let source = source.with_request_input(request.input_items());
+        let class = source.class();
+        let advice = (!matches!(source, ResponsesError::InvalidToolSchema { .. }))
+            .then_some(self.retry_advice)
+            .flatten();
+        Self::new(
+            Src::Responses(source),
+            self.phase,
+            class,
+            advice,
+            self.connection_generation,
+        )
     }
 
     pub(crate) fn stalled_again(&mut self) {
-        if let ResponsesServiceErrorSource::Responses(source) = &mut self.source {
+        if let Src::Responses(source) = &mut self.source {
             source.stalled_again();
             self.class = source.class();
             self.retry_advice = source.retry_advice();
@@ -145,7 +120,7 @@ impl ResponsesServiceError {
     }
 
     pub(crate) fn redact(&mut self, credentials: &crate::client::transport::error::Credentials) {
-        if let ResponsesServiceErrorSource::Responses(source) = &mut self.source {
+        if let Src::Responses(source) = &mut self.source {
             source.redact(credentials);
         }
     }
@@ -174,25 +149,23 @@ impl ResponsesServiceError {
 
     #[must_use]
     pub fn server_retry_after(&self) -> Option<Duration> {
-        self.retry_advice
-            .and_then(|advice| advice.server_delay)
-            .map(crate::client::RetryAfter::remaining_delay)
+        self.retry_advice?
+            .server_delay
+            .map(RetryAfter::remaining_delay)
     }
 
     #[must_use]
     pub const fn responses_error(&self) -> Option<&ResponsesError> {
         match &self.source {
-            ResponsesServiceErrorSource::Responses(error) => Some(error),
-            ResponsesServiceErrorSource::Event(_)
-            | ResponsesServiceErrorSource::InvalidAttemptState { .. }
-            | ResponsesServiceErrorSource::InvalidCompactionOutput { .. } => None,
+            Src::Responses(error) => Some(error),
+            _ => None,
         }
     }
 }
 
-impl std::fmt::Display for ResponsesServiceError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.source.fmt(formatter)
+impl fmt::Display for ResponsesServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.source.fmt(f)
     }
 }
 
@@ -208,14 +181,13 @@ impl From<ResponsesError> for ResponsesServiceError {
             ResponsesError::UnexpectedEnd
             | ResponsesError::Closed { .. }
             | ResponsesError::Receive { .. }
-            | ResponsesError::ReceiveTimeout { .. } => FailurePhase::Receive,
-            ResponsesError::HttpRequest { .. } | ResponsesError::InvalidSseUtf8 { .. } => {
-                FailurePhase::Receive
-            }
+            | ResponsesError::ReceiveTimeout { .. }
+            | ResponsesError::HttpRequest { .. }
+            | ResponsesError::InvalidSseUtf8 { .. } => FailurePhase::Receive,
             ResponsesError::Api { .. }
             | ResponsesError::ContextWindowExceeded { .. }
-            | ResponsesError::InvalidToolSchema { .. } => FailurePhase::Api,
-            ResponsesError::HttpRejected { .. } => FailurePhase::Api,
+            | ResponsesError::InvalidToolSchema { .. }
+            | ResponsesError::HttpRejected { .. } => FailurePhase::Api,
             ResponsesError::HostUnavailable
             | ResponsesError::HandshakeTimeout { .. }
             | ResponsesError::Handshake { .. }
@@ -241,16 +213,16 @@ pub(crate) enum ResponsesServiceErrorSource {
     InvalidCompactionOutput { count: usize },
 }
 
-impl std::fmt::Display for ResponsesServiceErrorSource {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ResponsesServiceErrorSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Responses(value) => std::fmt::Display::fmt(value, formatter),
-            Self::Event(value) => std::fmt::Display::fmt(value, formatter),
+            Self::Responses(v) => fmt::Display::fmt(v, f),
+            Self::Event(v) => fmt::Display::fmt(v, f),
             Self::InvalidAttemptState { detail } => {
-                write!(formatter, "invalid Responses attempt state: {detail}")
+                write!(f, "invalid Responses attempt state: {detail}")
             }
             Self::InvalidCompactionOutput { count } => write!(
-                formatter,
+                f,
                 "remote compaction returned {count} compaction items; expected exactly one"
             ),
         }
@@ -260,22 +232,10 @@ impl std::fmt::Display for ResponsesServiceErrorSource {
 impl std::error::Error for ResponsesServiceErrorSource {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Responses(value) => std::error::Error::source(value),
-            Self::Event(value) => std::error::Error::source(value),
+            Self::Responses(v) => std::error::Error::source(v),
+            Self::Event(v) => std::error::Error::source(v),
             _ => None,
         }
-    }
-}
-
-impl From<ResponsesError> for ResponsesServiceErrorSource {
-    fn from(source: ResponsesError) -> Self {
-        Self::Responses(source)
-    }
-}
-
-impl From<EventError> for ResponsesServiceErrorSource {
-    fn from(source: EventError) -> Self {
-        Self::Event(source)
     }
 }
 

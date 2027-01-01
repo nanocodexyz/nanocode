@@ -5,13 +5,14 @@ use nanocode_process_contracts::{
     WriteStdin, effective_token_limit,
 };
 use nanocode_sync::Atom;
-use nanocode_tools::{RunningTask, ToolDefinition};
+use nanocode_tools::{RunningTask, ToolCallFuture, ToolDefinition};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Tool, ToolContext, ToolInput, ToolOutput, ToolResult, shell::output_limit};
-
-const INTERRUPT: &str = "\u{3}";
+use super::{
+    Tool, ToolContext, ToolInput, ToolOutput, ToolResult,
+    shell::{output_limit, running_tasks},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobTool {
@@ -69,9 +70,7 @@ impl JobTool {
                 ),
                 nanocode_tools::json_schema!({
                     "type": "object",
-                    "properties": {
-                        "session_id": { "type": "number", "description": "The job's session_id." }
-                    },
+                    "properties": { "session_id": { "type": "number", "description": "The job's session_id." } },
                     "required": ["session_id"],
                     "additionalProperties": false
                 }),
@@ -81,7 +80,7 @@ impl JobTool {
 
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|tool| tool.name() == name)
+        Self::ALL.into_iter().find(|t| t.name() == name)
     }
 }
 
@@ -89,27 +88,20 @@ impl JobTool {
 pub struct JobTails(Arc<Atom<HashMap<i64, String>>>);
 
 impl JobTails {
-    fn record(&self, session_id: i64, output: &str, limit: usize) -> String {
+    fn update(&self, session_id: i64, output: &str, limit: usize, remove: bool) -> String {
         self.0.update(|tails| {
             let tail = tails.entry(session_id).or_default();
             tail.push_str(output);
             if tail.len() > limit {
-                let mut cut = tail.len() - limit;
-                while !tail.is_char_boundary(cut) {
-                    cut += 1;
-                }
+                let cut = tail.ceil_char_boundary(tail.len() - limit);
                 tail.drain(..cut);
             }
-            tail.clone()
+            let out = tail.clone();
+            if remove {
+                tails.remove(&session_id);
+            }
+            out
         })
-    }
-
-    fn finish(&self, session_id: i64, output: &str, limit: usize) -> String {
-        let tail = self.record(session_id, output, limit);
-        self.0.update(|tails| {
-            tails.remove(&session_id);
-        });
-        tail
     }
 }
 
@@ -145,65 +137,54 @@ impl JobHandler {
     async fn run(&self, input: ToolInput, context: ToolContext<'_>) -> ToolResult {
         match self.kind {
             JobTool::Start => {
-                let arguments = input.decode_json::<StartArguments>()?;
-                let (max_output_tokens, output_unit) = output_limit(None, context);
-                let command = ExecCommand::new(
-                    arguments.cmd.clone(),
-                    arguments.workdir,
+                let args: StartArgs = input.decode_json()?;
+                let (max_tokens, unit) = output_limit(None, context);
+                let cmd = ExecCommand::new(
+                    args.cmd.clone(),
+                    args.workdir,
                     None,
                     None,
-                    arguments.tty,
+                    args.tty,
                     Some(0),
-                    Some(max_output_tokens),
+                    Some(max_tokens),
                 )
-                .with_output_unit(output_unit)
+                .with_output_unit(unit)
                 .with_output_token_budget(context.output_token_budget())
                 .from_caller(context.session_id());
-                let result = self.sessions.execute(command, &self.workspace).await;
-                Ok(self.report(
-                    &result,
-                    max_output_tokens,
-                    None,
-                    Started::Now(&arguments.cmd),
-                ))
+                let res = self.sessions.execute(cmd, &self.workspace).await;
+                Ok(self.report(&res, max_tokens, None, Started::Now(&args.cmd)))
             }
-            JobTool::Wait => {
-                let arguments = input.decode_json::<WaitArguments>()?;
-                let (max_output_tokens, output_unit) =
-                    output_limit(arguments.max_output_tokens, context);
-                let request = WriteStdin::new(
-                    arguments.session_id,
-                    String::new(),
-                    Some(arguments.yield_time_ms.unwrap_or(MAX_POLL_YIELD_MS)),
-                    Some(max_output_tokens),
-                )
-                .with_output_unit(output_unit)
-                .from_caller(context.session_id());
-                let result = self.sessions.write_stdin(request).await;
+            JobTool::Wait | JobTool::Kill => {
+                let (session_id, chars, yield_ms, tail_lines, requested) =
+                    if self.kind == JobTool::Wait {
+                        let a: WaitArgs = input.decode_json()?;
+                        (
+                            a.session_id,
+                            String::new(),
+                            a.yield_time_ms.unwrap_or(MAX_POLL_YIELD_MS),
+                            a.tail_lines,
+                            a.max_output_tokens,
+                        )
+                    } else {
+                        let a: KillArgs = input.decode_json()?;
+                        (
+                            a.session_id,
+                            "\u{3}".to_owned(),
+                            MIN_POLL_YIELD_MS,
+                            None,
+                            None,
+                        )
+                    };
+                let (max_tokens, unit) = output_limit(requested, context);
+                let req = WriteStdin::new(session_id, chars, Some(yield_ms), Some(max_tokens))
+                    .with_output_unit(unit)
+                    .from_caller(context.session_id());
+                let res = self.sessions.write_stdin(req).await;
                 Ok(self.report(
-                    &result,
-                    max_output_tokens,
-                    arguments.tail_lines,
-                    Started::Before(i64::from(arguments.session_id)),
-                ))
-            }
-            JobTool::Kill => {
-                let arguments = input.decode_json::<KillArguments>()?;
-                let (max_output_tokens, output_unit) = output_limit(None, context);
-                let request = WriteStdin::new(
-                    arguments.session_id,
-                    INTERRUPT.to_owned(),
-                    Some(MIN_POLL_YIELD_MS),
-                    Some(max_output_tokens),
-                )
-                .with_output_unit(output_unit)
-                .from_caller(context.session_id());
-                let result = self.sessions.write_stdin(request).await;
-                Ok(self.report(
-                    &result,
-                    max_output_tokens,
-                    None,
-                    Started::Before(i64::from(arguments.session_id)),
+                    &res,
+                    max_tokens,
+                    tail_lines,
+                    Started::Before(i64::from(session_id)),
                 ))
             }
         }
@@ -211,71 +192,70 @@ impl JobHandler {
 
     fn report(
         &self,
-        result: &ExecCommandResult,
-        max_output_tokens: usize,
+        res: &ExecCommandResult,
+        max_tokens: usize,
         tail_lines: Option<usize>,
         started: Started<'_>,
     ) -> ToolOutput {
-        if let Some(error) = &result.error {
-            return ToolOutput::error(error.replacen(
+        if let Some(err) = &res.error {
+            return ToolOutput::error(err.replacen(
                 "write_stdin failed",
                 &format!("{} failed", self.kind.name()),
                 1,
             ));
         }
-        let limit = effective_token_limit(Some(max_output_tokens));
-        let tail = match (result.session_id, started) {
-            (Some(session_id), _) => self.tails.record(session_id, &result.output, limit),
-            (None, Started::Before(session_id)) => {
-                self.tails.finish(session_id, &result.output, limit)
-            }
-            (None, Started::Now(_)) => result.output.clone(),
+        let limit = effective_token_limit(Some(max_tokens));
+        let tail = match (res.session_id, started) {
+            (Some(id), _) => self.tails.update(id, &res.output, limit, false),
+            (None, Started::Before(id)) => self.tails.update(id, &res.output, limit, true),
+            (None, Started::Now(_)) => res.output.clone(),
         };
         let tail = match tail_lines {
-            Some(lines) => last_lines(&tail, lines),
+            Some(0) => String::new(),
+            Some(n) => {
+                let t = tail.trim_end_matches('\n');
+                let start = t.rmatch_indices('\n').nth(n - 1).map_or(0, |(i, _)| i + 1);
+                t[start..].to_owned()
+            }
             None => tail,
         };
-        let status = match (result.session_id, result.exit_code, started) {
-            (Some(session_id), _, Started::Now(command)) => format!(
-                "Job {session_id} started: `{command}`. It runs in the background; call job_wait({{ session_id: {session_id} }}) to wait for it."
+        let mut status = match (res.session_id, res.exit_code, started) {
+            (Some(id), _, Started::Now(cmd)) => format!(
+                "Job {id} started: `{cmd}`. It runs in the background; call job_wait({{ session_id: {id} }}) to wait for it."
             ),
-            (Some(session_id), _, Started::Before(_)) => format!(
-                "Job {session_id} is still running after {:.1} s of waiting.",
-                result.wall_time_seconds
+            (Some(id), _, Started::Before(_)) => format!(
+                "Job {id} is still running after {:.1} s of waiting.",
+                res.wall_time_seconds
             ),
             (None, Some(code), _) => format!(
                 "Job exited with code {code} after {:.1} s of waiting.",
-                result.wall_time_seconds
+                res.wall_time_seconds
             ),
             (None, None, _) => "Job ended without an exit code.".to_owned(),
         };
-        let status = match result.time_left_seconds {
-            Some(time_left_seconds) => format!("{status}\nTime left: {time_left_seconds} seconds"),
-            None => status,
-        };
+        if let Some(left) = res.time_left_seconds {
+            status = format!("{status}\nTime left: {left} seconds");
+        }
         let text = if tail.is_empty() {
             format!("{status}\nNo output yet.")
         } else {
             format!("{status}\nLast output:\n{tail}")
         };
-        let mut structured = json!({
-            "wall_time_seconds": result.wall_time_seconds,
-            "output": tail,
-        });
-        if let Some(session_id) = result.session_id {
-            structured["session_id"] = json!(session_id);
+        let mut structured = json!({ "wall_time_seconds": res.wall_time_seconds, "output": tail });
+        if let Some(id) = res.session_id {
+            structured["session_id"] = json!(id);
         }
-        if let Some(code) = result.exit_code {
+        if let Some(code) = res.exit_code {
             structured["exit_code"] = json!(code);
         }
         ToolOutput::text(text)
             .with_structured_result(structured)
             .with_process_trace(
-                result.exit_code,
-                result.session_id,
-                result.original_token_count,
-                result.output.len(),
-                result.wall_time_seconds,
+                res.exit_code,
+                res.session_id,
+                res.original_token_count,
+                res.output.len(),
+                res.wall_time_seconds,
             )
     }
 }
@@ -284,18 +264,6 @@ impl JobHandler {
 enum Started<'a> {
     Now(&'a str),
     Before(i64),
-}
-
-fn last_lines(text: &str, lines: usize) -> String {
-    if lines == 0 {
-        return String::new();
-    }
-    let trimmed = text.trim_end_matches('\n');
-    let start = trimmed
-        .rmatch_indices('\n')
-        .nth(lines - 1)
-        .map_or(0, |(index, _)| index + 1);
-    trimmed[start..].to_owned()
 }
 
 impl Tool for JobHandler {
@@ -308,37 +276,29 @@ impl Tool for JobHandler {
     }
 
     fn running_tasks(&self) -> Vec<RunningTask> {
-        match self.kind {
-            JobTool::Start => self
-                .sessions
-                .running()
-                .into_iter()
-                .map(|process| RunningTask {
-                    id: process.session_id.to_string(),
-                    label: process.command,
-                    silent_for: process.silent_for,
-                })
-                .collect(),
-            JobTool::Wait | JobTool::Kill => Vec::new(),
+        if self.kind == JobTool::Start {
+            running_tasks(self.sessions.as_ref())
+        } else {
+            Vec::new()
         }
     }
 
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
+    fn execute<'a, 'b, 'c>(
+        &'a self,
         input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> nanocode_tools::ToolCallFuture<'async_trait, ToolResult>
+        context: ToolContext<'b>,
+    ) -> ToolCallFuture<'c, ToolResult>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
     {
         Box::pin(self.run(input, context))
     }
 }
 
 #[derive(Deserialize)]
-struct StartArguments {
+struct StartArgs {
     cmd: String,
     #[serde(default)]
     workdir: Option<String>,
@@ -347,7 +307,7 @@ struct StartArguments {
 }
 
 #[derive(Deserialize)]
-struct WaitArguments {
+struct WaitArgs {
     session_id: i32,
     #[serde(default)]
     yield_time_ms: Option<u64>,
@@ -358,6 +318,6 @@ struct WaitArguments {
 }
 
 #[derive(Deserialize)]
-struct KillArguments {
+struct KillArgs {
     session_id: i32,
 }

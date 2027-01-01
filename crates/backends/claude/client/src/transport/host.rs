@@ -1,6 +1,9 @@
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{fmt, future::Future, pin::Pin, time::Duration};
 
-use nanocode_http::types::{HeaderMap, StatusCode};
+use nanocode_http::{
+    layer::{self, EventHook},
+    types::{HeaderMap, Method, StatusCode},
+};
 use nanocode_sync::{Stream, StreamExt, TryStreamExt};
 
 #[cfg(not(target_family = "wasm"))]
@@ -15,27 +18,20 @@ pub type HttpBody = Pin<Box<dyn Stream<Item = Result<Vec<u8>, HttpError>>>>;
 pub trait HttpTransport: Send + Sync + 'static {
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>>;
 
-    fn send(
-        &self,
-        request: nanocode_http::layer::Request,
-    ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+    fn send(&self, request: layer::Request) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
-            let nanocode_http::layer::Request {
-                url,
-                headers,
-                body,
-                method: _,
-            } = request;
-            let body = Vec::from(body.collect().await?);
-            let body = String::from_utf8(body).map_err(|error| HttpError::Transport {
-                detail: format!("the Messages request body is not UTF-8: {error}"),
-                retryable: false,
-                timeout: false,
-                unsent: true,
-            })?;
+            let body =
+                String::from_utf8(Vec::from(request.body.collect().await?)).map_err(|e| {
+                    HttpError::Transport {
+                        detail: format!("the Messages request body is not UTF-8: {e}"),
+                        retryable: false,
+                        timeout: false,
+                        unsent: true,
+                    }
+                })?;
             self.post(HttpRequest {
-                endpoint: url,
-                headers,
+                endpoint: request.url,
+                headers: request.headers,
                 body,
             })
             .await
@@ -51,24 +47,18 @@ pub struct HttpRequest {
 
 pub struct SenderTransport<S>(pub S);
 
-impl<S: nanocode_http::layer::Sender + 'static> HttpTransport for SenderTransport<S> {
-    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
-        self.send(nanocode_http::layer::Request {
-            method: nanocode_http::types::Method::POST,
-            url: request.endpoint,
-            headers: request.headers,
-            body: request.body.into(),
+impl<S: layer::Sender + 'static> HttpTransport for SenderTransport<S> {
+    fn post(&self, req: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        self.send(layer::Request {
+            method: Method::POST,
+            url: req.endpoint,
+            headers: req.headers,
+            body: req.body.into(),
         })
     }
 
-    fn send(
-        &self,
-        request: nanocode_http::layer::Request,
-    ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            let response = self.0.send(request).await?;
-            Ok(HttpResponse::from_layer(response))
-        })
+    fn send(&self, req: layer::Request) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        Box::pin(async move { Ok(HttpResponse::from_layer(self.0.send(req).await?)) })
     }
 }
 
@@ -97,13 +87,11 @@ pub enum HttpError {
     Json(serde_json::Error),
 }
 
-impl std::fmt::Display for HttpError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Transport { detail, .. } | Self::Interrupted { detail } => {
-                write!(formatter, "{detail}")
-            }
-            Self::Json(value) => std::fmt::Display::fmt(value, formatter),
+            Self::Transport { detail, .. } | Self::Interrupted { detail } => f.write_str(detail),
+            Self::Json(v) => fmt::Display::fmt(v, f),
         }
     }
 }
@@ -111,7 +99,7 @@ impl std::fmt::Display for HttpError {
 impl std::error::Error for HttpError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Json(value) => std::error::Error::source(value),
+            Self::Json(v) => std::error::Error::source(v),
             _ => None,
         }
     }
@@ -133,25 +121,25 @@ impl HttpError {
     }
 }
 
-impl From<nanocode_http::layer::Error> for HttpError {
-    fn from(error: nanocode_http::layer::Error) -> Self {
-        if error.is_interrupted() {
+impl From<layer::Error> for HttpError {
+    fn from(e: layer::Error) -> Self {
+        if e.is_interrupted() {
             return Self::Interrupted {
-                detail: error.detail().to_owned(),
+                detail: e.detail().to_owned(),
             };
         }
         Self::Transport {
-            retryable: error.is_retryable(),
-            timeout: error.is_timeout(),
-            unsent: error.is_unsent(),
-            detail: error.detail().to_owned(),
+            retryable: e.is_retryable(),
+            timeout: e.is_timeout(),
+            unsent: e.is_unsent(),
+            detail: e.detail().to_owned(),
         }
     }
 }
 
-impl From<HttpError> for nanocode_http::layer::Error {
-    fn from(error: HttpError) -> Self {
-        match error {
+impl From<HttpError> for layer::Error {
+    fn from(e: HttpError) -> Self {
+        match e {
             HttpError::Transport {
                 detail,
                 retryable,
@@ -162,7 +150,7 @@ impl From<HttpError> for nanocode_http::layer::Error {
                 .timeout(timeout)
                 .unsent(unsent),
             HttpError::Interrupted { detail } => Self::new(detail).unsent(true).interrupted(true),
-            HttpError::Json(error) => Self::new(error.to_string()),
+            HttpError::Json(e) => Self::new(e.to_string()),
         }
     }
 }
@@ -171,7 +159,7 @@ pub struct HttpResponse {
     status: StatusCode,
     headers: HeaderMap,
     body: HttpBody,
-    events: Option<Box<dyn nanocode_http::layer::EventHook>>,
+    events: Option<Box<dyn EventHook>>,
 }
 
 impl HttpResponse {
@@ -184,8 +172,8 @@ impl HttpResponse {
         }
     }
 
-    pub(crate) fn from_layer(response: nanocode_http::layer::Response) -> Self {
-        let (status, headers, body, events) = response.into_parts();
+    pub(crate) fn from_layer(resp: layer::Response) -> Self {
+        let (status, headers, body, events) = resp.into_parts();
         Self {
             status,
             headers,
@@ -212,15 +200,15 @@ impl HttpResponse {
         }
     }
 
-    pub(crate) fn into_layer(self) -> nanocode_http::layer::Response {
-        nanocode_http::layer::Response::new(
+    pub(crate) fn into_layer(self) -> layer::Response {
+        layer::Response::new(
             self.status,
             self.headers,
-            Box::pin(self.body.map_err(nanocode_http::layer::Error::from)),
+            Box::pin(self.body.map_err(layer::Error::from)),
         )
     }
 
-    pub(crate) fn take_events(&mut self) -> Option<Box<dyn nanocode_http::layer::EventHook>> {
+    pub(crate) fn take_events(&mut self) -> Option<Box<dyn EventHook>> {
         self.events.take()
     }
 
@@ -236,11 +224,11 @@ impl HttpResponse {
         self.body
     }
 
-    async fn bytes(self) -> Result<Vec<u8>, HttpError> {
+    pub(crate) async fn bytes(self) -> Result<Vec<u8>, HttpError> {
         self.body
-            .try_fold(Vec::new(), |mut bytes, chunk| async move {
-                bytes.extend(chunk);
-                Ok(bytes)
+            .try_fold(Vec::new(), |mut buf, chunk| async move {
+                buf.extend(chunk);
+                Ok(buf)
             })
             .await
     }

@@ -19,6 +19,21 @@ pub(crate) fn grammar_hint(syntax: &str, definition: &str) -> String {
     format!("Input grammar ({syntax}): {definition}")
 }
 
+pub(crate) fn custom_description(
+    description: Option<&str>,
+    format: Option<(&str, &str)>,
+) -> String {
+    let mut lines = Vec::with_capacity(3);
+    if let Some(d) = description.filter(|d| !d.is_empty()) {
+        lines.push(d.to_owned());
+    }
+    lines.push(CUSTOM_TOOL_HINT.to_owned());
+    if let Some((syntax, def)) = format.filter(|(_, def)| !def.is_empty()) {
+        lines.push(grammar_hint(syntax, def));
+    }
+    lines.join("\n")
+}
+
 pub(crate) fn function_item(item: &ResponseItem) -> Option<ResponseItem> {
     match item {
         ResponseItem::AdditionalTools { id, role, tools } if tools.iter().any(declares_custom) => {
@@ -80,9 +95,7 @@ fn declares_custom(tool: &ToolDefinition) -> bool {
     match tool {
         ToolDefinition::Custom { .. } => true,
         ToolDefinition::Namespace { tools, .. } => tools.iter().any(declares_custom),
-        ToolDefinition::Function { .. }
-        | ToolDefinition::ToolSearch { .. }
-        | ToolDefinition::WebSearch { .. } => false,
+        _ => false,
     }
 }
 
@@ -94,25 +107,19 @@ fn function_tool(tool: &ToolDefinition) -> ToolDefinition {
             defer_loading,
             asynchronous,
             format,
-        } => {
-            let mut lines = Vec::with_capacity(3);
-            if !description.is_empty() {
-                lines.push(description.to_string());
-            }
-            lines.push(CUSTOM_TOOL_HINT.to_owned());
-            if !format.definition.is_empty() {
-                lines.push(grammar_hint(&format.syntax, &format.definition));
-            }
-            ToolDefinition::Function {
-                name: name.clone(),
-                description: lines.join("\n").into(),
-                strict: false,
-                defer_loading: *defer_loading,
-                asynchronous: *asynchronous,
-                parameters: input_parameters().into(),
-                output_schema: None,
-            }
-        }
+        } => ToolDefinition::Function {
+            name: name.clone(),
+            description: custom_description(
+                Some(description),
+                Some((&format.syntax, &format.definition)),
+            )
+            .into(),
+            strict: false,
+            defer_loading: *defer_loading,
+            asynchronous: *asynchronous,
+            parameters: input_parameters().into(),
+            output_schema: None,
+        },
         ToolDefinition::Namespace {
             name,
             description,
@@ -122,9 +129,7 @@ fn function_tool(tool: &ToolDefinition) -> ToolDefinition {
             description: description.clone(),
             tools: tools.iter().map(function_tool).collect(),
         },
-        ToolDefinition::Function { .. }
-        | ToolDefinition::ToolSearch { .. }
-        | ToolDefinition::WebSearch { .. } => tool.clone(),
+        _ => tool.clone(),
     }
 }
 
@@ -167,9 +172,7 @@ impl FreeformCalls {
                         collect(tools, Some(name), child);
                     }
                 }
-                ToolDefinition::Function { .. }
-                | ToolDefinition::ToolSearch { .. }
-                | ToolDefinition::WebSearch { .. } => {}
+                _ => {}
             }
         }
         let mut tools = HashSet::new();
@@ -194,8 +197,7 @@ impl FreeformCalls {
             return None;
         }
         let mut event: Value = serde_json::from_str(text).ok()?;
-        let kind = event.get("type")?.as_str()?.to_owned();
-        match kind.as_str() {
+        match event.get("type")?.as_str()? {
             "response.output_item.added" => {
                 let output_index = event.get("output_index").and_then(Value::as_u64);
                 let item = event.get_mut("item")?;
@@ -229,32 +231,31 @@ impl FreeformCalls {
                 let call = self.streamed(&event)?;
                 let delta = call.push(event.get("delta").and_then(Value::as_str)?);
                 let call_id = call.call_id.clone();
-                let event = event.as_object_mut()?;
-                event.insert(
+                let obj = event.as_object_mut()?;
+                obj.insert(
                     "type".to_owned(),
                     json!("response.custom_tool_call_input.delta"),
                 );
-                event.insert("call_id".to_owned(), call_id);
-                event.insert("delta".to_owned(), Value::String(delta));
+                obj.insert("call_id".to_owned(), call_id);
+                obj.insert("delta".to_owned(), Value::String(delta));
             }
             "response.function_call_arguments.done" => {
                 let call = self.streamed(&event)?;
                 let call_id = call.call_id.clone();
                 let input = final_input(event.get("arguments").and_then(Value::as_str)?)?;
-                let event = event.as_object_mut()?;
-                event.insert(
+                let obj = event.as_object_mut()?;
+                obj.insert(
                     "type".to_owned(),
                     json!("response.custom_tool_call_input.done"),
                 );
-                event.insert("call_id".to_owned(), call_id);
-                event.remove("arguments");
-                event.insert("input".to_owned(), Value::String(input));
+                obj.insert("call_id".to_owned(), call_id);
+                obj.remove("arguments");
+                obj.insert("input".to_owned(), Value::String(input));
             }
             "response.completed" => {
                 let mut changed = false;
                 for item in event
-                    .get_mut("response")
-                    .and_then(|response| response.get_mut("output"))
+                    .pointer_mut("/response/output")
                     .and_then(Value::as_array_mut)?
                 {
                     if self.declared(item)
@@ -315,22 +316,22 @@ impl StreamedCall {
                 None => return decoded,
             },
         };
-        while let Some(character) = self.arguments[at..].chars().next() {
-            match character {
+        while let Some(c) = self.arguments[at..].chars().next() {
+            match c {
                 '"' => {
                     self.input = InputScan::Closed;
                     return decoded;
                 }
                 '\\' => {
-                    let Some((text, length)) = escape(&self.arguments[at..]) else {
+                    let Some((text, len)) = escape(&self.arguments[at..]) else {
                         break;
                     };
                     decoded.push_str(&text);
-                    at += length;
+                    at += len;
                 }
-                character => {
-                    decoded.push(character);
-                    at += character.len_utf8();
+                c => {
+                    decoded.push(c);
+                    at += c.len_utf8();
                 }
             }
         }
@@ -341,14 +342,16 @@ impl StreamedCall {
 
 fn input_start(arguments: &str) -> Option<usize> {
     let key = arguments.find("\"input\"")? + "\"input\"".len();
-    let rest = arguments[key..].trim_start().strip_prefix(':')?;
-    let rest = rest.trim_start().strip_prefix('"')?;
+    let rest = arguments[key..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
     Some(arguments.len() - rest.len())
 }
 
 fn escape(text: &str) -> Option<(String, usize)> {
-    let bytes = text.as_bytes();
-    let length = match bytes.get(1)? {
+    let len = match text.as_bytes().get(1)? {
         b'u' => {
             let unit = u16::from_str_radix(text.get(2..6)?, 16).ok()?;
             if (0xD800..0xDC00).contains(&unit) {
@@ -359,14 +362,13 @@ fn escape(text: &str) -> Option<(String, usize)> {
         }
         _ => 2,
     };
-    let escaped = text.get(..length)?;
-    let decoded = serde_json::from_str::<String>(&format!("\"{escaped}\"")).ok()?;
-    Some((decoded, length))
+    let decoded = serde_json::from_str::<String>(&format!("\"{}\"", text.get(..len)?)).ok()?;
+    Some((decoded, len))
 }
 
 pub(crate) fn final_input(arguments: &str) -> Option<String> {
     match serde_json::from_str::<Value>(arguments) {
-        Ok(Value::Object(mut arguments)) => match arguments.remove("input") {
+        Ok(Value::Object(mut map)) => match map.remove("input") {
             Some(Value::String(input)) => Some(input),
             _ => None,
         },
@@ -380,10 +382,10 @@ pub(crate) fn final_input(arguments: &str) -> Option<String> {
 }
 
 fn custom_call(item: &mut Value, input: String) {
-    if let Some(item) = item.as_object_mut() {
-        item.insert("type".to_owned(), json!("custom_tool_call"));
-        item.remove("arguments");
-        item.remove("encrypted_function_args");
-        item.insert("input".to_owned(), Value::String(input));
+    if let Some(obj) = item.as_object_mut() {
+        obj.insert("type".to_owned(), json!("custom_tool_call"));
+        obj.remove("arguments");
+        obj.remove("encrypted_function_args");
+        obj.insert("input".to_owned(), Value::String(input));
     }
 }

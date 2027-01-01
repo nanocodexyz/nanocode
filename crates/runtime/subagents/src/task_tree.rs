@@ -11,13 +11,9 @@ pub(super) fn unknown_agent(id: AgentId) -> std::io::Error {
 #[derive(Default)]
 pub(super) struct TaskTree {
     next_id: u64,
-    nodes: BTreeMap<AgentId, TaskNode>,
+    nodes: BTreeMap<AgentId, Option<AgentId>>,
     sessions: HashMap<String, AgentId>,
     children: HashMap<Option<AgentId>, BTreeSet<AgentId>>,
-}
-
-struct TaskNode {
-    parent: Option<AgentId>,
 }
 
 impl TaskTree {
@@ -29,11 +25,9 @@ impl TaskTree {
                 "unknown parent_agent_id {parent}"
             )));
         }
-
         Ok(AgentId::next(&mut self.next_id))
     }
 
-    /// Numbers new agents past `id`, which an earlier process already gave out.
     pub(super) fn reserve_past(&mut self, id: AgentId) {
         self.next_id = self.next_id.max(id.get());
     }
@@ -48,31 +42,25 @@ impl TaskTree {
         session_id: String,
         parent: Option<AgentId>,
     ) -> std::io::Result<()> {
-        if id.get() == 0 {
-            return Err(std::io::Error::other("agent ID must be greater than zero"));
-        }
-        if id.get() == u64::MAX {
-            return Err(std::io::Error::other(
-                "agent ID must be less than the maximum u64 value",
-            ));
-        }
-        if self.nodes.contains_key(&id) {
-            return Err(std::io::Error::other(format!("duplicate agent_id {id}")));
-        }
-        if self.sessions.contains_key(&session_id) {
-            return Err(std::io::Error::other(format!(
-                "duplicate subagent session ID {session_id}"
-            )));
-        }
-        if let Some(parent) = parent
+        let error = if id.get() == 0 {
+            Some("agent ID must be greater than zero".to_owned())
+        } else if id.get() == u64::MAX {
+            Some("agent ID must be less than the maximum u64 value".to_owned())
+        } else if self.nodes.contains_key(&id) {
+            Some(format!("duplicate agent_id {id}"))
+        } else if self.sessions.contains_key(&session_id) {
+            Some(format!("duplicate subagent session ID {session_id}"))
+        } else if let Some(parent) = parent
             && !self.nodes.contains_key(&parent)
         {
-            return Err(std::io::Error::other(format!(
-                "unknown parent agent {parent}"
-            )));
+            Some(format!("unknown parent agent {parent}"))
+        } else {
+            None
+        };
+        if let Some(message) = error {
+            return Err(std::io::Error::other(message));
         }
-
-        self.nodes.insert(id, TaskNode { parent });
+        self.nodes.insert(id, parent);
         self.sessions.insert(session_id, id);
         self.children.entry(parent).or_default().insert(id);
         self.next_id = self.next_id.max(id.get());
@@ -95,14 +83,13 @@ impl TaskTree {
     }
 
     pub(super) fn parent(&self, id: AgentId) -> Option<AgentId> {
-        self.nodes.get(&id).and_then(|node| node.parent)
+        self.nodes.get(&id).copied().flatten()
     }
 
     pub(super) fn authorize(&self, session_id: &str, id: AgentId) -> std::io::Result<()> {
         if !self.contains(id) {
             return Err(unknown_agent(id));
         }
-
         if let Some(caller) = self.agent_for_session(session_id)
             && !self.is_descendant(id, caller)
         {
@@ -110,7 +97,6 @@ impl TaskTree {
                 "agent {caller} may only manage its descendants"
             )));
         }
-
         Ok(())
     }
 
@@ -141,7 +127,6 @@ impl TaskTree {
         if !self.contains(id) {
             return Err(unknown_agent(id));
         }
-
         let mut order = Vec::new();
         self.append_subtree_postorder(id, &mut order);
         Ok(order)

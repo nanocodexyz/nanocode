@@ -1,43 +1,43 @@
-use crate::{ContentBlock, Message, Role};
+use crate::{ContentBlock, Message, Role, durability_rt::BlobUrl};
 use nanocode_agent_core::{
     NanocodeError, Result,
     input::{Prompt, PromptInput, PromptMessageRole, UserInput},
 };
-use crate::durability_rt::BlobUrl;
 #[cfg(not(nanocode_gates_only))]
 use nanocode_image::prepare_base64_images;
 use nanocode_sys::base64::STANDARD;
 use nanocode_tool_host::image::ImageHistory;
 use serde_json::json;
-
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
-
 const MAX_SOURCE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-
 const IMAGE_PATCH: u32 = 28;
 const MAX_CONTENT_ITEMS: usize = 100;
 const MAX_IMAGES: usize = 20;
 const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
-
 const MAX_DOCUMENT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_FILENAME_BYTES: usize = 255;
-
+pub(crate) const IMAGE_UNPROCESSABLE: &str =
+    "image content omitted because it could not be processed";
+const IMAGE_TOO_LARGE: &str =
+    "image content omitted because it exceeded the supported size limit; use a smaller image";
+pub(crate) const IMAGE_URL_UNSUPPORTED: &str =
+    "image content omitted because remote image URLs are not supported";
+pub(crate) const IMAGE_FILE_UNSUPPORTED: &str =
+    "image content omitted because Claude cannot use OpenAI image file references";
+pub(crate) const AUDIO_UNSUPPORTED: &str = "audio content omitted because Claude cannot use audio";
 fn invalid(message: impl Into<String>) -> NanocodeError {
     NanocodeError::InvalidRequest(message.into())
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ImageResolution {
     max_edge: u32,
     max_tokens: u32,
 }
-
 impl ImageResolution {
     const LARGEST: Self = Self {
         max_edge: 2576,
         max_tokens: 4784,
     };
-
     pub(crate) fn of(model: &str) -> Self {
         match model {
             "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-opus-5-5" | "claude-fable-5-5"
@@ -50,13 +50,11 @@ impl ImageResolution {
             },
         }
     }
-
     fn fits(self, width: u32, height: u32) -> bool {
         let (columns, rows) = (width.div_ceil(IMAGE_PATCH), height.div_ceil(IMAGE_PATCH));
         columns.max(rows) <= self.max_edge / IMAGE_PATCH
             && u64::from(columns) * u64::from(rows) <= u64::from(self.max_tokens)
     }
-
     #[cfg(not(nanocode_gates_only))]
     fn fit(self, width: u32, height: u32) -> (u32, u32) {
         if self.fits(width, height) {
@@ -66,29 +64,24 @@ impl ImageResolution {
             let (height, width) = self.fit(height, width);
             return (width, height);
         }
-        let aspect_ratio = f64::from(width) / f64::from(height);
-        let short_edge = |long_edge: u32| {
-            ((f64::from(long_edge) / aspect_ratio).round_ties_even() as u32).max(1)
-        };
-
+        let ratio = f64::from(width) / f64::from(height);
+        let short = |long: u32| ((f64::from(long) / ratio).round_ties_even() as u32).max(1);
         let (mut low, mut high) = (1, width);
         while low + 1 < high {
-            let middle = low.midpoint(high);
-            if self.fits(middle, short_edge(middle)) {
-                low = middle;
+            let mid = low.midpoint(high);
+            if self.fits(mid, short(mid)) {
+                low = mid;
             } else {
-                high = middle;
+                high = mid;
             }
         }
-        (low, short_edge(low))
+        (low, short(low))
     }
 }
-
 #[cfg(not(nanocode_gates_only))]
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     nanocode_image::dimensions(bytes)
 }
-
 #[cfg(nanocode_gates_only)]
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let be16 = |at: usize| {
@@ -145,17 +138,6 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     };
     (dimensions.0 > 0 && dimensions.1 > 0).then_some(dimensions)
 }
-
-pub(crate) const IMAGE_UNPROCESSABLE: &str =
-    "image content omitted because it could not be processed";
-const IMAGE_TOO_LARGE: &str =
-    "image content omitted because it exceeded the supported size limit; use a smaller image";
-pub(crate) const IMAGE_URL_UNSUPPORTED: &str =
-    "image content omitted because remote image URLs are not supported";
-pub(crate) const IMAGE_FILE_UNSUPPORTED: &str =
-    "image content omitted because Claude cannot use OpenAI image file references";
-pub(crate) const AUDIO_UNSUPPORTED: &str = "audio content omitted because Claude cannot use audio";
-
 #[cfg(nanocode_gates_only)]
 pub(crate) async fn prepare_base64(
     payload: &str,
@@ -169,7 +151,6 @@ pub(crate) async fn prepare_base64(
     }
     Ok((STANDARD.encode(&bytes), media_type))
 }
-
 #[cfg(not(nanocode_gates_only))]
 pub(crate) async fn prepare_base64(
     payload: &str,
@@ -179,9 +160,9 @@ pub(crate) async fn prepare_base64(
         .decode(payload)
         .ok()
         .and_then(|bytes| image_dimensions(&bytes))
-        .map_or(resolution.max_edge, |(width, height)| {
-            let (width, height) = resolution.fit(width, height);
-            width.max(height)
+        .map_or(resolution.max_edge, |(w, h)| {
+            let (w, h) = resolution.fit(w, h);
+            w.max(h)
         });
     let mut previous_len = usize::MAX;
     loop {
@@ -193,9 +174,8 @@ pub(crate) async fn prepare_base64(
             .decode(&data)
             .expect("prepared image data is base64");
         let next = match image_dimensions(&bytes) {
-            Some((width, height)) if !resolution.fits(width, height) => long_edge - 1,
+            Some((w, h)) if !resolution.fits(w, h) => long_edge - 1,
             _ if bytes.len() <= MAX_IMAGE_BYTES => return Ok((data, media_type)),
-
             _ if bytes.len() > previous_len / 10 * 9 => return Err(IMAGE_TOO_LARGE),
             _ => {
                 previous_len = bytes.len();
@@ -208,12 +188,10 @@ pub(crate) async fn prepare_base64(
         long_edge = next;
     }
 }
-
 fn is_data_url(url: &str) -> bool {
     url.get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
 }
-
 async fn prepare_image(
     image_url: String,
     resolution: ImageResolution,
@@ -221,14 +199,8 @@ async fn prepare_image(
     if !is_data_url(&image_url) {
         return Err(IMAGE_URL_UNSUPPORTED);
     }
-    let data = &image_url[5..];
-    let Some((header, payload)) = data.split_once(',') else {
-        return Err(IMAGE_UNPROCESSABLE);
-    };
-    if !header
-        .split(';')
-        .any(|parameter| parameter.eq_ignore_ascii_case("base64"))
-    {
+    let (header, payload) = image_url[5..].split_once(',').ok_or(IMAGE_UNPROCESSABLE)?;
+    if !header.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
         return Err(IMAGE_UNPROCESSABLE);
     }
     if payload.len() > MAX_SOURCE_IMAGE_BYTES.div_ceil(3) * 4 {
@@ -237,7 +209,6 @@ async fn prepare_image(
     let (data, media_type) = prepare_base64(payload, resolution).await?;
     Ok(format!("data:{media_type};base64,{data}"))
 }
-
 fn image_type(bytes: &[u8]) -> Result<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok("image/png")
@@ -253,7 +224,6 @@ fn image_type(bytes: &[u8]) -> Result<&'static str> {
         ))
     }
 }
-
 fn checked_data(data: &str, limit: usize) -> Result<(&str, &str, usize)> {
     let (header, data) = data
         .split_once(',')
@@ -261,10 +231,8 @@ fn checked_data(data: &str, limit: usize) -> Result<(&str, &str, usize)> {
     let media_type = header
         .strip_suffix(";base64")
         .ok_or_else(|| invalid("Claude image data URL must use base64"))?;
-    let size = checked_media(media_type, data, limit)?;
-    Ok((media_type, data, size))
+    Ok((media_type, data, checked_media(media_type, data, limit)?))
 }
-
 fn checked_media(media_type: &str, data: &str, limit: usize) -> Result<usize> {
     if !matches!(
         media_type,
@@ -283,7 +251,6 @@ fn checked_media(media_type: &str, data: &str, limit: usize) -> Result<usize> {
     }
     Ok(bytes.len())
 }
-
 pub(crate) fn archival_image(prompt: &Prompt) -> bool {
     let PromptInput::Content(items) = &prompt.instruction else {
         return false;
@@ -291,9 +258,7 @@ pub(crate) fn archival_image(prompt: &Prompt) -> bool {
     if !prompt.transcript().is_empty() || items.len() > MAX_CONTENT_ITEMS {
         return false;
     }
-    let mut found = false;
-    let mut images = 0;
-    let mut remaining = MAX_TOTAL_BYTES;
+    let (mut found, mut images, mut remaining) = (false, 0, MAX_TOTAL_BYTES);
     for item in items {
         match item {
             UserInput::Text { .. } => {}
@@ -316,15 +281,13 @@ pub(crate) fn archival_image(prompt: &Prompt) -> bool {
     }
     found
 }
-
 pub(crate) fn independent_context(messages: &[Message]) -> bool {
-    let mut images = 0;
-    let mut remaining = MAX_TOTAL_BYTES;
+    let (mut images, mut remaining) = (0, MAX_TOTAL_BYTES);
     !messages.is_empty()
-        && messages.iter().all(|message| {
-            message.role == Role::User
-                && !message.content.is_empty()
-                && message.content.iter().all(|block| match block {
+        && messages.iter().all(|m| {
+            m.role == Role::User
+                && !m.content.is_empty()
+                && m.content.iter().all(|block| match block {
                     ContentBlock::Text { .. } => true,
                     ContentBlock::Image { source, .. }
                         if images < MAX_IMAGES && source["type"] == "base64" =>
@@ -349,7 +312,6 @@ pub(crate) fn independent_context(messages: &[Message]) -> bool {
                 })
         })
 }
-
 pub(crate) fn image_source(value: &str) -> Result<(serde_json::Value, usize)> {
     if BlobUrl::is_blob_url(value) {
         return Ok((json!({"type":"url","url":value}), 0));
@@ -359,38 +321,35 @@ pub(crate) fn image_source(value: &str) -> Result<(serde_json::Value, usize)> {
             return Err(invalid("Claude image exceeds 5 MiB"));
         }
         let (media_type, data, size) = checked_data(data, MAX_IMAGE_BYTES)?;
-        Ok((
+        return Ok((
             json!({"type":"base64","media_type":media_type,"data":data}),
             size,
-        ))
-    } else {
-        if value
-            .bytes()
-            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-        {
-            return Err(invalid(
-                "Claude image URL must not contain whitespace or control characters",
-            ));
-        }
-        if value.len() > 8192 {
-            return Err(invalid("Claude image URL exceeds 8192 bytes"));
-        }
-        let url =
-            nanocode_url::Url::parse(value).map_err(|_| invalid("invalid Claude image URL"))?;
-        if url.scheme() != "https"
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(invalid(
-                "Claude image URL must use HTTPS without credentials or a fragment",
-            ));
-        }
-        Ok((json!({"type":"url","url":value}), value.len()))
+        ));
     }
+    if value
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(invalid(
+            "Claude image URL must not contain whitespace or control characters",
+        ));
+    }
+    if value.len() > 8192 {
+        return Err(invalid("Claude image URL exceeds 8192 bytes"));
+    }
+    let url = nanocode_url::Url::parse(value).map_err(|_| invalid("invalid Claude image URL"))?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid(
+            "Claude image URL must use HTTPS without credentials or a fragment",
+        ));
+    }
+    Ok((json!({"type":"url","url":value}), value.len()))
 }
-
 pub(crate) fn document_block(
     file_data: &str,
     filename: Option<&str>,
@@ -400,7 +359,7 @@ pub(crate) fn document_block(
     }
     let (header, data) = file_data
         .strip_prefix("data:")
-        .and_then(|value| value.split_once(','))
+        .and_then(|v| v.split_once(','))
         .ok_or_else(|| invalid("Claude documents require a base64 data URL"))?;
     let media_type = header
         .strip_suffix(";base64")
@@ -449,17 +408,17 @@ pub(crate) fn document_block(
     }
     Ok((ContentBlock::Document { source, extra }, bytes.len()))
 }
-
 #[cfg(not(target_family = "wasm"))]
 fn local_image(path: &std::path::Path) -> std::result::Result<String, &'static str> {
     use std::io::Read as _;
     const NOT_A_FILE: &str = "is not a regular file of at most 64 MiB";
     const UNREADABLE: &str = "could not be read";
-
-    let metadata = std::fs::metadata(path).map_err(|_| UNREADABLE)?;
-    if !metadata.is_file() || metadata.len() > MAX_SOURCE_IMAGE_BYTES as u64 {
-        return Err(NOT_A_FILE);
-    }
+    let check_meta = |m: std::fs::Metadata| {
+        (m.is_file() && m.len() <= MAX_SOURCE_IMAGE_BYTES as u64)
+            .then_some(())
+            .ok_or(NOT_A_FILE)
+    };
+    check_meta(std::fs::metadata(path).map_err(|_| UNREADABLE)?)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -468,10 +427,7 @@ fn local_image(path: &std::path::Path) -> std::result::Result<String, &'static s
         options.custom_flags(nanocode_sys::libc::O_NONBLOCK);
     }
     let file = options.open(path).map_err(|_| UNREADABLE)?;
-    let metadata = file.metadata().map_err(|_| UNREADABLE)?;
-    if !metadata.is_file() || metadata.len() > MAX_SOURCE_IMAGE_BYTES as u64 {
-        return Err(NOT_A_FILE);
-    }
+    check_meta(file.metadata().map_err(|_| UNREADABLE)?)?;
     let mut bytes = Vec::new();
     file.take(MAX_SOURCE_IMAGE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -484,12 +440,10 @@ fn local_image(path: &std::path::Path) -> std::result::Result<String, &'static s
         STANDARD.encode(bytes)
     ))
 }
-
 #[cfg(target_family = "wasm")]
 const fn local_image(_path: &std::path::Path) -> std::result::Result<String, &'static str> {
     Err("requires a native filesystem")
 }
-
 fn fits_image_limit(url: &str) -> bool {
     const {
         assert!(MAX_IMAGE_BYTES % 3 == 2);
@@ -501,12 +455,11 @@ fn fits_image_limit(url: &str) -> bool {
     if url.len() > ENCODED_LIMIT + 64 {
         return false;
     }
-    let Some((_, payload)) = url.get(5..).and_then(|data| data.split_once(',')) else {
+    let Some((_, payload)) = url.get(5..).and_then(|d| d.split_once(',')) else {
         return true;
     };
     payload.len() < ENCODED_LIMIT || (payload.len() == ENCODED_LIMIT && payload.ends_with('='))
 }
-
 pub(crate) async fn bound_images(prompt: &mut Prompt, resolution: ImageResolution) {
     let PromptInput::Content(items) = &mut prompt.instruction else {
         return;
@@ -527,7 +480,6 @@ pub(crate) async fn bound_images(prompt: &mut Prompt, resolution: ImageResolutio
         }
     }
 }
-
 pub(crate) async fn freeze(
     mut prompt: Prompt,
     resolution: ImageResolution,
@@ -589,10 +541,10 @@ pub(crate) async fn freeze(
                     UserInput::Image { image_url, detail }
                 }
                 Err(note) => UserInput::Text {
-                    text: match local {
-                        Some(path) => format!("{note} (local image at `{path}`)"),
-                        None => note.into(),
-                    },
+                    text: local.map_or_else(
+                        || note.into(),
+                        |path| format!("{note} (local image at `{path}`)"),
+                    ),
                 },
             };
         }
@@ -600,21 +552,20 @@ pub(crate) async fn freeze(
     messages(&prompt)?;
     Ok(prompt)
 }
-
 fn check_cardinality(items: &[UserInput]) -> Result<()> {
     if items.len() > MAX_CONTENT_ITEMS {
         return Err(invalid("Claude prompt exceeds 100 content items"));
     }
-    let images = items
+    if items
         .iter()
-        .filter(|item| matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. }))
-        .count();
-    if images > MAX_IMAGES {
+        .filter(|i| matches!(i, UserInput::Image { .. } | UserInput::LocalImage { .. }))
+        .count()
+        > MAX_IMAGES
+    {
         return Err(invalid("Claude prompt exceeds 20 images"));
     }
     Ok(())
 }
-
 pub(crate) fn validate_recorded(prompt: &Prompt) -> Result<()> {
     if let PromptInput::Content(items) = &prompt.instruction {
         check_cardinality(items)?;
@@ -627,27 +578,22 @@ pub(crate) fn validate_recorded(prompt: &Prompt) -> Result<()> {
     }
     Ok(())
 }
-
 pub(crate) fn messages(prompt: &Prompt) -> Result<Vec<Message>> {
     render_messages(prompt, false)
 }
-
 pub(crate) fn recorded_messages(prompt: &Prompt) -> Result<Vec<Message>> {
     render_messages(prompt, true)
 }
-
 fn render_messages(prompt: &Prompt, local_placeholder: bool) -> Result<Vec<Message>> {
     let mut messages = prompt
         .transcript()
         .iter()
         .map(|item| {
-            Message::text(
-                match item.role() {
-                    PromptMessageRole::User => Role::User,
-                    PromptMessageRole::Assistant => Role::Assistant,
-                },
-                item.content(),
-            )
+            let role = match item.role() {
+                PromptMessageRole::User => Role::User,
+                PromptMessageRole::Assistant => Role::Assistant,
+            };
+            Message::text(role, item.content())
         })
         .collect::<Vec<_>>();
     let content = match &prompt.instruction {
@@ -656,8 +602,7 @@ fn render_messages(prompt: &Prompt, local_placeholder: bool) -> Result<Vec<Messa
             if items.len() > MAX_CONTENT_ITEMS {
                 return Err(invalid("Claude prompt exceeds 100 content items"));
             }
-            let mut images = 0;
-            let mut bytes = 0;
+            let (mut images, mut bytes) = (0, 0);
             let mut content = Vec::with_capacity(items.len());
             for item in items {
                 content.push(match item {
@@ -666,7 +611,9 @@ fn render_messages(prompt: &Prompt, local_placeholder: bool) -> Result<Vec<Messa
                         images += 1;
                         let (source, size) = image_source(image_url)?;
                         bytes += size;
-                        if images > MAX_IMAGES || bytes > MAX_TOTAL_BYTES { return Err(invalid("Claude prompt exceeds 20 images or 20 MiB of media data")); }
+                        if images > MAX_IMAGES || bytes > MAX_TOTAL_BYTES {
+                            return Err(invalid("Claude prompt exceeds 20 images or 20 MiB of media data"));
+                        }
                         ContentBlock::Image { source, extra: Default::default() }
                     }
                     UserInput::File { file_data, filename } => {
@@ -693,7 +640,6 @@ fn render_messages(prompt: &Prompt, local_placeholder: bool) -> Result<Vec<Messa
     });
     Ok(messages)
 }
-
 pub(crate) async fn freeze_admitted(
     prompt: Prompt,
     policy: &dyn crate::execution::ClaudeExecutionPolicy,
@@ -701,23 +647,22 @@ pub(crate) async fn freeze_admitted(
     resolution: ImageResolution,
     images: &ImageHistory,
 ) -> Result<(Prompt, ImageResolution)> {
-    let has_local = matches!(&prompt.instruction, PromptInput::Content(items) if items.iter().any(|item| matches!(item, UserInput::LocalImage { .. })));
+    let has_local = matches!(&prompt.instruction, PromptInput::Content(items) if items.iter().any(|i| matches!(i, UserInput::LocalImage { .. })));
     if !has_local {
         let resolution = policy
             .continuation_model(id.into())
             .await?
-            .map_or(resolution, |model| ImageResolution::of(&model));
+            .map_or(resolution, |m| ImageResolution::of(&m));
         return Ok((freeze(prompt, resolution, images).await?, resolution));
     }
     let continuation = policy.continuation(id.into()).await?;
     let resolution = continuation
         .as_ref()
-        .and_then(|cursor| cursor["template"]["model"].as_str())
+        .and_then(|c| c["template"]["model"].as_str())
         .map_or(resolution, ImageResolution::of);
-
     if let Some(cursor) = continuation {
         let frozen: Prompt = serde_json::from_value(
-            cursor.get("frozen_prompt").filter(|value| !value.is_null()).cloned()
+            cursor.get("frozen_prompt").filter(|v| !v.is_null()).cloned()
                 .ok_or_else(|| invalid("Claude media recovery is missing its frozen prompt; local files were not reopened"))?
         ).map_err(|_| invalid("invalid frozen Claude prompt continuation"))?;
         messages(&frozen)?;

@@ -9,7 +9,7 @@ struct CurrentExecution {
     workspace: String,
     canonical_context: ResponseItem,
     #[serde(default)]
-    client_authored: std::collections::BTreeSet<String>,
+    client_authored: BTreeSet<String>,
     context_baseline: ContextBaseline,
     #[serde(default)]
     reasoning: crate::reasoning::ReasoningState,
@@ -39,82 +39,60 @@ struct CurrentExecution {
     force_compaction: bool,
     #[serde(default, skip_serializing_if = "TurnCompaction::is_default")]
     turn_compaction: TurnCompaction,
-    tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
+    tool_call_indices: BTreeMap<Box<str>, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_response_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     delta_start: usize,
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if passes field references"
-)]
-const fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
-
-fn prefix_has_code_mode_tools(prefix: &[ResponseItem]) -> bool {
-    prefix.iter().any(|item| match item {
-        ResponseItem::AdditionalTools { tools, .. } => tools.iter().any(|tool| {
-            matches!(
-                tool,
-                ToolDefinition::Custom { name, .. } | ToolDefinition::Function { name, .. }
-                    if name.as_ref() == "exec"
-            )
-        }),
-        _ => false,
-    })
+#[expect(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 mod stored_stats {
+    use super::RunStats;
     use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer, de, ser};
     use serde_json::Value;
 
-    use super::RunStats;
-
-    pub(super) fn serialize<S: Serializer>(
-        stats: &RunStats,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(stats).map_err(ser::Error::custom)?;
-        prune(&mut value);
-        value.serialize(serializer)
+    pub(super) fn serialize<S: Serializer>(stats: &RunStats, s: S) -> Result<S::Ok, S::Error> {
+        let mut v = serde_json::to_value(stats).map_err(ser::Error::custom)?;
+        prune(&mut v);
+        v.serialize(s)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<RunStats, D::Error> {
-        let mut stats = serde_json::to_value(RunStats::default()).map_err(de::Error::custom)?;
-        merge(&mut stats, Value::deserialize(deserializer)?);
-        serde_json::from_value(stats).map_err(de::Error::custom)
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<RunStats, D::Error> {
+        let mut base = serde_json::to_value(RunStats::default()).map_err(de::Error::custom)?;
+        merge(&mut base, Value::deserialize(d)?);
+        serde_json::from_value(base).map_err(de::Error::custom)
     }
 
-    fn prune(value: &mut Value) -> bool {
-        match value {
+    fn prune(v: &mut Value) -> bool {
+        match v {
             Value::Null => true,
-            Value::Number(number) => number.as_f64() == Some(0.0),
-            Value::Object(fields) => {
-                fields.retain(|_, field| !prune(field));
-                fields.is_empty()
+            Value::Number(n) => n.as_f64() == Some(0.0),
+            Value::Object(m) => {
+                m.retain(|_, f| !prune(f));
+                m.is_empty()
             }
-            Value::Bool(_) | Value::String(_) | Value::Array(_) => false,
+            _ => false,
         }
     }
 
     fn merge(base: &mut Value, overlay: Value) {
         match (base, overlay) {
-            (Value::Object(base), Value::Object(overlay)) => {
-                for (key, value) in overlay {
-                    match base.get_mut(&key) {
-                        Some(field) => merge(field, value),
+            (Value::Object(b), Value::Object(o)) => {
+                for (k, v) in o {
+                    match b.get_mut(&k) {
+                        Some(field) => merge(field, v),
                         None => {
-                            base.insert(key, value);
+                            b.insert(k, v);
                         }
                     }
                 }
             }
-            (base, overlay) => *base = overlay,
+            (b, o) => *b = o,
         }
     }
 }
@@ -136,17 +114,11 @@ impl ModelRun {
         let Some(steps) = &self.execution_steps else {
             return Ok(None);
         };
-        if steps
-            .facts()
-            .is_some_and(crate::durability::CodexFacts::keeps_only_facts)
-        {
+        if let Some(facts) = steps.facts().filter(|f| f.keeps_only_facts()) {
             if !steps.resumes_from_facts().await? {
                 return Ok(None);
             }
-            let unprepared = match steps.facts() {
-                Some(facts) => facts.read(crate::durability::CodexFold::unprepared).await?,
-                None => false,
-            };
+            let unprepared = facts.read(crate::durability::CodexFold::unprepared).await?;
             let mut session = self.session.take().ok_or_else(|| {
                 NanocodeError::InvalidExecutionPolicy(
                     "a facts-only Codex turn resumed without the session its facts rebuilt".into(),
@@ -163,7 +135,8 @@ impl ModelRun {
             }
             return Ok(Some((session, ExecutionPhase::Generate)));
         }
-        let Some((mut saved, history, prefix)) = steps.continuation::<CurrentExecution>().await?
+        let Some((mut saved, mut history, mut prefix)) =
+            steps.continuation::<CurrentExecution>().await?
         else {
             return Ok(None);
         };
@@ -175,117 +148,90 @@ impl ModelRun {
         saved.reasoning.validate(&history)?;
         let mut session = self.empty_session(Some(&saved.workspace))?;
         session.validate_workspace(requested_workspace)?;
-        let restored_model = saved
+        let restored_model: Model = saved
             .model
-            .parse::<crate::Model>()
+            .parse()
             .map_err(NanocodeError::InvalidExecutionPolicy)?;
-        let mut prefix_changed = false;
-        let mut history_changed = false;
-        let (history, prefix) = if session.tools.is_code_only() {
-            let mut history = history;
+        let reasoning_mode: crate::ReasoningMode = saved
+            .reasoning_mode
+            .parse()
+            .map_err(NanocodeError::InvalidExecutionPolicy)?;
+        let (mut prefix_changed, mut history_changed) = (false, false);
+        if session.tools.is_code_only() {
             history_changed = clear_code_only_schemas(&mut history);
-
-            let mut prefix = prefix;
-            let preserve_saved_tools =
-                !crate::sim::mutated(crate::sim::Mutation::LegacyRestoreSplicesLiveTools)
-                    && prefix_has_code_mode_tools(&prefix);
-            if !preserve_saved_tools {
-                let tools_at = prefix
+            let has_exec = prefix.iter().any(|i| {
+                matches!(i, ResponseItem::AdditionalTools { tools, .. } if tools.iter().any(|t| {
+                    matches!(t, ToolDefinition::Custom { name, .. } | ToolDefinition::Function { name, .. } if name.as_ref() == "exec")
+                }))
+            });
+            if mutated(Mutation::LegacyRestoreSplicesLiveTools) || !has_exec {
+                let at = prefix
                     .iter()
-                    .position(|item| matches!(item, ResponseItem::AdditionalTools { .. }))
+                    .position(|i| matches!(i, ResponseItem::AdditionalTools { .. }))
                     .unwrap_or(prefix.len());
-                prefix.retain(|item| !matches!(item, ResponseItem::AdditionalTools { .. }));
+                prefix.retain(|i| !matches!(i, ResponseItem::AdditionalTools { .. }));
                 clear_code_only_schemas(&mut prefix);
-                let current_tools =
-                    if crate::sim::mutated(crate::sim::Mutation::LegacyRestoreSplicesLiveTools) {
-                        session
-                            .factory
-                            .profile()
-                            .prefix()
-                            .iter()
-                            .filter(|item| matches!(item, ResponseItem::AdditionalTools { .. }))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    } else {
-                        let tool_specs = model_tools(
-                            &session.tools,
-                            &self.config,
-                            restored_model,
-                            &self.provider_session_id,
-                        );
-                        request_profile(
-                            &self.provider_session_id,
-                            &saved.prompt_cache_key,
-                            tool_specs,
-                            &self.config.base_system_prompt(),
-                            restored_model,
-                            self.config.lean_custom_tool_arguments,
-                            self.config.headless_tuning(),
-                        )?
-                        .shared_prefix()
-                        .iter()
-                        .filter(|item| matches!(item, ResponseItem::AdditionalTools { .. }))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                    };
-                prefix.splice(tools_at..tools_at, current_tools);
+                let src = if mutated(Mutation::LegacyRestoreSplicesLiveTools) {
+                    session.factory.profile().shared_prefix()
+                } else {
+                    default_request_prefix(
+                        &session.tools,
+                        &self.config,
+                        restored_model,
+                        &self.provider_session_id,
+                        &saved.prompt_cache_key,
+                    )?
+                };
+                prefix.splice(
+                    at..at,
+                    src.iter()
+                        .filter(|i| matches!(i, ResponseItem::AdditionalTools { .. }))
+                        .cloned(),
+                );
                 prefix_changed = true;
             }
-            (history, prefix)
-        } else {
-            (history, prefix)
-        };
+        }
         self.model = restored_model;
         self.thinking = saved.effort;
         self.service_tier = saved.service_tier;
-        let config = Arc::make_mut(&mut self.config);
-        config.reasoning_mode = saved
-            .reasoning_mode
-            .parse::<crate::ReasoningMode>()
-            .map_err(NanocodeError::InvalidExecutionPolicy)?;
-        config.model_id_prefix = saved.model_id_prefix.clone().map(Arc::from);
-        config.store_responses = saved.store_responses;
-        config.context_window_tokens = saved.context_window_tokens;
-        self.turn_compaction = saved.turn_compaction;
-        self.instruction_revision = saved.instruction_revision;
+        let cfg = Arc::make_mut(&mut self.config);
+        cfg.reasoning_mode = reasoning_mode;
+        cfg.model_id_prefix = saved.model_id_prefix.clone().map(Arc::from);
+        cfg.store_responses = saved.store_responses;
+        cfg.context_window_tokens = saved.context_window_tokens;
+        self.x.turn_compaction = saved.turn_compaction;
+        self.x.instruction_revision = saved.instruction_revision;
         session.factory = session
             .factory
             .with_request_content(
                 saved.prompt_cache_key,
                 prefix.into(),
                 saved.model_id_prefix,
-                saved
-                    .reasoning_mode
-                    .parse::<crate::ReasoningMode>()
-                    .map_err(NanocodeError::InvalidExecutionPolicy)?,
+                reasoning_mode,
                 saved.store_responses,
             )
             .for_logical_turn(logical_turn);
-        let restored_continuation =
-            (!prefix_changed && !history_changed && self.config.store_responses)
-                .then(|| {
-                    saved
-                        .previous_response_id
-                        .as_deref()
-                        .map(|id| (id, saved.delta_start))
-                })
-                .flatten();
+        let cont = (!prefix_changed && !history_changed && self.config.store_responses)
+            .then(|| {
+                saved
+                    .previous_response_id
+                    .as_deref()
+                    .map(|id| (id, saved.delta_start))
+            })
+            .flatten();
         session.conversation = if history.is_empty() && saved.phase == ExecutionPhase::Compact {
             ConversationState::empty(saved.canonical_context)
         } else {
-            ConversationState::resume(
+            ConversationState::finish_resume(
                 saved.canonical_context,
-                history,
-                None,
-                restored_continuation,
+                cont,
                 Some(self.continuation_policy()),
+                |init| ManagedSessionState::resume_loaded_with_continuation(history, None, init),
             )?
         };
-        session
-            .conversation
-            .managed
-            .restore_client_authored(saved.client_authored);
-        session.conversation.managed.restore_context_usage(
+        let m = &mut session.conversation.managed;
+        m.restore_client_authored(saved.client_authored);
+        m.restore_context_usage(
             saved.context_usage.as_ref(),
             saved.server_reasoning_included,
             saved.context_usage_is_estimate,
@@ -295,18 +241,10 @@ impl ModelRun {
         session
             .conversation
             .prepare_request_policy(self.continuation_policy());
-        if restored_continuation.is_none() {
-            session.conversation.reset_for_full_request();
+        if cont.is_none() {
+            session.conversation.managed.reset_for_full_request();
         }
-        session.preserve_inherited_delta =
-            !crate::sim::mutated(crate::sim::Mutation::ResumedDeltaCleared)
-                && session
-                    .conversation
-                    .managed
-                    .previous_response_id()
-                    .is_some()
-                && session.conversation.managed.delta_start()
-                    < session.conversation.managed.history().len();
+        session.preserve_inherited_delta = preserve_inherited_delta(&session.conversation.managed);
         session.context = ContextState::new(
             self.context_source
                 .project_instructions(&saved.workspace)
@@ -322,11 +260,12 @@ impl ModelRun {
             UsageCost::restored(saved.warmup_reported, saved.warmup_cost);
         self.stats = saved.stats;
         if let Some(origin) = saved.operation_started_at {
-            self.elapsed_before_attempt = self
+            self.x.elapsed_before_attempt = self
+                .x
                 .operation_started_at
-                .and_then(|started_at| started_at.checked_sub(origin))
+                .and_then(|s| s.checked_sub(origin))
                 .unwrap_or_default();
-            self.operation_started_at = Some(origin);
+            self.x.operation_started_at = Some(origin);
         }
         self.tool_call_indices = saved.tool_call_indices;
         self.active_tools
@@ -341,20 +280,18 @@ impl ModelRun {
         configured: (Arc<ModelConfig>, Model),
         logical_turn: u64,
     ) -> Result<()> {
-        let recovered_settings = !Arc::ptr_eq(&self.config, &configured.0);
-        self.config = configured.0;
-        self.model = configured.1;
-        if !recovered_settings {
+        let changed = !Arc::ptr_eq(&self.config, &configured.0);
+        (self.config, self.model) = configured;
+        if !changed {
             return Ok(());
         }
-
         if let Some(mut session) = self.session.take() {
-            let current = self.attempt_factory(&session.tools)?;
+            let cur = self.attempt_factory(&session.tools)?;
             session.factory = session
                 .factory
                 .with_request_content(
-                    current.profile().prompt_cache_key().to_owned(),
-                    current.profile().shared_prefix(),
+                    cur.profile().prompt_cache_key().to_owned(),
+                    cur.profile().shared_prefix(),
                     self.config.model_id_prefix.as_deref().map(str::to_owned),
                     self.config.reasoning_mode,
                     self.config.store_responses,
@@ -367,8 +304,8 @@ impl ModelRun {
 
     pub(super) fn record_transport(&mut self) {
         self.stats
-            .apply_transport(self.transport_stats.since(self.transport_baseline));
-        self.transport_baseline = self.transport_stats.snapshot();
+            .apply_transport(self.transport_stats.since(self.x.transport_baseline));
+        self.x.transport_baseline = self.transport_stats.snapshot();
     }
 
     pub(super) async fn retain_execution(
@@ -385,7 +322,7 @@ impl ModelRun {
         &mut self,
         session: &mut ModelSessionState,
         call_index: u32,
-    ) -> Result<Option<crate::agent::ExecutionStep<RecordedModelResult>>> {
+    ) -> Result<Option<ExecutionStep<RecordedModelResult>>> {
         self.retain_then_begin(
             session,
             ExecutionPhase::Generate,
@@ -399,24 +336,26 @@ impl ModelRun {
         session: &mut ModelSessionState,
         phase: ExecutionPhase,
         next_step: Option<(String, &str)>,
-    ) -> Result<Option<crate::agent::ExecutionStep<O>>> {
-        session.conversation.commit_tail();
+    ) -> Result<Option<ExecutionStep<O>>> {
+        session.conversation.managed.commit_tail();
         if self.execution_steps.is_none() {
             return Ok(None);
         }
         self.record_transport();
         let steps = self.execution_steps.as_ref().expect("durable execution");
+        let m = &session.conversation.managed;
+        let (ctx_usage, server_reasoning) = m.context_usage();
         let saved = CurrentExecution {
             phase,
-            instruction_revision: self.instruction_revision,
+            instruction_revision: self.x.instruction_revision,
             workspace: session.workspace.clone(),
             canonical_context: (*session.conversation.canonical_context).clone(),
-            client_authored: session.conversation.managed.client_authored().clone(),
+            client_authored: m.client_authored().clone(),
             context_baseline: session.context.baseline(),
             reasoning: session.conversation.reasoning.clone(),
-            context_usage: session.conversation.managed.context_usage().0.cloned(),
-            server_reasoning_included: session.conversation.managed.context_usage().1,
-            context_usage_is_estimate: session.conversation.managed.context_usage_is_estimate(),
+            context_usage: ctx_usage.cloned(),
+            server_reasoning_included: server_reasoning,
+            context_usage_is_estimate: m.context_usage_is_estimate(),
             prompt_cache_key: session.factory.profile().prompt_cache_key().to_owned(),
             model: self.model.as_str().to_owned(),
             effort: self.thinking,
@@ -425,38 +364,30 @@ impl ModelRun {
             model_id_prefix: self.config.model_id_prefix.as_deref().map(str::to_owned),
             store_responses: self.config.store_responses,
             stats: self.stats.clone(),
-            operation_started_at: self.operation_started_at,
+            operation_started_at: self.x.operation_started_at,
             usage_reported: self.stats.usage.cost.reported(),
             usage_cost: self.stats.usage.cost.estimated().cloned(),
             warmup_reported: self.stats.warmup_usage.cost.reported(),
             warmup_cost: self.stats.warmup_usage.cost.estimated().cloned(),
             context_window_tokens: self.config.context_window_tokens,
             force_compaction: session.conversation.force_compaction,
-            turn_compaction: self.turn_compaction,
+            turn_compaction: self.x.turn_compaction,
             tool_call_indices: self.tool_call_indices.clone(),
-            previous_response_id: session
-                .conversation
-                .managed
-                .previous_response_id()
-                .map(str::to_owned),
-            delta_start: session.conversation.managed.delta_start(),
+            previous_response_id: m.previous_response_id().map(str::to_owned),
+            delta_start: m.delta_start(),
         };
+        let history = m.shared_history();
+        let prefix = session.factory.profile().shared_prefix();
         if phase == ExecutionPhase::PrepareTurn && next_step.is_none() {
-            steps
-                .advance_deferred(
-                    &saved,
-                    session.conversation.shared_history(),
-                    session.factory.profile().shared_prefix(),
-                )
-                .await?;
+            steps.advance_deferred(&saved, history, prefix).await?;
             return Ok(None);
         }
         steps
             .advance(
                 &saved,
-                session.conversation.shared_history(),
-                session.factory.profile().shared_prefix(),
-                next_step.map(|(step_id, kind)| (step_id, kind, &())),
+                history,
+                prefix,
+                next_step.map(|(id, k)| (id, k, &())),
             )
             .await
     }

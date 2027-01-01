@@ -6,26 +6,36 @@ use std::{
     },
 };
 
-use nanocode_sync::{Slot, Swap, SwapOption};
-
 use nanocode_agent_core::{
-    ExecutionPolicyDisposition, NanocodeError, Result as AgentResult, SteerReceiptStatus,
+    Agent, AgentEvents, BackendRequest, ExecutionPolicyDisposition, NanocodeError,
+    Result as AgentResult, SteerReceiptStatus, backend::BackendFuture,
 };
 use nanocode_durability::{
-    Admission, BeginStep, Branches, DurableAgentExt, DurableOwner, DurableSession, EncodedPayload,
-    InitialAcquisition, InitialSettings, JournalClaim, JournalSeed, OperationStatus, OwnerWrite,
-    SessionRecord, SharedStore, StepRecovery, agent_error,
+    Admission, BeginStep, Branches, CheckpointFormat, DurableAgentExt, DurableBackendRegistration,
+    DurableOwner, DurableSession, EncodedPayload, Error, FactLog, InitialAcquisition,
+    InitialSettings, JournalClaim, JournalSeed, MemoryStore, OperationStatus, OwnerWrite,
+    SessionRecord, SharedStore, StepRecovery, agent_error, agent_store_error,
+    facts::{Base, Fact},
 };
+use nanocode_platform::MaybeSend;
+use nanocode_sync::{OnceCell, Slot, Swap, SwapOption};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
-    CodexBuilder,
-    client::responses::{ResponseHistory, ResponseItem},
+    CodexBuilder, OpenAi,
+    client::{
+        __private::ResponsesServiceFactory,
+        ResponseError,
+        responses::{ResponseHistory, ResponseItem},
+        tower::{ResponsesAttempt, ResponsesServiceResponse, Service},
+    },
     execution::{
         ExecutionAdmission, ExecutionContinuation, ExecutionFuture, ExecutionOutput,
         ExecutionPolicy, ExecutionSteer, ExecutionStepAdmission, IdentifiedExecutionSteer,
+        InitialSettings as ExecInitialSettings,
     },
     session::{SessionId, SessionSnapshot},
+    sim::{Mutation, mutated},
 };
 
 mod context;
@@ -34,19 +44,104 @@ mod facts;
 mod facts_only;
 mod fold;
 mod format;
-mod registration;
-mod session;
-mod steers;
 
+pub use context::DurableSessionExt;
 pub use extract::CodexExtract;
 pub use facts::CodexFacts;
 pub(crate) use facts_only::{FactsOpened, InitialFacts, open_child};
 pub(crate) use fold::SteerReceipt;
+#[doc(hidden)]
+pub use fold::check_rendered_and_notify_fold;
 pub use fold::{CodexDecision, CodexFold, Settings};
 pub use format::CodexCheckpointFormat;
-pub use session::DurableSessionExt;
 
 const MAINTENANCE_KINDS: &[&str] = &["standalone_compaction"];
+
+type Fut<'a, T> = ExecutionFuture<'a, AgentResult<T>>;
+
+fn with_default_session_id<F>(mut builder: CodexBuilder<F>, state_id: &str) -> CodexBuilder<F> {
+    if builder.explicit_session_id().is_none()
+        && let Ok(session_id) = state_id.parse::<SessionId>()
+    {
+        builder = builder.session_id(session_id);
+    }
+    builder
+}
+
+async fn open_scratch(state_id: String) -> AgentResult<DurableSession> {
+    DurableSession::open_scratch(MemoryStore::owned().map_err(agent_error)?, state_id, None)
+        .await
+        .map_err(agent_error)
+}
+
+async fn open_facts_log(
+    state: &DurableSession,
+    state_id: &str,
+    snapshot: Option<&SessionSnapshot>,
+    payload: Option<(&DurableOwner, &EncodedPayload)>,
+) -> AgentResult<Option<CodexFacts>> {
+    let Some(log) = state.facts() else {
+        return Ok(None);
+    };
+    let logged = log.logs_facts().await.map_err(agent_store_error)?;
+    let facts = CodexFacts::open(log)?.keeping_only_facts(state.facts_only());
+    if !logged && facts.seq().await? == 0 {
+        let imported = match (snapshot, payload) {
+            (Some(s), _) => Some(s.clone()),
+            (None, Some((owner, p))) => Some(
+                context::load_resumed(owner.into(), p.decode().map_err(agent_error)?)
+                    .await
+                    .map_err(agent_error)?
+                    .0,
+            ),
+            (None, None) => None,
+        };
+        if let Some(s) = imported {
+            let checkpoint = serde_json::value::to_raw_value(&s)
+                .map_err(|e| NanocodeError::InvalidCheckpoint(e.to_string()))?;
+            facts
+                .commit(Fact::Base(Base {
+                    state: state_id.to_owned(),
+                    revision: 0,
+                    checkpoint,
+                }))
+                .await?;
+        }
+    }
+    Ok(Some(facts))
+}
+
+async fn acquire_owner(
+    state: &DurableSession,
+    settings: Option<InitialSettings>,
+    initial: Option<EncodedPayload>,
+    journal: Option<&JournalClaim>,
+    committed: &AtomicBool,
+) -> AgentResult<(DurableOwner, Option<EncodedPayload>)> {
+    let Some(payload) = initial else {
+        return state.acquire_agent().await.map_err(agent_error);
+    };
+    let acq = match journal {
+        Some(j) => {
+            state
+                .acquire_agent_with_initial_checkpoint_and_journal(settings, payload, j)
+                .await
+        }
+        None => {
+            state
+                .acquire_agent_with_initial_checkpoint(settings, payload)
+                .await
+        }
+    }
+    .map_err(agent_error)?;
+    Ok(match acq {
+        (owner, InitialAcquisition::Committed) => {
+            committed.store(true, Ordering::SeqCst);
+            (owner, None)
+        }
+        (owner, InitialAcquisition::Existing(cp)) => (owner, cp),
+    })
+}
 
 impl<F> DurableAgentExt for CodexBuilder<F> {
     async fn durability(self, state: DurableSession) -> AgentResult<Self> {
@@ -56,11 +151,12 @@ impl<F> DurableAgentExt for CodexBuilder<F> {
             return facts_only::keep_only_facts(self, &state, log).await;
         }
         let state_id = state.state_id().to_owned();
+        let init = InitialSettings {
+            thinking: self.config.thinking,
+            service_tier: self.config.service_tier,
+        };
         let (owner, checkpoint) = state
-            .acquire_agent_with_initial(InitialSettings {
-                thinking: self.config.thinking,
-                service_tier: self.config.service_tier,
-            })
+            .acquire_agent_with_initial(init)
             .await
             .map_err(agent_error)?;
         owner
@@ -68,62 +164,46 @@ impl<F> DurableAgentExt for CodexBuilder<F> {
             .await
             .map_err(agent_error)?;
         let record = state.record().await.map_err(agent_error)?;
-        let mut builder = self.child_journal(state.child_journal());
-
-        if builder.explicit_session_id().is_none()
-            && let Ok(session_id) = state_id.parse::<SessionId>()
-        {
-            builder = builder.session_id(session_id);
+        let mut builder =
+            with_default_session_id(self.child_journal(state.child_journal()), &state_id);
+        if let Some(r) = &record {
+            builder = builder.lineage(r.lineage.clone());
         }
-        if let Some(record) = &record {
-            builder = builder.lineage(record.lineage.clone());
-        }
-        let initial =
-            record
-                .as_ref()
-                .and_then(|record| match (record.model.as_codex(), record.initial) {
-                    (Some(model), Some(initial)) => Some((model, initial)),
-                    _ => None,
-                });
+        let initial = record
+            .as_ref()
+            .and_then(|r| r.model.as_codex().zip(r.initial));
         let branches = Branches {
             store: state.shared_store(),
             record,
         };
-        let mut known_records = HashSet::new();
-        let mut continuation = context::ContinuationCache::default();
-        let mut based = None;
-        if let Some(checkpoint) = checkpoint {
+        let (mut known, mut cont, mut based) =
+            (HashSet::new(), context::ContinuationCache::default(), None);
+        if let Some(cp) = checkpoint {
             let preloaded = state
-                .take_checkpoint_preload_hydrated(checkpoint.key())
-                .and_then(|(preloaded, records, hydrated)| {
-                    context::preloaded_snapshot(preloaded, records, hydrated, checkpoint.key())
-                });
+                .take_checkpoint_preload_hydrated(cp.key())
+                .and_then(|(p, r, h)| context::preloaded_snapshot(p, r, h, cp.key()));
             let (restored, keys, cache) = match preloaded {
-                Some(preloaded) => preloaded,
-                None => context::load_resumed(
-                    (&owner).into(),
-                    checkpoint.decode().map_err(agent_error)?,
-                )
-                .await
-                .map_err(agent_error)?,
+                Some(p) => p,
+                None => context::load_resumed((&owner).into(), cp.decode().map_err(agent_error)?)
+                    .await
+                    .map_err(agent_error)?,
             };
-            if let Some(configured) = builder.resume_snapshot()
-                && serde_json::to_string(configured)
-                    .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?
+            if let Some(cfg) = builder.resume_snapshot()
+                && serde_json::to_string(cfg)
+                    .map_err(|e| NanocodeError::InvalidCheckpoint(e.to_string()))?
                     != serde_json::to_string(&restored)
-                        .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?
+                        .map_err(|e| NanocodeError::InvalidCheckpoint(e.to_string()))?
             {
                 return Err(NanocodeError::InvalidCheckpoint(
                     "configured resume snapshot does not match the durability state".to_owned(),
                 ));
             }
-            known_records = keys;
-            continuation = cache;
+            known = keys;
+            cont = cache;
             based = Some(restored.clone());
             builder = builder.resume_native_snapshot(restored);
-        } else if let Some(snapshot) = builder.resume_snapshot() {
-            let prepared =
-                context::prepare_snapshot(snapshot.clone(), &known_records).map_err(agent_error)?;
+        } else if let Some(snap) = builder.resume_snapshot() {
+            let prepared = context::prepare_snapshot(snap.clone(), &known).map_err(agent_error)?;
             if state
                 .state()
                 .await
@@ -135,55 +215,31 @@ impl<F> DurableAgentExt for CodexBuilder<F> {
                     .commit_checkpoint(prepared.payload)
                     .await
                     .map_err(agent_error)?;
-                known_records = prepared.keys;
+                known = prepared.keys;
             }
         } else {
-            if let Some((model, initial)) = initial {
-                builder = builder.initial_settings(model, initial.thinking, initial.service_tier);
+            if let Some((model, init)) = initial {
+                builder = builder.initial_settings(model, init.thinking, init.service_tier);
             }
-
             builder = builder.default_prompt_cache_key(state_id.clone());
         }
-        let facts = match state.facts() {
-            Some(log) => {
-                let logged = log
-                    .logs_facts()
-                    .await
-                    .map_err(nanocode_durability::agent_store_error)?;
-                let facts = CodexFacts::open(log)?.keeping_only_facts(state.facts_only());
-                if let Some(snapshot) = based.as_ref().filter(|_| !logged) {
-                    import_base(&facts, &state_id, snapshot).await?;
-                }
-                Some(facts)
-            }
-            None => None,
-        };
-        let owner = Arc::new(Slot::new(Some((
-            owner,
-            known_records,
-            branches,
-            state,
-            continuation,
-            facts,
+        let facts = open_facts_log(&state, &state_id, based.as_ref(), None).await?;
+        let slot = Arc::new(Slot::new(Some((
+            owner, known, branches, state, cont, facts,
         ))));
-        Ok(builder
-            .execution_policy_factory(move || {
-                let (owner, keys, branches, state, continuation, facts) = owner
-                    .take()
-                    .ok_or_else(|| {
-                        NanocodeError::InvalidExecutionPolicy(
-                            "a durability-attached builder can build only one agent; attach durability again to reopen the state"
-                                .to_owned(),
-                        )
-                    })?;
-                let mut policy =
-                    DurableExecution::ready(owner, state, state_id.clone(), Some(branches));
-                policy.facts = facts;
-                drop(policy.continuation_cache.put(continuation));
-                policy.remember(keys)?;
-                let policy: Arc<dyn ExecutionPolicy> = Arc::new(policy);
-                Ok(policy)
-            }) )
+        Ok(builder.execution_policy_factory(move || {
+            let (owner, keys, branches, state, cont, facts) = slot.take().ok_or_else(|| {
+                NanocodeError::InvalidExecutionPolicy(
+                    "a durability-attached builder can build only one agent; attach durability again to reopen the state"
+                        .to_owned(),
+                )
+            })?;
+            let mut policy = DurableExecution::ready(owner, state, state_id.clone(), Some(branches));
+            policy.facts = facts;
+            drop(policy.continuation_cache.put(cont));
+            policy.remember(keys);
+            Ok(Arc::new(Policy::Ready(policy)) as Arc<dyn ExecutionPolicy>)
+        }))
     }
 }
 
@@ -195,66 +251,96 @@ impl<F> CodexBuilder<F> {
         notice: String,
     ) -> AgentResult<(Self, Arc<AtomicBool>, JournalSeed)> {
         let state_id = state.state_id().to_owned();
-        let folded = match state.facts_only()
-            && !crate::sim::mutated(crate::sim::Mutation::DeferredJournalOnStore)
-        {
-            true => Some(Folded::open(state).await?),
-            false => None,
+        let folded = if state.facts_only() && !mutated(Mutation::DeferredJournalOnStore) {
+            let log = state.facts().ok_or_else(|| {
+                agent_error(Error::InvalidState(
+                    "a facts-only durable session keeps a fact log".to_owned(),
+                ))
+            })?;
+            Some((log, open_scratch(state_id.clone()).await?))
+        } else {
+            None
         };
         let (journal, seed) = match &folded {
-            Some(folded) => folded.scratch.seeded_child_journal(),
+            Some((_, scratch)) => scratch.seeded_child_journal(),
             None => state.seeded_child_journal(),
         };
-        let mut builder = self.child_journal(journal);
+        let mut builder = with_default_session_id(self.child_journal(journal), &state_id);
         if folded.is_some() {
             builder = builder.inlined_images();
-        }
-        if builder.explicit_session_id().is_none()
-            && let Ok(session_id) = state_id.parse::<SessionId>()
-        {
-            builder = builder.session_id(session_id);
         }
         let existing = Arc::new(AtomicBool::new(false));
         let lineage = record.lineage.clone();
         let lazy = LazyExecution {
             facts_only: folded.is_some(),
             folded: Slot::new(folded),
-            ..LazyExecution::deferred(
-                state.shared_store(),
-                record,
-                Arc::clone(&existing),
-                seed.claim(),
-            )
+            deferred: Some(Deferred {
+                existing: Arc::clone(&existing),
+                journal: seed.claim(),
+                attempted: AtomicBool::new(false),
+            }),
+            ..LazyExecution::new(state.shared_store(), record)
         };
         let builder = builder
             .lineage(lineage)
             .default_prompt_cache_key(state_id)
             .initial_developer_messages(vec![notice])
-            .execution_policy(Arc::new(lazy));
+            .execution_policy(Arc::new(Policy::Lazy(lazy)));
         Ok((builder, existing, seed))
     }
 }
 
-struct Folded {
-    log: Arc<dyn nanocode_durability::FactLog>,
-    scratch: DurableSession,
+impl<F> DurableBackendRegistration for CodexBuilder<F>
+where
+    F: ResponsesServiceFactory + Send + Sync + 'static,
+    F::Service:
+        Service<ResponsesAttempt, Response = ResponsesServiceResponse> + MaybeSend + 'static,
+    <F::Service as Service<ResponsesAttempt>>::Error: Into<ResponseError> + MaybeSend + 'static,
+    <F::Service as Service<ResponsesAttempt>>::Future: MaybeSend,
+{
+    fn checkpoint_format(&self) -> Option<Arc<dyn CheckpointFormat>> {
+        Some(Arc::new(CodexCheckpointFormat))
+    }
+
+    fn build_durable(
+        &self,
+        request: BackendRequest,
+        state: DurableSession,
+    ) -> BackendFuture<AgentResult<(Agent, AgentEvents)>> {
+        let prepared = self.clone().prepare(request);
+        Box::pin(async move {
+            let session_id = state.state_id().parse::<SessionId>().map_err(|e| {
+                NanocodeError::InvalidRequest(format!(
+                    "registered durable Codex state ID must be a UUID: {e}"
+                ))
+            })?;
+            prepared?
+                .session_id(session_id)
+                .durability(state)
+                .await?
+                .build()
+        })
+    }
 }
 
-impl Folded {
-    async fn open(state: &DurableSession) -> AgentResult<Self> {
-        let log = state.facts().ok_or_else(|| {
-            agent_error(nanocode_durability::Error::InvalidState(
-                "a facts-only durable session keeps a fact log".to_owned(),
-            ))
-        })?;
-        let scratch = DurableSession::open_scratch(
-            nanocode_durability::MemoryStore::owned().map_err(agent_error)?,
-            state.state_id().to_owned(),
-            None,
-        )
-        .await
-        .map_err(agent_error)?;
-        Ok(Self { log, scratch })
+impl<F> DurableBackendRegistration for OpenAi<F>
+where
+    F: ResponsesServiceFactory + Send + Sync + 'static,
+    F::Service:
+        Service<ResponsesAttempt, Response = ResponsesServiceResponse> + MaybeSend + 'static,
+    <F::Service as Service<ResponsesAttempt>>::Error: Into<ResponseError> + MaybeSend + 'static,
+    <F::Service as Service<ResponsesAttempt>>::Future: MaybeSend,
+{
+    fn checkpoint_format(&self) -> Option<Arc<dyn CheckpointFormat>> {
+        Some(Arc::new(CodexCheckpointFormat))
+    }
+
+    fn build_durable(
+        &self,
+        request: BackendRequest,
+        state: DurableSession,
+    ) -> BackendFuture<AgentResult<(Agent, AgentEvents)>> {
+        Agent::builder(self.clone()).build_durable(request, state)
     }
 }
 
@@ -268,67 +354,39 @@ struct DurableExecution {
     facts: Option<CodexFacts>,
 }
 
+struct Deferred {
+    existing: Arc<AtomicBool>,
+    journal: JournalClaim,
+    attempted: AtomicBool,
+}
+
+struct Acquired {
+    execution: DurableExecution,
+    reopened: bool,
+}
+
+struct LazyExecution {
+    store: SharedStore,
+    record: SessionRecord,
+    ready: OnceCell<Acquired>,
+    initialized: AtomicBool,
+    created_with: SwapOption<ExecInitialSettings>,
+    deferred: Option<Deferred>,
+    facts_only: bool,
+    folded: Slot<(Arc<dyn FactLog>, DurableSession)>,
+}
+
+enum Policy {
+    Ready(DurableExecution),
+    Lazy(LazyExecution),
+    Facts(facts_only::FactsExecution),
+}
+
 fn recovery(kind: &str) -> StepRecovery {
     if kind == "model_call" {
         StepRecovery::Rerun
     } else {
         StepRecovery::AtMostOnce
-    }
-}
-
-impl DurableExecution {
-    fn kept(&self) -> Option<&CodexFacts> {
-        self.facts.as_ref().filter(|facts| facts.keeps_only_facts())
-    }
-
-    fn ready(
-        owner: DurableOwner,
-        session: DurableSession,
-        state_id: String,
-        branches: Option<Branches>,
-    ) -> Self {
-        Self {
-            owner,
-            session,
-            state_id,
-            branches,
-            context_records: Swap::default(),
-            continuation_cache: Slot::default(),
-            facts: None,
-        }
-    }
-
-    async fn commit_snapshot<T, F: Future<Output = nanocode_durability::Result<T>>>(
-        &self,
-        prepare: impl FnOnce(&mut context::ContinuationCache) -> nanocode_durability::Result<F>,
-    ) -> AgentResult<T> {
-        let mut cache = self.continuation_cache.take().unwrap_or_default();
-        let committed = match prepare(&mut cache) {
-            Ok(commit) => commit.await,
-            Err(error) => Err(error),
-        };
-        if committed.is_ok() {
-            cache.committed();
-        }
-        drop(self.continuation_cache.put(cache));
-        committed.map_err(agent_error)
-    }
-
-    fn remember(&self, keys: HashSet<String>) -> AgentResult<()> {
-        self.context_records.store(Arc::new(keys));
-        Ok(())
-    }
-
-    async fn pool_prefix(
-        &self,
-        cache: &mut context::ContinuationCache,
-        prefix: &Arc<[ResponseItem]>,
-    ) -> nanocode_durability::Result<()> {
-        for payload in cache.unpooled_prefix(prefix)? {
-            self.session.pool(payload).await?;
-        }
-        cache.prefix_pooled();
-        Ok(())
     }
 }
 
@@ -355,601 +413,182 @@ async fn step_admission(
     }
 }
 
-impl ExecutionPolicy for DurableExecution {
-    fn durable_state_id(&self) -> Option<String> {
-        Some(self.state_id.clone())
+impl DurableExecution {
+    fn kept(&self) -> Option<&CodexFacts> {
+        self.facts.as_ref().filter(|f| f.keeps_only_facts())
     }
 
-    fn facts(&self) -> Option<&CodexFacts> {
-        self.facts.as_ref()
+    fn ready(
+        owner: DurableOwner,
+        session: DurableSession,
+        state_id: String,
+        branches: Option<Branches>,
+    ) -> Self {
+        Self {
+            owner,
+            session,
+            state_id,
+            branches,
+            context_records: Swap::default(),
+            continuation_cache: Slot::default(),
+            facts: None,
+        }
     }
 
-    fn branch(
+    async fn commit_snapshot<T, F: Future<Output = nanocode_durability::Result<T>>>(
         &self,
-        child: &nanocode_agent_core::SessionInfo,
-    ) -> AgentResult<Option<Arc<dyn ExecutionPolicy>>> {
-        let Some(branches) = self
-            .branches
-            .as_ref()
-            .filter(|branches| branches.record.is_some())
-        else {
-            return Ok(None);
+        prepare: impl FnOnce(&mut context::ContinuationCache) -> nanocode_durability::Result<F>,
+    ) -> AgentResult<T> {
+        let mut cache = self.continuation_cache.take().unwrap_or_default();
+        let committed = match prepare(&mut cache) {
+            Ok(fut) => fut.await,
+            Err(e) => Err(e),
         };
-        let record = branches.child_record(child)?;
-        Ok(Some(Arc::new(LazyExecution::new(
-            branches.store.clone(),
-            record,
-        ))))
+        if committed.is_ok() {
+            cache.committed();
+        }
+        drop(self.continuation_cache.put(cache));
+        committed.map_err(agent_error)
     }
 
-    fn recover_failure<'a>(
-        &'a self,
-        operation_id: String,
-        error: NanocodeError,
-    ) -> ExecutionFuture<'a, NanocodeError> {
-        Box::pin(async move {
-            if matches!(
-                error.execution_policy_disposition(),
-                Some(ExecutionPolicyDisposition::Reopen | ExecutionPolicyDisposition::Fatal)
-            ) {
-                return error;
-            }
-            let owner = &self.owner;
-            match owner.recover_failure(operation_id).await {
-                Ok(Some(OperationStatus::Failed { error, .. })) => {
-                    NanocodeError::ReplayedExecutionFailed(error)
-                }
-                Ok(Some(OperationStatus::Cancelled { .. })) => NanocodeError::TurnCancelled,
+    async fn commit_cp(&self, snapshot: SessionSnapshot) -> AgentResult<()> {
+        self.commit_snapshot(|c| {
+            Ok(self
+                .owner
+                .commit_checkpoint(context::prepare_cached_snapshot(snapshot, c)?))
+        })
+        .await
+        .map(drop)
+    }
 
-                Ok(Some(OperationStatus::Pending | OperationStatus::Completed { .. })) => {
-                    if error.execution_policy_disposition()
-                        == Some(ExecutionPolicyDisposition::Retry)
-                    {
-                        return error;
-                    }
+    fn remember(&self, keys: HashSet<String>) {
+        self.context_records.store(Arc::new(keys));
+    }
+
+    async fn prepare_history(
+        &self,
+        state_json: String,
+        history: &ResponseHistory,
+        prefix: &Arc<[ResponseItem]>,
+    ) -> AgentResult<(EncodedPayload, context::ContinuationCache)> {
+        let mut cache = self.continuation_cache.take().unwrap_or_default();
+        let res = async {
+            for payload in cache.unpooled_prefix(prefix)? {
+                self.session.pool(payload).await?;
+            }
+            cache.prefix_pooled();
+            context::prepare_cached_continuation(state_json, history, prefix, &mut cache)
+        }
+        .await;
+        match res {
+            Ok(cont) => Ok((cont, cache)),
+            Err(e) => {
+                drop(self.continuation_cache.put(cache));
+                Err(agent_error(e))
+            }
+        }
+    }
+
+    async fn recover_failure_inner(&self, op: String, error: NanocodeError) -> NanocodeError {
+        if matches!(
+            error.execution_policy_disposition(),
+            Some(ExecutionPolicyDisposition::Reopen | ExecutionPolicyDisposition::Fatal)
+        ) {
+            return error;
+        }
+        match self.owner.recover_failure(op).await {
+            Ok(Some(OperationStatus::Failed { error, .. })) => {
+                NanocodeError::ReplayedExecutionFailed(error)
+            }
+            Ok(Some(OperationStatus::Cancelled { .. })) => NanocodeError::TurnCancelled,
+            Ok(Some(OperationStatus::Pending | OperationStatus::Completed { .. })) => {
+                if error.execution_policy_disposition() == Some(ExecutionPolicyDisposition::Retry) {
+                    error
+                } else {
                     NanocodeError::execution_policy_with_disposition(
                         "durable operation recovery",
                         ExecutionPolicyDisposition::Retry,
                         error,
                     )
                 }
-
-                Ok(None) => error,
-                Err(error) => agent_error(error),
             }
-        })
-    }
-
-    fn shutdown<'a>(&'a self) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            if let Some(facts) = &self.facts {
-                facts.close().await?;
-            }
-            self.owner.shutdown().await.map_err(agent_error)
-        })
-    }
-
-    fn commit_checkpoint<'a>(
-        &'a self,
-        snapshot: SessionSnapshot,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            self.commit_snapshot(|cache| {
-                let checkpoint = context::prepare_cached_snapshot(snapshot, cache)?;
-                Ok(self.owner.commit_checkpoint(checkpoint))
-            })
-            .await
-            .map(drop)
-        })
-    }
-
-    fn admit<'a>(
-        &'a self,
-        operation_id: String,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<ExecutionAdmission>> {
-        Box::pin(async move {
-            let input = raw(input_json)?;
-            let owner = &self.owner;
-            let admission = owner
-                .admit_typed::<_, context::Snapshot, Value>(operation_id, &input)
-                .await
-                .map_err(agent_error)?;
-            map_admission(owner, &self.continuation_cache, admission).await
-        })
-    }
-
-    fn admit_automatic<'a>(
-        &'a self,
-        candidate_operation_id: String,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<(String, ExecutionAdmission)>> {
-        Box::pin(async move {
-            let input = raw(input_json)?;
-            let admission = self
-                .owner
-                .admit_automatic_typed::<_, context::Snapshot, Value>(
-                    candidate_operation_id,
-                    &input,
-                )
-                .await
-                .map_err(agent_error)?;
-            let (operation_id, admission) = admission.into_parts();
-            Ok((
-                operation_id,
-                map_admission(&self.owner, &self.continuation_cache, admission).await?,
-            ))
-        })
-    }
-
-    fn release<'a>(&'a self, operation_id: String) -> ExecutionFuture<'a, ()> {
-        Box::pin(async move {
-            let _ = self.owner.release_claim(operation_id).await;
-        })
-    }
-
-    fn cancel<'a>(
-        &'a self,
-        operation_id: String,
-        snapshot: Option<SessionSnapshot>,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            self.commit_snapshot(|cache| {
-                let checkpoint = snapshot
-                    .map(|snapshot| context::prepare_cached_snapshot(snapshot, cache))
-                    .transpose()?;
-                Ok(self.owner.cancel(operation_id, checkpoint))
-            })
-            .await
-        })
-    }
-
-    fn begin_attempt<'a>(&'a self, operation_id: String) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            self.owner
-                .begin_attempt(operation_id)
-                .await
-                .map(|_| ())
-                .map_err(agent_error)
-        })
-    }
-
-    fn accept_steer<'a>(
-        &'a self,
-        operation_id: String,
-        accepted_after_model_call_index: u32,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<u32>> {
-        Box::pin(async move {
-            let input = raw(input_json)?;
-            self.owner
-                .accept_steer(operation_id, accepted_after_model_call_index, &input, None)
-                .await
-                .map(|index| index.expect("unidentified steer is new"))
-                .map_err(agent_error)
-        })
-    }
-
-    fn supports_steer_receipts(&self) -> bool {
-        true
-    }
-
-    fn identified_steer_accepted<'a>(
-        &'a self,
-        message_id: String,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<bool>> {
-        Box::pin(async move {
-            self.owner
-                .identified_steer_accepted(message_id, &raw(input_json)?)
-                .await
-                .map_err(agent_error)
-        })
-    }
-
-    fn unfinished_operation<'a>(&'a self, id: String) -> ExecutionFuture<'a, AgentResult<bool>> {
-        Box::pin(async move {
-            self.owner
-                .unfinished_operation(id)
-                .await
-                .map_err(agent_error)
-        })
-    }
-
-    fn steer_receipt<'a>(
-        &'a self,
-        message_id: String,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<SteerReceiptStatus>> {
-        if let Some(facts) = self.kept() {
-            return Box::pin(steers::receipt(&self.owner, facts, message_id, input_json));
+            Ok(None) => error,
+            Err(e) => agent_error(e),
         }
-        Box::pin(async move {
-            self.owner
-                .steer_receipt(message_id, &raw(input_json)?)
-                .await
-                .map_err(agent_error)
+    }
+
+    async fn map_admission(
+        &self,
+        adm: Admission<context::Snapshot, Value>,
+    ) -> AgentResult<ExecutionAdmission> {
+        Ok(match adm {
+            Admission::Accepted => ExecutionAdmission::Execute,
+            Admission::Pending => ExecutionAdmission::Resume,
+            Admission::Completed { checkpoint, output } => ExecutionAdmission::Completed {
+                snapshot: match checkpoint {
+                    Some(c) => Some(self.restore_cached(c).await?),
+                    None => None,
+                },
+                output: context::restore_output((&self.owner).into(), output)
+                    .await
+                    .map_err(agent_error)?,
+            },
+            Admission::Failed { checkpoint, error } => ExecutionAdmission::Failed {
+                snapshot: self.restore_cached(checkpoint).await?,
+                error,
+            },
+            Admission::Cancelled => ExecutionAdmission::Cancelled,
         })
     }
 
-    fn carry_steers<'a>(
-        &'a self,
-        operation_id: String,
-        steers: Vec<(String, String)>,
-    ) -> ExecutionFuture<'a, AgentResult<Vec<Option<(u32, u32)>>>> {
-        if let Some(facts) = self.kept() {
-            return Box::pin(steers::carry(&self.owner, facts, operation_id, steers));
-        }
-        Box::pin(async move {
-            let steers = steers
-                .into_iter()
-                .map(|(message_id, input_json)| {
-                    let input = raw(input_json)?;
-                    Ok((message_id, input.clone(), input))
-                })
-                .collect::<AgentResult<Vec<_>>>()?;
-            self.owner
-                .carry_steers(operation_id, &steers)
-                .await
-                .map_err(agent_error)
-        })
+    async fn restore_cached(&self, checkpoint: context::Snapshot) -> AgentResult<SessionSnapshot> {
+        let mut kept = self.continuation_cache.take().unwrap_or_default();
+        let restored =
+            context::restore_cached_snapshot((&self.owner).into(), checkpoint, &mut kept).await;
+        drop(self.continuation_cache.put(kept));
+        restored.map_err(agent_error)
     }
 
-    fn accept_identified_steer<'a>(
-        &'a self,
-        operation_id: String,
-        message_id: String,
-        accepted_after_model_call_index: u32,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<Option<u32>>> {
-        Box::pin(async move {
-            let input = raw(input_json)?;
-            self.owner
-                .accept_steer(
-                    operation_id,
-                    accepted_after_model_call_index,
-                    &input,
-                    Some(message_id),
-                )
-                .await
-                .map_err(agent_error)
-        })
-    }
-
-    fn retained_steers<'a>(
-        &'a self,
-        operation_id: String,
-    ) -> ExecutionFuture<'a, AgentResult<Vec<ExecutionSteer>>> {
-        Box::pin(async move {
-            self.retained_identified_steers(operation_id)
-                .await
-                .map(|steers| steers.into_iter().map(|(_, steer)| steer).collect())
-        })
-    }
-
-    fn retained_identified_steers<'a>(
-        &'a self,
-        operation_id: String,
-    ) -> ExecutionFuture<'a, AgentResult<Vec<IdentifiedExecutionSteer>>> {
-        Box::pin(async move {
-            self.owner
-                .retained_steers(operation_id)
-                .await
-                .and_then(|steers| {
-                    steers
-                        .into_iter()
-                        .map(|steer| {
-                            Ok((
-                                steer.state.message_id,
-                                ExecutionSteer {
-                                    index: steer.index,
-                                    accepted_after_model_call_index: steer
-                                        .state
-                                        .accepted_after_model_call_index,
-                                    model_call_index: steer.state.model_call_index,
-                                    input_json: steer.state.input.json()?.to_owned(),
-                                },
-                            ))
-                        })
-                        .collect()
-                })
-                .map_err(agent_error)
-        })
-    }
-
-    fn withdraw_steer<'a>(
-        &'a self,
-        operation_id: String,
-        steer_index: u32,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            self.owner
-                .withdraw_steer(operation_id, steer_index)
-                .await
-                .map_err(agent_error)
-        })
-    }
-
-    fn bind_steer<'a>(
-        &'a self,
-        operation_id: String,
-        steer_index: u32,
-        model_call_index: u32,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        if let Some(facts) = self.kept() {
-            return Box::pin(steers::bind(
-                &self.owner,
-                facts,
-                operation_id,
-                steer_index,
-                model_call_index,
-            ));
-        }
-        Box::pin(async move {
-            self.owner
-                .bind_steer(operation_id, steer_index, model_call_index)
-                .await
-                .map_err(agent_error)
-        })
-    }
-
-    fn continuation<'a>(
-        &'a self,
-        operation_id: String,
-    ) -> ExecutionFuture<'a, AgentResult<Option<ExecutionContinuation>>> {
-        Box::pin(async move {
-            let owner = &self.owner;
-            match owner
-                .continuation(operation_id)
-                .await
-                .map_err(agent_error)?
-            {
-                Some(value) => {
-                    let (continuation, keys) = context::load_continuation(owner.into(), value)
-                        .await
-                        .map_err(agent_error)?;
-                    self.remember(keys)?;
-                    Ok(Some(continuation))
-                }
-                None => Ok(None),
-            }
-        })
-    }
-
-    fn advance<'a>(
-        &'a self,
-        operation_id: String,
-        continuation: ExecutionContinuation,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            let prepared =
-                context::prepare_continuation(continuation, &self.context_records.load())
-                    .map_err(agent_error)?;
-            self.owner
-                .advance(operation_id, prepared.payload)
-                .await
-                .map_err(agent_error)?;
-            self.remember(prepared.keys)
-        })
-    }
-
-    fn begin_step<'a>(
-        &'a self,
-        operation_id: String,
-        step_id: String,
-        kind: String,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<ExecutionStepAdmission>> {
-        Box::pin(async move {
-            let input = EncodedPayload::encode(&raw(input_json)?).map_err(agent_error)?;
-            let step = self
-                .owner
-                .admit_step(
-                    operation_id,
-                    Vec::new(),
-                    step_id,
-                    kind.clone(),
-                    input,
-                    recovery(&kind),
-                )
-                .await
-                .map_err(agent_error)?;
-            step_admission(&self.owner, &kind, step).await
-        })
-    }
-
-    fn advance_history<'a>(
-        &'a self,
-        operation_id: String,
+    async fn advance_history_inner(
+        &self,
+        op: String,
         state_json: String,
         history: ResponseHistory,
         prefix: Arc<[ResponseItem]>,
         next_step: Option<(String, String, String)>,
-    ) -> ExecutionFuture<'a, AgentResult<Option<ExecutionStepAdmission>>> {
-        Box::pin(async move {
-            let mut cache = self.continuation_cache.take().unwrap_or_default();
-            let pooled = self.pool_prefix(&mut cache, &prefix).await;
-            let continuation = match pooled.and_then(|()| {
-                context::prepare_cached_continuation(state_json, &history, &prefix, &mut cache)
-            }) {
-                Ok(continuation) => continuation,
-                Err(error) => {
-                    drop(self.continuation_cache.put(cache));
-                    return Err(agent_error(error));
-                }
-            };
-            let writes = vec![OwnerWrite::Advance { continuation }];
-            let Some((step_id, kind, input_json)) = next_step else {
-                let committed = self.owner.commit_writes(operation_id, writes).await;
-                if committed.is_ok() {
-                    cache.committed();
-                }
-                drop(self.continuation_cache.put(cache));
-                committed.map_err(agent_error)?;
-                return Ok(None);
-            };
-            let input = match raw(input_json)
-                .and_then(|input| EncodedPayload::encode(&input).map_err(agent_error))
-            {
-                Ok(input) => input,
-                Err(error) => {
-                    drop(self.continuation_cache.put(cache));
-                    return Err(error);
-                }
-            };
-            let recovery = recovery(&kind);
-            let admitted = self
-                .owner
-                .admit_step(operation_id, writes, step_id, kind.clone(), input, recovery)
-                .await;
-            if admitted.is_ok() && recovery == StepRecovery::AtMostOnce {
+    ) -> AgentResult<Option<ExecutionStepAdmission>> {
+        let (continuation, mut cache) = self.prepare_history(state_json, &history, &prefix).await?;
+        let writes = vec![OwnerWrite::Advance { continuation }];
+        let Some((step_id, kind, input_json)) = next_step else {
+            let committed = self.owner.commit_writes(op, writes).await;
+            if committed.is_ok() {
                 cache.committed();
             }
             drop(self.continuation_cache.put(cache));
-            let step = admitted.map_err(agent_error)?;
-            step_admission(&self.owner, &kind, step).await.map(Some)
-        })
-    }
-
-    fn complete_step<'a>(
-        &'a self,
-        operation_id: String,
-        step_id: String,
-        output_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            let output = raw(output_json)?;
-            self.owner
-                .complete_step(operation_id, step_id, &output)
-                .await
-                .map_err(agent_error)
-        })
-    }
-
-    fn complete_model_step<'a>(
-        &'a self,
-        operation_id: String,
-        step_id: String,
-        output_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            let output = context::prepare_receipt(&output_json).map_err(agent_error)?;
-            self.owner
-                .complete_step_deferred_encoded(operation_id, step_id, output)
-                .await
-                .map_err(agent_error)
-        })
-    }
-
-    fn complete_step_deferred<'a>(
-        &'a self,
-        operation_id: String,
-        step_id: String,
-        output_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            let output = raw(output_json)?;
-            self.owner
-                .complete_step_deferred(operation_id, step_id, &output)
-                .await
-                .map_err(agent_error)
-        })
-    }
-
-    fn advance_history_deferred<'a>(
-        &'a self,
-        operation_id: String,
-        state_json: String,
-        history: ResponseHistory,
-        prefix: Arc<[ResponseItem]>,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            let mut cache = self.continuation_cache.take().unwrap_or_default();
-            let pooled = self.pool_prefix(&mut cache, &prefix).await;
-            let continuation = pooled.and_then(|()| {
-                context::prepare_cached_continuation(state_json, &history, &prefix, &mut cache)
-            });
-            drop(self.continuation_cache.put(cache));
-            self.owner
-                .advance_deferred(operation_id, continuation.map_err(agent_error)?)
-                .await
-                .map_err(agent_error)
-        })
-    }
-
-    fn complete<'a>(
-        &'a self,
-        operation_id: String,
-        snapshot: SessionSnapshot,
-        output: ExecutionOutput,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            self.commit_snapshot(|cache| {
-                let (checkpoint, output) =
-                    context::prepare_cached_completion(snapshot, &output, cache)?;
-                Ok(async move {
-                    self.owner
-                        .complete(operation_id, checkpoint, &*output)
-                        .await
-                })
-            })
+            committed.map_err(agent_error)?;
+            return Ok(None);
+        };
+        let input =
+            match raw(input_json).and_then(|i| EncodedPayload::encode(&i).map_err(agent_error)) {
+                Ok(i) => i,
+                Err(e) => {
+                    drop(self.continuation_cache.put(cache));
+                    return Err(e);
+                }
+            };
+        let rec = recovery(&kind);
+        let admitted = self
+            .owner
+            .admit_step(op, writes, step_id, kind.clone(), input, rec)
+            .await;
+        if admitted.is_ok() && rec == StepRecovery::AtMostOnce {
+            cache.committed();
+        }
+        drop(self.continuation_cache.put(cache));
+        step_admission(&self.owner, &kind, admitted.map_err(agent_error)?)
             .await
-        })
+            .map(Some)
     }
-
-    fn fail_attempt<'a>(
-        &'a self,
-        operation_id: String,
-        error: String,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            self.owner
-                .fail_attempt(operation_id, error)
-                .await
-                .map_err(agent_error)
-        })
-    }
-
-    fn fail<'a>(
-        &'a self,
-        operation_id: String,
-        snapshot: SessionSnapshot,
-        error: String,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move {
-            self.commit_snapshot(|cache| {
-                let checkpoint = context::prepare_cached_snapshot(snapshot, cache)?;
-                Ok(self.owner.fail(operation_id, checkpoint, error))
-            })
-            .await
-        })
-    }
-}
-
-struct Deferred {
-    existing: Arc<AtomicBool>,
-    journal: JournalClaim,
-    attempted: AtomicBool,
-}
-
-struct Acquired {
-    execution: DurableExecution,
-    reopened: bool,
-}
-
-struct LazyExecution {
-    store: SharedStore,
-    record: SessionRecord,
-    ready: nanocode_sync::OnceCell<Acquired>,
-
-    initialized: std::sync::atomic::AtomicBool,
-
-    created_with: SwapOption<crate::execution::InitialSettings>,
-
-    deferred: Option<Deferred>,
-
-    facts_only: bool,
-    folded: Slot<Folded>,
 }
 
 impl LazyExecution {
@@ -957,8 +596,8 @@ impl LazyExecution {
         Self {
             store,
             record,
-            ready: nanocode_sync::OnceCell::new(),
-            initialized: std::sync::atomic::AtomicBool::new(false),
+            ready: OnceCell::new(),
+            initialized: AtomicBool::new(false),
             created_with: SwapOption::empty(),
             deferred: None,
             facts_only: false,
@@ -966,30 +605,12 @@ impl LazyExecution {
         }
     }
 
-    fn deferred(
-        store: SharedStore,
-        record: SessionRecord,
-        existing: Arc<AtomicBool>,
-        journal: JournalClaim,
-    ) -> Self {
-        Self {
-            deferred: Some(Deferred {
-                existing,
-                journal,
-                attempted: AtomicBool::new(false),
-            }),
-            ..Self::new(store, record)
-        }
-    }
-
     fn acquired(&self) -> Option<&DurableExecution> {
-        self.ready.get().map(|acquired| &acquired.execution)
+        self.ready.get().map(|a| &a.execution)
     }
 
     async fn get(&self) -> AgentResult<&DurableExecution> {
-        self.acquire(None)
-            .await
-            .map(|(acquired, _)| &acquired.execution)
+        self.acquire(None).await.map(|(a, _)| &a.execution)
     }
 
     async fn acquire(&self, initial: Option<EncodedPayload>) -> AgentResult<(&Acquired, bool)> {
@@ -999,30 +620,62 @@ impl LazyExecution {
             .ready
             .get_or_try_init(|| async {
                 if self.facts_only {
-                    let folded = self.folded.take().ok_or_else(|| {
-                        agent_error(nanocode_durability::Error::InvalidState(
+                    let (log, scratch) = self.folded.take().ok_or_else(|| {
+                        agent_error(Error::InvalidState(
                             "a facts-only deferred session opens its scratch journal once"
                                 .to_owned(),
                         ))
                     })?;
-                    return self.folded_acquired(folded, initial, &committed).await;
+                    let deferred = self.deferred.as_ref().ok_or_else(|| {
+                        agent_error(Error::InvalidState(
+                            "a facts-only execution acquires only its deferred session".to_owned(),
+                        ))
+                    })?;
+                    let facts = CodexFacts::open(log)?.keeping_only_facts(true);
+                    let reopened = facts.seq().await? != 0;
+                    let settings = self.created_with.load_full().map(|s| InitialSettings {
+                        thinking: s.thinking,
+                        service_tier: s.service_tier,
+                    });
+                    let (owner, _) = acquire_owner(
+                        &scratch,
+                        settings,
+                        initial.filter(|_| !reopened),
+                        Some(&deferred.journal),
+                        &committed,
+                    )
+                    .await?;
+                    let branches = Branches {
+                        store: scratch.shared_store(),
+                        record: None,
+                    };
+                    let mut execution = DurableExecution::ready(
+                        owner,
+                        scratch,
+                        self.record.session_id.clone(),
+                        Some(branches),
+                    );
+                    execution.facts = Some(facts);
+                    return Ok(Acquired {
+                        execution,
+                        reopened,
+                    });
                 }
                 let mut record = self.record.clone();
-                let mut initial_settings = None;
-                if let Some(settings) = self.created_with.load_full().map(|settings| *settings) {
+                let settings = self.created_with.load_full().map(|s| {
                     record.model = nanocode_agent_core::ModelSelection::new(
                         nanocode_agent_core::BackendId::Codex,
-                        settings.model.as_str(),
+                        s.model.as_str(),
                     );
-                    initial_settings = Some(InitialSettings {
-                        thinking: settings.thinking,
-                        service_tier: settings.service_tier,
-                    });
+                    let init = InitialSettings {
+                        thinking: s.thinking,
+                        service_tier: s.service_tier,
+                    };
                     if self.deferred.is_none() {
-                        record.initial = initial_settings;
+                        record.initial = Some(init);
                     }
-                }
-                let settings = initial_settings;
+                    init
+                });
                 let state = DurableSession::prepare_shared_described(
                     self.store.clone(),
                     record.session_id.clone(),
@@ -1031,41 +684,15 @@ impl LazyExecution {
                 )
                 .await
                 .map_err(agent_error)?;
-                let (owner, checkpoint) = match initial {
-                    Some(payload) => {
-                        match match self.deferred.as_ref().map(|deferred| &deferred.journal) {
-                            Some(journal) => {
-                                state
-                                    .acquire_agent_with_initial_checkpoint_and_journal(
-                                        settings, payload, journal,
-                                    )
-                                    .await
-                            }
-                            None => {
-                                state
-                                    .acquire_agent_with_initial_checkpoint(settings, payload)
-                                    .await
-                            }
-                        }
-                        .map_err(agent_error)?
-                        {
-                            (owner, InitialAcquisition::Committed) => {
-                                committed.store(true, Ordering::SeqCst);
-                                (owner, None)
-                            }
-                            (owner, InitialAcquisition::Existing(checkpoint)) => {
-                                (owner, checkpoint)
-                            }
-                        }
-                    }
-                    None => state.acquire_agent().await.map_err(agent_error)?,
-                };
+                let journal = self.deferred.as_ref().map(|d| &d.journal);
+                let (owner, checkpoint) =
+                    acquire_owner(&state, settings, initial, journal, &committed).await?;
                 owner
                     .abandon_stale_kinds(MAINTENANCE_KINDS)
                     .await
                     .map_err(agent_error)?;
                 let record = state.record().await.map_err(agent_error)?.ok_or_else(|| {
-                    agent_error(nanocode_durability::Error::InvalidState(
+                    agent_error(Error::InvalidState(
                         "described durable session has no record".to_owned(),
                     ))
                 })?;
@@ -1076,32 +703,21 @@ impl LazyExecution {
                         .map_err(agent_error)?
                         .pending_operations()
                         .is_empty();
-                let based = checkpoint
-                    .clone()
-                    .or_else(|| seeded.filter(|_| committed.load(Ordering::SeqCst)));
-                let facts = match state.facts() {
-                    Some(log) => {
-                        let logged = log
-                            .logs_facts()
-                            .await
-                            .map_err(nanocode_durability::agent_store_error)?;
-                        let facts = CodexFacts::open(log)?.keeping_only_facts(state.facts_only());
-                        if let Some(payload) = based.as_ref().filter(|_| !logged) {
-                            import_payload(&facts, &owner, &record.session_id, payload).await?;
-                        }
-                        Some(facts)
-                    }
-                    None => None,
+                let based =
+                    checkpoint.or_else(|| seeded.filter(|_| committed.load(Ordering::SeqCst)));
+                let facts = open_facts_log(
+                    &state,
+                    &record.session_id,
+                    None,
+                    based.as_ref().map(|p| (&owner, p)),
+                )
+                .await?;
+                let branches = Branches {
+                    store: self.store.clone(),
+                    record: Some(record.clone()),
                 };
-                let mut execution = DurableExecution::ready(
-                    owner,
-                    state,
-                    record.session_id.clone(),
-                    Some(Branches {
-                        store: self.store.clone(),
-                        record: Some(record),
-                    }),
-                );
+                let mut execution =
+                    DurableExecution::ready(owner, state, record.session_id, Some(branches));
                 execution.facts = facts;
                 Ok::<_, NanocodeError>(Acquired {
                     execution,
@@ -1112,572 +728,649 @@ impl LazyExecution {
         Ok((policy, committed.load(Ordering::SeqCst)))
     }
 
-    async fn folded_acquired(
+    async fn commit_initial(
         &self,
-        folded: Folded,
-        initial: Option<EncodedPayload>,
-        committed: &AtomicBool,
-    ) -> AgentResult<Acquired> {
-        let Folded { log, scratch } = folded;
-        let deferred = self.deferred.as_ref().ok_or_else(|| {
-            agent_error(nanocode_durability::Error::InvalidState(
-                "a facts-only execution acquires only its deferred session".to_owned(),
-            ))
-        })?;
-        let facts = CodexFacts::open(log)?.keeping_only_facts(true);
-        let reopened = facts.seq().await? != 0;
-        let settings = self
-            .created_with
-            .load_full()
-            .map(|settings| InitialSettings {
-                thinking: settings.thinking,
-                service_tier: settings.service_tier,
-            });
-        let owner = match initial.filter(|_| !reopened) {
-            Some(payload) => match scratch
-                .acquire_agent_with_initial_checkpoint_and_journal(
-                    settings,
-                    payload,
-                    &deferred.journal,
-                )
-                .await
-                .map_err(agent_error)?
-            {
-                (owner, InitialAcquisition::Committed) => {
-                    committed.store(true, Ordering::SeqCst);
-                    owner
-                }
-                (owner, InitialAcquisition::Existing(_)) => owner,
-            },
-            None => scratch.acquire_agent().await.map_err(agent_error)?.0,
+        snapshot: Option<SessionSnapshot>,
+        settings: ExecInitialSettings,
+    ) -> AgentResult<()> {
+        if self.initialized.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if self
+            .deferred
+            .as_ref()
+            .is_some_and(|d| d.attempted.swap(true, Ordering::SeqCst))
+        {
+            return Err(NanocodeError::InvalidExecutionPolicy(
+                "the deferred durable acquisition already failed".to_owned(),
+            ));
+        }
+        self.created_with.store(Some(Arc::new(settings)));
+        let (snapshot, prepared) = match snapshot {
+            Some(s) if self.ready.get().is_none() => (
+                None,
+                Some(context::prepare_snapshot(s, &HashSet::new()).map_err(agent_error)?),
+            ),
+            s => (s, None),
         };
-        let branches = Branches {
-            store: scratch.shared_store(),
-            record: None,
-        };
-        let mut execution = DurableExecution::ready(
-            owner,
-            scratch,
-            self.record.session_id.clone(),
-            Some(branches),
-        );
-        execution.facts = Some(facts);
-        Ok(Acquired {
-            execution,
-            reopened,
-        })
+        let (acquired, committed) = self
+            .acquire(prepared.as_ref().map(|p| p.payload.clone()))
+            .await?;
+        if let Some(d) = self.deferred.as_ref().filter(|_| !committed) {
+            d.existing.store(true, Ordering::SeqCst);
+            return Err(NanocodeError::InvalidExecutionPolicy(
+                "the prepared durable session already holds state".to_owned(),
+            ));
+        }
+        if acquired.reopened {
+            return Ok(());
+        }
+        let policy = &acquired.execution;
+        self.initialized.store(true, Ordering::SeqCst);
+        if let Some(prepared) = prepared {
+            if !committed {
+                policy
+                    .owner
+                    .commit_checkpoint(prepared.payload)
+                    .await
+                    .map_err(agent_error)?;
+            }
+            policy.remember(prepared.keys);
+            return Ok(());
+        }
+        match snapshot {
+            Some(s) => policy.commit_cp(s).await,
+            None => Ok(()),
+        }
     }
 }
 
-impl ExecutionPolicy for LazyExecution {
+impl Policy {
+    fn ready_durable(&self) -> Option<&DurableExecution> {
+        match self {
+            Self::Ready(d) => Some(d),
+            Self::Lazy(l) => l.acquired(),
+            Self::Facts(f) => Some(&f.journal),
+        }
+    }
+
+    async fn durable(&self) -> AgentResult<&DurableExecution> {
+        match self {
+            Self::Ready(d) => Ok(d),
+            Self::Lazy(l) => l.get().await,
+            Self::Facts(f) => Ok(&f.journal),
+        }
+    }
+}
+
+impl ExecutionPolicy for Policy {
     fn durable_state_id(&self) -> Option<String> {
-        Some(self.record.session_id.clone())
+        Some(match self {
+            Self::Ready(d) => d.state_id.clone(),
+            Self::Lazy(l) => l.record.session_id.clone(),
+            Self::Facts(f) => f.journal.state_id.clone(),
+        })
     }
 
     fn facts(&self) -> Option<&CodexFacts> {
-        self.acquired()?.facts.as_ref()
+        self.ready_durable()?.facts.as_ref()
     }
 
     fn facts_store(&self) -> Option<SharedStore> {
-        (self.facts_only && !crate::sim::mutated(crate::sim::Mutation::FactsDeferredChildInMemory))
-            .then(|| self.store.clone())
+        match self {
+            Self::Ready(_) => None,
+            Self::Lazy(l) => (l.facts_only && !mutated(Mutation::FactsDeferredChildInMemory))
+                .then(|| l.store.clone()),
+            Self::Facts(f) => (!mutated(Mutation::FactsChildInMemory)).then(|| f.store.clone()),
+        }
     }
 
     fn commits_initial(&self) -> bool {
-        self.deferred.is_some()
+        match self {
+            Self::Ready(_) => false,
+            Self::Lazy(l) => l.deferred.is_some(),
+            Self::Facts(_) => true,
+        }
+    }
+
+    fn logical_turn(&self) -> Option<(u64, Option<String>)> {
+        match self {
+            Self::Facts(f) if !mutated(Mutation::FactsTurnUnseeded) => Some(f.logical_turn.clone()),
+            _ => None,
+        }
     }
 
     fn branch(
         &self,
         child: &nanocode_agent_core::SessionInfo,
     ) -> AgentResult<Option<Arc<dyn ExecutionPolicy>>> {
-        if self.facts_only {
-            return Ok(None);
-        }
-        let branches = Branches {
-            store: self.store.clone(),
-            record: Some(self.record.clone()),
+        let (store, record) = match self {
+            Self::Ready(d) => {
+                let Some(b) = d.branches.as_ref().filter(|b| b.record.is_some()) else {
+                    return Ok(None);
+                };
+                (b.store.clone(), b.child_record(child)?)
+            }
+            Self::Lazy(l) if !l.facts_only => {
+                let b = Branches {
+                    store: l.store.clone(),
+                    record: Some(l.record.clone()),
+                };
+                (l.store.clone(), b.child_record(child)?)
+            }
+            _ => return Ok(None),
         };
-        Ok(Some(Arc::new(Self::new(
-            self.store.clone(),
-            branches.child_record(child)?,
-        ))))
+        Ok(Some(Arc::new(Self::Lazy(LazyExecution::new(
+            store, record,
+        )))))
     }
 
     fn recover_failure<'a>(
         &'a self,
-        operation_id: String,
-        error: NanocodeError,
+        op: String,
+        err: NanocodeError,
     ) -> ExecutionFuture<'a, NanocodeError> {
         Box::pin(async move {
-            match self.get().await {
-                Ok(policy) => policy.recover_failure(operation_id, error).await,
-                Err(_) => error,
+            if matches!(self, Self::Facts(_)) {
+                return err;
+            }
+            match self.durable().await {
+                Ok(d) => d.recover_failure_inner(op, err).await,
+                Err(_) => err,
             }
         })
     }
 
-    fn shutdown<'a>(&'a self) -> ExecutionFuture<'a, AgentResult<()>> {
+    fn shutdown<'a>(&'a self) -> Fut<'a, ()> {
         Box::pin(async move {
-            match self.acquired() {
-                Some(policy) => policy.shutdown().await,
-                None => Ok(()),
+            if !matches!(self, Self::Facts(_))
+                && let Some(d) = self.ready_durable()
+            {
+                if let Some(facts) = &d.facts {
+                    facts.close().await?;
+                }
+                d.owner.shutdown().await.map_err(agent_error)?;
             }
+            Ok(())
         })
     }
 
-    fn commit_checkpoint<'a>(
-        &'a self,
-        snapshot: SessionSnapshot,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move { self.get().await?.commit_checkpoint(snapshot).await })
+    fn commit_checkpoint<'a>(&'a self, snap: SessionSnapshot) -> Fut<'a, ()> {
+        Box::pin(async move {
+            if matches!(self, Self::Facts(_)) {
+                return Ok(());
+            }
+            self.durable().await?.commit_cp(snap).await
+        })
     }
 
     fn commit_initial_checkpoint<'a>(
         &'a self,
-        snapshot: Option<SessionSnapshot>,
-        settings: crate::execution::InitialSettings,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
+        snap: Option<SessionSnapshot>,
+        settings: ExecInitialSettings,
+    ) -> Fut<'a, ()> {
         Box::pin(async move {
-            if self.initialized.load(std::sync::atomic::Ordering::SeqCst) {
-                return Ok(());
+            match self {
+                Self::Ready(_) => Ok(()),
+                Self::Lazy(l) => l.commit_initial(snap, settings).await,
+                Self::Facts(f) => f.commit_initial(snap, settings).await,
             }
-            if self
-                .deferred
-                .as_ref()
-                .is_some_and(|deferred| deferred.attempted.swap(true, Ordering::SeqCst))
+        })
+    }
+
+    fn discard_initial_checkpoint<'a>(&'a self) -> Fut<'a, ()> {
+        Box::pin(async move {
+            if let Self::Lazy(l) = self
+                && let Some(d) = l.acquired()
+                && l.initialized.load(Ordering::SeqCst)
             {
-                return Err(NanocodeError::InvalidExecutionPolicy(
-                    "the deferred durable acquisition already failed".to_owned(),
-                ));
+                return d.owner.discard_unused().await.map_err(agent_error);
             }
-            self.created_with.store(Some(Arc::new(settings)));
-
-            let (snapshot, prepared) = match snapshot {
-                Some(snapshot) if self.ready.get().is_none() => (
-                    None,
-                    Some(
-                        context::prepare_snapshot(snapshot, &HashSet::new())
-                            .map_err(agent_error)?,
-                    ),
-                ),
-                snapshot => (snapshot, None),
-            };
-            let (acquired, committed) = self
-                .acquire(prepared.as_ref().map(|prepared| prepared.payload.clone()))
-                .await?;
-            if let Some(deferred) = self.deferred.as_ref().filter(|_| !committed) {
-                deferred.existing.store(true, Ordering::SeqCst);
-                return Err(NanocodeError::InvalidExecutionPolicy(
-                    "the prepared durable session already holds state".to_owned(),
-                ));
-            }
-            if acquired.reopened {
-                return Ok(());
-            }
-            let policy = &acquired.execution;
-            self.initialized
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(prepared) = prepared {
-                if !committed {
-                    policy
-                        .owner
-                        .commit_checkpoint(prepared.payload)
-                        .await
-                        .map_err(agent_error)?;
-                }
-                return policy.remember(prepared.keys);
-            }
-            match snapshot {
-                Some(snapshot) => policy.commit_checkpoint(snapshot).await,
-                None => Ok(()),
-            }
+            Ok(())
         })
     }
 
-    fn discard_initial_checkpoint<'a>(&'a self) -> ExecutionFuture<'a, AgentResult<()>> {
+    fn admit<'a>(&'a self, op: String, json: String) -> Fut<'a, ExecutionAdmission> {
         Box::pin(async move {
-            let Some(policy) = self.acquired() else {
-                return Ok(());
-            };
-            if !self.initialized.load(std::sync::atomic::Ordering::SeqCst) {
-                return Ok(());
+            if let Self::Facts(f) = self {
+                return f.admit(op, json).await;
             }
-            policy.owner.discard_unused().await.map_err(agent_error)
+            let d = self.durable().await?;
+            let adm = d
+                .owner
+                .admit_typed::<_, context::Snapshot, Value>(op, &raw(json)?)
+                .await
+                .map_err(agent_error)?;
+            d.map_admission(adm).await
         })
-    }
-
-    fn admit<'a>(
-        &'a self,
-        operation_id: String,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<ExecutionAdmission>> {
-        Box::pin(async move { self.get().await?.admit(operation_id, input_json).await })
     }
 
     fn admit_automatic<'a>(
         &'a self,
-        candidate_operation_id: String,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<(String, ExecutionAdmission)>> {
+        cand: String,
+        json: String,
+    ) -> Fut<'a, (String, ExecutionAdmission)> {
         Box::pin(async move {
-            self.get()
-                .await?
-                .admit_automatic(candidate_operation_id, input_json)
+            if let Self::Facts(f) = self {
+                f.admitted(cand.clone(), json).await?;
+                return Ok((cand, ExecutionAdmission::Execute));
+            }
+            let d = self.durable().await?;
+            let (id, adm) = d
+                .owner
+                .admit_automatic_typed::<_, context::Snapshot, Value>(cand, &raw(json)?)
                 .await
+                .map_err(agent_error)?
+                .into_parts();
+            Ok((id, d.map_admission(adm).await?))
         })
     }
 
-    fn release<'a>(&'a self, operation_id: String) -> ExecutionFuture<'a, ()> {
+    fn release<'a>(&'a self, op: String) -> ExecutionFuture<'a, ()> {
         Box::pin(async move {
-            if let Some(policy) = self.acquired() {
-                policy.release(operation_id).await;
+            if let Some(d) = self.ready_durable() {
+                let _ = d.owner.release_claim(op).await;
             }
         })
     }
 
-    fn cancel<'a>(
-        &'a self,
-        operation_id: String,
-        snapshot: Option<SessionSnapshot>,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move { self.get().await?.cancel(operation_id, snapshot).await })
-    }
-
-    fn begin_attempt<'a>(&'a self, operation_id: String) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move { self.get().await?.begin_attempt(operation_id).await })
-    }
-
-    fn accept_steer<'a>(
-        &'a self,
-        operation_id: String,
-        accepted_after_model_call_index: u32,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<u32>> {
+    fn cancel<'a>(&'a self, op: String, snap: Option<SessionSnapshot>) -> Fut<'a, ()> {
         Box::pin(async move {
-            self.get()
+            if let Self::Facts(f) = self {
+                return f
+                    .journal
+                    .owner
+                    .cancel(op, Some(facts_only::unset()?))
+                    .await
+                    .map_err(agent_error);
+            }
+            let d = self.durable().await?;
+            d.commit_snapshot(|c| {
+                Ok(d.owner.cancel(
+                    op,
+                    snap.map(|s| context::prepare_cached_snapshot(s, c))
+                        .transpose()?,
+                ))
+            })
+            .await
+        })
+    }
+
+    fn begin_attempt<'a>(&'a self, op: String) -> Fut<'a, ()> {
+        Box::pin(async move {
+            self.durable()
                 .await?
-                .accept_steer(operation_id, accepted_after_model_call_index, input_json)
+                .owner
+                .begin_attempt(op)
                 .await
+                .map(drop)
+                .map_err(agent_error)
+        })
+    }
+
+    fn accept_steer<'a>(&'a self, op: String, after: u32, json: String) -> Fut<'a, u32> {
+        Box::pin(async move {
+            self.durable()
+                .await?
+                .owner
+                .accept_steer(op, after, &raw(json)?, None)
+                .await
+                .map(|i| i.expect("unidentified steer is new"))
+                .map_err(agent_error)
         })
     }
 
     fn supports_steer_receipts(&self) -> bool {
-        true
+        !matches!(self, Self::Facts(_)) || !mutated(Mutation::FactsSteerReceiptsUnsupported)
     }
 
-    fn identified_steer_accepted<'a>(
-        &'a self,
-        message_id: String,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<bool>> {
+    fn identified_steer_accepted<'a>(&'a self, id: String, json: String) -> Fut<'a, bool> {
         Box::pin(async move {
-            self.get()
+            self.durable()
                 .await?
-                .identified_steer_accepted(message_id, input_json)
+                .owner
+                .identified_steer_accepted(id, &raw(json)?)
                 .await
+                .map_err(agent_error)
         })
     }
 
-    fn unfinished_operation<'a>(&'a self, id: String) -> ExecutionFuture<'a, AgentResult<bool>> {
-        Box::pin(async move { self.get().await?.unfinished_operation(id).await })
-    }
-
-    fn steer_receipt<'a>(
-        &'a self,
-        message_id: String,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<SteerReceiptStatus>> {
+    fn unfinished_operation<'a>(&'a self, id: String) -> Fut<'a, bool> {
         Box::pin(async move {
-            self.get()
+            self.durable()
                 .await?
-                .steer_receipt(message_id, input_json)
+                .owner
+                .unfinished_operation(id)
                 .await
+                .map_err(agent_error)
         })
     }
 
-    fn accept_identified_steer<'a>(
-        &'a self,
-        operation_id: String,
-        message_id: String,
-        accepted_after_model_call_index: u32,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<Option<u32>>> {
+    fn steer_receipt<'a>(&'a self, id: String, json: String) -> Fut<'a, SteerReceiptStatus> {
         Box::pin(async move {
-            self.get()
-                .await?
-                .accept_identified_steer(
-                    operation_id,
-                    message_id,
-                    accepted_after_model_call_index,
-                    input_json,
-                )
+            let d = self.durable().await?;
+            if let Some(facts) = d.kept() {
+                return facts_only::steer_receipt(&d.owner, facts, id, json).await;
+            }
+            d.owner
+                .steer_receipt(id, &raw(json)?)
                 .await
+                .map_err(agent_error)
         })
     }
 
     fn carry_steers<'a>(
         &'a self,
-        operation_id: String,
+        op: String,
         steers: Vec<(String, String)>,
-    ) -> ExecutionFuture<'a, AgentResult<Vec<Option<(u32, u32)>>>> {
-        Box::pin(async move { self.get().await?.carry_steers(operation_id, steers).await })
+    ) -> Fut<'a, Vec<Option<(u32, u32)>>> {
+        Box::pin(async move {
+            let d = self.durable().await?;
+            if let Some(facts) = d.kept() {
+                return facts_only::carry_steers(&d.owner, facts, op, steers).await;
+            }
+            let steers = steers
+                .into_iter()
+                .map(|(id, j)| {
+                    let input = raw(j)?;
+                    Ok((id, input.clone(), input))
+                })
+                .collect::<AgentResult<Vec<_>>>()?;
+            d.owner.carry_steers(op, &steers).await.map_err(agent_error)
+        })
     }
 
-    fn retained_steers<'a>(
+    fn accept_identified_steer<'a>(
         &'a self,
-        operation_id: String,
-    ) -> ExecutionFuture<'a, AgentResult<Vec<ExecutionSteer>>> {
-        Box::pin(async move { self.get().await?.retained_steers(operation_id).await })
+        op: String,
+        id: String,
+        after: u32,
+        json: String,
+    ) -> Fut<'a, Option<u32>> {
+        Box::pin(async move {
+            let o = &self.durable().await?.owner;
+            let accepted = o
+                .accept_steer(op.clone(), after, &raw(json.clone())?, Some(id.clone()))
+                .await
+                .map_err(agent_error)?;
+            if let Self::Facts(f) = self
+                && accepted.is_some()
+                && f.facts().reconciles()
+            {
+                facts_only::write_steer(f.facts(), op, id, json, after).await?;
+            }
+            Ok(accepted)
+        })
+    }
+
+    fn retained_steers<'a>(&'a self, op: String) -> Fut<'a, Vec<ExecutionSteer>> {
+        Box::pin(async move {
+            Ok(self
+                .retained_identified_steers(op)
+                .await?
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect())
+        })
     }
 
     fn retained_identified_steers<'a>(
         &'a self,
-        operation_id: String,
-    ) -> ExecutionFuture<'a, AgentResult<Vec<IdentifiedExecutionSteer>>> {
+        op: String,
+    ) -> Fut<'a, Vec<IdentifiedExecutionSteer>> {
         Box::pin(async move {
-            self.get()
+            if let Self::Facts(f) = self {
+                f.pend(&op).await?;
+            }
+            self.durable()
                 .await?
-                .retained_identified_steers(operation_id)
+                .owner
+                .retained_steers(op)
                 .await
+                .and_then(|steers| {
+                    steers
+                        .into_iter()
+                        .map(|s| {
+                            Ok((
+                                s.state.message_id,
+                                ExecutionSteer {
+                                    index: s.index,
+                                    accepted_after_model_call_index: s
+                                        .state
+                                        .accepted_after_model_call_index,
+                                    model_call_index: s.state.model_call_index,
+                                    input_json: s.state.input.json()?.to_owned(),
+                                },
+                            ))
+                        })
+                        .collect()
+                })
+                .map_err(agent_error)
         })
     }
 
-    fn withdraw_steer<'a>(
-        &'a self,
-        operation_id: String,
-        steer_index: u32,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
+    fn withdraw_steer<'a>(&'a self, op: String, idx: u32) -> Fut<'a, ()> {
         Box::pin(async move {
-            self.get()
+            self.durable()
                 .await?
-                .withdraw_steer(operation_id, steer_index)
+                .owner
+                .withdraw_steer(op, idx)
                 .await
+                .map_err(agent_error)
         })
     }
 
-    fn bind_steer<'a>(
-        &'a self,
-        operation_id: String,
-        steer_index: u32,
-        model_call_index: u32,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
+    fn bind_steer<'a>(&'a self, op: String, idx: u32, call_idx: u32) -> Fut<'a, ()> {
         Box::pin(async move {
-            self.get()
-                .await?
-                .bind_steer(operation_id, steer_index, model_call_index)
+            let d = self.durable().await?;
+            if let Some(facts) = d.kept() {
+                return facts_only::bind_steer(&d.owner, facts, op, idx, call_idx).await;
+            }
+            d.owner
+                .bind_steer(op, idx, call_idx)
                 .await
+                .map_err(agent_error)
         })
     }
 
-    fn continuation<'a>(
-        &'a self,
-        operation_id: String,
-    ) -> ExecutionFuture<'a, AgentResult<Option<ExecutionContinuation>>> {
-        Box::pin(async move { self.get().await?.continuation(operation_id).await })
+    fn continuation<'a>(&'a self, op: String) -> Fut<'a, Option<ExecutionContinuation>> {
+        Box::pin(async move {
+            if let Self::Facts(f) = self {
+                return Ok(f.continuation(&op));
+            }
+            let d = self.durable().await?;
+            let Some(val) = d.owner.continuation(op).await.map_err(agent_error)? else {
+                return Ok(None);
+            };
+            let (cont, keys) = context::load_continuation((&d.owner).into(), val)
+                .await
+                .map_err(agent_error)?;
+            d.remember(keys);
+            Ok(Some(cont))
+        })
     }
 
-    fn advance<'a>(
-        &'a self,
-        operation_id: String,
-        continuation: ExecutionContinuation,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move { self.get().await?.advance(operation_id, continuation).await })
+    fn advance<'a>(&'a self, op: String, cont: ExecutionContinuation) -> Fut<'a, ()> {
+        Box::pin(async move {
+            if matches!(self, Self::Facts(_)) {
+                return Ok(());
+            }
+            let d = self.durable().await?;
+            let prep = context::prepare_continuation(cont, &d.context_records.load())
+                .map_err(agent_error)?;
+            d.owner
+                .advance(op, prep.payload)
+                .await
+                .map_err(agent_error)?;
+            d.remember(prep.keys);
+            Ok(())
+        })
     }
 
     fn advance_history<'a>(
         &'a self,
-        operation_id: String,
-        state_json: String,
-        history: ResponseHistory,
-        prefix: Arc<[ResponseItem]>,
-        next_step: Option<(String, String, String)>,
-    ) -> ExecutionFuture<'a, AgentResult<Option<ExecutionStepAdmission>>> {
+        op: String,
+        state: String,
+        hist: ResponseHistory,
+        pfx: Arc<[ResponseItem]>,
+        next: Option<(String, String, String)>,
+    ) -> Fut<'a, Option<ExecutionStepAdmission>> {
         Box::pin(async move {
-            self.get()
+            if matches!(self, Self::Facts(_)) {
+                return Ok(None);
+            }
+            self.durable()
                 .await?
-                .advance_history(operation_id, state_json, history, prefix, next_step)
+                .advance_history_inner(op, state, hist, pfx, next)
                 .await
         })
     }
 
     fn begin_step<'a>(
         &'a self,
-        operation_id: String,
-        step_id: String,
+        op: String,
+        step: String,
         kind: String,
-        input_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<ExecutionStepAdmission>> {
+        json: String,
+    ) -> Fut<'a, ExecutionStepAdmission> {
         Box::pin(async move {
-            self.get()
-                .await?
-                .begin_step(operation_id, step_id, kind, input_json)
+            if let Self::Facts(f) = self {
+                return f.begin_step(op, step, kind, json).await;
+            }
+            let o = &self.durable().await?.owner;
+            let input = EncodedPayload::encode(&raw(json)?).map_err(agent_error)?;
+            let step = o
+                .admit_step(op, Vec::new(), step, kind.clone(), input, recovery(&kind))
                 .await
+                .map_err(agent_error)?;
+            step_admission(o, &kind, step).await
         })
     }
 
-    fn complete_step<'a>(
-        &'a self,
-        operation_id: String,
-        step_id: String,
-        output_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
+    fn complete_step<'a>(&'a self, op: String, step: String, json: String) -> Fut<'a, ()> {
         Box::pin(async move {
-            self.get()
+            if matches!(self, Self::Facts(_)) {
+                return Ok(());
+            }
+            self.durable()
                 .await?
-                .complete_step(operation_id, step_id, output_json)
+                .owner
+                .complete_step(op, step, &raw(json)?)
                 .await
+                .map_err(agent_error)
         })
     }
 
-    fn complete_model_step<'a>(
-        &'a self,
-        operation_id: String,
-        step_id: String,
-        output_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
+    fn complete_model_step<'a>(&'a self, op: String, step: String, json: String) -> Fut<'a, ()> {
         Box::pin(async move {
-            self.get()
+            if let Self::Facts(f) = self {
+                return f
+                    .journal
+                    .owner
+                    .complete_step(op, step, &Value::Null)
+                    .await
+                    .map_err(agent_error);
+            }
+            let out = context::prepare_receipt(&json).map_err(agent_error)?;
+            self.durable()
                 .await?
-                .complete_model_step(operation_id, step_id, output_json)
+                .owner
+                .complete_step_deferred_encoded(op, step, out)
                 .await
+                .map_err(agent_error)
         })
     }
 
-    fn complete_step_deferred<'a>(
-        &'a self,
-        operation_id: String,
-        step_id: String,
-        output_json: String,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
+    fn complete_step_deferred<'a>(&'a self, op: String, step: String, json: String) -> Fut<'a, ()> {
         Box::pin(async move {
-            self.get()
+            if matches!(self, Self::Facts(_)) {
+                return Ok(());
+            }
+            self.durable()
                 .await?
-                .complete_step_deferred(operation_id, step_id, output_json)
+                .owner
+                .complete_step_deferred(op, step, &raw(json)?)
                 .await
+                .map_err(agent_error)
         })
     }
 
     fn advance_history_deferred<'a>(
         &'a self,
-        operation_id: String,
-        state_json: String,
-        history: ResponseHistory,
-        prefix: Arc<[ResponseItem]>,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
+        op: String,
+        state: String,
+        hist: ResponseHistory,
+        pfx: Arc<[ResponseItem]>,
+    ) -> Fut<'a, ()> {
         Box::pin(async move {
-            self.get()
-                .await?
-                .advance_history_deferred(operation_id, state_json, history, prefix)
+            if matches!(self, Self::Facts(_)) {
+                return Ok(());
+            }
+            let d = self.durable().await?;
+            let (cont, cache) = d.prepare_history(state, &hist, &pfx).await?;
+            drop(d.continuation_cache.put(cache));
+            d.owner
+                .advance_deferred(op, cont)
                 .await
+                .map_err(agent_error)
         })
     }
 
     fn complete<'a>(
         &'a self,
-        operation_id: String,
-        snapshot: SessionSnapshot,
-        output: ExecutionOutput,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
+        op: String,
+        snap: SessionSnapshot,
+        out: ExecutionOutput,
+    ) -> Fut<'a, ()> {
         Box::pin(async move {
-            self.get()
-                .await?
-                .complete(operation_id, snapshot, output)
-                .await
+            if let Self::Facts(f) = self {
+                return f
+                    .journal
+                    .owner
+                    .complete(op, facts_only::unset()?, &Value::Null)
+                    .await
+                    .map_err(agent_error);
+            }
+            let d = self.durable().await?;
+            d.commit_snapshot(|c| {
+                let (cp, out) = context::prepare_cached_completion(snap, &out, c)?;
+                Ok(async move { d.owner.complete(op, cp, &*out).await })
+            })
+            .await
         })
     }
 
-    fn fail_attempt<'a>(
-        &'a self,
-        operation_id: String,
-        error: String,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move { self.get().await?.fail_attempt(operation_id, error).await })
-    }
-
-    fn fail<'a>(
-        &'a self,
-        operation_id: String,
-        snapshot: SessionSnapshot,
-        error: String,
-    ) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move { self.get().await?.fail(operation_id, snapshot, error).await })
-    }
-}
-
-async fn map_admission(
-    owner: &DurableOwner,
-    cache: &Slot<context::ContinuationCache>,
-    admission: Admission<context::Snapshot, Value>,
-) -> AgentResult<ExecutionAdmission> {
-    Ok(match admission {
-        Admission::Accepted => ExecutionAdmission::Execute,
-        Admission::Pending => ExecutionAdmission::Resume,
-        // None: the durable head, which the live committed session holds.
-        Admission::Completed { checkpoint, output } => ExecutionAdmission::Completed {
-            snapshot: match checkpoint {
-                Some(checkpoint) => Some(restore_cached(owner, cache, checkpoint).await?),
-                None => None,
-            },
-            output: context::restore_output(owner.into(), output)
+    fn fail_attempt<'a>(&'a self, op: String, err: String) -> Fut<'a, ()> {
+        Box::pin(async move {
+            self.durable()
+                .await?
+                .owner
+                .fail_attempt(op, err)
                 .await
-                .map_err(agent_error)?,
-        },
-        Admission::Failed { checkpoint, error } => ExecutionAdmission::Failed {
-            snapshot: restore_cached(owner, cache, checkpoint).await?,
-            error,
-        },
-        Admission::Cancelled => ExecutionAdmission::Cancelled,
-    })
-}
-
-async fn restore_cached(
-    owner: &DurableOwner,
-    cache: &Slot<context::ContinuationCache>,
-    checkpoint: context::Snapshot,
-) -> AgentResult<SessionSnapshot> {
-    let mut kept = cache.take().unwrap_or_default();
-    let restored = context::restore_cached_snapshot(owner.into(), checkpoint, &mut kept).await;
-    drop(cache.put(kept));
-    restored.map_err(agent_error)
-}
-
-async fn import_base(
-    facts: &CodexFacts,
-    state_id: &str,
-    snapshot: &SessionSnapshot,
-) -> AgentResult<()> {
-    if facts.seq().await? != 0 {
-        return Ok(());
+                .map_err(agent_error)
+        })
     }
-    let base = nanocode_durability::facts::Fact::Base(nanocode_durability::facts::Base {
-        state: state_id.to_owned(),
-        revision: 0,
-        checkpoint: serde_json::value::to_raw_value(snapshot)
-            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?,
-    });
-    facts.commit(base).await.map(drop)
-}
 
-async fn import_payload(
-    facts: &CodexFacts,
-    owner: &DurableOwner,
-    state_id: &str,
-    payload: &EncodedPayload,
-) -> AgentResult<()> {
-    if facts.seq().await? != 0 {
-        return Ok(());
-    }
-    let (snapshot, _, _) =
-        context::load_resumed(owner.into(), payload.decode().map_err(agent_error)?)
+    fn fail<'a>(&'a self, op: String, snap: SessionSnapshot, err: String) -> Fut<'a, ()> {
+        Box::pin(async move {
+            if let Self::Facts(f) = self {
+                return f
+                    .journal
+                    .owner
+                    .fail(op, facts_only::unset()?, err)
+                    .await
+                    .map_err(agent_error);
+            }
+            let d = self.durable().await?;
+            d.commit_snapshot(|c| {
+                Ok(d.owner
+                    .fail(op, context::prepare_cached_snapshot(snap, c)?, err))
+            })
             .await
-            .map_err(agent_error)?;
-    import_base(facts, state_id, &snapshot).await
+        })
+    }
 }
 
 fn raw(json: String) -> AgentResult<Box<RawValue>> {
     RawValue::from_string(json).map_err(NanocodeError::ExecutionPayload)
 }
-
-#[doc(hidden)]
-pub use fold::check_rendered_and_notify_fold;

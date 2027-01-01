@@ -7,10 +7,10 @@ use std::{
 };
 
 use nanocode_platform::Instant;
-use nanocode_sync::mpsc;
 use nanocode_sync::{
     FutureExt, Stream, StreamExt,
     future::{BoxFuture, Either},
+    mpsc,
     stream::FuturesUnordered,
 };
 use serde_json::Value;
@@ -25,11 +25,9 @@ const DERIVED_REQUESTS: u64 = 1 << 52;
 
 #[must_use]
 pub fn request_id(call_id: &str) -> u64 {
-    let hash = call_id
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
+    let hash = call_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
     DERIVED_REQUESTS | ((hash ^ (hash >> 52)) & (DERIVED_REQUESTS - 1))
 }
 
@@ -225,21 +223,20 @@ pub async fn serve_queue<Q: CommandQueue>(
                     }
                 }
             }
-            let fresh = polled
+            let fresh: Vec<_> = polled
                 .calls
                 .into_iter()
-                .filter(|call| {
-                    let command = &call.context.call_id;
-                    !flights.contains_key(command) && !stopped.contains_key(command)
+                .filter(|c| {
+                    let id = &c.context.call_id;
+                    !flights.contains_key(id) && !stopped.contains_key(id)
                 })
-                .collect::<Vec<_>>();
+                .collect();
             if !fresh.is_empty() {
                 let admitted = match queue.admit(&fresh).await {
                     Ok(admitted) => admitted,
                     Err(error) => break Err(error),
                 };
-                let mut operations = Vec::new();
-                let mut sent = Vec::new();
+                let (mut operations, mut sent) = (Vec::new(), Vec::new());
                 for (index, call) in fresh.into_iter().enumerate() {
                     let command = call.context.call_id.clone();
                     match admitted.get(index).cloned().unwrap_or(Admit::Wait) {
@@ -272,9 +269,12 @@ pub async fn serve_queue<Q: CommandQueue>(
                 }
             }
             if !watching.is_empty() && (queue.end_due() || checked.elapsed() >= options.end_check) {
-                let turns = watching.iter().cloned().collect::<Vec<_>>();
-                let ended = queue.turns_ended(&turns).await;
-                for ((session_id, turn_id), ended) in turns.into_iter().zip(ended) {
+                let turns: Vec<_> = watching.iter().cloned().collect();
+                for ((session_id, turn_id), ended) in turns
+                    .clone()
+                    .into_iter()
+                    .zip(queue.turns_ended(&turns).await)
+                {
                     if ended {
                         watching.remove(&(session_id.clone(), turn_id.clone()));
                         notify(
@@ -289,13 +289,12 @@ pub async fn serve_queue<Q: CommandQueue>(
                 }
                 checked = nanocode_platform::now();
             }
-            let busy = calls > 0 || !flights.is_empty() || !watching.is_empty();
             let now = nanocode_platform::now();
-            next = if busy {
+            next = if calls > 0 || !flights.is_empty() || !watching.is_empty() {
                 let polled = now + options.busy_poll;
                 queue
                     .next_deadline()
-                    .map_or(polled, |deadline| deadline.clamp(now, polled))
+                    .map_or(polled, |d| d.clamp(now, polled))
             } else {
                 now + options.poll
             };
@@ -315,7 +314,7 @@ pub async fn serve_queue<Q: CommandQueue>(
             Either::Right(std::future::pending())
         };
         nanocode_sync::select! {
-            reason = &mut driver => break Ok(reason.unwrap_or_else(|issue| issue.to_string())),
+            reason = &mut driver => break Ok(reason.unwrap_or_else(|e| e.to_string())),
             error = &mut failed => break Err(error),
             woken = wakeup => match woken {
                 Some(()) => due = true,
@@ -323,11 +322,8 @@ pub async fn serve_queue<Q: CommandQueue>(
             },
             Some(release) = released.recv() => {
                 let commands = match release {
-                    Released::Retry(commands) => {
-                        due = true;
-                        commands
-                    }
-                    Released::Settled(commands) | Released::Refused(commands) => commands,
+                    Released::Retry(c) => { due = true; c }
+                    Released::Settled(c) | Released::Refused(c) => c,
                 };
                 for command in commands {
                     flights.remove(&command);
@@ -366,11 +362,8 @@ async fn settle<Q: CommandQueue>(
         while let Ok(more) = done.try_recv() {
             batch.push(more);
         }
-        let mut settled = Vec::new();
-        let mut acks = Vec::new();
-        let mut released = Vec::new();
-        let mut refused = Vec::new();
-        let mut finished = Vec::new();
+        let (mut settled, mut acks, mut released, mut refused, mut finished) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for item in batch {
             match item {
                 Done::Refused { command, reason } => {
@@ -386,14 +379,13 @@ async fn settle<Q: CommandQueue>(
                     Ok(Some(value)) => {
                         acks.push(request);
                         let completed = output_from_wire(value)
-                            .and_then(|output| {
-                                output
-                                    .into_wire()
-                                    .map_err(|issue| CodeModeHostError::new(issue.to_string()))
+                            .and_then(|o| {
+                                o.into_wire()
+                                    .map_err(|e| CodeModeHostError::new(e.to_string()))
                             })
-                            .and_then(|wire| {
-                                serde_json::to_value(wire)
-                                    .map_err(|issue| CodeModeHostError::new(issue.to_string()))
+                            .and_then(|w| {
+                                serde_json::to_value(w)
+                                    .map_err(|e| CodeModeHostError::new(e.to_string()))
                             });
                         settled.push((
                             command,
@@ -405,13 +397,13 @@ async fn settle<Q: CommandQueue>(
                         settled.push((command, Settlement::Unknown));
                     }
                     Err(_) if client.failure().is_some() => released.push(command),
-                    Err(error) if error.message() == NOT_RECEIVED => match stopped {
+                    Err(e) if e.message() == NOT_RECEIVED => match stopped {
                         Some(reason) => settled.push((command, Settlement::Unavailable(reason))),
                         None if resumed => released.push(command),
                         None => refused.push(command),
                     },
-                    Err(error) if error.is_unsent() => {
-                        settled.push((command, Settlement::Unavailable(error.to_string())));
+                    Err(e) if e.is_unsent() => {
+                        settled.push((command, Settlement::Unavailable(e.to_string())));
                     }
                     Err(_) => {
                         acks.push(request);
@@ -421,10 +413,7 @@ async fn settle<Q: CommandQueue>(
             }
         }
         if !settled.is_empty() {
-            let commands = settled
-                .iter()
-                .map(|(command, _)| command.clone())
-                .collect::<Vec<_>>();
+            let commands: Vec<_> = settled.iter().map(|(c, _)| c.clone()).collect();
             match queue.settle(&settled).await {
                 Ok(()) => {
                     if !acks.is_empty() {
@@ -438,14 +427,14 @@ async fn settle<Q: CommandQueue>(
                 }
             }
         }
-        if !finished.is_empty() {
-            let _ = release.send(Released::Settled(finished));
-        }
-        if !refused.is_empty() {
-            let _ = release.send(Released::Refused(refused));
-        }
-        if !released.is_empty() {
-            let _ = release.send(Released::Retry(released));
+        for (items, msg) in [
+            (finished, Released::Settled as fn(Vec<String>) -> Released),
+            (refused, Released::Refused),
+            (released, Released::Retry),
+        ] {
+            if !items.is_empty() {
+                let _ = release.send(msg(items));
+            }
         }
     }
 }

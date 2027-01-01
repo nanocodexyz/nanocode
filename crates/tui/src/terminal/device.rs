@@ -9,8 +9,6 @@ use std::{
 use nanocode_sync::Slot;
 use nanocode_sys::unix::{Termios, window_size};
 
-const DECIMAL_RADIX: u32 = 10;
-
 static ORIGINAL_MODE: LazyLock<Slot<Termios>> = LazyLock::new(Slot::default);
 
 pub enum Tty {
@@ -62,10 +60,7 @@ pub fn enable_raw_mode() -> io::Result<()> {
     let mut raw = original.clone();
     raw.make_raw();
     uninterrupted(|| nanocode_sys::unix::set_terminal_attributes(&tty, &raw))?;
-    assert!(
-        ORIGINAL_MODE.put(original).is_none(),
-        "raw mode is entered once before it is left"
-    );
+    assert!(ORIGINAL_MODE.put(original).is_none());
     Ok(())
 }
 
@@ -88,25 +83,19 @@ pub fn size() -> io::Result<(u16, u16)> {
     if let Ok(window) = window {
         return Ok((window.columns, window.rows));
     }
+    let tput = |cap| {
+        let out = Command::new("tput").arg(cap).output().ok()?;
+        String::from_utf8(out.stdout)
+            .ok()?
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&v| v > 0)
+    };
     match (tput("cols"), tput("lines")) {
-        (Some(columns), Some(rows)) => Ok((columns, rows)),
+        (Some(cols), Some(rows)) => Ok((cols, rows)),
         _ => Err(io::Error::last_os_error()),
     }
-}
-
-fn tput(capability: &str) -> Option<u16> {
-    let output = Command::new("tput").arg(capability).output().ok()?;
-    let mut value = 0_u16;
-    for digit in output
-        .stdout
-        .into_iter()
-        .filter_map(|byte| char::from(byte).to_digit(DECIMAL_RADIX))
-    {
-        value = value
-            .checked_mul(u16::try_from(DECIMAL_RADIX).expect("the radix fits in u16"))?
-            .checked_add(u16::try_from(digit).expect("a decimal digit fits in u16"))?;
-    }
-    (value > 0).then_some(value)
 }
 
 pub(crate) fn readable_now(fd: BorrowedFd<'_>) -> io::Result<bool> {

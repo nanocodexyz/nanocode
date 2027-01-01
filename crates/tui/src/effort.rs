@@ -13,9 +13,6 @@ use crate::{overlay, theme::Theme, unicode};
 
 const DIAL_WIDTH: u16 = 17;
 const DIAL_HEIGHT: u16 = 9;
-const DIAL_SAMPLES: usize = 96;
-const FILLER_DOT: &str = "•";
-const THICK_DOT: &str = "●";
 const HINT: &str = "←/→ change · enter apply · esc cancel";
 
 #[derive(Clone, Debug)]
@@ -70,14 +67,9 @@ impl EffortDial {
                 self.selected = (self.selected + 1) % count;
                 DialAction::Changed
             }
-            KeyCode::Char(digit @ '1'..='9') => {
-                let index = usize::from(digit as u8 - b'1');
-                if index < count {
-                    self.selected = index;
-                    DialAction::Changed
-                } else {
-                    DialAction::Ignored
-                }
+            KeyCode::Char(d @ '1'..='9') if usize::from(d as u8 - b'1') < count => {
+                self.selected = usize::from(d as u8 - b'1');
+                DialAction::Changed
             }
             _ => DialAction::Ignored,
         }
@@ -91,94 +83,85 @@ impl EffortDial {
             levels = self.levels.len()
         )
         .entered();
-        let scale_width = self
+        let scale_w = self
             .levels
             .iter()
-            .map(|level| unicode::width(&level.label))
+            .map(|l| unicode::width(&l.label))
             .sum::<usize>()
             + 3 * self.levels.len().saturating_sub(1);
         let width = u16::try_from(
             unicode::width(HINT)
-                .max(scale_width)
+                .max(scale_w)
                 .max(unicode::width(&self.title))
                 + 4,
         )
         .unwrap_or(u16::MAX)
         .max(DIAL_WIDTH + 4);
-        let height = DIAL_HEIGHT + 5;
-        let popup = overlay::centered(area, width, height);
+        let popup = overlay::centered(area, width, DIAL_HEIGHT + 5);
         let inner = overlay::frame(popup, buffer, theme, &self.title, None);
         if inner.height < DIAL_HEIGHT || inner.width < DIAL_WIDTH {
             Paragraph::new(self.levels[self.selected].label.clone()).render(inner, buffer);
             return;
         }
-        let dial = Rect {
-            x: inner.x + (inner.width - DIAL_WIDTH) / 2,
-            y: inner.y,
-            width: DIAL_WIDTH,
-            height: DIAL_HEIGHT,
-        };
+        let dial_x = inner.x + (inner.width - DIAL_WIDTH) / 2;
         let level = &self.levels[self.selected];
         let fill = (self.selected + 1) as f64 / self.levels.len() as f64;
-        let rx = f64::from(DIAL_WIDTH - 1) / 2.0;
-        let ry = f64::from(DIAL_HEIGHT - 1) / 2.0;
+        let (rx, ry) = (
+            f64::from(DIAL_WIDTH - 1) / 2.0,
+            f64::from(DIAL_HEIGHT - 1) / 2.0,
+        );
         let mut cells = std::collections::BTreeMap::new();
-        for sample in 0..DIAL_SAMPLES {
-            let progress = sample as f64 / DIAL_SAMPLES as f64;
+        for sample in 0..96 {
+            let progress = sample as f64 / 96.0;
             let angle = progress.mul_add(TAU, -FRAC_PI_2);
             let x = rx.mul_add(angle.cos(), rx).round() as u16;
             let y = ry.mul_add(angle.sin(), ry).round() as u16;
-            let filled = progress < fill;
-            let entry = cells.entry((x, y)).or_insert(filled);
-            *entry |= filled;
+            *cells.entry((x, y)).or_insert(false) |= progress < fill;
         }
         for ((x, y), filled) in cells {
-            let (symbol, style) = if filled {
-                (THICK_DOT, Style::default().fg(level.color))
+            let (sym, color) = if filled {
+                ("●", level.color)
             } else {
-                (FILLER_DOT, Style::default().fg(theme.border()))
+                ("•", theme.border())
             };
-            buffer.set_string(dial.x + x, dial.y + y, symbol, style);
+            buffer.set_string(dial_x + x, inner.y + y, sym, Style::default().fg(color));
         }
-        let label = Line::styled(
-            level.label.clone(),
-            Style::default()
-                .fg(level.color)
-                .add_modifier(Modifier::BOLD),
+        Paragraph::new(vec![
+            Line::styled(
+                level.label.clone(),
+                Style::default()
+                    .fg(level.color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                format!("{}/{}", self.selected + 1, self.levels.len()),
+                Style::default().fg(theme.muted()),
+            ),
+        ])
+        .alignment(Alignment::Center)
+        .render(
+            Rect::new(dial_x + 2, inner.y + DIAL_HEIGHT / 2 - 1, DIAL_WIDTH - 4, 2),
+            buffer,
         );
-        let counter = Line::styled(
-            format!("{}/{}", self.selected + 1, self.levels.len()),
-            Style::default().fg(theme.muted()),
-        );
-        Paragraph::new(vec![label, counter])
-            .alignment(Alignment::Center)
-            .render(
-                Rect {
-                    x: dial.x + 2,
-                    y: dial.y + DIAL_HEIGHT / 2 - 1,
-                    width: DIAL_WIDTH - 4,
-                    height: 2,
-                },
-                buffer,
-            );
-        let scale = self
+        let scale: Vec<_> = self
             .levels
             .iter()
             .enumerate()
-            .flat_map(|(index, level)| {
-                let mut style = Style::default().fg(theme.muted());
-                if index == self.selected {
-                    style = Style::default()
-                        .fg(level.color)
-                        .add_modifier(Modifier::BOLD);
-                }
-                let separator = if index == 0 { "" } else { " · " };
+            .flat_map(|(i, l)| {
+                let style = if i == self.selected {
+                    Style::default().fg(l.color).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.muted())
+                };
                 [
-                    Span::styled(separator, Style::default().fg(theme.border())),
-                    Span::styled(level.label.clone(), style),
+                    Span::styled(
+                        if i == 0 { "" } else { " · " },
+                        Style::default().fg(theme.border()),
+                    ),
+                    Span::styled(l.label.clone(), style),
                 ]
             })
-            .collect::<Vec<_>>();
+            .collect();
         Paragraph::new(vec![
             Line::default(),
             Line::from(scale),

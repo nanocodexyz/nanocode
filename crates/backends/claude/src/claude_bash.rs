@@ -11,8 +11,7 @@ use crate::{
 use nanocode_agent_core::{Agent, PromptRequest, WeakAgent};
 use nanocode_io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use nanocode_process_contracts::{ForegroundExecutor, LastActivity, OutputSink};
-use nanocode_sync::{Atom, Signal, Slot};
-use nanocode_sync::{mpsc, oneshot, watch};
+use nanocode_sync::{Atom, Signal, Slot, mpsc, oneshot, watch};
 use nanocode_tool_host::{
     SessionEnvironment, Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     ToolsBuilder, contract::RunningTask,
@@ -27,7 +26,6 @@ use std::{
     },
     time::Duration,
 };
-
 const STALL_POLL: Duration = Duration::from_secs(5);
 const STALL_SILENCE: Duration = Duration::from_secs(45);
 const STALL_TAIL_BYTES: u64 = 1024;
@@ -41,9 +39,7 @@ const SHELL_SIGNAL_STATUS: i32 = 128;
 const TIMED_OUT_STATUS: i32 = SHELL_SIGNAL_STATUS + 15;
 const ERROR_CHARS: usize = 10_000;
 const ERROR_CHARS_SLACK: usize = 1_024;
-
 type Outcome = Result<BashResult, String>;
-
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 enum Phase {
@@ -51,14 +47,11 @@ enum Phase {
     Background,
     Delivered,
 }
-
 struct AtomicPhase(AtomicU8);
-
 impl AtomicPhase {
     const fn new() -> Self {
         Self(AtomicU8::new(Phase::Foreground as u8))
     }
-
     const fn decode(phase: u8) -> Phase {
         match phase {
             0 => Phase::Foreground,
@@ -66,11 +59,9 @@ impl AtomicPhase {
             _ => Phase::Delivered,
         }
     }
-
     fn get(&self) -> Phase {
         Self::decode(self.0.load(Ordering::SeqCst))
     }
-
     fn advance(&self, phase: Phase) -> Phase {
         Self::decode(self.0.fetch_max(phase as u8, Ordering::SeqCst))
     }
@@ -94,6 +85,10 @@ struct Job {
     notice: Slot<String>,
 }
 impl Job {
+    fn is_background_active(&self) -> bool {
+        self.phase.get() == Phase::Background
+            && (self.result.borrow().is_some() || !self.abort.is_finished())
+    }
     fn status(&self) -> &'static str {
         match &*self.result.borrow() {
             _ if self.expired.load(Ordering::SeqCst) || self.capped.is_fired() => "killed",
@@ -116,7 +111,7 @@ impl Job {
             .replace('<', "&lt;")
             .replace('>', "&gt;");
         let summary = format!("Background command \"{label}\" {summary}");
-        let output = self.output.as_ref().map(|path| path.display().to_string());
+        let output = self.output.as_ref().map(|p| p.display().to_string());
         let mut text = "<task-notification>".to_owned();
         for (tag, value) in [
             ("task-id", Some(self.id.as_str())),
@@ -125,7 +120,7 @@ impl Job {
             ("status", status),
             ("summary", Some(summary.as_str())),
         ] {
-            if let Some(value) = value.filter(|value| !value.is_empty()) {
+            if let Some(value) = value.filter(|v| !v.is_empty()) {
                 text.push_str(&format!("\n<{tag}>{value}</{tag}>"));
             }
         }
@@ -154,8 +149,8 @@ impl Job {
             Ok(result) => (
                 "failed",
                 match signal_name(result.exit_code) {
-                    Some(signal) => format!(
-                        "failed with exit code {}, a shell's status for a command that {signal} ended",
+                    Some(sig) => format!(
+                        "failed with exit code {}, a shell's status for a command that {sig} ended",
                         result.exit_code
                     ),
                     None => format!("failed with exit code {}", result.exit_code),
@@ -168,9 +163,7 @@ impl Job {
     fn exit_line(&self) -> String {
         let killed = self.expired.load(Ordering::SeqCst) || self.capped.is_fired();
         match &*self.result.borrow() {
-            Some(Ok(result)) if !killed => {
-                format!("\n{}\n", exited_line(&result.exit_code.to_string()))
-            }
+            Some(Ok(r)) if !killed => format!("\n{}\n", exited_line(&r.exit_code.to_string())),
             Some(Err(_)) if !killed => format!("\n{}\n", exited_line("unknown")),
             _ => format!("\n{KILLED_LINE}\n"),
         }
@@ -180,7 +173,7 @@ impl Job {
             return;
         };
         let line = self.exit_line();
-        let appended = match nanocode_executor::fs::OpenOptions::new()
+        let res = match nanocode_executor::fs::OpenOptions::new()
             .append(true)
             .open(path)
             .await
@@ -188,23 +181,20 @@ impl Job {
             Ok(mut file) => file.write_all(line.as_bytes()).await,
             Err(error) => Err(error),
         };
-        if let Err(error) = appended {
+        if let Err(error) = res {
             nanocode_trace::debug!(%error, task_id = %self.id, "background Bash output file did not take its exit line");
         }
     }
     async fn memory_kills(&self) -> Option<String> {
         let (before, after) = (self.oom_kills?, oom_kills().await?);
-        (after > before).then(|| {
-            format!(
-                "The kernel killed {} process(es) in this machine's memory group for lack of memory while the command ran: oom_kill in memory.events went from {before} to {after}.",
-                after - before
-            )
-        })
+        (after > before).then(|| format!(
+            "The kernel killed {} process(es) in this machine's memory group for lack of memory while the command ran: oom_kill in memory.events went from {before} to {after}.",
+            after - before
+        ))
     }
     async fn ending(&self, outcome: &Outcome) -> String {
         let mut text = String::new();
-        let killed =
-            matches!(outcome, Ok(result) if signal_name(result.exit_code) == Some("SIGKILL"));
+        let killed = matches!(outcome, Ok(r) if signal_name(r.exit_code) == Some("SIGKILL"));
         match self.memory_kills().await {
             Some(kills) => text.push_str(&format!("\n{kills}")),
             None if killed && self.oom_kills.is_none() => text.push_str(
@@ -234,8 +224,7 @@ impl Job {
             text.push_str("\nThe command printed nothing.");
         } else if cut {
             text.push_str(&format!(
-                "\nLast output (the end of {} bytes, all in the output file):\n{}",
-                size,
+                "\nLast output (the end of {size} bytes, all in the output file):\n{}",
                 lines.trim_end()
             ));
         } else {
@@ -262,13 +251,14 @@ fn signal_name(exit_code: i32) -> Option<&'static str> {
 }
 async fn oom_kills() -> Option<u64> {
     nanocode_platform::spawn_blocking(|| {
-        let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-        let group = groups.lines().find_map(|line| line.strip_prefix("0::"))?;
-        let events =
-            std::fs::read_to_string(format!("/sys/fs/cgroup{group}/memory.events")).ok()?;
-        events
+        let group = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()?
             .lines()
-            .find_map(|line| line.strip_prefix("oom_kill "))?
+            .find_map(|l| l.strip_prefix("0::").map(str::to_owned))?;
+        std::fs::read_to_string(format!("/sys/fs/cgroup{group}/memory.events"))
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("oom_kill "))?
             .trim()
             .parse()
             .ok()
@@ -304,7 +294,7 @@ async fn output_file(
     id: &str,
     capped: Arc<Signal>,
 ) -> Option<(PathBuf, mpsc::UnboundedSender<Vec<u8>>, Arc<Signal>)> {
-    let directory = std::env::temp_dir()
+    let dir = std::env::temp_dir()
         .join("nanocode")
         .join(session)
         .join("tasks");
@@ -312,8 +302,8 @@ async fn output_file(
     builder.recursive(true);
     #[cfg(unix)]
     builder.mode(0o700);
-    builder.create(&directory).await.ok()?;
-    let path = directory.join(format!("{id}.output"));
+    builder.create(&dir).await.ok()?;
+    let path = dir.join(format!("{id}.output"));
     let mut file = nanocode_executor::fs::File::create(&path).await.ok()?;
     let (sender, mut chunks) = mpsc::unbounded_channel::<Vec<u8>>();
     let written = Arc::new(Signal::new());
@@ -344,22 +334,21 @@ async fn stall(jobs: &Arc<Jobs>, job: &Job, binding: &Binding) {
     let Some(path) = &job.output else {
         return;
     };
-    let mut size = 0;
-    let mut quiet = nanocode_platform::now();
+    let (mut size, mut quiet) = (0, nanocode_platform::now());
     loop {
         nanocode_platform::sleep(STALL_POLL).await;
-        let Ok(metadata) = nanocode_executor::fs::metadata(path).await else {
+        let Ok(meta) = nanocode_executor::fs::metadata(path).await else {
             continue;
         };
-        if metadata.len() > size {
-            size = metadata.len();
+        if meta.len() > size {
+            size = meta.len();
             quiet = nanocode_platform::now();
             continue;
         }
         if nanocode_platform::elapsed(quiet) < STALL_SILENCE {
             continue;
         }
-        let Some(tail) = tail(path, metadata.len()).await else {
+        let Some(tail) = tail(path, meta.len()).await else {
             continue;
         };
         if !prompting(&tail) {
@@ -384,27 +373,35 @@ async fn stall(jobs: &Arc<Jobs>, job: &Job, binding: &Binding) {
     }
 }
 async fn head(path: &Path, bytes: usize) -> Option<String> {
-    let mut file = nanocode_executor::fs::File::open(path).await.ok()?;
     let mut read = Vec::new();
-    file.take(bytes as u64).read_to_end(&mut read).await.ok()?;
+    nanocode_executor::fs::File::open(path)
+        .await
+        .ok()?
+        .take(bytes as u64)
+        .read_to_end(&mut read)
+        .await
+        .ok()?;
     Some(String::from_utf8_lossy(&read).into_owned())
 }
 fn timed_out_after(timeout: Duration) -> String {
-    let milliseconds = timeout.as_millis();
-    if milliseconds < 60_000 {
-        return format!("{}s", milliseconds / 1000);
+    let ms = timeout.as_millis();
+    if ms < 60_000 {
+        return format!("{}s", ms / 1000);
     }
-    let (minutes, seconds) = (milliseconds / 60_000, (milliseconds % 60_000 + 500) / 1000);
-    if seconds == 60 {
-        format!("{}m 0s", minutes + 1)
+    let (m, s) = (ms / 60_000, (ms % 60_000 + 500) / 1000);
+    if s == 60 {
+        format!("{}m 0s", m + 1)
     } else {
-        format!("{minutes}m {seconds}s")
+        format!("{m}m {s}s")
     }
 }
 async fn tail(path: &Path, size: u64) -> Option<String> {
     let mut file = nanocode_executor::fs::File::open(path).await.ok()?;
-    let start = size.saturating_sub(STALL_TAIL_BYTES);
-    file.seek(std::io::SeekFrom::Start(start)).await.ok()?;
+    file.seek(std::io::SeekFrom::Start(
+        size.saturating_sub(STALL_TAIL_BYTES),
+    ))
+    .await
+    .ok()?;
     let mut bytes = Vec::new();
     file.take(STALL_TAIL_BYTES)
         .read_to_end(&mut bytes)
@@ -418,7 +415,7 @@ fn without_escapes(text: &str) -> String {
     while let Some(ch) = chars.next() {
         if ch == '\u{1b}' {
             if chars.next_if_eq(&'[').is_some() {
-                while chars.next().is_some_and(|ch| !('@'..='~').contains(&ch)) {}
+                while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
             }
             continue;
         }
@@ -438,10 +435,14 @@ fn prompting(tail: &str) -> bool {
             .iter()
             .any(|phrase| {
                 line.match_indices(phrase).any(|(at, _)| {
-                    let before = line[..at].chars().next_back();
-                    let after = line[at + phrase.len()..].chars().next();
-                    !before.is_some_and(char::is_alphanumeric)
-                        && !after.is_some_and(char::is_alphanumeric)
+                    !line[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+                        && !line[at + phrase.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_alphanumeric)
                 })
             });
     question
@@ -455,14 +456,14 @@ fn prompting(tail: &str) -> bool {
             "overwrite?",
         ]
         .iter()
-        .any(|pattern| line.contains(pattern))
+        .any(|p| line.contains(p))
 }
-fn whole_duration(milliseconds: u64) -> String {
-    let minutes = milliseconds / 60_000;
-    match (minutes / 60, minutes % 60) {
-        (0, minutes) => format!("{minutes}m"),
-        (hours, 0) => format!("{hours}h"),
-        (hours, minutes) => format!("{hours}h {minutes}m"),
+fn whole_duration(ms: u64) -> String {
+    let m = ms / 60_000;
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
     }
 }
 #[derive(Clone, Copy)]
@@ -471,11 +472,11 @@ enum Watch {
     EndsWithTurn,
     Reported,
 }
-fn background_limit(milliseconds: u64) -> String {
-    if milliseconds.is_multiple_of(60_000) {
-        whole_duration(milliseconds)
+fn background_limit(ms: u64) -> String {
+    if ms.is_multiple_of(60_000) {
+        whole_duration(ms)
     } else {
-        format!("{milliseconds} ms")
+        format!("{ms} ms")
     }
 }
 fn started(
@@ -485,24 +486,24 @@ fn started(
     limit: u64,
     watch: Watch,
 ) -> String {
-    let written = output.map_or_else(String::new, |path| {
-        format!(" Output is being written to: {}.", path.display())
+    let written = output.map_or_else(String::new, |p| {
+        format!(" Output is being written to: {}.", p.display())
     });
-    let mut parts = vec![match timed_out {
-        Some(timeout) => format!(
-            "Command did not complete within its {}s timeout and was moved to the background (ID: {id}).{written}",
-            timeout.as_secs_f64().round().max(1.0)
-        ),
-        None => format!("Command running in background with ID: {id}.{written}"),
-    }];
-    parts.push(
+    let mut parts = vec![
+        match timed_out {
+            Some(t) => format!(
+                "Command did not complete within its {}s timeout and was moved to the background (ID: {id}).{written}",
+                t.as_secs_f64().round().max(1.0)
+            ),
+            None => format!("Command running in background with ID: {id}.{written}"),
+        },
         match watch {
             Watch::Notified => "You will be notified when it completes.",
             Watch::EndsWithTurn => ENDS_WITH_TURN,
             Watch::Reported => REPORTED,
         }
         .to_owned(),
-    );
+    ];
     match watch {
         Watch::Notified if timed_out.is_some() => parts.push(format!(
             "If it is still running after {} in the background, it will be stopped and you will be notified.",
@@ -561,25 +562,23 @@ struct Subagents {
 }
 impl Jobs {
     fn running(&self, from: Phase) -> Vec<RunningTask> {
-        self.entries.read(|entries| {
-            entries
-                .jobs
+        self.entries.read(|e| {
+            e.jobs
                 .values()
-                .filter(|job| job.status() == "running" && job.phase.get() >= from)
-                .map(|job| RunningTask {
-                    id: job.id.clone(),
-                    label: job.label.clone(),
-                    silent_for: job.activity.silent_for(),
+                .filter(|j| j.status() == "running" && j.phase.get() >= from)
+                .map(|j| RunningTask {
+                    id: j.id.clone(),
+                    label: j.label.clone(),
+                    silent_for: j.activity.silent_for(),
                 })
                 .collect()
         })
     }
-
     pub(super) fn with_subagents(tools: &[Arc<dyn Tool>]) -> Self {
         let named = |name: &str| {
             tools
                 .iter()
-                .find(|tool| tool.definition().name() == name)
+                .find(|t| t.definition().name() == name)
                 .cloned()
         };
         Self {
@@ -598,10 +597,10 @@ impl Jobs {
         self.agent.update(|bound| *bound = Some(binding.clone()));
     }
     pub(super) fn reap(&self) {
-        let jobs = self
+        for job in self
             .entries
-            .read(|entries| entries.jobs.values().cloned().collect::<Vec<_>>());
-        for job in jobs {
+            .read(|e| e.jobs.values().cloned().collect::<Vec<_>>())
+        {
             if job.phase.get() >= Phase::Background && job.status() == "running" {
                 job.abort.abort();
             }
@@ -630,15 +629,12 @@ impl Jobs {
                     }
                     return;
                 }
-                if changed || !(jobs.busy() || jobs.round.read(|notices| !notices.is_empty())) {
+                if changed || !(jobs.any_background(|_| true) || jobs.round.read(|n| !n.is_empty()))
+                {
                     return;
                 }
                 nanocode_sync::select! {
-                    result = ended.changed() => {
-                        if result.is_err() {
-                            return;
-                        }
-                    },
+                    result = ended.changed() => { if result.is_err() { return; } },
                     _ = steered.changed() => return,
                 }
             }
@@ -647,20 +643,16 @@ impl Jobs {
     pub(super) fn round_notices(&self) -> Vec<String> {
         self.round.update(std::mem::take)
     }
-    fn busy(&self) -> bool {
-        self.entries.read(|entries| {
-            entries.jobs.values().any(|job| {
-                job.phase.get() == Phase::Background
-                    && (job.result.borrow().is_some() || !job.abort.is_finished())
-            })
-        })
+    fn any_background(&self, pred: impl Fn(&Job) -> bool) -> bool {
+        self.entries
+            .read(|e| e.jobs.values().any(|j| j.is_background_active() && pred(j)))
     }
     async fn deliver(&self, binding: &Binding, id: &str, text: String) -> bool {
         let delivered = match binding.delivery {
             Delivery::EndsWithTurn => (binding.steer)(text).await,
             Delivery::Held => (binding.steer)(crate::notification::reminder(&text)).await,
             Delivery::Merged => {
-                self.round.update(|notices| notices.push(text.clone()));
+                self.round.update(|n| n.push(text.clone()));
                 true
             }
             Delivery::Prompted => match binding.agent.upgrade() {
@@ -687,17 +679,17 @@ impl Jobs {
     }
     fn watch(self: &Arc<Self>, job: Arc<Job>) -> Watch {
         let Some(binding) = self.agent.read(Clone::clone) else {
-            let watch = match job
-                .call_id
-                .as_deref()
-                .is_none_or(|call| call.contains("/code-"))
-            {
-                true => Watch::Reported,
-                false => Watch::Notified,
+            let watch = if job.call_id.as_deref().is_none_or(|c| c.contains("/code-")) {
+                Watch::Reported
+            } else {
+                Watch::Notified
             };
-            let jobs = Arc::downgrade(self);
-            let (result, written) = (job.result.clone(), Arc::clone(&job.written));
-            let job = Arc::downgrade(&job);
+            let (jobs, result, written, job) = (
+                Arc::downgrade(self),
+                job.result.clone(),
+                Arc::clone(&job.written),
+                Arc::downgrade(&job),
+            );
             drop(nanocode_platform::spawn_task(async move {
                 let outcome = settled(result).await;
                 written.wait().await;
@@ -722,7 +714,7 @@ impl Jobs {
         let jobs = Arc::clone(self);
         drop(nanocode_platform::spawn_task(async move {
             let finished = async {
-                let outcome = completion(&job).await;
+                let outcome = settled(job.result.clone()).await;
                 job.written.wait().await;
                 job.close_output().await;
                 outcome
@@ -747,44 +739,28 @@ impl Jobs {
         if self.agent.read(Option::is_some) {
             return Vec::new();
         }
-        self.entries.read(|entries| {
-            entries
-                .jobs
+        self.entries.read(|e| {
+            e.jobs
                 .values()
-                .filter(|job| {
-                    job.owner.as_deref() == Some(session_id)
-                        && job.phase.get() == Phase::Background
-                        && !job.notice.is_empty()
+                .filter(|j| {
+                    j.owner.as_deref() == Some(session_id)
+                        && j.phase.get() == Phase::Background
+                        && !j.notice.is_empty()
                 })
                 .cloned()
                 .collect()
         })
     }
     fn session_busy(&self, session_id: &str) -> bool {
-        if self.agent.read(Option::is_some) {
-            return false;
-        }
-        self.entries.read(|entries| {
-            entries.jobs.values().any(|job| {
-                job.owner.as_deref() == Some(session_id)
-                    && job.phase.get() == Phase::Background
-                    && (job.result.borrow().is_some() || !job.abort.is_finished())
-            })
-        })
+        !self.agent.read(Option::is_some)
+            && self.any_background(|j| j.owner.as_deref() == Some(session_id))
     }
     fn has_background(&self, session: Option<&SessionEnvironment>) -> bool {
         match session {
-            Some(session) => {
-                let session_id = session.session_id();
-                self.entries.read(|entries| {
-                    entries.jobs.values().any(|job| {
-                        job.owner.as_deref().is_none_or(|owner| owner == session_id)
-                            && job.phase.get() == Phase::Background
-                            && (job.result.borrow().is_some() || !job.abort.is_finished())
-                    })
-                })
+            Some(s) => {
+                self.any_background(|j| j.owner.as_deref().is_none_or(|o| o == s.session_id()))
             }
-            None => self.busy(),
+            None => self.any_background(|_| true),
         }
     }
     async fn noticed(&self, session_id: &str) {
@@ -798,19 +774,19 @@ impl Jobs {
     fn notices(&self, session_id: &str) -> Vec<String> {
         self.reportable(session_id)
             .into_iter()
-            .filter(|job| job.phase.advance(Phase::Delivered) != Phase::Delivered)
-            .filter_map(|job| job.notice.take())
+            .filter(|j| j.phase.advance(Phase::Delivered) != Phase::Delivered)
+            .filter_map(|j| j.notice.take())
             .collect()
     }
     fn forget(&self, id: &str) {
-        self.entries.update(|entries| {
-            entries.jobs.remove(id);
+        self.entries.update(|e| {
+            e.jobs.remove(id);
         });
     }
     pub(super) async fn shutdown(&self) {
-        let jobs = self.entries.update(|entries| {
-            entries.closed = true;
-            entries.jobs.values().cloned().collect::<Vec<_>>()
+        let jobs = self.entries.update(|e| {
+            e.closed = true;
+            e.jobs.values().cloned().collect::<Vec<_>>()
         });
         for job in &jobs {
             job.abort.abort();
@@ -823,12 +799,12 @@ impl Jobs {
 fn task_id() -> Result<String, String> {
     let mut bytes = [0_u8; 8];
     nanocode_platform::fill_random(&mut bytes)
-        .map_err(|error| format!("Bash could not draw a background task ID: {error}"))?;
+        .map_err(|e| format!("Bash could not draw a background task ID: {e}"))?;
     Ok(std::iter::once('b')
         .chain(
-            bytes.iter().map(|byte| {
-                char::from(TASK_ID_ALPHABET[usize::from(*byte) % TASK_ID_ALPHABET.len()])
-            }),
+            bytes
+                .iter()
+                .map(|b| char::from(TASK_ID_ALPHABET[usize::from(*b) % TASK_ID_ALPHABET.len()])),
         )
         .collect())
 }
@@ -848,7 +824,6 @@ struct LocalBash {
     jobs: Arc<Jobs>,
     executor: Arc<dyn ForegroundExecutor>,
 }
-
 async fn run(
     executor: &dyn ForegroundExecutor,
     workspace: &Path,
@@ -882,25 +857,26 @@ impl BashExecutor for LocalBash {
         self.jobs.has_background(session)
     }
     async fn execute(&self, request: BashRequest) -> Outcome {
-        let timeout = Duration::from_millis(request.timeout_ms);
         run(
             self.executor.as_ref(),
             &self.workspace,
             &request,
-            timeout,
+            Duration::from_millis(request.timeout_ms),
             None,
         )
         .await
     }
     async fn execute_with_background(
         &self,
-        request: BashRequest,
+        mut request: BashRequest,
         background: bool,
     ) -> Result<BashExecution, String> {
-        let timeout_ms = request.timeout_ms;
+        let (timeout_ms, max_stderr, max_stdout) = (
+            request.timeout_ms,
+            request.max_stderr_bytes,
+            request.max_stdout_bytes,
+        );
         let timeout = Duration::from_millis(timeout_ms);
-        let max_stderr = request.max_stderr_bytes;
-        let max_stdout = request.max_stdout_bytes;
         let session = request
             .session
             .as_ref()
@@ -908,30 +884,24 @@ impl BashExecutor for LocalBash {
             .to_owned();
         let id = loop {
             let id = task_id()?;
-            if !self
-                .jobs
-                .entries
-                .read(|entries| entries.jobs.contains_key(&id))
-            {
+            if !self.jobs.entries.read(|e| e.jobs.contains_key(&id)) {
                 break id;
             }
         };
-        let capped = Arc::new(Signal::new());
-        let activity = Arc::new(LastActivity::new());
+        let (capped, activity) = (Arc::new(Signal::new()), Arc::new(LastActivity::new()));
         let direct = !background
             && !request
                 .call_id
                 .as_ref()
-                .is_some_and(|call| call.contains("/code-"));
+                .is_some_and(|c| c.contains("/code-"));
         let marker = std::env::temp_dir().join(format!("nanocode-{session}-{id}-cwd"));
         let killed_on_timeout = direct
             && request
                 .command
                 .split(['&', '|', ';', '\n'])
                 .next()
-                .and_then(|first| first.split_whitespace().next())
+                .and_then(|f| f.split_whitespace().next())
                 == Some("sleep");
-        let mut request = request;
         let given = request.directory.take();
         let tracked = direct && given.is_none();
         let directory = if let Some(given) = given {
@@ -945,9 +915,9 @@ impl BashExecutor for LocalBash {
                 quoted(&request.command),
                 quoted(&marker.display().to_string())
             );
-            let directory = self.cwd.get();
-            if directory.is_dir() {
-                directory.as_ref().clone()
+            let dir = self.cwd.get();
+            if dir.is_dir() {
+                dir.as_ref().clone()
             } else {
                 self.cwd.set(self.workspace.clone());
                 self.workspace.clone()
@@ -958,9 +928,9 @@ impl BashExecutor for LocalBash {
         let (output, file, written) = match output_file(&session, &id, Arc::clone(&capped)).await {
             Some((path, file, written)) => (Some(path), Some(file), written),
             None => {
-                let written = Arc::new(Signal::new());
-                written.fire();
-                (None, None, written)
+                let w = Arc::new(Signal::new());
+                w.fire();
+                (None, None, w)
             }
         };
         let sink = TaskSink {
@@ -968,18 +938,23 @@ impl BashExecutor for LocalBash {
             activity: Arc::clone(&activity),
         };
         let oom_kills = oom_kills().await;
-        let (sender, receiver) = watch::channel(None);
-        let (arm, armed) = oneshot::channel::<Duration>();
-        let expired = Arc::new(AtomicBool::new(false));
+        let ((sender, receiver), (arm, armed), expired) = (
+            watch::channel(None),
+            oneshot::channel::<Duration>(),
+            Arc::new(AtomicBool::new(false)),
+        );
         let job = {
-            let workspace = directory;
-            let executor = self.executor.clone();
-            let finished = Arc::new(Signal::new());
-            let admitted = Arc::new(Signal::new());
-            let guard = Finished(Arc::clone(&finished));
-            let start = Arc::clone(&admitted);
-            let stopped = Arc::clone(&expired);
-            let over = Arc::clone(&capped);
+            let (finished, admitted, executor) = (
+                Arc::new(Signal::new()),
+                Arc::new(Signal::new()),
+                self.executor.clone(),
+            );
+            let (guard, start, stopped, over) = (
+                Finished(Arc::clone(&finished)),
+                Arc::clone(&admitted),
+                Arc::clone(&expired),
+                Arc::clone(&capped),
+            );
             let command = request.command.clone();
             let label = request
                 .description
@@ -988,7 +963,7 @@ impl BashExecutor for LocalBash {
             let call_id = request.call_id.clone();
             let owner = call_id
                 .as_ref()
-                .and_then(|id| self.jobs.owners.read(|owners| owners.get(id).cloned()));
+                .and_then(|id| self.jobs.owners.read(|o| o.get(id).cloned()));
             let task = nanocode_platform::spawn_task(async move {
                 let _finished = guard;
                 start.wait().await;
@@ -999,13 +974,7 @@ impl BashExecutor for LocalBash {
                     }
                 };
                 let result = nanocode_sync::select! {
-                    result = run(
-                        executor.as_ref(),
-                        &workspace,
-                        &request,
-                        Duration::MAX,
-                        Some(&sink as &dyn OutputSink),
-                    ) => result,
+                    result = run(executor.as_ref(), &directory, &request, Duration::MAX, Some(&sink as &dyn OutputSink)) => result,
                     () = deadline => {
                         stopped.store(true, Ordering::SeqCst);
                         Err("Bash command stopped after reaching its background time limit".into())
@@ -1035,21 +1004,20 @@ impl BashExecutor for LocalBash {
             });
             self.jobs
                 .entries
-                .try_update(|entries| {
-                    (!entries.closed).then(|| {
-                        entries.jobs.insert(id.clone(), Arc::clone(&job));
+                .try_update(|e| {
+                    (!e.closed).then(|| {
+                        e.jobs.insert(id.clone(), Arc::clone(&job));
                     })
                 })
                 .ok_or("Bash is unavailable because the agent is shutting down")?;
             admitted.fire();
             job
         };
-
         struct Admission(Option<nanocode_executor::AbortHandle>);
         impl Drop for Admission {
             fn drop(&mut self) {
-                if let Some(abort) = self.0.take() {
-                    abort.abort();
+                if let Some(a) = self.0.take() {
+                    a.abort();
                 }
             }
         }
@@ -1058,7 +1026,7 @@ impl BashExecutor for LocalBash {
             let _ = arm.send(timeout);
             (None, timeout_ms)
         } else {
-            match nanocode_platform::timeout(timeout, completion(&job)).await {
+            match nanocode_platform::timeout(timeout, settled(job.result.clone())).await {
                 Ok(mut result) => {
                     self.jobs.forget(&id);
                     if tracked && let Ok(result) = &mut result {
@@ -1092,16 +1060,15 @@ impl BashExecutor for LocalBash {
                     job.finished.wait().await;
                     job.written.wait().await;
                     let output = match &job.output {
-                        Some(path) => head(path, max_stdout).await,
+                        Some(p) => head(p, max_stdout).await,
                         None => None,
                     };
                     discard(&job);
                     let message = format!("Command timed out after {}", timed_out_after(timeout));
                     return Ok(BashExecution::Completed(BashResult {
-                        stdout: match output.filter(|output| !output.is_empty()) {
-                            Some(output) => format!("{message}\n{output}"),
-                            None => message,
-                        },
+                        stdout: output
+                            .filter(|o| !o.is_empty())
+                            .map_or(message.clone(), |o| format!("{message}\n{o}")),
                         stderr: String::new(),
                         exit_code: TIMED_OUT_STATUS,
                         truncated: false,
@@ -1119,7 +1086,7 @@ impl BashExecutor for LocalBash {
         let watch = self.jobs.watch(job);
         Ok(BashExecution::Background {
             message: started(&id, output_file.as_deref(), timed_out, limit, watch),
-            output_file: output_file.map(|path| path.display().to_string()),
+            output_file: output_file.map(|p| p.display().to_string()),
             task_id: id,
         })
     }
@@ -1154,10 +1121,10 @@ fn quoted(text: &str) -> String {
 async fn kept(job: &Job, result: BashResult) -> BashExecution {
     job.written.wait().await;
     let size = match &job.output {
-        Some(path) => nanocode_executor::fs::metadata(path)
+        Some(p) => nanocode_executor::fs::metadata(p)
             .await
             .ok()
-            .map(|metadata| (path.display().to_string(), metadata.len())),
+            .map(|m| (p.display().to_string(), m.len())),
         None => None,
     };
     match size {
@@ -1169,9 +1136,6 @@ async fn kept(job: &Job, result: BashResult) -> BashExecution {
         None => BashExecution::Completed(result),
     }
 }
-async fn completion(job: &Job) -> Outcome {
-    settled(job.result.clone()).await
-}
 async fn settled(mut receiver: watch::Receiver<Option<Outcome>>) -> Outcome {
     loop {
         if let Some(result) = receiver.borrow_and_update().clone() {
@@ -1182,29 +1146,27 @@ async fn settled(mut receiver: watch::Receiver<Option<Outcome>>) -> Outcome {
         }
     }
 }
-
 pub(super) fn install(
-    mut tools: ToolsBuilder,
+    tools: ToolsBuilder,
     workspace: PathBuf,
     cwd: Arc<Atom<PathBuf>>,
     session: Option<SessionEnvironment>,
     jobs: Arc<Jobs>,
-    process: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
+    executor: Arc<dyn ForegroundExecutor>,
 ) -> ToolsBuilder {
-    let executor = LocalBash {
+    let local = LocalBash {
         cwd,
         workspace,
         jobs,
-        executor: process,
+        executor,
     };
-    tools = tools.tool(BashTool {
-        bash: ClaudeBash::new(executor.clone()),
-        jobs: executor.jobs.clone(),
-        session,
-    });
-    tools.tool(TaskStopTool {
-        jobs: executor.jobs,
-    })
+    tools
+        .tool(BashTool {
+            bash: ClaudeBash::new(local.clone()),
+            jobs: local.jobs.clone(),
+            session,
+        })
+        .tool(TaskStopTool { jobs: local.jobs })
 }
 struct BashTool {
     bash: ClaudeBash<LocalBash>,
@@ -1213,18 +1175,11 @@ struct BashTool {
 }
 impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
-        let upstream = nanocode_backend_claude_tools::upstream::tool("Bash");
-        ToolDefinition::function(
-            "Bash",
-            upstream.description.clone(),
-            upstream.input_schema(),
-        )
-        .with_output_schema(super::claude_output::schema("Bash"))
+        super::claude_output::upstream_def("Bash", false)
     }
     fn running_tasks(&self) -> Vec<RunningTask> {
         self.jobs.running(Phase::Foreground)
     }
-
     fn background_tasks(&self) -> Vec<RunningTask> {
         self.jobs.running(Phase::Background)
     }
@@ -1239,61 +1194,56 @@ impl Tool for BashTool {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let output: ToolResult = {
-                let input = input.decode_json::<Value>()?;
-                let owned = Owned {
-                    jobs: &self.jobs,
-                    call_id: context.call_id(),
-                };
-                self.jobs.owners.update(|owners| {
-                    owners.insert(owned.call_id.to_owned(), context.session_id().to_owned());
-                });
-                Ok(
-                    match self
-                        .bash
-                        .execute_call_in(
-                            "Bash",
-                            input,
-                            crate::claude_tools::calling_session(self.session.as_ref(), context),
-                            Some(context.call_id()),
-                            context.directory(),
-                        )
-                        .await
-                    {
-                        Ok(output) => {
-                            let value =
-                                serde_json::from_str::<Value>(&output).unwrap_or(Value::Null);
-                            match value["message"]
-                                .as_str()
-                                .filter(|_| value["background"] == true)
-                            {
-                                Some(message) => ToolOutput::text(message),
-                                None => rendered(&value, !context.call_id().contains("/code-")),
-                            }
-                            .with_structured_result(value)
-                        }
-                        Err(error) => ToolOutput::error(error),
-                    },
-                )
+            let input = input.decode_json::<Value>()?;
+            let owned = Owned {
+                jobs: &self.jobs,
+                call_id: context.call_id(),
             };
-            output
+            self.jobs.owners.update(|o| {
+                o.insert(owned.call_id.to_owned(), context.session_id().to_owned());
+            });
+            Ok(
+                match self
+                    .bash
+                    .execute_call_in(
+                        "Bash",
+                        input,
+                        crate::claude_tools::calling_session(self.session.as_ref(), context),
+                        Some(context.call_id()),
+                        context.directory(),
+                    )
+                    .await
+                {
+                    Ok(output) => {
+                        let value = serde_json::from_str::<Value>(&output).unwrap_or(Value::Null);
+                        match value["message"]
+                            .as_str()
+                            .filter(|_| value["background"] == true)
+                        {
+                            Some(msg) => ToolOutput::text(msg),
+                            None => rendered(&value, !context.call_id().contains("/code-")),
+                        }
+                        .with_structured_result(value)
+                    }
+                    Err(error) => ToolOutput::error(error),
+                },
+            )
         })
     }
 }
 fn rendered(value: &Value, direct: bool) -> ToolOutput {
     let code = value["exit_code"].as_i64().unwrap_or(0);
-    let parts = [
+    let text = [
         (code != 0).then(|| format!("Exit code {code}")),
         Some(without_empty_lines(value["stdout"].as_str().unwrap_or(""))),
         Some(without_empty_lines(value["stderr"].as_str().unwrap_or(""))),
         value["message"].as_str().map(str::to_owned),
-    ];
-    let text = parts
-        .into_iter()
-        .flatten()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|p| !p.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n");
     match (code, text.is_empty()) {
         (0, true) => ToolOutput::text("(Bash completed with no output)"),
         (0, false) => ToolOutput::text(text),
@@ -1306,14 +1256,13 @@ fn truncated_error(text: String) -> String {
     if units <= ERROR_CHARS + ERROR_CHARS_SLACK {
         return text;
     }
-    let mut head = (0, 0);
+    let (mut head, mut tail) = ((0, 0), (text.len(), 0));
     for (at, c) in text.char_indices() {
         if head.1 + c.len_utf16() > ERROR_CHARS / 2 {
             break;
         }
         head = (at + c.len_utf8(), head.1 + c.len_utf16());
     }
-    let mut tail = (text.len(), 0);
     for (at, c) in text.char_indices().rev() {
         if tail.1 + c.len_utf16() > ERROR_CHARS - ERROR_CHARS / 2 || at < head.0 {
             break;
@@ -1328,10 +1277,10 @@ fn truncated_error(text: String) -> String {
     )
 }
 fn without_empty_lines(text: &str) -> String {
-    let lines = text.split('\n').collect::<Vec<_>>();
+    let lines: Vec<_> = text.split('\n').collect();
     let start = lines
         .iter()
-        .position(|line| !line.trim().is_empty())
+        .position(|l| !l.trim().is_empty())
         .unwrap_or(lines.len());
     lines[start..].join("\n").trim_end().to_owned()
 }
@@ -1341,8 +1290,8 @@ struct Owned<'a> {
 }
 impl Drop for Owned<'_> {
     fn drop(&mut self) {
-        self.jobs.owners.update(|owners| {
-            owners.remove(self.call_id);
+        self.jobs.owners.update(|o| {
+            o.remove(self.call_id);
         });
     }
 }
@@ -1365,15 +1314,17 @@ impl nanocode_tool_host::CodeModeToolPolicy for JobNotices {
         call_id: &'a str,
     ) -> nanocode_tool_host::embedded::HostFuture<'a, Option<String>> {
         Box::pin(async move {
-            let path = self.0.entries.read(|entries| {
-                entries
-                    .jobs
+            let path = self.0.entries.read(|e| {
+                e.jobs
                     .values()
-                    .find(|job| job.call_id.as_deref() == Some(call_id))
-                    .and_then(|job| job.output.clone())
+                    .find(|j| j.call_id.as_deref() == Some(call_id))
+                    .and_then(|j| j.output.clone())
             })?;
-            let size = nanocode_executor::fs::metadata(&path).await.ok()?.len();
-            tail(&path, size).await
+            tail(
+                &path,
+                nanocode_executor::fs::metadata(&path).await.ok()?.len(),
+            )
+            .await
         })
     }
 }
@@ -1382,13 +1333,7 @@ struct TaskStopTool {
 }
 impl Tool for TaskStopTool {
     fn definition(&self) -> ToolDefinition {
-        let upstream = nanocode_backend_claude_tools::upstream::tool("TaskStop");
-        ToolDefinition::function(
-            "TaskStop",
-            upstream.description.clone(),
-            upstream.input_schema(),
-        )
-        .with_output_schema(super::claude_output::schema("TaskStop"))
+        super::claude_output::upstream_def("TaskStop", false)
     }
     fn execute<'life0, 'life1, 'async_trait>(
         &'life0 self,
@@ -1401,22 +1346,19 @@ impl Tool for TaskStopTool {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let output: ToolResult = {
-                let input = input.decode_json::<Value>()?;
-                let nested = context.call_id().contains("/code-");
-                Ok(match self.invoke(input, context).await {
-                    Ok(value) => ToolOutput::text(value.to_string()).with_structured_result(value),
-                    Err(error) if nested => ToolOutput::error(
-                        error
-                            .strip_prefix("<tool_use_error>")
-                            .and_then(|error| error.strip_suffix("</tool_use_error>"))
-                            .unwrap_or(&error)
-                            .to_owned(),
-                    ),
-                    Err(error) => ToolOutput::error(error),
-                })
-            };
-            output
+            let input = input.decode_json::<Value>()?;
+            let nested = context.call_id().contains("/code-");
+            Ok(match self.invoke(input, context).await {
+                Ok(value) => ToolOutput::text(value.to_string()).with_structured_result(value),
+                Err(error) if nested => ToolOutput::error(
+                    error
+                        .strip_prefix("<tool_use_error>")
+                        .and_then(|e| e.strip_suffix("</tool_use_error>"))
+                        .unwrap_or(&error)
+                        .to_owned(),
+                ),
+                Err(error) => ToolOutput::error(error),
+            })
         })
     }
 }
@@ -1425,7 +1367,7 @@ impl TaskStopTool {
         let fields = input.as_object().ok_or("task input must be an object")?;
         if let Some(key) = fields
             .keys()
-            .find(|key| !matches!(key.as_str(), "task_id" | "shell_id"))
+            .find(|k| !matches!(k.as_str(), "task_id" | "shell_id"))
         {
             return Err(format!("unsupported task option: {key}"));
         }
@@ -1435,11 +1377,7 @@ impl TaskStopTool {
             .or_else(|| fields.get("shell_id"))
             .and_then(Value::as_str)
             .ok_or("<tool_use_error>Missing required parameter: task_id</tool_use_error>")?;
-        let Some(job) = self
-            .jobs
-            .entries
-            .read(|entries| entries.jobs.get(id).cloned())
-        else {
+        let Some(job) = self.jobs.entries.read(|e| e.jobs.get(id).cloned()) else {
             return self.stop_agent(id, context).await;
         };
         let status = job.status();
@@ -1457,23 +1395,21 @@ impl TaskStopTool {
     }
     async fn stop_agent(&self, id: &str, context: ToolContext<'_>) -> Result<Value, String> {
         let unknown = || format!("<tool_use_error>No task found with ID: {id}</tool_use_error>");
-        let (Some(subagents), Some(after)) = (
+        let (Some(sub), Some(after)) = (
             &self.jobs.subagents,
-            id.parse::<u64>()
-                .ok()
-                .and_then(|agent| agent.checked_sub(1)),
+            id.parse::<u64>().ok().and_then(|a| a.checked_sub(1)),
         ) else {
             return Err(unknown());
         };
         let listed = delegate(
-            &subagents.list,
+            &sub.list,
             json!({"include_completed": true, "after_agent_id": after, "limit": 1}),
             context,
         )
         .await?;
         let agent = listed["agents"]
             .as_array()
-            .and_then(|agents| agents.iter().find(|agent| agent["agent_id"] == after + 1))
+            .and_then(|a| a.iter().find(|a| a["agent_id"] == after + 1))
             .ok_or_else(unknown)?;
         let status = agent["status"]["state"]
             .as_str()
@@ -1484,7 +1420,7 @@ impl TaskStopTool {
         let role = agent["role"]
             .as_str()
             .ok_or("list_agents returned an agent without a role")?;
-        delegate(&subagents.close, json!({"agent_id": after + 1}), context).await?;
+        delegate(&sub.close, json!({"agent_id": after + 1}), context).await?;
         Ok(json!({
             "message": format!("Successfully stopped task: {id} ({role})"),
             "task_id": id,
@@ -1498,11 +1434,11 @@ async fn delegate(
     input: Value,
     context: ToolContext<'_>,
 ) -> Result<Value, String> {
-    let input = serde_json::value::to_raw_value(&input).map_err(|error| error.to_string())?;
+    let input = serde_json::value::to_raw_value(&input).map_err(|e| e.to_string())?;
     let mut output = tool
         .execute(ToolInput::Function(input), context)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     if !output.success {
         return Err(match output.output {
             nanocode_tool_host::contract::ToolOutputBody::Text(text) => text,

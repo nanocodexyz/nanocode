@@ -1,4 +1,4 @@
-use std::{fmt, future::Future, time::Duration};
+use std::{collections::HashMap, fmt, future::Future, time::Duration};
 
 use super::{CatalogLease, RemoteCatalog, RemoteCatalogs};
 
@@ -21,22 +21,29 @@ impl fmt::Display for CatalogError {
 
 impl std::error::Error for CatalogError {}
 
+async fn first_frame(
+    first: impl Future<Output = Option<Option<String>>>,
+    timeout: Duration,
+    allow_hash: bool,
+) -> Result<String, CatalogError> {
+    let Ok(Some(frame)) = nanocode_platform::timeout(timeout, first).await else {
+        return Err(CatalogError::NoCatalog);
+    };
+    let text = frame.ok_or(CatalogError::Outdated)?;
+    let valid =
+        serde_json::from_str::<HashMap<String, serde::de::IgnoredAny>>(&text).is_ok_and(|f| {
+            f.contains_key("definitions") || (allow_hash && f.contains_key("catalog_hash"))
+        });
+    valid.then_some(text).ok_or(CatalogError::Outdated)
+}
+
 pub async fn read_catalog(
     first: impl Future<Output = Option<Option<String>>>,
     timeout: Duration,
     max_frame_bytes: usize,
 ) -> Result<RemoteCatalog, CatalogError> {
-    let Ok(Some(frame)) = nanocode_platform::timeout(timeout, first).await else {
-        return Err(CatalogError::NoCatalog);
-    };
-    let text = frame.ok_or(CatalogError::Outdated)?;
-    if !serde_json::from_str::<serde_json::Value>(&text)
-        .is_ok_and(|frame| frame.get("definitions").is_some())
-    {
-        return Err(CatalogError::Outdated);
-    }
-    RemoteCatalog::decode(&text, max_frame_bytes)
-        .map_err(|error| CatalogError::Invalid(error.to_string()))
+    let text = first_frame(first, timeout, false).await?;
+    RemoteCatalog::decode(&text, max_frame_bytes).map_err(|e| CatalogError::Invalid(e.to_string()))
 }
 
 pub async fn read_held_catalog(
@@ -46,18 +53,10 @@ pub async fn read_held_catalog(
     catalogs: &RemoteCatalogs,
     offered: Option<CatalogLease>,
 ) -> Result<(RemoteCatalog, CatalogLease), CatalogError> {
-    let Ok(Some(frame)) = nanocode_platform::timeout(timeout, first).await else {
-        return Err(CatalogError::NoCatalog);
-    };
-    let text = frame.ok_or(CatalogError::Outdated)?;
-    if !serde_json::from_str::<std::collections::HashMap<String, serde::de::IgnoredAny>>(&text)
-        .is_ok_and(|frame| frame.contains_key("definitions") || frame.contains_key("catalog_hash"))
-    {
-        return Err(CatalogError::Outdated);
-    }
+    let text = first_frame(first, timeout, true).await?;
     catalogs
         .decode(&text, max_frame_bytes, offered)
-        .map_err(|error| CatalogError::Invalid(error.to_string()))
+        .map_err(|e| CatalogError::Invalid(e.to_string()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +74,7 @@ pub fn admit_runtime(
     live: Option<(impl AsRef<str>, bool)>,
     advertised: &str,
 ) -> Admission {
-    let replaces = previous.is_some_and(|previous| previous != advertised);
+    let replaces = previous.is_some_and(|p| p != advertised);
     match live {
         _ if replaces && connected_before => Admission::Fence,
         Some((current, _)) if current.as_ref() != advertised => Admission::Wait,

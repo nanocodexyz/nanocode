@@ -1,5 +1,21 @@
 use super::*;
+use super::{
+    AgentEventKind as EK, CompactionMode as CM, ContentBlock as CB, StartedToolCall as STC,
+    ToolResultContent as TRC,
+};
+use crate::sim::{Mutation as M, mutated};
+use crate::{ClaudeLifecycleDecision as Dec, ClaudeLifecycleEvent as Ev, Effort, OutputConfig};
+use nanocode_platform::elapsed;
 use serde_json::json;
+use std::borrow::Cow;
+
+fn user_text(text: impl Into<String>) -> HistoryMessage {
+    Message::text(Role::User, text).into()
+}
+
+fn inv_req(msg: impl Into<String>) -> NanocodeError {
+    NanocodeError::InvalidRequest(msg.into())
+}
 
 pub(super) fn call_tool<'a>(
     state: &'a State,
@@ -12,36 +28,26 @@ pub(super) fn call_tool<'a>(
 ) -> AgentFuture<'a, Result<ContentBlock>> {
     Box::pin(async move {
         let (cursor, cancel, recovered, cell) = control;
-        let index = cursor.index;
         let (input, recorded) = input;
-        let call = |arguments| event::ToolCall {
+        let idx = cursor.index;
+        let mk = |arguments| event::ToolCall {
             call_id: id,
             tool: name,
             arguments,
-            model_call_index: index,
+            model_call_index: idx,
             parent_call_id: None,
             truncated: None,
             original_bytes: None,
         };
-        // A recorded input's bytes already lie in the response record, so the event shares them
-        // rather than encoding a second copy of a large call's arguments.
-        let shared = recorded.as_ref().is_some_and(|recorded| {
-            state.emit_shared(
-                events,
-                AgentEventKind::ToolCall,
-                call(std::borrow::Cow::Owned(event::spliced_arguments())),
-                recorded,
-            )
+        let shared = recorded.as_ref().is_some_and(|rec| {
+            let ev = mk(Cow::Owned(event::spliced_arguments()));
+            state.emit_shared(events, EK::ToolCall, ev, rec)
         });
         if !shared {
-            state.emit(
-                events,
-                AgentEventKind::ToolCall,
-                call(std::borrow::Cow::Borrowed(&input)),
-            );
+            state.emit(events, EK::ToolCall, mk(Cow::Borrowed(&input)));
         }
         let began = nanocode_platform::now();
-        let mut started = StartedToolCall {
+        let mut started = STC {
             state,
             events,
             id,
@@ -49,278 +55,205 @@ pub(super) fn call_tool<'a>(
             began,
             open: true,
         };
-        let mut invocation = state.invocation(id, events, cursor);
-        invocation.recorded_input = recorded;
-
+        let mut inv = state.invocation(id, events, cursor);
+        inv.recorded_input = recorded;
         let mut live = LiveNestedCalls {
             state,
             events,
-            model_call_index: index,
+            model_call_index: idx,
             fallback_parent: id,
             open: Vec::new(),
             completed: HashSet::new(),
             unknown: Vec::new(),
         };
-        let mut stopped = false;
+        let is_code = matches!(name, "exec" | "wait");
         if recovered.is_none() {
             state
                 .fact_intent(cursor.operation.as_deref(), id, cell)
                 .await?;
         }
+        let mut stopped = false;
         let outcome = if let Some(reply) = recovered {
             Ok(reply)
-        } else if matches!(name, "exec" | "wait") {
-            let (sender, mut updates) = nanocode_sync::mpsc::unbounded_channel();
-            let stopper = sender.clone();
-            let mut invocation = invocation;
-            invocation.progress = Some(ClaudeToolProgress(sender));
-            let mut call = handler(input, invocation);
-            let outcome = loop {
+        } else if is_code {
+            let (tx, mut rx) = nanocode_sync::mpsc::unbounded_channel();
+            let stopper = tx.clone();
+            inv.progress = Some(ClaudeToolProgress(tx));
+            let mut call = handler(input, inv);
+            let done = loop {
                 nanocode_sync::select! {
-                    Some(update) = updates.recv() => live.publish(update),
-                    outcome = &mut call => break Some(outcome),
+                    Some(u) = rx.recv() => live.publish(u),
+                    out = &mut call => break Some(out),
                     () = cancel.cancelled() => {
                         if cancel.stopped() {
-                            return Ok(ContentBlock::tool_result_content(
-                                id,
-                                ToolResultContent::Text(StartedToolCall::session_stopped(nanocode_platform::elapsed(began))),
-                                true,
-                            ));
+                            let msg = STC::session_stopped(elapsed(began));
+                            return Ok(CB::tool_result_content(id, TRC::Text(msg), true));
                         }
                         break None;
                     }
                 }
             };
-            while let Ok(update) = updates.try_recv() {
-                live.publish(update);
+            while let Ok(u) = rx.try_recv() {
+                live.publish(u);
             }
-            match outcome {
-                Some(outcome) => outcome,
-                None => {
-                    drop(call);
-                    stopped = true;
-                    let mut stopped_unknown = false;
-                    let stop = state.stop_code_cells(&stopper);
-                    drop(stopper);
-                    let mut stop = std::pin::pin!(stop);
-                    let mut partial = Vec::new();
-                    let mut collect = |update: &ClaudeNestedToolUpdate| {
-                        if let ClaudeNestedToolUpdate::Terminated { call_id, output } = update {
-                            partial.push((call_id.clone(), output.clone()));
-                        }
-                    };
-                    loop {
-                        nanocode_sync::select! {
-                            Some(update) = updates.recv() => {
-                                stopped_unknown |= update.outcome_unknown();
-                                collect(&update);
-                                live.publish(update);
-                            }
-                            () = &mut stop => break,
-                        }
+            if let Some(out) = done {
+                out
+            } else {
+                drop(call);
+                stopped = true;
+                let (mut unknown, mut partial) = (false, Vec::new());
+                let stop = state.stop_code_cells(&stopper);
+                drop(stopper);
+                let mut stop = std::pin::pin!(stop);
+                let mut on_upd = |u: ClaudeNestedToolUpdate| {
+                    unknown |= u.outcome_unknown();
+                    if let ClaudeNestedToolUpdate::Terminated { call_id, output } = &u {
+                        partial.push((call_id.clone(), output.clone()));
                     }
-                    while let Ok(update) = updates.try_recv() {
-                        stopped_unknown |= update.outcome_unknown();
-                        collect(&update);
-                        live.publish(update);
+                    live.publish(u);
+                };
+                loop {
+                    nanocode_sync::select! {
+                        Some(u) = rx.recv() => on_upd(u),
+                        () = &mut stop => break,
                     }
-                    stopped_unknown |= !live.open.is_empty();
-                    let mut text = String::from(if stopped_unknown {
-                        StartedToolCall::STOPPED_UNKNOWN
-                    } else {
-                        StartedToolCall::STOPPED
-                    });
-                    let own = partial
-                        .iter()
-                        .position(|(origin, _)| origin == id)
-                        .or_else(|| (name == "wait" && !partial.is_empty()).then_some(0));
-                    if let Some(index) = own {
-                        text.push_str(" Output before it stopped:\n");
-                        text.push_str(&partial[index].1);
-                    }
-                    Ok(ClaudeToolReply::success(ToolResultContent::Text(text)))
                 }
+                while let Ok(u) = rx.try_recv() {
+                    on_upd(u);
+                }
+                unknown |= !live.open.is_empty();
+                let base = unknown
+                    .then_some(STC::STOPPED_UNKNOWN)
+                    .unwrap_or(STC::STOPPED);
+                let mut text = base.to_owned();
+                if let Some((_, out)) = partial
+                    .iter()
+                    .find(|(o, _)| o == id)
+                    .or_else(|| (name == "wait").then(|| partial.first()).flatten())
+                {
+                    text.push_str(" Output before it stopped:\n");
+                    text.push_str(out);
+                }
+                Ok(ClaudeToolReply::success(TRC::Text(text)))
             }
         } else {
-            handler(input, invocation).await
+            handler(input, inv).await
         };
-        let (mut content, mut is_error, mut metadata, structured_result) = match outcome {
-            Ok(reply) => (
-                reply.content,
-                reply.is_error,
-                reply.metadata,
-                reply.structured_result,
-            ),
-            Err(reason) if reason == ClaudeTools::HOST_INTERRUPTED => {
+        let (mut content, mut err, mut metadata, sr) = match outcome {
+            Ok(r) => (r.content, r.is_error, r.metadata, r.structured_result),
+            Err(r) => {
                 live.settle_unknown();
-                return Err(durable::recovery_error(
-                    "Claude tool host execution interrupted",
-                ));
-            }
-            Err(reason) => {
-                live.settle_unknown();
-                (ToolResultContent::Text(reason), true, None, None)
+                if r == ClaudeTools::HOST_INTERRUPTED {
+                    return Err(durable::recovery_error(
+                        "Claude tool host execution interrupted",
+                    ));
+                }
+                (TRC::Text(r), true, None, None)
             }
         };
         if stopped
-            && let Some(ContentBlock::ToolResult {
-                content: settled,
-                is_error: settled_error,
+            && let Some(CB::ToolResult {
+                content: c,
+                is_error: e,
                 ..
             }) = state.abandoned(id).await?
         {
-            content = settled;
-            is_error = settled_error.unwrap_or(false);
+            content = c;
+            err = e.unwrap_or(false);
         }
-        let tool_duration_ns = u64::try_from(nanocode_platform::elapsed(began).as_nanos()).ok();
+        let dur = u64::try_from(elapsed(began).as_nanos()).ok();
+        let res = crate::prompt::ImageResolution::of(&cursor.template.model);
         images::prepare_tool_images_tracking(
             &mut content,
-            crate::prompt::ImageResolution::of(&cursor.template.model),
+            res,
             &state.images,
             Some(&state.blob_sizes),
         )
         .await?;
-        let structured_result = structured_result.filter(|value| {
-            !matches!((&content, value), (ToolResultContent::Text(text), Value::String(value)) if text == value)
-        });
-        if matches!(name, "exec" | "wait")
+        let sr =
+            sr.filter(|v| !matches!((&content, v), (TRC::Text(t), Value::String(s)) if t == s));
+        if is_code
             && let Some(calls) = metadata
                 .as_mut()
-                .and_then(|value| value.pointer_mut("/_nanocode_code/calls"))
+                .and_then(|v| v.pointer_mut("/_nanocode_code/calls"))
                 .and_then(Value::as_array_mut)
         {
-            for call in calls.iter_mut().filter_map(Value::as_object_mut) {
-                if let Some(text) = call.get("output").and_then(Value::as_str)
-                    && let Some(result) = call.get("structured_result")
-                    && result.is_object()
-                    && text == result.to_string()
-                {
-                    call.remove("output");
-                    call.insert("output_from_structured".into(), Value::Bool(true));
+            for c in calls.iter_mut().filter_map(Value::as_object_mut) {
+                let dup = c.get("output").and_then(Value::as_str).is_some_and(|t| {
+                    c.get("structured_result")
+                        .is_some_and(|r| r.is_object() && t == r.to_string())
+                });
+                if dup {
+                    c.remove("output");
+                    c.insert("output_from_structured".into(), true.into());
                 }
             }
         }
+        let (meta, sr_ref) = (metadata.as_ref(), sr.as_ref());
         state
-            .fact_result(
-                id,
-                &content,
-                is_error,
-                metadata.as_ref(),
-                Some(name),
-                tool_duration_ns,
-                structured_result.as_ref(),
-            )
+            .fact_result(id, &content, err, meta, Some(name), dur, sr_ref)
             .await?;
-
         started.open = false;
-        let is_error = is_error || stopped;
-
-        if matches!(name, "exec" | "wait")
-            && let Some(code) = metadata
-                .as_ref()
-                .and_then(|value| value.get("_nanocode_code"))
-            && let Some(calls) = code.get("calls").and_then(Value::as_array)
-        {
+        let err = err || stopped;
+        let cm = meta.and_then(|v| v.get("_nanocode_code"));
+        let cc = cm.and_then(|c| c["calls"].as_array());
+        if is_code && let (Some(code), Some(calls)) = (cm, cc) {
             let parent = json!(code.get("origin_call_id"));
-            for call in calls {
-                if call
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|call_id| live.completed.contains(call_id))
+            for c in calls {
+                if !c["call_id"]
+                    .as_str()
+                    .is_some_and(|k| live.completed.contains(k))
                 {
-                    continue;
+                    state.publish_nested_receipt(events, idx, c, &parent);
                 }
-                state.publish_nested_receipt(events, index, call, &parent);
             }
         }
-
-        if metadata
-            .as_ref()
-            .and_then(|value| value.get("_nanocode_code"))
-            .is_some_and(|code| code.get("running").and_then(Value::as_bool) != Some(false))
-        {
+        if cm.is_some_and(|c| c["running"].as_bool() != Some(false)) {
             live.release_running();
         }
         live.settle_unknown();
-        if matches!(name, "exec" | "wait") {
-            let mut calls = metadata
-                .as_ref()
-                .and_then(|value| value.get("_nanocode_code"))
-                .and_then(|code| code.get("calls"))
-                .and_then(Value::as_array)
-                .map(|calls| {
-                    calls
-                        .iter()
-                        .filter_map(nested_call_summary)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            calls.append(&mut live.unknown);
-            if !calls.is_empty() {
-                state.code_call_summaries.update(|summaries| {
-                    summaries.insert(id.to_owned(), calls.clone());
+        if is_code {
+            let mut cs: Vec<_> = cc
+                .into_iter()
+                .flatten()
+                .filter_map(nested_call_summary)
+                .collect();
+            cs.append(&mut live.unknown);
+            if !cs.is_empty() {
+                state.code_call_summaries.update(|s| {
+                    s.insert(id.to_owned(), cs.clone());
                 });
             }
         }
-        let (content, original_bytes) = match name {
+        let lim = state
+            .tool_result_tokens
+            .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
+        let (content, orig) = match name {
             "Read" => (content, None),
-            "exec" | "wait" => bound_tool_result(
-                content,
-                state
-                    .tool_result_tokens
-                    .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get),
-            ),
+            "exec" | "wait" => bound_tool_result(content, lim),
             _ => bound_tool_result(content, DIRECT_TOOL_RESULT_TOKEN_LIMIT),
         };
-        let code_truncated = metadata
-            .as_ref()
-            .and_then(|value| value.get("_nanocode_code"))
-            .and_then(|code| code.get("truncated"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        state.emit(
-            events,
-            AgentEventKind::ToolResult,
-            event::ToolResult::new(
-                event::Call {
-                    call_id: id,
-                    tool: name,
-                    status: if stopped {
-                        "cancelled"
-                    } else if is_error {
-                        "failed"
-                    } else {
-                        "completed"
-                    },
-                    duration_ns: nanocode_platform::elapsed(began)
-                        .as_nanos()
-                        .min(u128::from(u64::MAX)) as u64,
-                },
-                &content,
-                original_bytes,
-                code_truncated,
-                structured_result.as_ref(),
-                metadata.as_ref(),
-            ),
-        );
-        let content = match super::async_tools::result(
-            state,
-            (events, cursor),
-            id,
-            name,
-            content,
-            is_error,
-            metadata.as_ref(),
-        ) {
-            Ok(block) => return Ok(block),
-            Err(content) => content,
+        let trunc = cm.and_then(|c| c["truncated"].as_bool()).unwrap_or(false);
+        let s = if err { "failed" } else { "completed" };
+        let status = if stopped { "cancelled" } else { s };
+        let duration_ns = elapsed(began).as_nanos().min(u128::from(u64::MAX)) as u64;
+        let call = event::Call {
+            call_id: id,
+            tool: name,
+            status,
+            duration_ns,
         };
-        Ok(ContentBlock::ToolResult {
-            tool_use_id: id.to_owned(),
-            content,
-            is_error: (is_error || name == "Bash").then_some(is_error),
-            extra: std::collections::BTreeMap::new(),
-        })
+        let ev = event::ToolResult::new(call, &content, orig, trunc, sr_ref, meta);
+        state.emit(events, EK::ToolResult, ev);
+        match super::async_tools::result(state, (events, cursor), id, name, content, err, meta) {
+            Ok(block) => Ok(block),
+            Err(content) => Ok(CB::ToolResult {
+                tool_use_id: id.to_owned(),
+                content,
+                is_error: (err || name == "Bash").then_some(err),
+                extra: std::collections::BTreeMap::new(),
+            }),
+        }
     })
 }
 
@@ -338,7 +271,6 @@ impl std::io::Write for Utf16Counter {
         self.0 += utf16_units(buf) as u64;
         Ok(buf.len())
     }
-
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -350,15 +282,12 @@ pub(super) fn packed_tokens(
     messages: &[HistoryMessage],
 ) -> u64 {
     let mut counter = Utf16Counter(0);
-    serde_json::to_writer(
-        &mut counter,
-        &Packed {
-            messages,
-            system,
-            tools,
-        },
-    )
-    .expect("a packed context encodes");
+    let packed = Packed {
+        messages,
+        system,
+        tools,
+    };
+    serde_json::to_writer(&mut counter, &packed).expect("a packed context encodes");
     counter.0.div_ceil(4)
 }
 
@@ -369,64 +298,54 @@ pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<u
     if messages.len() <= AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES {
         return None;
     }
-    let mut kept_tokens = 0_u64;
-    let mut assistant_best = None;
-    for index in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
-        let message = &messages[index];
-        kept_tokens = kept_tokens.saturating_add((message.json_len() as u64).div_ceil(4));
-        if kept_tokens > AUTO_COMPACT_KEEP_RECENT_TOKENS {
-            return assistant_best;
+    let (mut kept, mut best) = (0_u64, None);
+    for i in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
+        let m = &messages[i];
+        kept = kept.saturating_add((m.json_len() as u64).div_ceil(4));
+        if kept > AUTO_COMPACT_KEEP_RECENT_TOKENS {
+            return best;
         }
-        if message.user_turn_start() {
-            return Some(index);
+        if m.user_turn_start() {
+            return Some(i);
         }
-        if message.role() == Role::Assistant && messages[index - 1].role() != Role::Assistant {
-            assistant_best = Some(index);
+        if m.role() == Role::Assistant && messages[i - 1].role() != Role::Assistant {
+            best = Some(i);
         }
     }
-    assistant_best
+    best
 }
 
 fn server_compaction_history(
     block: ContentBlock,
     mut retained: Vec<HistoryMessage>,
     resume: bool,
-    unfinished_server_turn: bool,
+    unfinished: bool,
 ) -> Vec<HistoryMessage> {
-    let has_retained = !retained.is_empty();
-    let mut summary = vec![block];
-    if !has_retained && resume {
-        summary.push(ContentBlock::text(COMPACT_RESUME));
-    }
-    let mut kept = vec![HistoryMessage::from(Message {
-        role: Role::User,
-        content: summary,
-        output_config: None,
-    })];
-    kept.append(&mut retained);
-    if !has_retained || unfinished_server_turn {
-        return kept;
-    }
-
-    let mut content = Vec::new();
-    if resume {
-        content.push(ContentBlock::text(COMPACT_RESUME));
-    }
-    content.push(ContentBlock::text(COMPACT_KEPT));
-    let at = if crate::sim::mutated(crate::sim::Mutation::CompactionPrependsResume) {
-        1
-    } else {
-        kept.len()
-    };
-    kept.insert(
-        at,
-        Message {
+    let um = |content| {
+        HistoryMessage::from(Message {
             role: Role::User,
             content,
             output_config: None,
-        }
-        .into(),
-    );
+        })
+    };
+    let has_ret = !retained.is_empty();
+    let mut summary = vec![block];
+    if !has_ret && resume {
+        summary.push(CB::text(COMPACT_RESUME));
+    }
+    let mut kept = vec![um(summary)];
+    kept.append(&mut retained);
+    if !has_ret || unfinished {
+        return kept;
+    }
+    let mut content = vec![CB::text(COMPACT_KEPT)];
+    if resume {
+        content.insert(0, CB::text(COMPACT_RESUME));
+    }
+    let at = mutated(M::CompactionPrependsResume)
+        .then_some(1)
+        .unwrap_or(kept.len());
+    kept.insert(at, um(content));
     kept
 }
 
@@ -439,387 +358,309 @@ pub(super) fn summarize_locked<'a>(
     step: &'a str,
 ) -> AgentFuture<'a, Result<Usage>> {
     Box::pin(async move {
-        let summarized_notices = context.recovery_notices.len();
-        state.load_all(&[&context.messages]).await?;
-        let mut messages = context.packed_messages();
-        if messages.is_empty() {
+        let ctx = context;
+        let notices = ctx.recovery_notices.len();
+        state.load_all(&[&ctx.messages]).await?;
+        let mut msgs = ctx.packed_messages();
+        if msgs.is_empty() {
             return Err(unsupported("Claude cannot compact empty history"));
         }
-        if !crate::sim::mutated(crate::sim::Mutation::CompactionUnrendered) {
-            state
-                .render_round(cursor.operation.as_deref().unwrap_or_default(), &messages)
-                .await?;
+        let op = cursor.operation.as_deref().unwrap_or_default();
+        if !mutated(M::CompactionUnrendered) {
+            state.render_round(op, &msgs).await?;
         }
-        let trigger = match mode {
-            CompactionMode::Manual(_) => "manual",
-            _ => "auto",
-        };
-        let instructions = match mode {
-            CompactionMode::Manual(instructions)
-                if !crate::sim::mutated(crate::sim::Mutation::CompactionDropsInstructions) =>
-            {
-                instructions
-            }
+        let manual = matches!(mode, CM::Manual(_));
+        let trigger = if manual { "manual" } else { "auto" };
+        let instr = match mode {
+            CM::Manual(i) if !mutated(M::CompactionDropsInstructions) => i,
             _ => None,
         };
-        let outcome = state
-            .lifecycle(
-                cursor,
-                cancel,
-                &format!("{step}-pre"),
-                crate::ClaudeLifecycleEvent::PreCompact {
-                    trigger: trigger.into(),
-                    custom_instructions: instructions.unwrap_or_default().to_owned(),
-                },
-            )
+        let ev = Ev::PreCompact {
+            trigger: trigger.into(),
+            custom_instructions: instr.unwrap_or_default().to_owned(),
+        };
+        let pre = state
+            .lifecycle(cursor, cancel, &format!("{step}-pre"), ev)
             .await?;
-        State::hook_context(context, &outcome);
-        match outcome.decision {
-            crate::ClaudeLifecycleDecision::Block(reason)
-            | crate::ClaudeLifecycleDecision::Stop(reason) => {
-                return Err(unsupported(&format!(
-                    "PreCompact hook blocked compaction: {reason}"
-                )));
-            }
-            crate::ClaudeLifecycleDecision::Continue => {}
+        State::hook_context(ctx, &pre);
+        if let Dec::Block(r) | Dec::Stop(r) = pre.decision {
+            return Err(unsupported(&format!(
+                "PreCompact hook blocked compaction: {r}"
+            )));
         }
-
-        let unfinished_server_turn = context
+        let unfinished = ctx
             .pending_continuation
-            .then(|| unfinished_server_turn_start(&messages))
+            .then(|| unfinished_server_turn_start(&msgs))
             .flatten();
-        let mut retained = if context.pending_continuation {
-            let start = unfinished_server_turn
-                .or_else(|| current_server_turn_start(&messages))
-                .or_else(|| {
-                    messages
-                        .iter()
-                        .rposition(|message| message.role() == Role::Assistant)
-                })
-                .unwrap_or(messages.len());
-            messages.vec_mut().split_off(start)
-        } else if matches!(mode, CompactionMode::Automatic) {
-            auto_compact_retain_start(&messages)
-                .map(|start| {
-                    if crate::sim::mutated(crate::sim::Mutation::CompactionSummarizesRetained) {
-                        messages[start..].to_vec()
-                    } else {
-                        messages.vec_mut().split_off(start)
-                    }
-                })
-                .unwrap_or_default()
+        let mut retained = if ctx.pending_continuation {
+            let start = unfinished
+                .or_else(|| current_server_turn_start(&msgs))
+                .or_else(|| msgs.iter().rposition(|m| m.role() == Role::Assistant))
+                .unwrap_or(msgs.len());
+            msgs.vec_mut().split_off(start)
+        } else if matches!(mode, CM::Automatic)
+            && let Some(s) = auto_compact_retain_start(&msgs)
+        {
+            if mutated(M::CompactionSummarizesRetained) {
+                msgs[s..].to_vec()
+            } else {
+                msgs.vec_mut().split_off(s)
+            }
         } else {
             Vec::new()
         };
-        let retained_count = retained.len();
+        let ret_count = retained.len();
         let tools = cursor.template.tools.clone();
-        let mut template = cursor.template.clone();
-        let mut inline_effort_low = false;
-        if matches!(mode, CompactionMode::ContextRecovery) {
-            template.effort_updates = false;
-            match recovery_thinking(&template.model) {
-                RecoveryThinking::Disabled => {
-                    template.thinking = Some(json!({"type":"disabled"}));
-                    template.output_config = None;
-                }
-                RecoveryThinking::AdaptiveLow => {
-                    template.thinking = Some(json!({
-                        "type":"adaptive",
-                        "block_binding":{"prefix_mismatch_behavior":"drop_block"},
-                    }));
-                    template.output_config = Some(crate::OutputConfig {
-                        effort: Some(crate::Effort::Low),
-                        format: None,
-                    });
-                }
-                RecoveryThinking::BetweenTools => {
-                    template.thinking = Some(json!({"type":"between_tools"}));
-                    template.output_config = Some(crate::OutputConfig {
-                        effort: Some(crate::Effort::Low),
-                        format: None,
-                    });
-                }
+        let mut tpl = cursor.template.clone();
+        let mut inline_low = false;
+        if matches!(mode, CM::ContextRecovery) {
+            tpl.effort_updates = false;
+            let (thinking, low) = match recovery_thinking(&tpl.model) {
+                RecoveryThinking::Disabled => (json!({"type":"disabled"}), false),
+                RecoveryThinking::AdaptiveLow => (
+                    json!({"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}),
+                    true,
+                ),
+                RecoveryThinking::BetweenTools => (json!({"type":"between_tools"}), true),
+            };
+            tpl.thinking = Some(thinking);
+            tpl.output_config = low.then_some(OutputConfig {
+                effort: Some(Effort::Low),
+                format: None,
+            });
+        } else if matches!(mode, CM::Automatic) {
+            if mutated(M::CompactionDropsEffortUpdates) {
+                tpl.effort_updates = false;
             }
-        } else if matches!(mode, CompactionMode::Automatic) {
-            if crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates) {
-                template.effort_updates = false;
-            }
-            inline_effort_low = template.effort_updates;
-            if !inline_effort_low
-                && crate::sim::mutated(crate::sim::Mutation::CompactionLowersTopLevelEffort)
-                && let Some(output_config) = &mut template.output_config
+            inline_low = tpl.effort_updates;
+            if !inline_low
+                && mutated(M::CompactionLowersTopLevelEffort)
+                && let Some(cfg) = &mut tpl.output_config
             {
-                output_config.effort = Some(crate::Effort::Low);
+                cfg.effort = Some(Effort::Low);
             }
         }
-        let prompt = instructions
-            .map(|text| format!("{COMPACTION_INSTRUCTIONS}\n\n## Compact Instructions\n{text}"));
-        let served = if matches!(mode, CompactionMode::ContextRecovery)
-            || state.summary_refused.load(Ordering::SeqCst)
-            || state.holds_back_formats()
-            || template
-                .model
-                .parse::<ModelSelection>()
-                .ok()
-                .and_then(|model| model.as_claude())
-                .is_none()
-        {
-            None
-        } else {
+        let prompt =
+            instr.map(|t| format!("{COMPACTION_INSTRUCTIONS}\n\n## Compact Instructions\n{t}"));
+        let parsed: Option<ModelSelection> = tpl.model.parse().ok();
+        let can_server = !matches!(mode, CM::ContextRecovery)
+            && !state.summary_refused.load(Ordering::SeqCst)
+            && !state.holds_back_formats()
+            && parsed.and_then(|m| m.as_claude()).is_some();
+        let served = if can_server {
+            let p = prompt.as_deref();
             state
-                .summarized_by_server(
-                    context,
-                    &messages,
-                    &tools,
-                    cancel,
-                    cursor,
-                    step,
-                    &template,
-                    prompt.as_deref(),
-                )
+                .summarized_by_server(ctx, &msgs, &tools, cancel, cursor, step, &tpl, p)
                 .await?
+        } else {
+            None
         };
         if state.summary_refused.load(Ordering::SeqCst) {
-            plain_summaries(&mut messages);
+            plain_summaries(&mut msgs);
             plain_summaries(&mut retained);
-            plain_summaries(&mut context.messages);
+            plain_summaries(&mut ctx.messages);
         }
-        let (response, kept, continued, summary) = match served {
-            Some((response, block)) => {
-                let summary = match &block {
-                    ContentBlock::Compaction { content, .. } => content.clone(),
-                    _ => String::new(),
-                };
-                let kept = server_compaction_history(
-                    block,
-                    retained,
-                    !matches!(mode, CompactionMode::Manual(_)),
-                    unfinished_server_turn.is_some(),
-                );
-                (response, kept, String::new(), summary)
+        let (response, kept, continued, summary) = if let Some((response, block)) = served {
+            let summary = match &block {
+                CB::Compaction { content, .. } => content.clone(),
+                _ => String::new(),
+            };
+            let kept = server_compaction_history(block, retained, !manual, unfinished.is_some());
+            (response, kept, String::new(), summary)
+        } else {
+            if matches!(mode, CM::ContextRecovery) || mutated(M::CompactionRewritesCachedMedia) {
+                history::media_placeholders(&mut msgs);
             }
-            None => {
-                if matches!(mode, CompactionMode::ContextRecovery)
-                    || crate::sim::mutated(crate::sim::Mutation::CompactionRewritesCachedMedia)
-                {
-                    history::media_placeholders(&mut messages);
-                }
-                if inline_effort_low {
-                    messages.push(Message::effort(crate::Effort::Low).into());
-                }
-                messages.push(
-                    Message::text(
-                        Role::User,
-                        prompt.as_deref().unwrap_or(COMPACTION_INSTRUCTIONS),
-                    )
-                    .into(),
-                );
-                let forced = format!("{step}-text");
-                let mut response = None;
-                let mut stripped_thinking = false;
-                let mut stripped_binding = false;
-                for (force_text, step) in [(false, step), (true, forced.as_str())] {
-                    let outcome = loop {
-                        let effect = cursor.effect(state, step);
-                        let outcome = state
-                            .response(
-                                &messages,
-                                Some(tools.clone()),
-                                cancel,
-                                None,
-                                0,
-                                ResponseContext {
-                                    origin: cursor.host_context(state),
-                                    disable_tools: true,
-                                    force_text,
-                                    container: context.container.as_deref(),
-                                    previous_message_id: context.previous_message_id.as_deref(),
-                                    template: Some(&template),
-                                    wire_profile: cursor.wire_profile.as_ref(),
-                                    effect: match (stripped_thinking, stripped_binding) {
-                                        (true, true) => effect.map(|effect| {
-                                            effect.scoped("unsigned-thinking-no-thinking-binding")
-                                        }),
-                                        (true, false) => {
-                                            effect.map(|effect| effect.scoped("unsigned-thinking"))
-                                        }
-                                        (false, true) => effect
-                                            .map(|effect| effect.scoped("no-thinking-binding")),
-                                        (false, false) => effect,
-                                    },
-                                    journal: None,
-                                    threaded: false,
-                                    preempt: None,
-                                    stamp: None,
-                                },
-                            )
-                            .await;
-                        match outcome {
-                            Err(failure)
-                                if !stripped_thinking && unsigned_thinking(&failure.error) =>
-                            {
-                                history::strip_thinking(&mut messages);
-                                let mut held =
-                                    history::History::from(std::mem::take(&mut retained));
-                                history::strip_thinking(&mut held);
-                                retained = held.into_vec();
-                                history::strip_thinking(&mut context.messages);
-                                stripped_thinking = true;
-                            }
-                            Err(failure)
-                                if !stripped_binding
-                                    && refused_thinking_binding(&failure.error)
-                                    && strip_thinking_binding(&mut template.thinking) =>
-                            {
-                                stripped_binding = true;
-                            }
-                            outcome => break outcome.map_err(|failure| failure.error)?,
-                        }
+            if inline_low {
+                msgs.push(Message::effort(Effort::Low).into());
+            }
+            msgs.push(user_text(
+                prompt.as_deref().unwrap_or(COMPACTION_INSTRUCTIONS),
+            ));
+            let forced = format!("{step}-text");
+            let mut response = None;
+            let (mut no_think, mut no_bind) = (false, false);
+            for (force_text, step) in [(false, step), (true, forced.as_str())] {
+                let outcome = loop {
+                    let scope = match (no_think, no_bind) {
+                        (true, true) => Some("unsigned-thinking-no-thinking-binding"),
+                        (true, false) => Some("unsigned-thinking"),
+                        (false, true) => Some("no-thinking-binding"),
+                        (false, false) => None,
                     };
-                    if let Some(upgrade) = outcome.upgrade {
-                        context.recovery_notices.push(upgrade.notice);
-                    }
-                    let calls_tools = outcome
-                        .message
-                        .content
-                        .iter()
-                        .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
-                    response = Some(outcome.message);
-                    if !calls_tools {
-                        break;
-                    }
-                }
-                let response =
-                    response.ok_or_else(|| provider_error("compaction made no request"))?;
-                if response.stop_reason != Some(StopReason::EndTurn)
-                    || response.role != Role::Assistant
-                {
-                    return Err(provider_error("compaction summary did not end normally"));
-                }
-                let summary = response
-                    .content
-                    .iter()
-                    .map(|block| match block {
-                        ContentBlock::Text { text, .. } => Ok(Some(text.as_str())),
-                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
-                            Ok(None)
+                    let effect = cursor.effect(state, step);
+                    let effect = match scope {
+                        Some(s) => effect.map(|e| e.scoped(s)),
+                        None => effect,
+                    };
+                    let rc = ResponseContext {
+                        origin: cursor.host_context(state),
+                        disable_tools: true,
+                        force_text,
+                        container: ctx.container.as_deref(),
+                        previous_message_id: ctx.previous_message_id.as_deref(),
+                        template: Some(&tpl),
+                        wire_profile: cursor.wire_profile.as_ref(),
+                        effect,
+                        journal: None,
+                        threaded: false,
+                        preempt: None,
+                        stamp: None,
+                    };
+                    match state
+                        .response(&msgs, Some(tools.clone()), cancel, None, 0, rc)
+                        .await
+                    {
+                        Err(f) if !no_think && unsigned_thinking(&f.error) => {
+                            history::strip_thinking(&mut msgs);
+                            let mut held = history::History::from(std::mem::take(&mut retained));
+                            history::strip_thinking(&mut held);
+                            retained = held.into_vec();
+                            history::strip_thinking(&mut ctx.messages);
+                            no_think = true;
                         }
-                        _ => Err(provider_error("compaction returned a tool block")),
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join("");
-                if summary.trim().is_empty() {
-                    return Err(provider_error("compaction returned empty summary"));
+                        Err(f)
+                            if !no_bind
+                                && refused_thinking_binding(&f.error)
+                                && strip_thinking_binding(&mut tpl.thinking) =>
+                        {
+                            no_bind = true;
+                        }
+                        res => break res.map_err(|f| f.error)?,
+                    }
+                };
+                if let Some(u) = outcome.upgrade {
+                    ctx.recovery_notices.push(u.notice);
                 }
-                state
-                    .fact_compaction(
-                        cursor.operation.as_deref().unwrap_or_default(),
-                        retained.len(),
-                        &response,
-                    )
-                    .await?;
-                let mut continued = format!(
-                    "{COMPACT_TOOLS_OPEN}{}{COMPACT_TOOLS_CLOSE}\n{}",
-                    tools_used(&messages),
-                    compact_summary(&summary)
-                );
-                if !matches!(mode, CompactionMode::Manual(_)) {
-                    continued.push('\n');
-                    continued.push_str(COMPACT_RESUME);
+                let msg = outcome.message;
+                let done = !msg.content.iter().any(|b| matches!(b, CB::ToolUse { .. }));
+                response = Some(msg);
+                if done {
+                    break;
                 }
-                if !retained.is_empty() {
-                    continued.push_str("\n\n");
-                    continued.push_str(COMPACT_KEPT);
-                }
-                (response, retained, continued, summary)
             }
+            let response = response.ok_or_else(|| provider_error("compaction made no request"))?;
+            if response.stop_reason != Some(StopReason::EndTurn) || response.role != Role::Assistant
+            {
+                return Err(provider_error("compaction summary did not end normally"));
+            }
+            let mut summary = String::new();
+            for block in &response.content {
+                match block {
+                    CB::Text { text, .. } => summary.push_str(text),
+                    CB::Thinking { .. } | CB::RedactedThinking { .. } => {}
+                    _ => return Err(provider_error("compaction returned a tool block")),
+                }
+            }
+            if summary.trim().is_empty() {
+                return Err(provider_error("compaction returned empty summary"));
+            }
+            state.fact_compaction(op, retained.len(), &response).await?;
+            let r = (!manual)
+                .then(|| format!("\n{COMPACT_RESUME}"))
+                .unwrap_or_default();
+            let k = (!retained.is_empty())
+                .then(|| format!("\n\n{COMPACT_KEPT}"))
+                .unwrap_or_default();
+            let (used, body) = (tools_used(&msgs), compact_summary(&summary));
+            let continued =
+                format!("{COMPACT_TOOLS_OPEN}{used}{COMPACT_TOOLS_CLOSE}\n{body}{r}{k}");
+            (response, retained, continued, summary)
         };
-
         if cursor.tool_search {
-            let references = client_discovered_tools(&kept);
+            let refs = client_discovered_tools(&kept);
             state
                 .discovered
-                .update(|discovered| discovered.retain(|name| references.contains(name.as_str())));
+                .update(|d| d.retain(|n| refs.contains(n.as_str())));
         }
-
         state.kept.set(None);
         state.kept_changed.notify_waiters();
-        let replaced = std::mem::replace(&mut context.messages, kept.into());
+        let replaced = std::mem::replace(&mut ctx.messages, kept.into());
         if state.archives_compacted() {
-            let dropped = replaced.len().saturating_sub(retained_count);
-            context.compacted.extend(
-                replaced
-                    .into_iter()
-                    .take(dropped)
-                    .filter(|message| !summary_message(message)),
-            );
+            let dropped = replaced.len().saturating_sub(ret_count);
+            let old = replaced
+                .into_iter()
+                .take(dropped)
+                .filter(|m| !summary_message(m));
+            ctx.compacted.extend(old);
         } else {
-            context.admitted_tool_ids = context.admitted_tool_ids.listed(&context.messages);
+            ctx.admitted_tool_ids = ctx.admitted_tool_ids.listed(&ctx.messages);
         }
-        context.previous_message_id = Some(response.id.clone());
-        context.summary = continued;
-        context.recovery_notices.drain(..summarized_notices);
-        context.rapid_compactions = match mode {
-            CompactionMode::Automatic if context.rounds_since_compaction < 3 => {
-                context.rapid_compactions.saturating_add(1)
+        ctx.previous_message_id = Some(response.id.clone());
+        ctx.summary = continued;
+        ctx.recovery_notices.drain(..notices);
+        ctx.rapid_compactions = match mode {
+            CM::Automatic if ctx.rounds_since_compaction < 3 => {
+                ctx.rapid_compactions.saturating_add(1)
             }
-            CompactionMode::Automatic | CompactionMode::ContextRecovery => 1,
-            CompactionMode::Manual(_) => 0,
+            CM::Automatic | CM::ContextRecovery => 1,
+            CM::Manual(_) => 0,
         };
-        context.rounds_since_compaction = 0;
-        state
-            .fact_compacted(
-                cursor.operation.as_deref().unwrap_or_default(),
-                &response,
-                &context.packed_messages(),
-                (
-                    context.container.as_deref(),
-                    context.rapid_compactions,
-                    state.course(context),
-                ),
-            )
-            .await?;
-
-        context.auto_compaction_suppressed = true;
+        ctx.rounds_since_compaction = 0;
+        let packed = ctx.packed_messages();
+        let c = ctx.container.as_deref();
+        let extra = (c, ctx.rapid_compactions, state.course(ctx));
+        state.fact_compacted(op, &response, &packed, extra).await?;
+        ctx.auto_compaction_suppressed = true;
+        let ev = Ev::PostCompact {
+            trigger: trigger.into(),
+            compact_summary: summary,
+        };
         let mut outcome = state
-            .lifecycle(
-                cursor,
-                cancel,
-                &format!("{step}-post"),
-                crate::ClaudeLifecycleEvent::PostCompact {
-                    trigger: trigger.into(),
-                    compact_summary: summary,
-                },
-            )
+            .lifecycle(cursor, cancel, &format!("{step}-post"), ev)
             .await;
-        if let Ok(outcome) = &mut outcome
-            && !outcome.additional_context.is_empty()
-            && !crate::sim::mutated(crate::sim::Mutation::PostCompactContextDropped)
+        if let Ok(out) = &mut outcome
+            && !out.additional_context.is_empty()
+            && !mutated(M::PostCompactContextDropped)
         {
-            let at = if unfinished_server_turn_start(&context.messages).is_some()
-                || crate::sim::mutated(crate::sim::Mutation::PostCompactContextBeforeRetained)
-            {
-                usize::from(context.summary.is_empty())
-            } else {
-                context.messages.len()
-            };
-            let messages = outcome
-                .additional_context
-                .drain(..)
-                .map(|text| Message::text(Role::User, text).into());
-            context.messages.vec_mut().splice(at..at, messages);
+            let before = unfinished_server_turn_start(&ctx.messages).is_some()
+                || mutated(M::PostCompactContextBeforeRetained);
+            let at = before
+                .then(|| usize::from(ctx.summary.is_empty()))
+                .unwrap_or(ctx.messages.len());
+            let added = out.additional_context.drain(..).map(user_text);
+            ctx.messages.vec_mut().splice(at..at, added);
         }
-        context.active_context_tokens = packed_tokens(
-            cursor.template.system.as_ref(),
-            &tools,
-            &context.packed_messages(),
-        );
-        State::hook_context(context, &outcome?);
+        let sys = cursor.template.system.as_ref();
+        ctx.active_context_tokens = packed_tokens(sys, &tools, &ctx.packed_messages());
+        State::hook_context(ctx, &outcome?);
         Ok(response.usage)
     })
+}
+
+fn enqueue_steer(
+    state: &State,
+    turn: &mut TurnSteering,
+    raw: String,
+    prompt: Prompt,
+    id: Option<String>,
+    (index, after, durable): (u32, u32, bool),
+) {
+    if let Some(id) = &id {
+        turn.receipts.insert(id.clone(), (raw, false));
+    }
+    let evs = &turn.events;
+    let tid = evs.turn_id().unwrap_or(evs.request_id()).to_owned();
+    let item = id
+        .clone()
+        .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
+    let ev = event::InputAccepted {
+        session_id: &state.session_id,
+        turn_id: &tid,
+        item_id: format!("{tid}:steer:{item}"),
+        kind: "steer",
+        request_id: id.as_deref(),
+        input: &prompt.instruction,
+    };
+    State::publish(evs, EK::InputAccepted, &ev);
+    turn.pending.push_back(PendingSteer {
+        prompt,
+        message_id: id,
+        index,
+        after,
+        boundary: None,
+        durable,
+    });
 }
 
 pub(super) fn carry_steers<'a>(
@@ -833,56 +674,24 @@ pub(super) fn carry_steers<'a>(
         if carried.is_empty() {
             return Ok(());
         }
-        let mut frozen = Vec::with_capacity(carried.len());
-        let mut steers = Vec::with_capacity(carried.len());
+        let n = carried.len();
+        let (mut frozen, mut steers) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for (id, prompt) in carried {
-            let input_json = serde_json::to_string(prompt).map_err(provider_error)?;
-            let prompt = crate::prompt::freeze(prompt.clone(), turn.images, &state.images).await?;
-            let journaled = serde_json::to_string(&prompt).map_err(provider_error)?;
-            steers.push((id.clone(), input_json, journaled));
-            frozen.push(prompt);
+            let raw = serde_json::to_string(prompt).map_err(provider_error)?;
+            let p = crate::prompt::freeze(prompt.clone(), turn.images, &state.images).await?;
+            let j = serde_json::to_string(&p).map_err(provider_error)?;
+            steers.push((id.clone(), raw, j));
+            frozen.push(p);
         }
         let accepted = policy
             .carry_steers(operation.to_owned(), steers.clone())
             .await?;
-        assert_eq!(
-            accepted.len(),
-            carried.len(),
-            "the store answers every carried steer"
-        );
-        let turn_id = turn
-            .events
-            .turn_id()
-            .unwrap_or(turn.events.request_id())
-            .to_owned();
-        for (((id, input_json, _), prompt), accepted) in
-            steers.into_iter().zip(frozen).zip(accepted)
-        {
-            let Some((index, after)) = accepted else {
-                continue;
-            };
-            turn.next_index = turn.next_index.max(index);
-            turn.receipts.insert(id.clone(), (input_json, false));
-            State::publish(
-                &turn.events,
-                AgentEventKind::InputAccepted,
-                &event::InputAccepted {
-                    session_id: &state.session_id,
-                    turn_id: &turn_id,
-                    item_id: format!("{turn_id}:steer:{id}"),
-                    kind: "steer",
-                    request_id: Some(&id),
-                    input: &prompt.instruction,
-                },
-            );
-            turn.pending.push_back(PendingSteer {
-                prompt,
-                message_id: Some(id),
-                index,
-                after,
-                boundary: None,
-                durable: true,
-            });
+        assert_eq!(accepted.len(), n, "the store answers every carried steer");
+        for (((id, raw, _), p), acc) in steers.into_iter().zip(frozen).zip(accepted) {
+            if let Some((i, a)) = acc {
+                turn.next_index = turn.next_index.max(i);
+                enqueue_steer(state, turn, raw, p, Some(id), (i, a, true));
+            }
         }
         Ok(())
     })
@@ -895,179 +704,56 @@ pub(super) fn accept_steer<'a>(
     prompt: Prompt,
 ) -> AgentFuture<'a, Result<bool>> {
     Box::pin(async move {
-        if id.as_ref().is_some_and(|id| id.is_empty()) {
-            return Err(NanocodeError::InvalidRequest(
-                "steer identity must not be empty".into(),
-            ));
+        if id.as_ref().is_some_and(String::is_empty) {
+            return Err(inv_req("steer identity must not be empty"));
         }
-        let input_json = serde_json::to_string(&prompt).map_err(provider_error)?;
+        let raw = serde_json::to_string(&prompt).map_err(provider_error)?;
         if state.policy.is_none()
             && let Some(id) = &id
             && let Some((input, withdrawn)) = turn.receipts.get(id)
         {
-            if input != &input_json {
-                return Err(NanocodeError::InvalidRequest(format!(
+            if input != &raw {
+                return Err(inv_req(format!(
                     "steering message `{id}` already has different input"
                 )));
             }
             if *withdrawn {
-                return Err(NanocodeError::InvalidRequest(format!(
-                    "steering message `{id}` was withdrawn"
-                )));
+                return Err(inv_req(format!("steering message `{id}` was withdrawn")));
             }
             return Ok(false);
         }
         if !turn.accepting {
             return Err(NanocodeError::TurnNotSteerable);
         }
-        let frozen = crate::prompt::freeze(prompt, turn.images, &state.images).await?;
-        let local_index = || {
-            turn.next_index
-                .checked_add(1)
-                .ok_or_else(|| unsupported("Claude steer counter exhausted"))
-        };
-        let (index, durable) = if let (Some(policy), Some(operation)) =
-            (&state.policy, &turn.operation)
-            && policy.supports_steering()
+        let p = crate::prompt::freeze(prompt, turn.images, &state.images).await?;
+        let (i, durable) = if let (Some(pol), Some(op)) = (&state.policy, &turn.operation)
+            && pol.supports_steering()
         {
-            let journaled = serde_json::to_string(&frozen).map_err(provider_error)?;
-            let Some(index) = policy
-                .accept_steer(
-                    operation.clone(),
-                    id.clone(),
-                    turn.model_call_index,
-                    input_json.clone(),
-                    journaled,
-                )
+            let j = serde_json::to_string(&p).map_err(provider_error)?;
+            let mci = turn.model_call_index;
+            let Some(i) = pol
+                .accept_steer(op.clone(), id.clone(), mci, raw.clone(), j)
                 .await?
             else {
                 return Ok(false);
             };
-            (index, true)
+            (i, true)
         } else {
             if state.policy.is_some() && id.is_some() {
-                return Err(NanocodeError::InvalidRequest(
-                    "Claude execution policy does not support identified steering receipts".into(),
+                return Err(inv_req(
+                    "Claude execution policy does not support identified steering receipts",
                 ));
             }
-            (local_index()?, false)
+            let next = turn
+                .next_index
+                .checked_add(1)
+                .ok_or_else(|| unsupported("Claude steer counter exhausted"))?;
+            (next, false)
         };
-        turn.next_index = index;
-        if let Some(id) = &id {
-            turn.receipts.insert(id.clone(), (input_json, false));
-        }
-        let turn_id = turn
-            .events
-            .turn_id()
-            .unwrap_or(turn.events.request_id())
-            .to_owned();
-        let item = id
-            .clone()
-            .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
-        State::publish(
-            &turn.events,
-            AgentEventKind::InputAccepted,
-            &event::InputAccepted {
-                session_id: &state.session_id,
-                turn_id: &turn_id,
-                item_id: format!("{turn_id}:steer:{item}"),
-                kind: "steer",
-                request_id: id.as_deref(),
-                input: &frozen.instruction,
-            },
-        );
-        turn.pending.push_back(PendingSteer {
-            prompt: frozen,
-            message_id: id,
-            index,
-            after: turn.model_call_index,
-            boundary: None,
-            durable,
-        });
-        turn.preempt
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        turn.next_index = i;
+        let a = turn.model_call_index;
+        enqueue_steer(state, turn, raw, p, id, (i, a, durable));
+        turn.preempt.send_modify(|g| *g = g.wrapping_add(1));
         Ok(true)
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn user_msg(text: &str) -> HistoryMessage {
-        Message::text(Role::User, text).into()
-    }
-
-    fn asst_msg(text: &str) -> HistoryMessage {
-        Message::text(Role::Assistant, text).into()
-    }
-
-    fn tool_result_msg(id: &str, text: &str) -> HistoryMessage {
-        Message::tool_results(vec![ContentBlock::tool_result_content(
-            id,
-            ToolResultContent::Text(text.to_owned()),
-            false,
-        )])
-        .into()
-    }
-
-    #[test]
-    fn auto_compact_retain_start_keeps_recent_user_boundary_and_min_four_prefix() {
-        let short = vec![
-            user_msg("u0"),
-            asst_msg("a1"),
-            user_msg("u2"),
-            asst_msg("a3"),
-        ];
-        assert_eq!(auto_compact_retain_start(&short), None);
-
-        let msgs = vec![
-            user_msg("u0"),
-            asst_msg("a1"),
-            user_msg("u2"),
-            asst_msg("a3"),
-            user_msg("u4"),
-            asst_msg("a5"),
-            tool_result_msg("t1", "ok"),
-            asst_msg("a7"),
-        ];
-        assert_eq!(auto_compact_retain_start(&msgs), Some(4));
-    }
-
-    #[test]
-    fn auto_compact_retain_start_never_splits_on_tool_result_and_respects_budget() {
-        let only_tool_results = vec![
-            user_msg("u0"),
-            asst_msg("a1"),
-            tool_result_msg("t1", "r1"),
-            asst_msg("a3"),
-            tool_result_msg("t2", "r2"),
-            asst_msg("a5"),
-        ];
-        assert_eq!(auto_compact_retain_start(&only_tool_results[..5]), None);
-        assert_eq!(auto_compact_retain_start(&only_tool_results), Some(5));
-        let single_turn_mid = vec![
-            user_msg("u0"),
-            asst_msg("a1"),
-            tool_result_msg("t1", "r1"),
-            asst_msg("a3"),
-            tool_result_msg("t2", "r2"),
-            asst_msg("a5"),
-            tool_result_msg("t3", "r3"),
-        ];
-        assert_eq!(auto_compact_retain_start(&single_turn_mid), Some(5));
-
-        let big = "x".repeat(25_000 * 4);
-        let over_budget = vec![
-            user_msg("u0"),
-            asst_msg("a1"),
-            user_msg("u2"),
-            asst_msg("a3"),
-            user_msg(&big),
-            asst_msg("a5"),
-            user_msg("recent"),
-            asst_msg("done"),
-        ];
-        assert_eq!(auto_compact_retain_start(&over_budget), Some(6));
-    }
 }

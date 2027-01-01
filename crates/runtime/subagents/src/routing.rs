@@ -18,43 +18,33 @@ impl SpawnRoute {
         self.options
             .validate_harness()
             .map_err(std::io::Error::other)?;
-        if requested
+        let conflict = if requested
             .selected_harness()
             .is_some_and(|family| family != model.family())
         {
-            return Err(std::io::Error::other(
-                "subagent route conflicts with explicit harness",
-            ));
-        }
-        if let (Some(requested), Some(selected)) = (
+            Some("subagent route conflicts with explicit harness")
+        } else if let (Some(req), Some(sel)) = (
             requested.selected_reasoning_mode(),
             self.options.selected_reasoning_mode(),
-        ) && requested != selected
+        ) && req != sel
         {
-            return Err(std::io::Error::other(
-                "subagent route conflicts with explicit reasoning mode",
-            ));
-        }
-        if requested
+            Some("subagent route conflicts with explicit reasoning mode")
+        } else if requested
             .selected_harness_model()
             .is_some_and(|value| value != model)
             || requested
                 .selected_thinking()
                 .is_some_and(|value| value != thinking)
         {
-            return Err(std::io::Error::other(
-                "subagent route conflicts with explicit override",
-            ));
-        }
-        if !model.supports_thinking(thinking) {
-            return Err(std::io::Error::other(
-                "subagent route selected unsupported thinking",
-            ));
-        }
-        if self.reference.trim().is_empty() {
-            return Err(std::io::Error::other("empty subagent route reference"));
-        }
-        Ok(())
+            Some("subagent route conflicts with explicit override")
+        } else if !model.supports_thinking(thinking) {
+            Some("subagent route selected unsupported thinking")
+        } else if self.reference.trim().is_empty() {
+            Some("empty subagent route reference")
+        } else {
+            None
+        };
+        conflict.map_or(Ok(()), |msg| Err(std::io::Error::other(msg)))
     }
 }
 
@@ -67,12 +57,10 @@ impl SpawnDecision {
     pub(crate) fn validate(&self, requested: SpawnOptions) -> std::io::Result<()> {
         match self {
             Self::Routed(route) => route.validate(requested),
-            Self::Native { reference } => {
-                if reference.trim().is_empty() {
-                    return Err(std::io::Error::other("invalid native subagent choice"));
-                }
-                Ok(())
+            Self::Native { reference } if reference.trim().is_empty() => {
+                Err(std::io::Error::other("invalid native subagent choice"))
             }
+            Self::Native { .. } => Ok(()),
         }
     }
 
@@ -97,11 +85,7 @@ impl SpawnDecision {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-type RouteFuture<'a, T> = nanocode_sync::future::BoxFuture<'a, T>;
-
-#[cfg(target_family = "wasm")]
-type RouteFuture<'a, T> = nanocode_sync::future::LocalBoxFuture<'a, T>;
+type RouteFuture<'a, T> = crate::runtime::RegistryFuture<'a, T>;
 
 pub trait SpawnRouter: Send + Sync {
     fn resolve<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
@@ -137,12 +121,9 @@ pub trait SpawnRouter: Send + Sync {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let output: std::io::Result<SpawnDecision> = {
-                self.resolve(parent_session_id, role, task, options, host_context)
-                    .await
-                    .map(SpawnDecision::Routed)
-            };
-            output
+            self.resolve(parent_session_id, role, task, options, host_context)
+                .await
+                .map(SpawnDecision::Routed)
         })
     }
 

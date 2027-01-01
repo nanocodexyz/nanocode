@@ -12,19 +12,12 @@ use nanocode_http::types::{HeaderMap, header};
 use nanocode_io::{AsyncRead, AsyncWrite, ReadBuf};
 use nanocode_websocket::WebSocketConfig;
 
-const EXTENSION: &str = "permessage-deflate";
 pub(crate) const OFFER: &str = "permessage-deflate; client_no_context_takeover";
 const LEVEL: Level = match Level::new(2) {
     Ok(level) => level,
     Err(_) => panic!("level 2 is a miniz level"),
 };
-const RAW_WINDOW_BITS: i32 = -15;
-const DECOMPRESSION_ERROR: &str = "deflate decompression error";
 const MESSAGE_TAIL: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
-const HEADER_END: &[u8] = b"\r\n\r\n";
-const OPCODE_CONTINUATION: u8 = 0x0;
-const OPCODE_TEXT: u8 = 0x1;
-const OPCODE_BINARY: u8 = 0x2;
 
 pub(crate) fn negotiated(headers: &HeaderMap) -> bool {
     headers
@@ -32,7 +25,7 @@ pub(crate) fn negotiated(headers: &HeaderMap) -> bool {
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .any(|extension| extension.split(';').next().map(str::trim) == Some(EXTENSION))
+        .any(|ext| ext.split(';').next().map(str::trim) == Some("permessage-deflate"))
 }
 
 pub(crate) fn deflate(message: &[u8]) -> io::Result<Vec<u8>> {
@@ -51,15 +44,6 @@ enum Mode {
     Handshake,
     Frames,
     Passthrough,
-}
-
-struct Header {
-    fin: bool,
-    rsv1: bool,
-    opcode: u8,
-    masked: bool,
-    length: usize,
-    payload: usize,
 }
 
 pub(crate) struct InflateStream<S> {
@@ -94,15 +78,13 @@ impl<S> InflateStream<S> {
         loop {
             match self.mode {
                 Mode::Handshake => {
-                    let Some(end) = self.input[at..]
-                        .windows(HEADER_END.len())
-                        .position(|window| window == HEADER_END)
+                    let Some(end) = self.input[at..].windows(4).position(|w| w == b"\r\n\r\n")
                     else {
                         break;
                     };
-                    let header = &self.input[at..at + end + HEADER_END.len()];
+                    let header = &self.input[at..at + end + 4];
                     let upgraded = header
-                        .split(|byte| *byte == b'\n')
+                        .split(|&byte| byte == b'\n')
                         .next()
                         .and_then(|line| std::str::from_utf8(line).ok())
                         .and_then(|line| line.split_whitespace().nth(1))
@@ -121,30 +103,30 @@ impl<S> InflateStream<S> {
                     break;
                 }
                 Mode::Frames => {
-                    let Some(header) = parse(&self.input[at..])? else {
+                    let Some((fin, rsv1, opcode, masked, length, payload_len)) =
+                        parse_frame(&self.input[at..])?
+                    else {
                         break;
                     };
-                    let frame = at..at + header.length;
-                    let payload = frame.end - header.payload..frame.end;
+                    let frame = at..at + length;
+                    let payload = frame.end - payload_len..frame.end;
                     at = frame.end;
-                    let data = matches!(header.opcode, OPCODE_TEXT | OPCODE_BINARY);
-                    if header.masked {
-                        self.output.extend_from_slice(&self.input[frame]);
-                    } else if data && header.rsv1 {
-                        let payload = self.input[payload].to_vec();
-                        if header.fin {
-                            self.emit(header.opcode, &payload)?;
+                    if !masked && matches!(opcode, 0x1 | 0x2) && rsv1 {
+                        let bytes = self.input[payload].to_vec();
+                        if fin {
+                            self.emit(opcode, &bytes)?;
                         } else {
-                            self.message = Some((header.opcode, payload));
+                            self.message = Some((opcode, bytes));
                         }
-                    } else if header.opcode == OPCODE_CONTINUATION
-                        && let Some((opcode, mut compressed)) = self.message.take()
+                    } else if !masked
+                        && opcode == 0x0
+                        && let Some((msg_opcode, mut compressed)) = self.message.take()
                     {
                         compressed.extend_from_slice(&self.input[payload]);
-                        if header.fin {
-                            self.emit(opcode, &compressed)?;
+                        if fin {
+                            self.emit(msg_opcode, &compressed)?;
                         } else {
-                            self.message = Some((opcode, compressed));
+                            self.message = Some((msg_opcode, compressed));
                         }
                     } else {
                         self.output.extend_from_slice(&self.input[frame]);
@@ -160,10 +142,10 @@ impl<S> InflateStream<S> {
         let message = self.inflate(compressed)?;
         self.output.push(0x80 | opcode);
         match u16::try_from(message.len()) {
-            Ok(length) if length < 126 => self.output.push(length as u8),
-            Ok(length) => {
+            Ok(len) if len < 126 => self.output.push(len as u8),
+            Ok(len) => {
                 self.output.push(126);
-                self.output.extend_from_slice(&length.to_be_bytes());
+                self.output.extend_from_slice(&len.to_be_bytes());
             }
             Err(_) => {
                 self.output.push(127);
@@ -193,15 +175,12 @@ impl<S> InflateStream<S> {
                 &mut message[written..],
                 InflateFlush::SyncFlush,
             );
-            let produced = usize::try_from(self.inflater.total_out() - produced).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "inflated output overflow")
-            })?;
+            let produced = usize::try_from(self.inflater.total_out() - produced)
+                .map_err(|_| invalid_data("inflated output overflow"))?;
             message.truncate(written + produced);
-            let status = status
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, DECOMPRESSION_ERROR))?;
-            let consumed = usize::try_from(self.inflater.total_in() - read).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "inflated input overflow")
-            })?;
+            let status = status.map_err(|_| invalid_data("deflate decompression error"))?;
+            let consumed = usize::try_from(self.inflater.total_in() - read)
+                .map_err(|_| invalid_data("inflated input overflow"))?;
             offset += consumed;
             if status == InflateStatus::StreamEnd {
                 self.inflater = raw_inflater();
@@ -213,61 +192,59 @@ impl<S> InflateStream<S> {
                 return Ok(message);
             }
             if consumed == 0 && message.len() == written {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "compressed WebSocket message did not inflate",
-                ));
+                return Err(invalid_data("compressed WebSocket message did not inflate"));
             }
         }
     }
 }
 
-fn raw_inflater() -> Inflate {
-    Inflate::new(RAW_WINDOW_BITS)
-        .expect("raw deflate with a 32 KiB window is a valid inflate configuration")
+fn invalid_data(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn parse(bytes: &[u8]) -> io::Result<Option<Header>> {
+fn raw_inflater() -> Inflate {
+    Inflate::new(-15).expect("raw deflate with a 32 KiB window is a valid inflate configuration")
+}
+
+fn parse_frame(bytes: &[u8]) -> io::Result<Option<(bool, bool, u8, bool, usize, usize)>> {
     let [first, second, ..] = *bytes else {
         return Ok(None);
     };
-    let (payload, mut length): (u64, usize) = match second & 0x7f {
+    let (payload, mut header_len): (u64, usize) = match second & 0x7f {
         126 => {
-            let Some(extended) = bytes.get(2..4) else {
+            let Some(ext) = bytes.get(2..4) else {
                 return Ok(None);
             };
-            (u64::from(u16::from_be_bytes([extended[0], extended[1]])), 4)
+            (u64::from(u16::from_be_bytes([ext[0], ext[1]])), 4)
         }
         127 => {
-            let Some(extended) = bytes.get(2..10) else {
+            let Some(ext) = bytes.get(2..10) else {
                 return Ok(None);
             };
-            let mut be = [0; 8];
-            be.copy_from_slice(extended);
-            (u64::from_be_bytes(be), 10)
+            (u64::from_be_bytes(ext.try_into().expect("8 bytes")), 10)
         }
-        payload => (u64::from(payload), 2),
+        len => (u64::from(len), 2),
     };
     let masked = second & 0x80 != 0;
     if masked {
-        length += 4;
+        header_len += 4;
     }
-    let payload = usize::try_from(payload)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame is too large"))?;
-    let length = length.checked_add(payload).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame is too large")
-    })?;
+    let payload =
+        usize::try_from(payload).map_err(|_| invalid_data("WebSocket frame is too large"))?;
+    let length = header_len
+        .checked_add(payload)
+        .ok_or_else(|| invalid_data("WebSocket frame is too large"))?;
     if bytes.len() < length {
         return Ok(None);
     }
-    Ok(Some(Header {
-        fin: first & 0x80 != 0,
-        rsv1: first & 0x40 != 0,
-        opcode: first & 0x0f,
+    Ok(Some((
+        first & 0x80 != 0,
+        first & 0x40 != 0,
+        first & 0x0f,
         masked,
         length,
         payload,
-    }))
+    )))
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for InflateStream<S> {
@@ -313,29 +290,29 @@ impl<S: AsyncRead + Unpin> AsyncRead for InflateStream<S> {
 impl<S: AsyncWrite + Unpin> AsyncWrite for InflateStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
-        context: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(context, buf)
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
         self: Pin<&mut Self>,
-        context: &mut Context<'_>,
+        cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(context, bufs)
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
         self.inner.is_write_vectored()
     }
 
-    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(context)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }

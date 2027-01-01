@@ -1,12 +1,12 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
-use crate::client::call::Service;
 use nanocode_platform::MaybeSend;
 use nanocode_sync::mpsc;
 
 use crate::client::{
     EventSink, Model, ModelConfig, ResponseItem, ResponsesAttempt, ResponsesClient,
     ResponsesServiceResponse, Thinking, ToolDefinition, TransportStats,
+    call::Service,
     openai::{ResponsesServiceFactory, StandardServiceFactory},
     pricing::ServiceTier,
     responses::RequestProfile,
@@ -32,10 +32,7 @@ pub struct SessionBuilder<F = StandardServiceFactory> {
     tools: Vec<ToolDefinition>,
 }
 
-impl<F> SessionBuilder<F>
-where
-    F: ResponsesServiceFactory,
-{
+impl<F: ResponsesServiceFactory> SessionBuilder<F> {
     #[doc(hidden)]
     pub const fn new(config: ModelConfig, factory: F, instructions: Arc<str>) -> Self {
         Self {
@@ -70,22 +67,18 @@ where
         if self.instructions.trim().is_empty() {
             return Err(SessionBuildError::EmptyInstructions);
         }
-        let session_id = self.session_id.unwrap_or_default();
-        let prompt_cache_key = self
-            .prompt_cache_key
-            .unwrap_or_else(|| session_id.to_string());
-        if prompt_cache_key.trim().is_empty() {
+        let id = self.session_id.unwrap_or_default();
+        let key = self.prompt_cache_key.unwrap_or_else(|| id.to_string());
+        if key.trim().is_empty() {
             return Err(SessionBuildError::EmptyPromptCacheKey);
         }
-
-        let prefix = shared_request_prefix(&prompt_cache_key, self.tools, &self.instructions)
+        let prefix = shared_request_prefix(&key, self.tools, &self.instructions)
             .map_err(SessionBuildError::SerializePromptPrefix)?;
-        let profile = RequestProfile::new(session_id.to_string(), prompt_cache_key, prefix);
+        let profile = RequestProfile::new(id.to_string(), key, prefix);
         let config = self.config;
         let service = self.factory.make(Arc::new(config.clone()));
-
         Ok(Session {
-            id: session_id,
+            id,
             client: ResponsesClient::new(service),
             profile,
             state: ManagedSessionState::new(Vec::new()),
@@ -105,25 +98,18 @@ where
 #[derive(Debug)]
 pub enum SessionBuildError {
     EmptyInstructions,
-
     EmptyPromptCacheKey,
-
     SerializePromptPrefix(serde_json::Error),
 }
 
-impl std::fmt::Display for SessionBuildError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for SessionBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyInstructions => {
-                formatter.write_str("OpenAI session instructions must not be empty")
+            Self::EmptyInstructions => f.write_str("OpenAI session instructions must not be empty"),
+            Self::EmptyPromptCacheKey => f.write_str("OpenAI prompt cache key must not be empty"),
+            Self::SerializePromptPrefix(v) => {
+                write!(f, "failed to fingerprint the immutable prompt prefix: {v}")
             }
-            Self::EmptyPromptCacheKey => {
-                formatter.write_str("OpenAI prompt cache key must not be empty")
-            }
-            Self::SerializePromptPrefix(value) => write!(
-                formatter,
-                "failed to fingerprint the immutable prompt prefix: {value}"
-            ),
         }
     }
 }
@@ -131,7 +117,7 @@ impl std::fmt::Display for SessionBuildError {
 impl std::error::Error for SessionBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::SerializePromptPrefix(value) => Some(value),
+            Self::SerializePromptPrefix(v) => Some(v),
             _ => None,
         }
     }
@@ -204,11 +190,10 @@ where
     S::Future: MaybeSend,
 {
     pub fn create(&mut self, input: impl Into<ResponseInput>) -> Response<'_> {
-        let (sink, raw_events) = EventSink::channel(self.session.profile.session_id().to_owned());
-        drop(raw_events);
-        let (response_events, events) = mpsc::channel(RESPONSE_EVENT_CAPACITY);
-        let run = Box::pin(run_create(self, input.into(), sink, response_events));
-        Response::new(events, run)
+        let (sink, raw) = EventSink::channel(self.session.profile.session_id().to_owned());
+        drop(raw);
+        let (tx, rx) = mpsc::channel(RESPONSE_EVENT_CAPACITY);
+        Response::new(rx, Box::pin(run_create(self, input.into(), sink, tx)))
     }
 
     pub async fn compact(&mut self) -> Result<CompletedCompaction, ResponseError> {

@@ -1,17 +1,17 @@
 use crate::agent::AgentSend;
-use crate::client::tower::Service;
-use crate::client::tower::{ResponsesAttempt, ResponsesServiceResponse};
-use crate::client::{__private::ResponsesServiceFactory, Model, ResponseError};
+use crate::client::{
+    __private::ResponsesServiceFactory,
+    Model, ResponseError,
+    tower::{ResponsesAttempt, ResponsesServiceResponse, Service},
+};
 use crate::{Agent, AgentEvents, CodexBuilder, NanocodeError, OpenAi, Result};
 use nanocode_agent_core::{BackendId, BackendRegistration, BackendRequest};
 
 impl<F> nanocode_agent_core::BackendKind for OpenAi<F> {
     type Model = Model;
-
     fn backend_id() -> BackendId {
         BackendId::new("codex")
     }
-
     fn model_id(model: &Self::Model) -> &str {
         model.as_str()
     }
@@ -19,11 +19,9 @@ impl<F> nanocode_agent_core::BackendKind for OpenAi<F> {
 
 impl<F> nanocode_agent_core::BackendKind for CodexBuilder<F> {
     type Model = Model;
-
     fn backend_id() -> BackendId {
         BackendId::new("codex")
     }
-
     fn model_id(model: &Self::Model) -> &str {
         model.as_str()
     }
@@ -40,27 +38,18 @@ where
     fn id(&self) -> BackendId {
         BackendId::new("codex")
     }
-
     fn default_model(&self) -> String {
-        crate::client::__private::into_openai_parts(self.clone())
-            .0
-            .model
-            .as_str()
-            .to_owned()
+        self.config().model.as_str().to_owned()
     }
-
     fn default_thinking(&self) -> Option<crate::Thinking> {
-        Some(
-            crate::client::__private::into_openai_parts(self.clone())
-                .0
-                .thinking,
-        )
+        Some(self.config().thinking)
     }
-
     fn validate_model(&self, model: &str) -> Result<()> {
-        validate_model(model)
+        model
+            .parse::<Model>()
+            .map(|_| ())
+            .map_err(NanocodeError::InvalidRequest)
     }
-
     fn build(
         &self,
         request: BackendRequest,
@@ -80,19 +69,18 @@ where
     fn id(&self) -> BackendId {
         BackendId::new("codex")
     }
-
     fn default_model(&self) -> String {
         self.config.model.as_str().to_owned()
     }
-
     fn default_thinking(&self) -> Option<crate::Thinking> {
         Some(self.config.thinking)
     }
-
     fn validate_model(&self, model: &str) -> Result<()> {
-        validate_model(model)
+        model
+            .parse::<Model>()
+            .map(|_| ())
+            .map_err(NanocodeError::InvalidRequest)
     }
-
     fn build(
         &self,
         request: BackendRequest,
@@ -100,13 +88,6 @@ where
         let prepared = self.clone().prepare(request);
         Box::pin(async move { prepared?.build() })
     }
-}
-
-fn validate_model(model: &str) -> Result<()> {
-    model
-        .parse::<Model>()
-        .map(|_| ())
-        .map_err(NanocodeError::InvalidRequest)
 }
 
 impl<F> CodexBuilder<F> {
@@ -121,22 +102,21 @@ impl<F> CodexBuilder<F> {
             .model
             .parse::<Model>()
             .map_err(NanocodeError::InvalidRequest)?;
+        let mode = nanocode_agent_core::ModelSelection::Codex(model)
+            .capabilities(nanocode_agent_core::ModelTransport::Native)
+            .normalize_reasoning_mode(
+                request
+                    .options
+                    .selected_reasoning_mode()
+                    .unwrap_or_default(),
+            );
         let mut builder = self
             .runtime_tools(request.tools)
             .model(model)
             .workspace(request.workspace)
             .spawn_factory(request.spawn_factory)
-            .host_context(request.host_context);
-        builder = builder.reasoning_mode(
-            nanocode_agent_core::ModelSelection::Codex(model)
-                .capabilities(nanocode_agent_core::ModelTransport::Native)
-                .normalize_reasoning_mode(
-                    request
-                        .options
-                        .selected_reasoning_mode()
-                        .unwrap_or_default(),
-                ),
-        );
+            .host_context(request.host_context)
+            .reasoning_mode(mode);
         if let Some(checkpoint) = request.checkpoint {
             builder = builder.resume(checkpoint)?;
         }

@@ -1,12 +1,8 @@
-use std::sync::OnceLock;
-
-use serde_json::Value;
-
 use crate::ToolDefinition;
-
+use serde_json::Value;
+use std::sync::OnceLock;
 pub const VERSION: &str = "2.1.341";
 pub const PROVENANCE: &str = include_str!("../prompts/upstream.json");
-
 pub fn system_blocks() -> Vec<Value> {
     static BLOCKS: OnceLock<Vec<Value>> = OnceLock::new();
     BLOCKS
@@ -16,19 +12,16 @@ pub fn system_blocks() -> Vec<Value> {
         })
         .clone()
 }
-
 #[derive(serde::Deserialize)]
 pub(crate) struct BashFirst {
     pub(crate) bypass: String,
     pub(crate) models: Vec<BashFirstModel>,
 }
-
 #[derive(serde::Deserialize)]
 pub(crate) struct BashFirstModel {
     pub(crate) model: String,
     pub(crate) steer: String,
 }
-
 pub(crate) fn bash_first() -> &'static BashFirst {
     static TEXT: OnceLock<BashFirst> = OnceLock::new();
     TEXT.get_or_init(|| {
@@ -36,7 +29,6 @@ pub(crate) fn bash_first() -> &'static BashFirst {
             .expect("verified upstream bash-first text")
     })
 }
-
 pub fn tool_definitions() -> &'static [ToolDefinition] {
     static TOOLS: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     TOOLS.get_or_init(|| {
@@ -53,7 +45,6 @@ pub fn tool_definitions() -> &'static [ToolDefinition] {
             .collect()
     })
 }
-
 pub fn tool_definition(name: &str) -> Option<&'static ToolDefinition> {
     tool_definitions().iter().find(|tool| tool.name == name)
 }

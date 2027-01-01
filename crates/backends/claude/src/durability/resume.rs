@@ -1,15 +1,20 @@
 use std::sync::Arc;
 
 use nanocode_agent_core::input::Prompt;
-use nanocode_durability_core::{DurableFold, Fact, FoldError, Input, InputKind, OwnedFact};
+use nanocode_durability_core::{
+    Decision, DurableFold, Fact, FoldError, Input, InputKind, OwnedFact,
+};
 use nanocode_gatelog::{GateStore, Session};
 use nanocode_gates::{GateSession, Policy, Resumable, Tools, Workspace, prompt_id};
-use nanocode_http::types::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use nanocode_http::types::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::{ClaudeDecision, ClaudeExtract, ClaudeFold};
-use crate::{ANTHROPIC_VERSION, PreparedWire, messages_headers};
+use super::{
+    ClaudeDecision, ClaudeExtract, ClaudeFold,
+    common::{dbg_err, wire_headers},
+};
+use crate::PreparedWire;
 
 pub enum Resumed {
     Declined(&'static str),
@@ -37,30 +42,39 @@ fn raw(value: &impl serde::Serialize) -> Result<Box<RawValue>, FoldError> {
     to_raw_value(value).map_err(|error| FoldError::Encode(error.to_string()))
 }
 
-fn decoded(
-    seq: u64,
-    fact: &OwnedFact<Box<RawValue>>,
-) -> Result<OwnedFact<ClaudeDecision>, FoldError> {
-    fact.try_map(
-        |json| Ok(json.clone()),
-        |decision| {
-            serde_json::from_str(decision.get()).map_err(|error| FoldError::Decode {
-                seq,
-                reason: format!("Claude decision does not decode: {error}"),
-            })
-        },
-    )
+fn replay_facts(facts: &[OwnedFact<Box<RawValue>>]) -> Result<(ClaudeFold, u64), FoldError> {
+    let mut fold = ClaudeFold::default();
+    let mut seq = 0;
+    for fact in facts {
+        seq += 1;
+        let decoded = fact.try_map(
+            |json| Ok(json.clone()),
+            |decision| {
+                serde_json::from_str(decision.get()).map_err(|error| FoldError::Decode {
+                    seq,
+                    reason: format!("Claude decision does not decode: {error}"),
+                })
+            },
+        )?;
+        fold.apply(seq, decoded.seen())?;
+    }
+    Ok((fold, seq))
+}
+
+fn apply_decision(
+    fold: &mut ClaudeFold,
+    seq: &mut u64,
+    decision: ClaudeDecision,
+) -> Result<(), FoldError> {
+    *seq += 1;
+    let fact: OwnedFact<ClaudeDecision> = Fact::Decision(Decision::Backend(decision));
+    fold.apply(*seq, fact.seen())
 }
 
 pub fn pending_wire(
     facts: Vec<OwnedFact<Box<RawValue>>>,
 ) -> Result<Option<PreparedWire>, FoldError> {
-    let mut fold = ClaudeFold::default();
-    let mut seq = 0;
-    for fact in &facts {
-        seq += 1;
-        fold.apply(seq, decoded(seq, fact)?.seen())?;
-    }
+    let (mut fold, _) = replay_facts(&facts)?;
     if !fold.suspended() {
         return Ok(None);
     }
@@ -75,12 +89,7 @@ pub fn resumed_wire(
     turn: &str,
     prompt: &Prompt,
 ) -> Result<Option<PreparedWire>, FoldError> {
-    let mut fold = ClaudeFold::default();
-    let mut seq = 0;
-    for fact in &facts {
-        seq += 1;
-        fold.apply(seq, decoded(seq, fact)?.seen())?;
-    }
+    let (mut fold, mut seq) = replay_facts(&facts)?;
     let input: OwnedFact<ClaudeDecision> = Fact::Input(Input {
         turn: turn.to_owned(),
         kind: InputKind::Prompt,
@@ -102,27 +111,23 @@ pub fn resumed_wire(
                     .map_err(|_| FoldError::Encode("queued inputs outgrow u32".to_owned()))?;
                 let after = message.content.split_off(within.end);
                 message.content.truncate(within.start);
-                match (message.content.is_empty(), after.is_empty()) {
-                    (true, true) => ClaudeDecision::Admitted { input },
-                    _ => ClaudeDecision::Admit {
+                if message.content.is_empty() && after.is_empty() {
+                    ClaudeDecision::Admitted { input }
+                } else {
+                    ClaudeDecision::Admit {
                         input,
                         before: message.content,
                         after,
-                    },
+                    }
                 }
             }
             None => ClaudeDecision::Message(message),
         };
-        if crate::sim::mutated(crate::sim::Mutation::ResumeUnadmitted) {
-            continue;
+        if !crate::sim::mutated(crate::sim::Mutation::ResumeUnadmitted) {
+            apply_decision(&mut fold, &mut seq, decision)?;
         }
-        seq += 1;
-        let decision: OwnedFact<ClaudeDecision> =
-            Fact::Decision(nanocode_durability_core::Decision::Backend(decision));
-        fold.apply(seq, decision.seen())?;
     }
     if fold.resumes_total_tokens_reminder() {
-        seq += 1;
         let reminder = crate::Message::text(
             crate::Role::System,
             format!(
@@ -130,24 +135,16 @@ pub fn resumed_wire(
                 crate::environment::TOKEN_BUDGET
             ),
         );
-        let decision: OwnedFact<ClaudeDecision> =
-            Fact::Decision(nanocode_durability_core::Decision::Backend(
-                ClaudeDecision::Message(reminder),
-            ));
-        fold.apply(seq, decision.seen())?;
+        apply_decision(&mut fold, &mut seq, ClaudeDecision::Message(reminder))?;
     }
     fold.resumed_wire()
 }
 
 fn template_tools(body: &[u8]) -> Result<Vec<String>, String> {
-    let tools = match serde_json::from_slice::<TemplateDecision>(body)
-        .map_err(|error| format!("the live template does not decode: {error}"))?
-    {
-        TemplateDecision::Rendering { request } | TemplateDecision::Template { request } => {
-            request.tools
-        }
-    };
-    Ok(tools.into_iter().map(|tool| tool.name).collect())
+    let (TemplateDecision::Rendering { request } | TemplateDecision::Template { request }) =
+        serde_json::from_slice(body)
+            .map_err(|error| format!("the live template does not decode: {error}"))?;
+    Ok(request.tools.into_iter().map(|tool| tool.name).collect())
 }
 
 pub async fn resumed(
@@ -162,7 +159,7 @@ pub async fn resumed(
 ) -> Result<Resumed, String> {
     let gates = GateSession::read(Arc::clone(&store), session, policy)
         .await
-        .map_err(|error| format!("{error:?}"))?
+        .map_err(dbg_err)?
         .with_workspace(workspace);
     rendered(store, gates, tools, names, turn, prompt)
         .await
@@ -181,7 +178,7 @@ pub async fn recovered(
 ) -> Result<(Resumed, Option<Resumable>), String> {
     let gates = GateSession::read(store, session, policy)
         .await
-        .map_err(|error| format!("{error:?}"))?
+        .map_err(dbg_err)?
         .with_workspace(workspace);
     recovered_session(gates, tools, names, turn, prompt).await
 }
@@ -193,16 +190,10 @@ pub async fn recovered_session(
     turn: &str,
     prompt: &Prompt,
 ) -> Result<(Resumed, Option<Resumable>), String> {
-    gates
-        .prefetch()
-        .await
-        .map_err(|error| format!("{error:?}"))?;
+    gates.prefetch().await.map_err(dbg_err)?;
     let store = Arc::clone(gates.store());
     let (resumed, gates) = rendered(store, gates, tools, names, turn, prompt).await?;
-    let resumable = match resumed {
-        Resumed::Rendered { .. } => Some(gates.into_resumable()),
-        Resumed::Declined(_) => None,
-    };
+    let resumable = matches!(resumed, Resumed::Rendered { .. }).then(|| gates.into_resumable());
     Ok((resumed, resumable))
 }
 
@@ -215,7 +206,7 @@ async fn rendered(
     prompt: &Prompt,
 ) -> Result<(Resumed, GateSession), String> {
     let session_id = gates.session().id().to_owned();
-    let live = gates.live().map_err(|error| format!("{error:?}"))?;
+    let live = gates.live().map_err(dbg_err)?;
     let pending = live.seen(&prompt_id(turn));
     let Some(digest) = live.template() else {
         return Ok((
@@ -237,39 +228,33 @@ async fn rendered(
         }
     }
     let extract = ClaudeExtract::new(names);
-    gates
-        .tool_table(&extract)
-        .map_err(|error| format!("{error:?}"))?;
-    let Some(facts) = gates
-        .read_facts(&extract, tools)
-        .await
-        .map_err(|error| format!("{error:?}"))?
-    else {
+    gates.tool_table(&extract).map_err(dbg_err)?;
+    let Some(facts) = gates.read_facts(&extract, tools).await.map_err(dbg_err)? else {
         return Ok((
             Resumed::Declined("the live context holds open effects"),
             gates,
         ));
     };
-    let wire = match pending {
-        true => pending_wire(facts).map_err(|error| error.to_string())?,
-        false => resumed_wire(facts, turn, prompt).map_err(|error| error.to_string())?,
-    };
+    let wire = if pending {
+        pending_wire(facts)
+    } else {
+        resumed_wire(facts, turn, prompt)
+    }
+    .map_err(|error| error.to_string())?;
     let Some(wire) = wire else {
-        let reason = match pending {
-            true => "the turn is not suspended at a model request",
-            false => "the session is inside a turn",
+        let reason = if pending {
+            "the turn is not suspended at a model request"
+        } else {
+            "the session is inside a turn"
         };
         return Ok((Resumed::Declined(reason), gates));
     };
-    let mut headers = messages_headers(HeaderMap::new(), &wire, None, &session_id, false)
-        .map_err(|error| error.to_string())?;
-    headers
-        .entry("anthropic-version")
-        .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
-    headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let rendered = Resumed::Rendered {
-        body: wire.body().to_owned(),
-        headers,
-    };
-    Ok((rendered, gates))
+    let headers = wire_headers(&wire, &session_id)?;
+    Ok((
+        Resumed::Rendered {
+            body: wire.body().to_owned(),
+            headers,
+        },
+        gates,
+    ))
 }

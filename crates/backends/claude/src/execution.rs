@@ -1,93 +1,63 @@
 use nanocode_agent_core::{NanocodeError, Result, SessionInfo, SteerReceiptStatus};
 use serde_json::{Value, value::RawValue};
 use std::{future::Future, pin::Pin, sync::Arc};
-
 #[cfg(not(target_family = "wasm"))]
 pub type PolicyFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-
 #[cfg(target_family = "wasm")]
 pub type PolicyFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
-
 pub enum Admission {
     Execute,
-
     Resume,
-
     Completed { checkpoint: Value, output: Value },
-
     Failed { checkpoint: Value, error: String },
-
     Cancelled,
 }
-
 pub enum Step {
     Execute,
-
     Interrupted,
-
     Replay(Value),
 }
-
 #[doc(hidden)]
 pub struct EncodedState {
     pub json: Box<RawValue>,
-
     pub records: Vec<crate::durability_rt::EncodedPayload>,
 }
-
 #[doc(hidden)]
 pub enum JournalWrite {
     Advance(EncodedState),
-
     Complete {
         step_id: String,
         output: Box<RawValue>,
         records: Vec<crate::durability_rt::EncodedPayload>,
     },
 }
-
 #[doc(hidden)]
 pub enum Settlement {
     Complete(Box<RawValue>),
-
     Fail(String),
-
     FailAttempt(String),
-
     Cancel,
 }
-
 #[doc(hidden)]
 pub struct BeginRequest<'a> {
     pub step_id: String,
-
     pub kind: String,
-
     pub input: Box<RawValue>,
-
     pub wire: Option<&'a crate::PreparedWire>,
-
     pub recovery: crate::durability_rt::StepRecovery,
 }
-
 pub struct ClaudeSteer {
     pub message_id: Option<String>,
-
     pub index: u32,
-
     pub accepted_after_model_call_index: u32,
-
     pub model_call_index: Option<u32>,
-
     pub input_json: String,
 }
-
 pub struct ClaudeContinuation {
     pub(crate) head: Value,
     #[cfg(not(nanocode_gates_only))]
     pub(crate) pages: Option<crate::agent::ContinuationPages>,
 }
-
 impl ClaudeContinuation {
     #[must_use]
     pub const fn whole(cursor: Value) -> Self {
@@ -97,13 +67,33 @@ impl ClaudeContinuation {
             pages: None,
         }
     }
-
     #[must_use]
     pub fn model(&self) -> Option<&str> {
         self.head["template"]["model"].as_str()
     }
 }
-
+fn ready<'a, T: Send + 'a>(result: Result<T>) -> PolicyFuture<'a, T> {
+    Box::pin(std::future::ready(result))
+}
+fn no_op<'a, T: Send + 'a>(op: &'static str) -> PolicyFuture<'a, T> {
+    ready(Err(NanocodeError::InvalidRequest(format!(
+        "Claude execution policy does not support {op}"
+    ))))
+}
+fn no_cap<'a, T: Send + 'a>(capability: &'static str) -> PolicyFuture<'a, T> {
+    ready(Err(NanocodeError::UnsupportedCapability { capability }))
+}
+fn decode_state<'a, T: Send + 'a>(
+    raw: &RawValue,
+    next: impl FnOnce(Value) -> PolicyFuture<'a, T>,
+) -> PolicyFuture<'a, T> {
+    match serde_json::from_str(raw.get()) {
+        Ok(value) => next(value),
+        Err(error) => ready(Err(NanocodeError::InvalidRequest(format!(
+            "invalid encoded Claude execution state: {error}"
+        )))),
+    }
+}
 pub trait ClaudeExecutionPolicy: Send + Sync {
     fn state_id(&self) -> &str;
     fn admit(
@@ -113,33 +103,28 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         automatic: bool,
     ) -> PolicyFuture<'_, (String, Admission)>;
     fn begin_attempt(&self, id: String) -> PolicyFuture<'_, ()>;
-
     fn supports_steering(&self) -> bool {
         false
     }
-
     fn identified_steer_accepted(
         &self,
         _message_id: String,
         _identity_json: String,
         _input_json: String,
     ) -> PolicyFuture<'_, bool> {
-        Box::pin(async { Ok(false) })
+        ready(Ok(false))
     }
-
     fn unfinished_operation(&self, _id: String) -> PolicyFuture<'_, bool> {
-        Box::pin(async { Ok(false) })
+        ready(Ok(false))
     }
-
     fn steer_receipt(
         &self,
         _message_id: String,
         _identity_json: String,
         _input_json: String,
     ) -> PolicyFuture<'_, SteerReceiptStatus> {
-        Box::pin(async { Ok(SteerReceiptStatus::Unknown) })
+        ready(Ok(SteerReceiptStatus::Unknown))
     }
-
     fn accept_steer(
         &self,
         _id: String,
@@ -148,39 +133,23 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         _identity_json: String,
         _input_json: String,
     ) -> PolicyFuture<'_, Option<u32>> {
-        Box::pin(async {
-            Err(NanocodeError::InvalidRequest(
-                "Claude execution policy does not support accept_steer".into(),
-            ))
-        })
+        no_op("accept_steer")
     }
     fn carry_steers(
         &self,
         _id: String,
         _steers: Vec<(String, String, String)>,
     ) -> PolicyFuture<'_, Vec<Option<(u32, u32)>>> {
-        Box::pin(async {
-            Err(NanocodeError::InvalidRequest(
-                "Claude execution policy does not support carry_steers".into(),
-            ))
-        })
+        no_op("carry_steers")
     }
     fn retained_steers(&self, _id: String) -> PolicyFuture<'_, Vec<ClaudeSteer>> {
-        Box::pin(async { Ok(Vec::new()) })
+        ready(Ok(Vec::new()))
     }
     fn withdraw_steer(&self, _id: String, _index: u32) -> PolicyFuture<'_, ()> {
-        Box::pin(async {
-            Err(NanocodeError::InvalidRequest(
-                "Claude execution policy does not support withdraw_steer".into(),
-            ))
-        })
+        no_op("withdraw_steer")
     }
     fn bind_steer(&self, _id: String, _index: u32, _boundary: u32) -> PolicyFuture<'_, ()> {
-        Box::pin(async {
-            Err(NanocodeError::InvalidRequest(
-                "Claude execution policy does not support bind_steer".into(),
-            ))
-        })
+        no_op("bind_steer")
     }
     fn bind_steers(
         &self,
@@ -197,9 +166,8 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     }
     #[doc(hidden)]
     fn compaction_started(&self, _id: String, _step: String) -> PolicyFuture<'_, bool> {
-        Box::pin(std::future::ready(Ok(false)))
+        ready(Ok(false))
     }
-
     fn continuation(&self, id: String) -> PolicyFuture<'_, Option<Value>>;
     fn continuation_paged(&self, id: String) -> PolicyFuture<'_, Option<ClaudeContinuation>> {
         Box::pin(async move { Ok(self.continuation(id).await?.map(ClaudeContinuation::whole)) })
@@ -213,7 +181,7 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         })
     }
     fn prefetch_continuation(&self, _id: String) -> PolicyFuture<'_, bool> {
-        Box::pin(async { Ok(false) })
+        ready(Ok(false))
     }
     fn prefetch_continuation_ahead(
         &self,
@@ -232,17 +200,9 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         })
     }
     fn advance(&self, id: String, state: Value) -> PolicyFuture<'_, ()>;
-
     #[allow(clippy::boxed_local)]
     fn advance_encoded(&self, id: String, state: Box<RawValue>) -> PolicyFuture<'_, ()> {
-        match serde_json::from_str(state.get()) {
-            Ok(state) => self.advance(id, state),
-            Err(error) => Box::pin(async move {
-                Err(NanocodeError::InvalidRequest(format!(
-                    "invalid encoded Claude execution state: {error}"
-                )))
-            }),
-        }
+        decode_state(&state, |value| self.advance(id, value))
     }
     fn begin_step(
         &self,
@@ -251,7 +211,6 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         kind: String,
         input: Value,
     ) -> PolicyFuture<'_, Step>;
-
     #[allow(clippy::boxed_local)]
     fn begin_step_encoded(
         &self,
@@ -260,14 +219,7 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         kind: String,
         input: Box<RawValue>,
     ) -> PolicyFuture<'_, Step> {
-        match serde_json::from_str(input.get()) {
-            Ok(input) => self.begin_step(id, step_id, kind, input),
-            Err(error) => Box::pin(async move {
-                Err(NanocodeError::InvalidRequest(format!(
-                    "invalid encoded Claude execution state: {error}"
-                )))
-            }),
-        }
+        decode_state(&input, |value| self.begin_step(id, step_id, kind, value))
     }
     #[doc(hidden)]
     fn commit_writes<'a>(
@@ -280,7 +232,7 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
             for write in writes {
                 match write {
                     JournalWrite::Advance(state) => {
-                        self.advance_encoded(id.clone(), state.json).await?;
+                        self.advance_encoded(id.clone(), state.json).await?
                     }
                     JournalWrite::Complete {
                         step_id, output, ..
@@ -314,59 +266,44 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         self.fail(id, checkpoint, error)
     }
     fn cancel(&self, id: String, checkpoint: Value) -> PolicyFuture<'_, ()>;
-
     #[doc(hidden)]
     fn pages_messages(&self) -> bool {
         false
     }
-
     #[doc(hidden)]
     fn resumed(&self, _id: &str) -> Option<u32> {
         None
     }
-
     #[doc(hidden)]
     fn passed(&self, _id: &str, _round: u32) {}
-
     #[doc(hidden)]
     fn journals_continuation(&self) -> bool {
         true
     }
-
-    /// Record keys the last load read from the store, taken once.
     #[doc(hidden)]
     fn take_stored_records(&self) -> Option<std::collections::HashSet<String>> {
         None
     }
-
     #[doc(hidden)]
     fn restored_conversation(&self) -> PolicyFuture<'_, Option<ClaudeContinuation>> {
-        Box::pin(async { Ok(None) })
+        ready(Ok(None))
     }
-
     #[doc(hidden)]
     fn holds_back_formats(&self) -> bool {
         false
     }
-
     #[doc(hidden)]
     fn memory_budget(&self) -> Option<nanocode_sync::Budget> {
         None
     }
-
     #[cfg(not(nanocode_gates_only))]
     #[doc(hidden)]
     fn load_sequence(
         &self,
         _sequence: crate::durability_rt::Sequence,
     ) -> PolicyFuture<'_, Vec<crate::durability_rt::EncodedPayload>> {
-        Box::pin(async {
-            Err(NanocodeError::UnsupportedCapability {
-                capability: "load_sequence",
-            })
-        })
+        no_cap("load_sequence")
     }
-
     #[cfg(not(nanocode_gates_only))]
     #[doc(hidden)]
     fn sequence_references(
@@ -374,30 +311,19 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         _sequence: crate::durability_rt::Sequence,
         _from: usize,
     ) -> PolicyFuture<'_, Vec<crate::durability_rt::EncodedPayload>> {
-        Box::pin(async {
-            Err(NanocodeError::UnsupportedCapability {
-                capability: "sequence_references",
-            })
-        })
+        no_cap("sequence_references")
     }
-
     #[doc(hidden)]
     fn load_records(
         &self,
         _records: Vec<crate::durability_rt::EncodedPayload>,
     ) -> PolicyFuture<'_, Vec<crate::durability_rt::EncodedPayload>> {
-        Box::pin(async {
-            Err(NanocodeError::UnsupportedCapability {
-                capability: "load_records",
-            })
-        })
+        no_cap("load_records")
     }
-
     #[doc(hidden)]
     fn pool(&self, _payload: crate::durability_rt::EncodedPayload) -> PolicyFuture<'_, bool> {
-        Box::pin(async { Ok(false) })
+        ready(Ok(false))
     }
-
     #[doc(hidden)]
     fn settle_encoded(
         &self,
@@ -420,63 +346,46 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
             }
         })
     }
-
     fn cancel_unstarted(&self, _id: String) -> PolicyFuture<'_, bool> {
-        Box::pin(async { Ok(false) })
+        ready(Ok(false))
     }
     fn release(&self, id: String) -> PolicyFuture<'_, ()>;
     fn shutdown(&self) -> PolicyFuture<'_, ()>;
     fn checkpoint(&self, state: Value) -> PolicyFuture<'_, ()>;
-
     fn snapshot_due(&self, _gates: u64, _bytes: u64) -> PolicyFuture<'_, bool> {
-        Box::pin(async { Ok(false) })
+        ready(Ok(false))
     }
-
     fn snapshot(&self) -> PolicyFuture<'_, bool> {
-        Box::pin(async { Ok(false) })
+        ready(Ok(false))
     }
-
     fn developer_notices(&self, _id: String) -> PolicyFuture<'_, Vec<(String, String)>> {
-        Box::pin(async { Ok(Vec::new()) })
+        ready(Ok(Vec::new()))
     }
-
     fn initial_checkpoint(
         &self,
         _state: Value,
         _model: nanocode_agent_core::ModelSelection,
     ) -> PolicyFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+        ready(Ok(()))
     }
-
     #[allow(clippy::boxed_local)]
     fn initial_checkpoint_encoded(
         &self,
         state: Box<RawValue>,
         model: nanocode_agent_core::ModelSelection,
     ) -> PolicyFuture<'_, ()> {
-        match serde_json::from_str(state.get()) {
-            Ok(state) => self.initial_checkpoint(state, model),
-            Err(error) => Box::pin(async move {
-                Err(NanocodeError::InvalidRequest(format!(
-                    "invalid encoded Claude execution state: {error}"
-                )))
-            }),
-        }
+        decode_state(&state, |value| self.initial_checkpoint(value, model))
     }
-
     fn discard_initial(&self) -> PolicyFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+        ready(Ok(()))
     }
-
     #[doc(hidden)]
     fn facts(&self) -> Option<&crate::durability::ClaudeFacts> {
         None
     }
-
     fn branch(&self, _child: &SessionInfo) -> Result<Option<Arc<dyn ClaudeExecutionPolicy>>> {
         Ok(None)
     }
-
     #[doc(hidden)]
     fn facts_store(&self) -> Option<crate::durability_rt::SharedStore> {
         None

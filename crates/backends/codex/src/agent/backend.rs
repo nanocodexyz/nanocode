@@ -1,4 +1,5 @@
 use super::handle::request_fork;
+use super::turn::{ControlAction, OperationKind, PromptCommand};
 use super::*;
 pub use nanocode_agent_core::backend::AgentFactory;
 pub use nanocode_agent_core::backend::*;
@@ -57,7 +58,6 @@ pub(super) struct LocalLifecycle {
     pub(super) execution: Execution,
     pub(super) shutdown: DriverShutdown,
     pub(super) checkpoints: Arc<CheckpointSource>,
-
     pub(super) initial_ready: Arc<nanocode_sync::Slot<oneshot::Receiver<Result<()>>>>,
     pub(super) images: ImageHistory,
     pub(super) ending_turn: Arc<nanocode_sync::Atom<Option<u64>>>,
@@ -68,6 +68,11 @@ async fn store_prompt_images(images: &ImageHistory, prompt: &mut Prompt) -> Resu
         .store_prompt(&mut prompt.instruction)
         .await
         .map_err(nanocode_durability::agent_store_error)
+}
+
+fn current_span() -> Option<nanocode_trace::Span> {
+    let parent = nanocode_trace::Span::current();
+    (!parent.is_disabled()).then_some(parent)
 }
 
 const CODEX_CAPABILITIES: Capabilities = {
@@ -91,15 +96,40 @@ const CODEX_CAPABILITIES: Capabilities = {
 };
 
 impl LocalLifecycle {
-    fn compact_configured(&self, instructions: Option<String>) -> BackendFuture<Result<()>> {
+    fn request<T: AgentSend + 'static>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T>>) -> Command + AgentSend + 'static,
+    ) -> BackendFuture<Result<T>> {
         let commands = self.commands.clone();
         let shutdown = self.shutdown.clone();
+        Box::pin(async move { request_command(&commands, &shutdown, build).await })
+    }
+
+    fn control(&self, action: ControlAction) -> BackendFuture<Result<()>> {
+        self.request(move |result| Command::Control { action, result })
+    }
+
+    fn snapshot(&self) -> BackendFuture<Result<ChildState>> {
+        self.request(|result| Command::ChildSnapshot { result })
+    }
+
+    fn steer_cmd(
+        &self,
+        key: BackendTurnKey,
+        id: Option<String>,
+        mut prompt: Prompt,
+    ) -> BackendFuture<Result<()>> {
+        let commands = self.commands.clone();
+        let shutdown = self.shutdown.clone();
+        let images = self.images.clone();
         Box::pin(async move {
-            let parent = nanocode_trace::Span::current();
-            let parent = (!parent.is_disabled()).then_some(parent);
-            request_command(&commands, &shutdown, |result| Command::Compact {
-                parent,
-                instructions,
+            store_prompt_images(&images, &mut prompt).await?;
+            request_command(&commands, &shutdown, |result| Command::Control {
+                action: ControlAction::Steer {
+                    key: TurnKey(key.0),
+                    id,
+                    prompt,
+                },
                 result,
             })
             .await
@@ -114,7 +144,6 @@ impl LifecycleBackend for LocalLifecycle {
 
     fn capabilities(&self) -> Capabilities {
         let mut capabilities = CODEX_CAPABILITIES;
-
         let model = self
             .child_handle
             .harness_model()
@@ -127,7 +156,10 @@ impl LifecycleBackend for LocalLifecycle {
     }
 
     fn persistence(&self) -> Option<Persistence> {
-        self.execution.durable_state_id().map(Persistence::durable)
+        self.execution
+            .policy()
+            .and_then(|p| p.durable_state_id())
+            .map(Persistence::durable)
     }
 
     fn submit(&self, mut request: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
@@ -137,7 +169,11 @@ impl LifecycleBackend for LocalLifecycle {
         let images = self.images.clone();
         Box::pin(async move {
             store_prompt_images(&images, &mut request.prompt).await?;
-            if !request.carried_steers.is_empty() && !execution.supports_steer_receipts() {
+            if !request.carried_steers.is_empty()
+                && !execution
+                    .policy()
+                    .is_some_and(|p| p.supports_steer_receipts())
+            {
                 return Err(NanocodeError::UnsupportedCapability {
                     capability: "carried_steers",
                 });
@@ -145,38 +181,36 @@ impl LifecycleBackend for LocalLifecycle {
             for (_, prompt) in &mut request.carried_steers {
                 store_prompt_images(&images, prompt).await?;
             }
-            let execution_operation =
-                request
-                    .request_id
-                    .map(ExecutionOperation::Caller)
-                    .or_else(|| {
-                        execution
-                            .identifies_prompts()
-                            .then(|| ExecutionOperation::Automatic(SessionId::new().to_string()))
-                    });
+            let execution_operation = request
+                .request_id
+                .map(|id| ExecutionOperation::new(OperationKind::Caller, id))
+                .or_else(|| {
+                    execution.policy().is_some().then(|| {
+                        ExecutionOperation::new(
+                            OperationKind::Automatic,
+                            SessionId::new().to_string(),
+                        )
+                    })
+                });
             let (result, receiver) = oneshot::channel();
-            let (accepted, acceptance) = if execution_operation.is_some() {
-                let (accepted, acceptance) = oneshot::channel();
-                (Some(accepted), Some(acceptance))
-            } else {
-                (None, None)
-            };
-            let parent = nanocode_trace::Span::current();
-            let parent = (!parent.is_disabled()).then_some(parent);
+            let (accepted, acceptance) = execution_operation
+                .as_ref()
+                .map(|_| oneshot::channel())
+                .unzip();
+            let turn = Box::new(PromptCommand {
+                key: TurnKey(request.key.0),
+                prompt: request.prompt,
+                carried_steers: request.carried_steers,
+                execution_operation,
+                cancel_on_admission: request.cancel_on_admission,
+                thinking: None,
+                service_tier: None,
+                parent: current_span(),
+                events: EventSink::from_publisher(request.events),
+                result,
+            });
             if commands
-                .send(Command::Prompt {
-                    key: TurnKey(request.key.0),
-                    prompt: request.prompt,
-                    carried_steers: request.carried_steers,
-                    execution_operation,
-                    accepted,
-                    cancel_on_admission: request.cancel_on_admission,
-                    thinking: None,
-                    service_tier: None,
-                    parent,
-                    events: EventSink::from_publisher(request.events),
-                    result,
-                })
+                .send(Command::Prompt { turn, accepted })
                 .await
                 .is_err()
             {
@@ -217,19 +251,24 @@ impl LifecycleBackend for LocalLifecycle {
                 return Ok(BackendPromptRoute::Steered);
             }
             let begun = request.begun.clone();
-            let parent = nanocode_trace::Span::current();
-            let parent = (!parent.is_disabled()).then_some(parent);
             let (turn_result, turn_receiver) = oneshot::channel();
             let (route_result, route_receiver) = oneshot::channel();
+            let turn = Box::new(PromptCommand {
+                key: TurnKey(request.key.0),
+                prompt: request.prompt,
+                carried_steers: Vec::new(),
+                execution_operation: None,
+                cancel_on_admission: request.cancel_on_admission,
+                thinking: None,
+                service_tier: None,
+                parent: current_span(),
+                events: EventSink::from_publisher(request.events),
+                result: turn_result,
+            });
             if commands
                 .send(Command::RoutePrompt {
-                    key: TurnKey(request.key.0),
-                    prompt: request.prompt,
+                    turn,
                     request_id: request.request_id,
-                    cancel_on_admission: request.cancel_on_admission,
-                    parent,
-                    events: EventSink::from_publisher(request.events),
-                    turn_result,
                     route_result,
                 })
                 .await
@@ -260,40 +299,17 @@ impl LifecycleBackend for LocalLifecycle {
         })
     }
 
-    fn steer(&self, key: BackendTurnKey, mut prompt: Prompt) -> BackendFuture<Result<()>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        let images = self.images.clone();
-        Box::pin(async move {
-            store_prompt_images(&images, &mut prompt).await?;
-            request_command(&commands, &shutdown, |result| Command::Steer {
-                key: TurnKey(key.0),
-                prompt,
-                result,
-            })
-            .await
-        })
+    fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
+        self.steer_cmd(key, None, prompt)
     }
 
     fn steer_with_id(
         &self,
         key: BackendTurnKey,
         id: String,
-        mut prompt: Prompt,
+        prompt: Prompt,
     ) -> BackendFuture<Result<()>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        let images = self.images.clone();
-        Box::pin(async move {
-            store_prompt_images(&images, &mut prompt).await?;
-            request_command(&commands, &shutdown, |result| Command::SteerWithId {
-                key: TurnKey(key.0),
-                id,
-                prompt,
-                result,
-            })
-            .await
-        })
+        self.steer_cmd(key, Some(id), prompt)
     }
 
     fn unfinished_request(&self, id: String) -> BackendFuture<Result<bool>> {
@@ -315,28 +331,15 @@ impl LifecycleBackend for LocalLifecycle {
     }
 
     fn withdraw_steer(&self, key: BackendTurnKey, id: String) -> BackendFuture<Result<bool>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| Command::WithdrawSteer {
-                key: TurnKey(key.0),
-                id,
-                result,
-            })
-            .await
+        self.request(move |result| Command::WithdrawSteer {
+            key: TurnKey(key.0),
+            id,
+            result,
         })
     }
 
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| Command::Cancel {
-                key: TurnKey(key.0),
-                result,
-            })
-            .await
-        })
+        self.control(ControlAction::Cancel(TurnKey(key.0)))
     }
 
     fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
@@ -345,14 +348,7 @@ impl LifecycleBackend for LocalLifecycle {
     }
 
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| Command::CancelActive {
-                result,
-            })
-            .await
-        })
+        self.control(ControlAction::CancelActive)
     }
 
     fn set_harness_model(&self, model: crate::ModelSelection) -> BackendFuture<Result<()>> {
@@ -363,49 +359,19 @@ impl LifecycleBackend for LocalLifecycle {
                 ))
             });
         };
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| Command::SetModel {
-                model,
-                result,
-            })
-            .await
-        })
+        self.control(ControlAction::SetModel(model))
     }
 
     fn set_thinking(&self, thinking: Thinking) -> BackendFuture<Result<()>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| Command::SetThinking {
-                thinking,
-                result,
-            })
-            .await
-        })
+        self.control(ControlAction::SetThinking(thinking))
     }
 
     fn set_auto_compact_token_limit(&self, limit: Option<u64>) -> BackendFuture<Result<()>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| {
-                Command::SetAutoCompactTokenLimit { limit, result }
-            })
-            .await
-        })
+        self.control(ControlAction::SetAutoCompactTokenLimit(limit))
     }
 
     fn set_compaction_thinking(&self, thinking: Option<Thinking>) -> BackendFuture<Result<()>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| {
-                Command::SetCompactionThinking { thinking, result }
-            })
-            .await
-        })
+        self.control(ControlAction::SetCompactionThinking(thinking))
     }
 
     fn set_fast_mode(&self, enabled: bool) -> BackendFuture<Result<()>> {
@@ -413,47 +379,31 @@ impl LifecycleBackend for LocalLifecycle {
     }
 
     fn set_service_tier(&self, service_tier: ServiceTier) -> BackendFuture<Result<()>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| Command::SetServiceTier {
-                service_tier,
-                result,
-            })
-            .await
-        })
+        self.control(ControlAction::SetServiceTier(service_tier))
     }
 
     fn preconnect(&self) -> BackendFuture<Result<()>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| Command::Preconnect {
-                result,
-            })
-            .await
-        })
+        self.control(ControlAction::Preconnect)
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
-        self.compact_configured(None)
+        self.control(ControlAction::Compact {
+            parent: current_span(),
+            instructions: None,
+        })
     }
 
     fn compact_with(&self, instructions: String) -> BackendFuture<Result<()>> {
-        self.compact_configured(Some(instructions))
+        self.control(ControlAction::Compact {
+            parent: current_span(),
+            instructions: Some(instructions),
+        })
     }
 
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| {
-                Command::AppendDeveloperMessage {
-                    text,
-                    result: super::turn::DeveloperMessageResult::Context(result),
-                }
-            })
-            .await
+        self.request(move |result| Command::AppendDeveloperMessage {
+            text,
+            result: super::turn::DeveloperMessageResult::Context(result),
         })
     }
 
@@ -462,39 +412,24 @@ impl LifecycleBackend for LocalLifecycle {
         text: String,
         prefix: Option<String>,
     ) -> BackendFuture<Result<bool>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| {
-                Command::AppendDeveloperMessage {
-                    text,
-                    result: super::turn::DeveloperMessageResult::Notice { prefix, result },
-                }
-            })
-            .await
+        self.request(move |result| Command::AppendDeveloperMessage {
+            text,
+            result: super::turn::DeveloperMessageResult::Notice { prefix, result },
         })
     }
 
     fn context(&self) -> BackendFuture<Result<AgentSessionContext>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| Command::Context { result }).await
-        })
+        self.request(|result| Command::Context { result })
     }
 
     fn transcript(&self) -> BackendFuture<Result<Vec<crate::input::PromptMessage>>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
+        let snapshot = self.snapshot();
         Box::pin(async move {
-            let state = request_command(&commands, &shutdown, |result| Command::ChildSnapshot {
-                result,
-            })
-            .await?;
-            Ok(state
+            Ok(snapshot
+                .await?
                 .conversation
                 .as_ref()
-                .map(crate::session::SessionSnapshot::transcript)
+                .map(SessionSnapshot::transcript)
                 .unwrap_or_default())
         })
     }
@@ -514,22 +449,19 @@ impl LifecycleBackend for LocalLifecycle {
         model: crate::ModelSelection,
         thinking: crate::Thinking,
     ) -> BackendFuture<Result<Option<String>>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            let model = model.as_codex().ok_or_else(|| {
-                NanocodeError::InvalidRequest(format!(
-                    "the Codex harness cannot title a session with {}",
-                    model.as_str()
-                ))
-            })?;
-            request_command(&commands, &shutdown, |result| Command::GenerateTitle {
-                content,
-                model,
-                thinking,
-                result,
-            })
-            .await
+        let Some(model) = model.as_codex() else {
+            let name = model.as_str().to_owned();
+            return Box::pin(async move {
+                Err(NanocodeError::InvalidRequest(format!(
+                    "the Codex harness cannot title a session with {name}"
+                )))
+            });
+        };
+        self.request(move |result| Command::GenerateTitle {
+            content,
+            model,
+            thinking,
+            result,
         })
     }
 
@@ -537,37 +469,18 @@ impl LifecycleBackend for LocalLifecycle {
         &self,
         question: String,
     ) -> BackendFuture<Result<nanocode_agent_core::SideAnswer>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| Command::SideQuestion {
-                question,
-                result,
-            })
-            .await
-        })
+        self.request(move |result| Command::SideQuestion { question, result })
     }
 
     fn checkpoint(&self) -> BackendFuture<Result<SessionCheckpoint>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            request_command(&commands, &shutdown, |result| Command::ChildSnapshot {
-                result,
-            })
-            .await?
-            .into_checkpoint()
-        })
+        let snapshot = self.snapshot();
+        Box::pin(async move { snapshot.await?.into_checkpoint() })
     }
 
     fn settings(&self) -> BackendFuture<Result<(crate::ModelSelection, Thinking, ReasoningMode)>> {
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
+        let snapshot = self.snapshot();
         Box::pin(async move {
-            let state = request_command(&commands, &shutdown, |result| Command::ChildSnapshot {
-                result,
-            })
-            .await?;
+            let state = snapshot.await?;
             Ok((
                 crate::ModelSelection::Codex(state.model),
                 state.thinking,
@@ -588,7 +501,12 @@ impl LifecycleBackend for LocalLifecycle {
 
     fn discard_initial(&self) -> BackendFuture<Result<()>> {
         let execution = self.execution.clone();
-        Box::pin(async move { execution.discard_initial_checkpoint().await })
+        Box::pin(async move {
+            if let Some(policy) = execution.policy() {
+                policy.discard_initial_checkpoint().await?;
+            }
+            Ok(())
+        })
     }
 
     fn spawn(&self, options: SpawnOptions) -> BackendFuture<Result<(Agent, AgentEvents)>> {
@@ -611,15 +529,7 @@ impl LifecycleBackend for LocalLifecycle {
     }
 
     fn flush(&self) -> BackendFuture<Result<()>> {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let execution = self.execution.clone();
-            Box::pin(async move { execution.flush().await })
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            Box::pin(async { Ok(()) })
-        }
+        Box::pin(async { Ok(()) })
     }
 
     fn shutdown(&self) -> BackendFuture<Result<()>> {
@@ -628,10 +538,10 @@ impl LifecycleBackend for LocalLifecycle {
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
             if shutdown.request() && commands.send(Command::Shutdown).await.is_err() {
-                let outcome = match execution.shutdown().await {
-                    Ok(()) => Err(NanocodeError::AgentStopped),
-                    Err(error) => Err(error),
-                };
+                let outcome = execution
+                    .shutdown()
+                    .await
+                    .and(Err(NanocodeError::AgentStopped));
                 shutdown.complete(outcome);
             }
             shutdown.outcome().await.map_err(NanocodeError::Shutdown)

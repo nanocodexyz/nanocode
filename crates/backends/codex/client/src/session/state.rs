@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, fmt};
 
 use serde::{Deserialize, Serialize};
 
-use crate::client::{ResponseItem, ResponsesError, Usage, responses::ResponseHistory};
+use crate::client::{MessageRole, ResponseItem, ResponsesError, Usage, responses::ResponseHistory};
 
 use super::{
     compaction,
@@ -10,6 +10,7 @@ use super::{
         ContextManager, assign_missing_response_item_ids, has_well_formed_tool_calls,
         has_well_formed_tool_calls_iter,
     },
+    working_state::{WorkingStatePolicy, WorkingStateReport},
 };
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -36,14 +37,14 @@ impl Default for SessionId {
 }
 
 impl fmt::Display for SessionId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 
 impl fmt::Debug for SessionId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_tuple("SessionId").field(&self.0).finish()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SessionId").field(&self.0).finish()
     }
 }
 
@@ -77,16 +78,15 @@ impl From<SessionId> for nanocode_platform::Uuid {
 #[derive(Debug)]
 pub enum SessionIdError {
     InvalidUuid(nanocode_platform::UuidError),
-
     WrongVersion { version: usize },
 }
 
-impl std::fmt::Display for SessionIdError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for SessionIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidUuid(..) => formatter.write_str("invalid session UUID"),
+            Self::InvalidUuid(..) => f.write_str("invalid session UUID"),
             Self::WrongVersion { version } => {
-                write!(formatter, "session IDs must be UUIDv7, got UUIDv{version}")
+                write!(f, "session IDs must be UUIDv7, got UUIDv{version}")
             }
         }
     }
@@ -95,7 +95,7 @@ impl std::fmt::Display for SessionIdError {
 impl std::error::Error for SessionIdError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::InvalidUuid(value) => Some(value),
+            Self::InvalidUuid(v) => Some(v),
             _ => None,
         }
     }
@@ -105,6 +105,16 @@ impl From<nanocode_platform::UuidError> for SessionIdError {
     fn from(source: nanocode_platform::UuidError) -> Self {
         Self::InvalidUuid(source)
     }
+}
+
+fn is_developer_message(item: &ResponseItem) -> bool {
+    matches!(
+        item,
+        ResponseItem::Message {
+            role: MessageRole::Developer,
+            ..
+        }
+    )
 }
 
 #[doc(hidden)]
@@ -154,32 +164,20 @@ impl ManagedSessionState {
             return Err(ManagedSessionStateError::EmptyHistory);
         }
         let loaded = loaded.filter(|_| {
-            items.iter().all(|item| {
-                item.id().is_some_and(|id| !id.is_empty()) || item.id_prefix().is_none()
-            })
+            items
+                .iter()
+                .all(|i| i.id().is_some_and(|id| !id.is_empty()) || i.id_prefix().is_none())
         });
         assign_missing_response_item_ids(&mut items);
         if !has_well_formed_tool_calls(&items) {
             return Err(ManagedSessionStateError::MalformedToolCalls);
         }
-        let history_len = items.len();
-        let mut state = Self::new(Vec::new());
-        state.context = ContextManager::resume(items, loaded);
-        if state.context.len() != history_len {
+        let len = items.len();
+        let context = ContextManager::resume(items, loaded);
+        if context.len() != len {
             return Err(ManagedSessionStateError::UnsupportedHistoryItem);
         }
-        state.delta_start = state.context.len();
-        if let Some((previous_response_id, delta_start)) = continuation {
-            state.resume_continuation(previous_response_id, delta_start)?;
-        }
-        if state.context.replace_invalid_tool_images() > 0 {
-            if state.previous_response_id.is_some() {
-                state.reset_for_full_request();
-            }
-            state.history_revision = state.history_revision.saturating_add(1);
-        }
-        state.context.commit_tail();
-        Ok(state)
+        Self::finalize_resumed(context, continuation)
     }
 
     #[doc(hidden)]
@@ -197,23 +195,36 @@ impl ManagedSessionState {
         }
         let all_have_ids = loaded
             .iter()
-            .all(|item| item.id().is_some_and(|id| !id.is_empty()) || item.id_prefix().is_none());
+            .all(|i| i.id().is_some_and(|id| !id.is_empty()) || i.id_prefix().is_none());
         if !all_have_ids {
-            let items = loaded.iter().cloned().collect();
-            return Self::resume_loaded_with_continuation(items, None, continuation);
+            return Self::resume_loaded_with_continuation(
+                loaded.iter().cloned().collect(),
+                None,
+                continuation,
+            );
         }
         if !has_well_formed_tool_calls_iter(loaded.iter()) {
             return Err(ManagedSessionStateError::MalformedToolCalls);
         }
         let Some(context) = ContextManager::try_resume_history(&loaded) else {
-            let items = loaded.iter().cloned().collect();
-            return Self::resume_loaded_with_continuation(items, Some(loaded), continuation);
+            return Self::resume_loaded_with_continuation(
+                loaded.iter().cloned().collect(),
+                Some(loaded),
+                continuation,
+            );
         };
+        Self::finalize_resumed(context, continuation)
+    }
+
+    fn finalize_resumed(
+        context: ContextManager,
+        continuation: Option<(&str, usize)>,
+    ) -> Result<Self, ManagedSessionStateError> {
         let mut state = Self::new(Vec::new());
         state.context = context;
         state.delta_start = state.context.len();
-        if let Some((previous_response_id, delta_start)) = continuation {
-            state.resume_continuation(previous_response_id, delta_start)?;
+        if let Some((prev_id, delta_start)) = continuation {
+            state.resume_continuation(prev_id, delta_start)?;
         }
         if state.context.replace_invalid_tool_images() > 0 {
             if state.previous_response_id.is_some() {
@@ -260,28 +271,22 @@ impl ManagedSessionState {
     pub fn append_client(&mut self, items: impl IntoIterator<Item = ResponseItem>) {
         let mut items: Vec<_> = items.into_iter().collect();
         assign_missing_response_item_ids(&mut items);
-        self.client_authored.extend(items.iter().filter_map(|item| {
-            matches!(
-                item,
-                ResponseItem::Message {
-                    role: crate::client::MessageRole::Developer,
-                    ..
-                }
-            )
-            .then(|| item.id().map(ToString::to_string))
-            .flatten()
-        }));
+        self.client_authored.extend(
+            items
+                .iter()
+                .filter(|i| is_developer_message(i))
+                .filter_map(|i| i.id().map(ToString::to_string)),
+        );
         self.append(items);
     }
 
     pub fn supersede_client_authored(&mut self, superseded: impl Fn(&ResponseItem) -> bool) {
-        let client_authored = &self.client_authored;
-        let trailing = self.context.trailing(|item| {
-            item.id()
-                .is_some_and(|id| client_authored.contains(id.as_str()))
-        });
+        let authored = &self.client_authored;
+        let trailing = self
+            .context
+            .trailing(|i| i.id().is_some_and(|id| authored.contains(id.as_str())));
         let start = (self.context.len() - trailing).max(self.delta_start);
-        self.context.retain_from(start, |item| !superseded(item));
+        self.context.retain_from(start, |i| !superseded(i));
     }
 
     #[must_use]
@@ -293,16 +298,11 @@ impl ManagedSessionState {
         self.client_authored = self
             .context
             .iter()
-            .filter_map(|item| {
-                let id = item.id()?;
-                (matches!(
-                    item,
-                    ResponseItem::Message {
-                        role: crate::client::MessageRole::Developer,
-                        ..
-                    }
-                ) && ids.contains(id.as_str()))
-                .then(|| id.to_string())
+            .filter(|i| is_developer_message(i))
+            .filter_map(|i| {
+                i.id()
+                    .filter(|id| ids.contains(id.as_str()))
+                    .map(ToString::to_string)
             })
             .collect();
     }
@@ -361,8 +361,8 @@ impl ManagedSessionState {
     }
 
     pub fn set_previous_response_id(&mut self, response_id: impl Into<String>) {
-        let response_id = response_id.into();
-        self.previous_response_id = (!response_id.is_empty()).then_some(response_id);
+        let id = response_id.into();
+        self.previous_response_id = (!id.is_empty()).then_some(id);
     }
 
     pub fn resume_continuation(
@@ -404,15 +404,28 @@ impl ManagedSessionState {
         self.context.commit_tail();
     }
 
-    #[must_use]
-    pub fn generation_request(&self) -> RequestHistory {
+    fn build_request(&self, reset_on_repair: bool) -> RequestHistory {
         let (full, repaired) = self.context.prompt_items_with_repair();
         RequestHistory {
             full,
-            incremental_start: self.delta_start,
+            incremental_start: if reset_on_repair && repaired {
+                0
+            } else {
+                self.delta_start
+            },
             previous_response_id: self.previous_response_id.clone().filter(|_| !repaired),
             repaired,
         }
+    }
+
+    #[must_use]
+    pub fn generation_request(&self) -> RequestHistory {
+        self.build_request(false)
+    }
+
+    #[must_use]
+    pub fn compaction_request(&self) -> RequestHistory {
+        self.build_request(true)
     }
 
     pub fn complete_generation(
@@ -432,22 +445,11 @@ impl ManagedSessionState {
         }
         self.update_token_info(usage);
         match response_id {
-            Some(response_id) => self.previous_response_id = Some(response_id),
+            Some(id) => self.previous_response_id = Some(id),
             None => self.reset_for_full_request(),
         }
         self.append(output);
         Ok(())
-    }
-
-    #[must_use]
-    pub fn compaction_request(&self) -> RequestHistory {
-        let (full, repaired) = self.context.prompt_items_with_repair();
-        RequestHistory {
-            full,
-            incremental_start: if repaired { 0 } else { self.delta_start },
-            previous_response_id: self.previous_response_id.clone().filter(|_| !repaired),
-            repaired,
-        }
     }
 
     pub fn repair_rejected_request(&mut self, repair: RejectedRequestRepair<'_>) -> bool {
@@ -455,8 +457,8 @@ impl ManagedSessionState {
         if repair.replace_images {
             changed += self.context.replace_rejected_images();
         }
-        if let Some(definition) = repair.tool_definition {
-            changed += self.context.remove_tool_definition(definition);
+        if let Some(def) = repair.tool_definition {
+            changed += self.context.remove_tool_definition(def);
         }
         if changed > 0 {
             self.reset_for_full_request();
@@ -475,7 +477,7 @@ impl ManagedSessionState {
         initial_context: impl IntoIterator<Item = ResponseItem>,
         request_prefix: &[ResponseItem],
     ) {
-        let initial_context = initial_context.into_iter().collect::<Vec<_>>();
+        let initial_context: Vec<_> = initial_context.into_iter().collect();
         let history = compaction::install_history_with_provenance(
             &self.context.flattened_items(),
             &initial_context,
@@ -499,8 +501,8 @@ impl ManagedSessionState {
 
     pub fn apply_working_state(
         &mut self,
-        policy: super::working_state::WorkingStatePolicy,
-    ) -> Option<super::working_state::WorkingStateReport> {
+        policy: WorkingStatePolicy,
+    ) -> Option<WorkingStateReport> {
         let (history, report) =
             super::working_state::apply(&self.context.flattened_items(), policy)?;
         self.replace_prepared_history(history);
@@ -558,7 +560,7 @@ impl RequestHistory {
         if self.full.is_empty() {
             return false;
         }
-        let mut items = self.full.iter().cloned().collect::<Vec<_>>();
+        let mut items: Vec<_> = self.full.iter().cloned().collect();
         compaction::remove_first_item(&mut items);
         self.replace_from(0, items, false);
         true
@@ -569,12 +571,12 @@ impl RequestHistory {
         request_prefix: &[ResponseItem],
         context_window_tokens: u64,
     ) {
-        let rewritten = compaction::trim_tool_outputs_to_fit_context_window(
+        if compaction::trim_tool_outputs_to_fit_context_window(
             &mut self.full,
             request_prefix,
             context_window_tokens,
-        );
-        if rewritten > 0 {
+        ) > 0
+        {
             self.clear_continuation();
         }
     }
@@ -584,7 +586,6 @@ impl RequestHistory {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RejectedRequestRepair<'a> {
     pub replace_images: bool,
-
     pub tool_definition: Option<&'a serde_json::Value>,
 }
 
@@ -602,32 +603,23 @@ impl<'a> RejectedRequestRepair<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManagedSessionStateError {
     EmptyHistory,
-
     UnsupportedHistoryItem,
-
     MalformedToolCalls,
-
     MissingResponseId,
-
     ContinuationOutsideHistory,
 }
 
-impl std::fmt::Display for ManagedSessionStateError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptyHistory => formatter.write_str("conversation history must not be empty"),
-            Self::UnsupportedHistoryItem => {
-                formatter.write_str("conversation history contains an unsupported item")
+impl fmt::Display for ManagedSessionStateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::EmptyHistory => "conversation history must not be empty",
+            Self::UnsupportedHistoryItem => "conversation history contains an unsupported item",
+            Self::MalformedToolCalls => {
+                "conversation history contains an unmatched or misordered tool call"
             }
-            Self::MalformedToolCalls => formatter
-                .write_str("conversation history contains an unmatched or misordered tool call"),
-            Self::ContinuationOutsideHistory => {
-                formatter.write_str("a continuation starts past the end of the history")
-            }
-            Self::MissingResponseId => {
-                formatter.write_str("completed response did not have a response ID")
-            }
-        }
+            Self::ContinuationOutsideHistory => "a continuation starts past the end of the history",
+            Self::MissingResponseId => "completed response did not have a response ID",
+        })
     }
 }
 

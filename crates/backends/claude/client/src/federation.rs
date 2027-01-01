@@ -23,7 +23,6 @@ pub trait ClaudeTokenCache: Send + Sync {
         &'a self,
         identity_token: &'a str,
     ) -> ClaudeAuthFuture<'a, Option<ClaudeAccessToken>>;
-
     fn store<'a>(
         &'a self,
         identity_token: &'a str,
@@ -50,14 +49,13 @@ struct FederatedToken {
 
 impl FederatedToken {
     async fn exchange(&self, cached: bool) -> Result<ClaudeAccessToken, ClaudeAuthUnavailable> {
-        let identity = &self.identity;
-        let assertion = identity.identity_token.identity_token().await?;
+        let id = &self.identity;
+        let assertion = id.identity_token.identity_token().await?;
         if assertion.is_empty() {
             return Err(ClaudeAuthUnavailable::new("the identity token is empty"));
         }
-        let cache = self.cache.as_ref();
         if cached
-            && let Some(cache) = cache
+            && let Some(cache) = &self.cache
             && let Some(token) = cache.load(&assertion).await
             && token.usable(MANDATORY_REFRESH)
         {
@@ -66,14 +64,14 @@ impl FederatedToken {
         let mut body = json!({
             "grant_type": JWT_BEARER_GRANT,
             "assertion": assertion,
-            "federation_rule_id": identity.federation_rule_id,
-            "organization_id": identity.organization_id,
-            "service_account_id": identity.service_account_id,
+            "federation_rule_id": id.federation_rule_id,
+            "organization_id": id.organization_id,
+            "service_account_id": id.service_account_id,
         });
-        if let Some(workspace_id) = &identity.workspace_id {
-            body["workspace_id"] = Value::String(workspace_id.clone());
+        if let Some(ws) = &id.workspace_id {
+            body["workspace_id"] = Value::String(ws.clone());
         }
-        let response = self
+        let resp = self
             .http
             .post(&self.token_url)
             .header("content-type", "application/json")
@@ -81,35 +79,35 @@ impl FederatedToken {
             .send()
             .await
             .map(nanocode_http::decode_response)
-            .map_err(|error| {
+            .map_err(|e| {
                 ClaudeAuthUnavailable::new(format!(
                     "Claude token exchange could not reach {}: {}",
                     self.token_url,
-                    error.without_url()
+                    e.without_url()
                 ))
             })?;
-        let status = response.status();
-        let request_id = response
+        let status = resp.status();
+        let req_id = resp
             .headers()
             .get("request-id")
-            .and_then(|value| value.to_str().ok())
+            .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let text = response.text().await.map_err(|error| {
+        let text = resp.text().await.map_err(|e| {
             ClaudeAuthUnavailable::new(format!(
                 "Claude token exchange response failed: {}",
-                error.without_url()
+                e.without_url()
             ))
         })?;
         let reply: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if !status.is_success() {
-            let error = &reply["error"];
+            let err = &reply["error"];
             return Err(ClaudeAuthUnavailable::new(format!(
                 "Claude token exchange for {} was rejected with HTTP {} ({}: {}){}",
-                identity.federation_rule_id,
+                id.federation_rule_id,
                 status.as_u16(),
-                error["type"].as_str().unwrap_or("unknown_error"),
-                error["message"].as_str().unwrap_or(&text),
-                request_id.map_or_else(String::new, |id| format!(", request {id}")),
+                err["type"].as_str().unwrap_or("unknown_error"),
+                err["message"].as_str().unwrap_or(&text),
+                req_id.map_or_else(String::new, |r| format!(", request {r}")),
             )));
         }
         let access_token = reply["access_token"].as_str().ok_or_else(|| {
@@ -120,7 +118,7 @@ impl FederatedToken {
         })?;
         let expires_at = nanocode_platform::system_time() + Duration::from_secs(expires_in);
         let token = ClaudeAccessToken::new(access_token, expires_at)?;
-        if let Some(cache) = cache {
+        if let Some(cache) = &self.cache {
             cache.store(&assertion, access_token, expires_at).await;
         }
         Ok(token)
@@ -131,7 +129,6 @@ impl ClaudeTokenSource for FederatedToken {
     fn refresh(&self) -> ClaudeAuthFuture<'_, Result<ClaudeAccessToken, ClaudeAuthUnavailable>> {
         Box::pin(self.exchange(true))
     }
-
     fn refresh_rejected<'a>(
         &'a self,
         _rejected: &'a nanocode_http::types::HeaderValue,
@@ -151,16 +148,11 @@ impl ClaudeClient {
         connect_timeout: Duration,
         idle_timeout: Duration,
     ) -> Result<Self, nanocode_http::Error> {
-        nanocode_tls::install_default_rustls_crypto_provider();
-        let http = nanocode_http::Client::builder()
-            .http1_header_order(crate::transport::HTTP1_HEADER_ORDER)
-            .connect_timeout(connect_timeout)
-            .read_timeout(idle_timeout)
-            .default_headers(nanocode_http::accept_encoding(
-                nanocode_http::header::HeaderMap::new(),
-            ))
-            .build()?;
-        Ok(Self::federated(http, base_url, identity))
+        Ok(Self::federated(
+            Self::build_http_client(connect_timeout, idle_timeout)?,
+            base_url,
+            identity,
+        ))
     }
 
     fn federated(
@@ -182,7 +174,6 @@ impl ClaudeWorkloadIdentity {
     pub fn auth(self, http: nanocode_http::Client, base_url: &str) -> RefreshingClaudeAuth {
         self.refreshing(http, base_url, None)
     }
-
     #[must_use]
     pub fn cached_auth(
         self,
@@ -192,7 +183,6 @@ impl ClaudeWorkloadIdentity {
     ) -> RefreshingClaudeAuth {
         self.refreshing(http, base_url, Some(cache))
     }
-
     fn refreshing(
         self,
         http: nanocode_http::Client,

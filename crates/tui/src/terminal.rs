@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+use crate::selection::Selection;
 use crate::ui::{
     buffer::{Buffer, Cell},
     layout::{Position, Rect},
@@ -16,8 +17,6 @@ use crate::ui::{
     text::Line,
     widgets::Widget,
 };
-
-use crate::selection::Selection;
 
 pub mod ansi;
 #[cfg(windows)]
@@ -37,6 +36,10 @@ static PANIC_HOOK: Once = Once::new();
 pub(crate) static PROGRAM_STATUS: AtomicBool = AtomicBool::new(false);
 static CURSOR_STYLED: AtomicBool = AtomicBool::new(false);
 
+const MOUSE: u8 = 1;
+const KEYBOARD: u8 = 2;
+const ALTERNATE: u8 = 4;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CursorStyle {
     #[default]
@@ -45,10 +48,6 @@ pub enum CursorStyle {
     Underline,
     Bar,
 }
-
-const MOUSE: u8 = 1;
-const KEYBOARD: u8 = 2;
-const ALTERNATE: u8 = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalOptions {
@@ -149,7 +148,6 @@ pub struct ProgramStatusRecord {
 impl ProgramStatusRecord {
     pub fn new(status: ProgramStatus, title: &str, message: &str) -> Self {
         use crate::format::sanitize_terminal_text_inline;
-
         Self {
             status,
             title: sanitize_terminal_text_inline(title).into_owned(),
@@ -212,7 +210,8 @@ impl TerminalSession {
             if options.alternate_screen {
                 Ok(())
             } else {
-                preserve(&mut output)
+                let (_, rows) = size()?;
+                execute(&mut output, &vec![b'\n'; usize::from(rows)])
             }
         });
         if let Err(error) = started {
@@ -287,7 +286,7 @@ impl TerminalSession {
             scrollback: &mut self.scrollback,
         };
         render(&mut canvas);
-        let cursor = canvas.cursor.filter(|position| area.contains(*position));
+        let cursor = canvas.cursor.filter(|p| area.contains(*p));
         let cursor_style = canvas.cursor_style;
         if cursor_style != CursorStyle::Default {
             CURSOR_STYLED.store(true, Ordering::Release);
@@ -308,38 +307,40 @@ impl TerminalSession {
         if let Some(selection) = &self.selection {
             selection.paint(&mut self.current);
         }
-        if self.monochrome {
-            monochrome(&mut self.current);
-        } else if !self.truecolor {
-            downsample(&mut self.current);
-        }
+        apply_color_profile(&mut self.current, self.monochrome, self.truecolor);
         let diff_encode = nanocode_trace::info_span!("tui.terminal.diff_encode").entered();
-        let scroll = if self.stale {
-            None
-        } else {
-            scroll(&mut self.previous, &self.current, &mut self.changed)
-        };
-        let frame = Frame {
-            bytes: &mut self.bytes,
-            lead: &lead,
-            screen: &self.current,
-            area,
-            stale: self.stale,
-            scroll,
-            cursor,
-            shown: self.cursor,
-            cursor_style,
-            shown_cursor_style: self.cursor_style,
-            monochrome: self.monochrome,
-        };
+        let scroll = (!self.stale)
+            .then(|| scroll(&mut self.previous, &self.current, &mut self.changed))
+            .flatten();
         let encoded = if self.stale {
-            frame.encode(self.current.blank_diff_iter())
+            encode_frame(
+                &mut self.bytes,
+                &lead,
+                &self.current,
+                area,
+                true,
+                scroll,
+                (cursor, self.cursor),
+                (cursor_style, self.cursor_style),
+                self.monochrome,
+                self.current.blank_diff_iter(),
+            )
         } else {
-            let width = usize::from(area.width);
-            frame.encode(self.changed.iter().flat_map(|&y| {
-                self.previous
-                    .diff_range(&self.current, y * width..(y + 1) * width)
-            }))
+            let w = usize::from(area.width);
+            encode_frame(
+                &mut self.bytes,
+                &lead,
+                &self.current,
+                area,
+                false,
+                scroll,
+                (cursor, self.cursor),
+                (cursor_style, self.cursor_style),
+                self.monochrome,
+                self.changed
+                    .iter()
+                    .flat_map(|&y| self.previous.diff_range(&self.current, y * w..(y + 1) * w)),
+            )
         };
         let Some(changed_cells) = encoded else {
             span.record("frame.changed_cells", 0);
@@ -351,12 +352,8 @@ impl TerminalSession {
         span.record("frame.changed_cells", changed_cells);
         drop(diff_encode);
         span.record("frame.bytes", self.bytes.len());
-        nanocode_trace::info_span!("tui.terminal.write", bytes = self.bytes.len()).in_scope(
-            || {
-                self.output.write_all(&self.bytes)?;
-                self.output.flush()
-            },
-        )?;
+        nanocode_trace::info_span!("tui.terminal.write", bytes = self.bytes.len())
+            .in_scope(|| execute(&mut self.output, &self.bytes))?;
         self.stats.frames += 1;
         self.stats.bytes += self.bytes.len() as u64;
         if self.stale {
@@ -384,8 +381,8 @@ impl TerminalSession {
             frame.bytes = nanocode_trace::field::Empty
         );
         let _entered = span.enter();
-        for position in &self.spinners {
-            if let Some(cell) = self.previous.cell_mut(*position) {
+        for &pos in &self.spinners {
+            if let Some(cell) = self.previous.cell_mut(pos) {
                 cell.set_symbol(spinner);
             }
         }
@@ -396,20 +393,17 @@ impl TerminalSession {
         let synchronized = ansi::draw(
             &mut self.bytes,
             previous,
-            self.spinners.iter().filter_map(|position| {
-                previous
-                    .cell(*position)
-                    .map(|cell| (position.x, position.y, cell))
-            }),
+            self.spinners
+                .iter()
+                .filter_map(|p| previous.cell(*p).map(|c| (p.x, p.y, c))),
             self.monochrome,
         );
-        if let Some(position) = self.cursor {
-            ansi::move_to(&mut self.bytes, position.x, position.y);
+        if let Some(pos) = self.cursor {
+            ansi::move_to(&mut self.bytes, pos.x, pos.y);
         }
         finish(&mut self.bytes, synchronized);
         span.record("frame.bytes", self.bytes.len());
-        self.output.write_all(&self.bytes)?;
-        self.output.flush()?;
+        execute(&mut self.output, &self.bytes)?;
         self.stats.frames += 1;
         self.stats.bytes += self.bytes.len() as u64;
         Ok(true)
@@ -449,8 +443,7 @@ impl TerminalSession {
             self.monochrome,
             self.truecolor,
         );
-        let below = u16::try_from(kept.len()).expect("kept lines fit the screen");
-        ansi::move_to(&mut self.bytes, 0, below);
+        ansi::move_to(&mut self.bytes, 0, kept.len() as u16);
         self.bytes.extend_from_slice(ansi::CLEAR_BELOW.as_bytes());
         self.bytes
             .extend_from_slice(ansi::END_SYNCHRONIZED_UPDATE.as_bytes());
@@ -505,15 +498,15 @@ impl TerminalSession {
     }
 
     pub fn select(&mut self, mouse: MouseEvent) -> SelectionEvent {
-        let position = Position::new(mouse.column, mouse.row);
+        let pos = Position::new(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let visible = self.selection.as_ref().is_some_and(Selection::active);
                 let mut screen = self.previous.clone();
-                if let Some(selection) = &self.selection {
-                    selection.highlight(&mut screen);
+                if let Some(sel) = &self.selection {
+                    sel.highlight(&mut screen);
                 }
-                self.selection = Selection::begin(&self.regions, position, screen);
+                self.selection = Selection::begin(&self.regions, pos, screen);
                 if visible {
                     SelectionEvent::Changed
                 } else {
@@ -521,28 +514,26 @@ impl TerminalSession {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left)
-                if self
-                    .selection
-                    .as_mut()
-                    .is_some_and(|selection| selection.extend(position)) =>
+                if self.selection.as_mut().is_some_and(|s| s.extend(pos)) =>
             {
                 SelectionEvent::Changed
             }
             MouseEventKind::Up(_) => match self.selection.take() {
-                Some(selection) if selection.active() => {
-                    let text = selection.text();
+                Some(sel) if sel.active() => {
+                    let text = sel.text();
                     if text.is_empty() {
-                        return SelectionEvent::Changed;
-                    }
-                    match self.copy(&text) {
-                        Ok(()) => SelectionEvent::Copied(text),
-                        Err(error) => SelectionEvent::Failed(error),
+                        SelectionEvent::Changed
+                    } else {
+                        match self.copy(&text) {
+                            Ok(()) => SelectionEvent::Copied(text),
+                            Err(err) => SelectionEvent::Failed(err),
+                        }
                     }
                 }
                 _ => SelectionEvent::Ignored,
             },
             MouseEventKind::Moved => match self.selection.take() {
-                Some(selection) if selection.active() => SelectionEvent::Changed,
+                Some(sel) if sel.active() => SelectionEvent::Changed,
                 _ => SelectionEvent::Ignored,
             },
             _ => SelectionEvent::Ignored,
@@ -553,10 +544,9 @@ impl TerminalSession {
         #[cfg(target_os = "macos")]
         if !["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
             .into_iter()
-            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
         {
             use std::process::{Command, Stdio};
-
             let mut child = Command::new("pbcopy")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -565,7 +555,7 @@ impl TerminalSession {
             let written = child
                 .stdin
                 .take()
-                .expect("pbcopy stdin is piped")
+                .expect("pbcopy stdin")
                 .write_all(text.as_bytes());
             let output = child.wait_with_output()?;
             if !output.status.success() {
@@ -610,7 +600,7 @@ impl TerminalSession {
         if self
             .status
             .as_ref()
-            .is_some_and(|(reported_app, reported)| reported_app == app && *reported == record)
+            .is_some_and(|(a, r)| a == app && *r == record)
         {
             return Ok(());
         }
@@ -642,9 +632,9 @@ impl TerminalSession {
                 .collect();
         }
         let cleared_ancestor = |id: &str| {
-            id.match_indices('/').any(|(separator, _)| {
-                id.get(..separator).is_some_and(|ancestor| {
-                    self.status_children.contains_key(ancestor) && !children.contains_key(ancestor)
+            id.match_indices('/').any(|(sep, _)| {
+                id.get(..sep).is_some_and(|anc| {
+                    self.status_children.contains_key(anc) && !children.contains_key(anc)
                 })
             })
         };
@@ -760,83 +750,62 @@ struct Scroll {
     up: bool,
 }
 
-struct Frame<'a> {
-    bytes: &'a mut Vec<u8>,
-    lead: &'a [u8],
-    screen: &'a Buffer,
+#[allow(clippy::too_many_arguments)]
+fn encode_frame<'cell>(
+    bytes: &mut Vec<u8>,
+    lead: &[u8],
+    screen: &Buffer,
     area: Rect,
     stale: bool,
     scroll: Option<Scroll>,
-    cursor: Option<Position>,
-    shown: Option<Position>,
-    cursor_style: CursorStyle,
-    shown_cursor_style: CursorStyle,
+    (cursor, shown): (Option<Position>, Option<Position>),
+    (cursor_style, shown_style): (CursorStyle, CursorStyle),
     monochrome: bool,
-}
-
-impl Frame<'_> {
-    fn encode<'cell>(
-        self,
-        updates: impl Iterator<Item = (u16, u16, &'cell Cell)>,
-    ) -> Option<usize> {
-        let mut changed_cells = 0;
-        let mut updates = updates.inspect(|_| changed_cells += 1).peekable();
-        let has_updates = updates.peek().is_some();
-        let style_changed = self.cursor_style != self.shown_cursor_style
-            || (self.stale && self.cursor_style != CursorStyle::Default);
-        if !self.stale
-            && self.lead.is_empty()
-            && self.scroll.is_none()
-            && !has_updates
-            && self.cursor == self.shown
-            && !style_changed
-        {
-            return None;
-        }
-        self.bytes.clear();
-        self.bytes
-            .extend_from_slice(ansi::BEGIN_SYNCHRONIZED_UPDATE.as_bytes());
-        self.bytes.extend_from_slice(self.lead);
-        if self.stale {
-            self.bytes
-                .extend_from_slice(ansi::RESET_ATTRIBUTES.as_bytes());
-            for row in self.area.top()..self.area.bottom() {
-                ansi::move_to(self.bytes, 0, row);
-                self.bytes.extend_from_slice(ansi::CLEAR_LINE.as_bytes());
-            }
-        }
-        if let Some(Scroll {
-            top,
-            bottom,
-            lines,
-            up,
-        }) = self.scroll
-        {
-            ansi::scroll(self.bytes, top, bottom, lines, up);
-        }
-        let rows = has_updates && ansi::draw(self.bytes, self.screen, updates, self.monochrome);
-        if style_changed {
-            self.bytes
-                .extend_from_slice(ansi::cursor_style(self.cursor_style).as_bytes());
-        }
-        match self.cursor {
-            Some(position) => {
-                ansi::move_to(self.bytes, position.x, position.y);
-                if self.shown.is_none() {
-                    self.bytes.extend_from_slice(ansi::SHOW_CURSOR.as_bytes());
-                }
-            }
-            None if self.shown.is_some() => {
-                self.bytes.extend_from_slice(ansi::HIDE_CURSOR.as_bytes());
-            }
-            None => {}
-        }
-        finish(
-            self.bytes,
-            self.stale || !self.lead.is_empty() || self.scroll.is_some() || rows,
-        );
-        Some(changed_cells)
+    updates: impl Iterator<Item = (u16, u16, &'cell Cell)>,
+) -> Option<usize> {
+    let mut changed_cells = 0;
+    let mut updates = updates.inspect(|_| changed_cells += 1).peekable();
+    let has_updates = updates.peek().is_some();
+    let style_changed =
+        cursor_style != shown_style || (stale && cursor_style != CursorStyle::Default);
+    if !stale
+        && lead.is_empty()
+        && scroll.is_none()
+        && !has_updates
+        && cursor == shown
+        && !style_changed
+    {
+        return None;
     }
+    bytes.clear();
+    bytes.extend_from_slice(ansi::BEGIN_SYNCHRONIZED_UPDATE.as_bytes());
+    bytes.extend_from_slice(lead);
+    if stale {
+        bytes.extend_from_slice(ansi::RESET_ATTRIBUTES.as_bytes());
+        for row in area.top()..area.bottom() {
+            ansi::move_to(bytes, 0, row);
+            bytes.extend_from_slice(ansi::CLEAR_LINE.as_bytes());
+        }
+    }
+    if let Some(s) = scroll {
+        ansi::scroll(bytes, s.top, s.bottom, s.lines, s.up);
+    }
+    let rows = has_updates && ansi::draw(bytes, screen, updates, monochrome);
+    if style_changed {
+        bytes.extend_from_slice(ansi::cursor_style(cursor_style).as_bytes());
+    }
+    match cursor {
+        Some(pos) => {
+            ansi::move_to(bytes, pos.x, pos.y);
+            if shown.is_none() {
+                bytes.extend_from_slice(ansi::SHOW_CURSOR.as_bytes());
+            }
+        }
+        None if shown.is_some() => bytes.extend_from_slice(ansi::HIDE_CURSOR.as_bytes()),
+        None => {}
+    }
+    finish(bytes, stale || !lead.is_empty() || scroll.is_some() || rows);
+    Some(changed_cells)
 }
 
 fn finish(bytes: &mut Vec<u8>, synchronized: bool) {
@@ -856,16 +825,6 @@ fn scroll(previous: &mut Buffer, current: &Buffer, changed: &mut Vec<usize>) -> 
     let bottom = *changed.last()? + 1;
     let span = bottom - top;
     let misses = changed.len();
-    let kept = |lines: usize, up: bool| {
-        span - lines
-            - (top..bottom - lines)
-                .filter(|&y| {
-                    let (from, to) = if up { (y + lines, y) } else { (y, y + lines) };
-                    row(previous, width, from) != row(current, width, to)
-                })
-                .take(misses)
-                .count()
-    };
     let mut best = (span - misses, None);
     for lines in 1..misses {
         for up in [true, false] {
@@ -874,12 +833,20 @@ fn scroll(previous: &mut Buffer, current: &Buffer, changed: &mut Vec<usize>) -> 
             } else {
                 ((top, top + lines), (bottom - 1 - lines, bottom - 1))
             };
-            let anchored = row(previous, width, first.0) == row(current, width, first.1)
-                || row(previous, width, last.0) == row(current, width, last.1);
-            if anchored {
-                let rows = kept(lines, up);
-                if rows > best.0 {
-                    best = (rows, Some((lines, up)));
+            if row(previous, width, first.0) == row(current, width, first.1)
+                || row(previous, width, last.0) == row(current, width, last.1)
+            {
+                let kept = span
+                    - lines
+                    - (top..bottom - lines)
+                        .filter(|&y| {
+                            let (f, t) = if up { (y + lines, y) } else { (y, y + lines) };
+                            row(previous, width, f) != row(current, width, t)
+                        })
+                        .take(misses)
+                        .count();
+                if kept > best.0 {
+                    best = (kept, Some((lines, up)));
                 }
             }
         }
@@ -893,7 +860,7 @@ fn scroll(previous: &mut Buffer, current: &Buffer, changed: &mut Vec<usize>) -> 
         region.rotate_right(lines * width);
         0..lines * width
     };
-    region[blank].iter_mut().for_each(Cell::reset);
+    region[blank].fill(Cell::EMPTY);
     changed.clear();
     changed.extend((top..bottom).filter(|&y| row(previous, width, y) != row(current, width, y)));
     Some(Scroll {
@@ -904,19 +871,19 @@ fn scroll(previous: &mut Buffer, current: &Buffer, changed: &mut Vec<usize>) -> 
     })
 }
 
-fn scroll_off(bytes: &mut Vec<u8>, lines: &[Line<'_>], area: Rect, mono: bool, truecolor: bool) {
+fn scroll_off(bytes: &mut Vec<u8>, lines: &[Line<'_>], area: Rect, mono: bool, tc: bool) {
     if area.is_empty() {
         return;
     }
     for chunk in lines.chunks(usize::from(area.height)) {
-        paint(bytes, chunk, area.width, mono, truecolor);
+        paint(bytes, chunk, area.width, mono, tc);
         ansi::move_to(bytes, 0, area.height - 1);
         bytes.resize(bytes.len() + chunk.len(), b'\n');
     }
 }
 
-fn paint(bytes: &mut Vec<u8>, lines: &[Line<'_>], width: u16, mono: bool, truecolor: bool) {
-    let height = u16::try_from(lines.len()).expect("painted lines fit the screen");
+fn paint(bytes: &mut Vec<u8>, lines: &[Line<'_>], width: u16, mono: bool, tc: bool) {
+    let height = lines.len() as u16;
     let mut buffer = Buffer::empty(Rect::new(0, 0, width, height));
     bytes.extend_from_slice(ansi::RESET_ATTRIBUTES.as_bytes());
     for (y, line) in (0..height).zip(lines) {
@@ -924,12 +891,26 @@ fn paint(bytes: &mut Vec<u8>, lines: &[Line<'_>], width: u16, mono: bool, trueco
         bytes.extend_from_slice(ansi::CLEAR_LINE.as_bytes());
         line.render(Rect::new(0, y, width, 1), &mut buffer);
     }
-    if mono {
-        monochrome(&mut buffer);
-    } else if !truecolor {
-        downsample(&mut buffer);
-    }
+    apply_color_profile(&mut buffer, mono, tc);
     ansi::draw(bytes, &buffer, buffer.blank_diff_iter(), mono);
+}
+
+fn apply_color_profile(buffer: &mut Buffer, mono: bool, tc: bool) {
+    if mono {
+        for cell in &mut buffer.content {
+            (cell.fg, cell.bg) = (Color::Reset, Color::Reset);
+        }
+    } else if !tc {
+        let (mut fg, mut bg) = (None, None);
+        for cell in &mut buffer.content {
+            if let Color::Rgb(r, g, b) = cell.fg {
+                cell.fg = indexed_color(&mut fg, r, g, b);
+            }
+            if let Color::Rgb(r, g, b) = cell.bg {
+                cell.bg = indexed_color(&mut bg, r, g, b);
+            }
+        }
+    }
 }
 
 fn shift(buffer: &mut Buffer, lines: usize) {
@@ -938,15 +919,7 @@ fn shift(buffer: &mut Buffer, lines: usize) {
         .saturating_mul(usize::from(buffer.area.width))
         .min(length);
     buffer.content.rotate_left(moved);
-    buffer.content[length - moved..]
-        .iter_mut()
-        .for_each(Cell::reset);
-}
-
-fn preserve(output: &mut impl Write) -> io::Result<()> {
-    let (_, rows) = size()?;
-    output.write_all(&vec![b'\n'; usize::from(rows)])?;
-    output.flush()
+    buffer.content[length - moved..].fill(Cell::EMPTY);
 }
 
 fn row(buffer: &Buffer, width: usize, y: usize) -> &[Cell] {
@@ -966,9 +939,8 @@ pub(crate) enum Alert {
 }
 
 fn auto_alert() -> Alert {
-    let variable = |name| std::env::var(name).unwrap_or_default();
-    let program = variable("TERM_PROGRAM");
-    let term = variable("TERM");
+    let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    let term = std::env::var("TERM").unwrap_or_default();
     if PROGRAM_STATUS.load(Ordering::Acquire) || program == "ghostty" || term == "xterm-ghostty" {
         Alert::Osc777
     } else if ["iTerm.app", "WezTerm", "WarpTerminal"].contains(&program.as_str())
@@ -982,96 +954,72 @@ fn auto_alert() -> Alert {
 
 fn no_color() -> bool {
     static NO_COLOR: OnceLock<bool> = OnceLock::new();
-    *NO_COLOR.get_or_init(|| std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty()))
+    *NO_COLOR.get_or_init(|| std::env::var("NO_COLOR").is_ok_and(|v| !v.is_empty()))
 }
 
 fn truecolor() -> bool {
-    std::env::var("COLORTERM").is_ok_and(|value| {
-        let value = value.to_ascii_lowercase();
-        value.contains("truecolor") || value.contains("24bit")
+    std::env::var("COLORTERM").is_ok_and(|v| {
+        let v = v.to_ascii_lowercase();
+        v.contains("truecolor") || v.contains("24bit")
     })
 }
 
-fn monochrome(buffer: &mut Buffer) {
-    for cell in &mut buffer.content {
-        cell.fg = Color::Reset;
-        cell.bg = Color::Reset;
-    }
-}
-
-fn downsample(buffer: &mut Buffer) {
-    let mut foreground = None;
-    let mut background = None;
-    for cell in &mut buffer.content {
-        if let Color::Rgb(red, green, blue) = cell.fg {
-            cell.fg = indexed_color(&mut foreground, red, green, blue);
-        }
-        if let Color::Rgb(red, green, blue) = cell.bg {
-            cell.bg = indexed_color(&mut background, red, green, blue);
-        }
-    }
-}
-
-fn indexed_color(cache: &mut Option<((u8, u8, u8), Color)>, red: u8, green: u8, blue: u8) -> Color {
-    let rgb = (red, green, blue);
-    if let Some((previous, indexed)) = *cache
-        && previous == rgb
+fn indexed_color(cache: &mut Option<((u8, u8, u8), Color)>, r: u8, g: u8, b: u8) -> Color {
+    if let Some((prev, idx)) = *cache
+        && prev == (r, g, b)
     {
-        return indexed;
+        return idx;
     }
-    let indexed = Color::Indexed(ansi256(red, green, blue));
-    *cache = Some((rgb, indexed));
-    indexed
+    let idx = Color::Indexed(ansi256(r, g, b));
+    *cache = Some(((r, g, b), idx));
+    idx
 }
 
-const fn ansi256(red: u8, green: u8, blue: u8) -> u8 {
+const fn ansi256(r: u8, g: u8, b: u8) -> u8 {
     const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-    const fn level(value: u8) -> u8 {
-        if value < 48 {
+    const fn level(v: u8) -> u8 {
+        if v < 48 {
             0
-        } else if value < 115 {
+        } else if v < 115 {
             1
         } else {
-            (value - 35) / 40
+            (v - 35) / 40
         }
     }
-    const fn distance(left: (u8, u8, u8), right: (u8, u8, u8)) -> u32 {
-        let red = left.0.abs_diff(right.0) as u32;
-        let green = left.1.abs_diff(right.1) as u32;
-        let blue = left.2.abs_diff(right.2) as u32;
-        red * red + green * green + blue * blue
+    const fn dist(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
+        let (dr, dg, db) = (
+            a.0.abs_diff(b.0) as u32,
+            a.1.abs_diff(b.1) as u32,
+            a.2.abs_diff(b.2) as u32,
+        );
+        dr * dr + dg * dg + db * db
     }
-    let (r, g, b) = (level(red), level(green), level(blue));
-    let cube = (LEVELS[r as usize], LEVELS[g as usize], LEVELS[b as usize]);
-    let average = (red as u32 + green as u32 + blue as u32) / 3;
-    let gray_index = if average > 238 {
+    let (ri, gi, bi) = (level(r), level(g), level(b));
+    let cube = (
+        LEVELS[ri as usize],
+        LEVELS[gi as usize],
+        LEVELS[bi as usize],
+    );
+    let avg = (r as u32 + g as u32 + b as u32) / 3;
+    let gray_i = if avg > 238 {
         23
-    } else if average < 8 {
+    } else if avg < 8 {
         0
     } else {
-        (average - 8) / 10
+        (avg - 8) / 10
     };
-    let gray_level = (8 + gray_index * 10) as u8;
-    let gray = (gray_level, gray_level, gray_level);
-    if distance((red, green, blue), gray) < distance((red, green, blue), cube) {
-        232 + gray_index as u8
+    let gl = (8 + gray_i * 10) as u8;
+    if dist((r, g, b), (gl, gl, gl)) < dist((r, g, b), cube) {
+        232 + gray_i as u8
     } else {
-        16 + 36 * r + 6 * g + b
+        16 + 36 * ri + 6 * gi + bi
     }
 }
 
-const fn modes(options: TerminalOptions) -> u8 {
-    let mut modes = 0;
-    if options.alternate_screen {
-        modes |= ALTERNATE;
-    }
-    if options.mouse_capture {
-        modes |= MOUSE;
-    }
-    if options.keyboard_enhancement {
-        modes |= KEYBOARD;
-    }
-    modes
+const fn modes(o: TerminalOptions) -> u8 {
+    (if o.alternate_screen { ALTERNATE } else { 0 })
+        | (if o.mouse_capture { MOUSE } else { 0 })
+        | (if o.keyboard_enhancement { KEYBOARD } else { 0 })
 }
 
 #[cfg(unix)]
@@ -1156,29 +1104,34 @@ fn reacquire(held: Held) -> io::Result<()> {
 
 fn activate(output: &mut impl Write, modes: u8) -> io::Result<()> {
     ACTIVE.store(true, Ordering::Release);
+    let mut bytes = Vec::new();
     if modes & ALTERNATE != 0 {
-        output.write_all(ansi::ENTER_ALTERNATE_SCREEN.as_bytes())?;
+        bytes.extend_from_slice(ansi::ENTER_ALTERNATE_SCREEN.as_bytes());
     }
-    output.write_all(ansi::ENABLE_BRACKETED_PASTE.as_bytes())?;
-    output.write_all(ansi::ENABLE_FOCUS_REPORTING.as_bytes())?;
-    output.write_all(ansi::PUSH_WINDOW_TITLE.as_bytes())?;
-    output.write_all(ansi::HIDE_CURSOR.as_bytes())?;
+    for seq in [
+        ansi::ENABLE_BRACKETED_PASTE,
+        ansi::ENABLE_FOCUS_REPORTING,
+        ansi::PUSH_WINDOW_TITLE,
+        ansi::HIDE_CURSOR,
+    ] {
+        bytes.extend_from_slice(seq.as_bytes());
+    }
     #[cfg(unix)]
-    for sequence in [
+    for seq in [
         ansi::ENABLE_COLOR_SCHEME_UPDATES,
         ansi::QUERY_BACKGROUND_COLOR,
         ansi::QUERY_COLOR_SCHEME,
         ansi::QUERY_PROGRAM_STATUS,
     ] {
-        output.write_all(sequence.as_bytes())?;
+        bytes.extend_from_slice(seq.as_bytes());
     }
     if modes & MOUSE != 0 {
-        output.write_all(ansi::ENABLE_MOUSE_CAPTURE.as_bytes())?;
+        bytes.extend_from_slice(ansi::ENABLE_MOUSE_CAPTURE.as_bytes());
     }
     if modes & KEYBOARD != 0 {
-        output.write_all(ansi::PUSH_DISAMBIGUATE_ESCAPE_CODES.as_bytes())?;
+        bytes.extend_from_slice(ansi::PUSH_DISAMBIGUATE_ESCAPE_CODES.as_bytes());
     }
-    output.flush()?;
+    execute(output, &bytes)?;
     MODES.store(modes, Ordering::Release);
     Ok(())
 }
@@ -1199,13 +1152,13 @@ fn restore(output: &mut impl Write) {
     if PROGRAM_STATUS.load(Ordering::Acquire) {
         bytes.extend_from_slice(ansi::CLEAR_PROGRAM_STATUS.as_bytes());
     }
-    for sequence in [
+    for seq in [
         ansi::END_SYNCHRONIZED_UPDATE,
         ansi::DISABLE_BRACKETED_PASTE,
         ansi::DISABLE_FOCUS_REPORTING,
         ansi::POP_WINDOW_TITLE,
     ] {
-        bytes.extend_from_slice(sequence.as_bytes());
+        bytes.extend_from_slice(seq.as_bytes());
     }
     if modes & ALTERNATE != 0 {
         bytes.extend_from_slice(ansi::LEAVE_ALTERNATE_SCREEN.as_bytes());
@@ -1214,8 +1167,7 @@ fn restore(output: &mut impl Write) {
         bytes.extend_from_slice(ansi::CURSOR_DEFAULT.as_bytes());
     }
     bytes.extend_from_slice(ansi::SHOW_CURSOR.as_bytes());
-    drop(output.write_all(&bytes));
-    drop(output.flush());
+    drop(execute(output, &bytes));
 }
 
 fn install_panic_hook() {

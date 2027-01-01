@@ -15,10 +15,7 @@ pub(crate) enum ApiEventData<'a> {
 }
 
 impl Serialize for ApiEventData<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let owned;
         let text = match self {
             Self::Encoded(text) | Self::Received(text) => *text,
@@ -28,8 +25,9 @@ impl Serialize for ApiEventData<'_> {
             }
         };
         if memchr::memchr2(b'\n', b'\r', text.as_bytes()).is_some() {
-            let value = serde_json::from_str::<Value>(text).map_err(serde::ser::Error::custom)?;
-            value.serialize(serializer)
+            serde_json::from_str::<Value>(text)
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer)
         } else {
             serde_json::from_str::<&RawValue>(text)
                 .map_err(serde::ser::Error::custom)?

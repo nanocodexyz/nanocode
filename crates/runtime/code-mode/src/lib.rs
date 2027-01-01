@@ -23,9 +23,9 @@ pub use toolset::{CodeModeToolObservation, CodeModeToolset, shared_tool_metadata
 
 pub mod contract {
     pub use nanocode_tool_contracts::{
-        CellGate, DEFAULT_TOOL_OUTPUT_TOKENS, HistorySource, SharedHistory, Tool, ToolContext,
-        ToolDefinition, ToolError, ToolInput, ToolInputError, ToolOutput, ToolOutputBody,
-        ToolCallFuture, ToolOutputContent, ToolOutputWire, ToolProcessTraceWire, ToolResult,
+        CellGate, DEFAULT_TOOL_OUTPUT_TOKENS, HistorySource, SharedHistory, Tool, ToolCallFuture,
+        ToolContext, ToolDefinition, ToolError, ToolInput, ToolInputError, ToolOutput,
+        ToolOutputBody, ToolOutputContent, ToolOutputWire, ToolProcessTraceWire, ToolResult,
     };
 }
 
@@ -59,37 +59,6 @@ pub mod code_mode {
         CellJournalSink, CellJournalState, CellJournalUpdate, CellJournals, JournaledCall,
         JournaledCallState, MovedCells, PendingRestore,
     };
-
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "replay shares the fallible owner spawn of the local cell runtime"
-    )]
-    fn spawn_owner(
-        future: impl std::future::Future<Output = ()> + 'static,
-    ) -> std::io::Result<()> {
-        nanocode_platform::spawn_local(future);
-        Ok(())
-    }
-
-    async fn answer<R>(
-        mut reply: nanocode_sync::oneshot::Sender<R>,
-        work: impl std::future::Future<Output = R>,
-    ) {
-        if reply.is_closed() {
-            return;
-        }
-        let output = {
-            let work = std::pin::pin!(work);
-            let abandoned = std::pin::pin!(reply.closed());
-            match nanocode_sync::future::select(work, abandoned).await {
-                nanocode_sync::future::Either::Left((output, _)) => Some(output),
-                nanocode_sync::future::Either::Right(_) => None,
-            }
-        };
-        if let Some(output) = output {
-            let _ = reply.send(output);
-        }
-    }
 }
 
 #[doc(hidden)]

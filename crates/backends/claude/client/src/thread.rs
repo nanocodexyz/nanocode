@@ -10,7 +10,6 @@ use crate::{
 };
 
 pub const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
-
 pub const THREAD_IDLE_EXPIRY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,28 +45,13 @@ impl ThreadErrorCode {
 impl ClaudeError {
     #[must_use]
     pub fn thread_error(&self) -> Option<ThreadErrorCode> {
-        #[derive(Deserialize)]
-        struct Body<'a> {
-            #[serde(borrow)]
-            error: Error<'a>,
-        }
-        #[derive(Deserialize)]
-        struct Error<'a> {
-            #[serde(borrow)]
-            details: Option<Details<'a>>,
-        }
-        #[derive(Deserialize)]
-        struct Details<'a> {
-            error_code: Option<&'a str>,
-        }
         let Self::Http { body, .. } = self else {
             return None;
         };
-        serde_json::from_str::<Body<'_>>(body)
+        serde_json::from_str::<Value>(body)
             .ok()?
-            .error
-            .details?
-            .error_code
+            .pointer("/error/details/error_code")?
+            .as_str()
             .and_then(ThreadErrorCode::from_code)
     }
 }
@@ -125,7 +109,7 @@ impl ThreadMode {
     #[must_use]
     pub const fn create_reason(self) -> Option<CreateReason> {
         match self {
-            Self::Create(reason) => Some(reason),
+            Self::Create(r) => Some(r),
             Self::Continue | Self::Unthreaded => None,
         }
     }
@@ -235,7 +219,7 @@ impl MessageThread {
         };
         let continued = match &self.state {
             State::Unthreaded => return Ok(turn),
-            State::Fresh(reason) => Err(*reason),
+            State::Fresh(r) => Err(*r),
             State::Restored { sent_len, .. } if *sent_len == 0 || *sent_len >= messages.len() => {
                 Err(CreateReason::HistoryDiverged)
             }
@@ -243,40 +227,32 @@ impl MessageThread {
                 previous_message_id,
                 sent_len,
             } => {
-                for message in &messages[..*sent_len] {
-                    absorb(&mut turn.digest, message)?;
-                }
+                absorb_slice(&mut turn.digest, &messages[..*sent_len])?;
                 turn.held = *sent_len;
                 Ok((previous_message_id.as_str(), false))
             }
-            State::Stored(anchor) if anchor.fixed != fixed => Err(CreateReason::FieldsChanged),
-            State::Stored(anchor)
-                if now.saturating_duration_since(anchor.stored_at) >= THREAD_IDLE_EXPIRY =>
+            State::Stored(a) if a.fixed != fixed => Err(CreateReason::FieldsChanged),
+            State::Stored(a)
+                if now.saturating_duration_since(a.stored_at) >= THREAD_IDLE_EXPIRY =>
             {
                 Err(CreateReason::Expired)
             }
-            State::Stored(anchor) if anchor.messages > messages.len() => {
-                Err(CreateReason::HistoryDiverged)
-            }
-            State::Stored(anchor) => {
-                for message in &messages[..anchor.messages] {
-                    absorb(&mut turn.digest, message)?;
-                }
-                turn.held = anchor.messages;
-                if turn.digest.finalize() == anchor.digest {
-                    Ok((anchor.response_id.as_str(), anchor.recreated))
+            State::Stored(a) if a.messages > messages.len() => Err(CreateReason::HistoryDiverged),
+            State::Stored(a) => {
+                absorb_slice(&mut turn.digest, &messages[..a.messages])?;
+                turn.held = a.messages;
+                if turn.digest.finalize() == a.digest {
+                    Ok((a.response_id.as_str(), a.recreated))
                 } else {
                     Err(CreateReason::HistoryDiverged)
                 }
             }
         };
-        for message in &messages[turn.held..] {
-            absorb(&mut turn.digest, message)?;
-        }
+        absorb_slice(&mut turn.digest, &messages[turn.held..])?;
         match continued {
-            Ok((previous_message_id, recreated)) => {
+            Ok((id, recreated)) => {
                 turn.param = Some(ThreadParam::Continue {
-                    previous_message_id: previous_message_id.to_owned(),
+                    previous_message_id: id.to_owned(),
                 });
                 turn.mode = ThreadMode::Continue;
                 turn.recreated = recreated;
@@ -326,17 +302,15 @@ impl MessageThread {
         if turn.param.is_none() {
             return ThreadRecovery::Unrelated;
         }
-        let continuing = turn.mode == ThreadMode::Continue;
+        let cont = turn.mode == ThreadMode::Continue;
         self.state = match error.thread_error() {
             Some(ThreadErrorCode::UnsupportedRequest) => State::Unthreaded,
-            Some(ThreadErrorCode::NotFound) if continuing && turn.recreated => State::Unthreaded,
-            Some(ThreadErrorCode::NotFound) if continuing => State::Fresh(CreateReason::Lost),
-            Some(ThreadErrorCode::AlreadyContinued | ThreadErrorCode::ContinueInFlight)
-                if continuing =>
-            {
+            Some(ThreadErrorCode::NotFound) if cont && turn.recreated => State::Unthreaded,
+            Some(ThreadErrorCode::NotFound) if cont => State::Fresh(CreateReason::Lost),
+            Some(ThreadErrorCode::AlreadyContinued | ThreadErrorCode::ContinueInFlight) if cont => {
                 State::Fresh(CreateReason::Consumed)
             }
-            Some(ThreadErrorCode::FingerprintMismatch) if continuing => {
+            Some(ThreadErrorCode::FingerprintMismatch) if cont => {
                 State::Fresh(CreateReason::FieldsChanged)
             }
             _ => return ThreadRecovery::Unrelated,
@@ -345,11 +319,11 @@ impl MessageThread {
     }
 }
 
-fn stored(response: &MessageResponse) -> bool {
-    match response.stop_reason {
+fn stored(resp: &MessageResponse) -> bool {
+    match resp.stop_reason {
         Some(StopReason::Refusal) => false,
         Some(StopReason::MaxTokens) => !matches!(
-            response.content.last(),
+            resp.content.last(),
             Some(ContentBlock::ToolUse { .. } | ContentBlock::ServerToolUse { .. })
         ),
         _ => true,
@@ -385,11 +359,21 @@ fn fingerprint(head: &MessagesRequest) -> Result<nanocode_digest::Hash, ClaudeEr
     Ok(nanocode_digest::blake3(&fixed))
 }
 
+fn absorb_slice<M: WireMessage>(
+    digest: &mut nanocode_digest::Blake3,
+    messages: &[M],
+) -> Result<(), ClaudeError> {
+    for message in messages {
+        absorb(digest, message)?;
+    }
+    Ok(())
+}
+
 fn absorb<M: WireMessage>(
     digest: &mut nanocode_digest::Blake3,
     message: &M,
 ) -> Result<(), ClaudeError> {
-    let encode = |message: &Message| serde_json::to_string(message).map_err(ClaudeError::from);
+    let encode = |m: &Message| serde_json::to_string(m).map_err(ClaudeError::from);
     digest.update(message.digests(&encode)?.sent().as_bytes());
     Ok(())
 }

@@ -1,10 +1,13 @@
+use super::super::turn::{ControlAction, PromptCommand};
 use super::*;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type SharedShutdownResult = std::result::Result<(), Arc<NanocodeError>>;
 
 #[derive(Default)]
 struct ShutdownState {
-    requested: std::sync::atomic::AtomicBool,
+    requested: AtomicBool,
     done: nanocode_sync::Signal,
     outcome: nanocode_sync::SwapOption<SharedShutdownResult>,
 }
@@ -22,29 +25,20 @@ impl ShutdownState {
 #[derive(Clone, Default)]
 pub(in crate::agent) struct DriverShutdown {
     state: Arc<ShutdownState>,
-    execution_policy_owned: Arc<std::sync::atomic::AtomicBool>,
+    execution_policy_owned: Arc<AtomicBool>,
 }
 
 impl DriverShutdown {
     pub(in crate::agent) fn is_running(&self) -> bool {
-        !self
-            .state
-            .requested
-            .load(std::sync::atomic::Ordering::Acquire)
-            && self.state.outcome.load().is_none()
+        !self.state.requested.load(Ordering::Acquire) && self.state.outcome.load().is_none()
     }
 
     pub(in crate::agent) fn set_execution_policy_owned(&self, owned: bool) {
-        self.execution_policy_owned
-            .store(owned, std::sync::atomic::Ordering::Release);
+        self.execution_policy_owned.store(owned, Ordering::Release);
     }
 
     pub(in crate::agent) fn request(&self) -> bool {
-        !self
-            .state
-            .requested
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-            && self.state.outcome.load().is_none()
+        !self.state.requested.swap(true, Ordering::AcqRel) && self.state.outcome.load().is_none()
     }
 
     pub(in crate::agent) async fn outcome(&self) -> SharedShutdownResult {
@@ -71,9 +65,7 @@ impl DriverShutdown {
             Ok(()) | Err(_) => NanocodeError::AgentStopped,
         };
         if matches!(error, NanocodeError::AgentStopped)
-            && self
-                .execution_policy_owned
-                .load(std::sync::atomic::Ordering::Acquire)
+            && self.execution_policy_owned.load(Ordering::Acquire)
         {
             NanocodeError::ExecutionPolicyOwnerStopped
         } else {
@@ -86,144 +78,59 @@ pub(super) fn queued_execution_operation(
     queued_turns: &VecDeque<QueuedTurn>,
     target: TurnKey,
 ) -> Option<(Option<ExecutionOperation>, Prompt)> {
-    queued_turns.iter().find_map(|queued| match queued {
-        QueuedTurn::Pending {
-            key,
-            execution_operation,
-            prompt,
-            ..
-        } if *key == target => Some((execution_operation.clone(), prompt.clone())),
-        _ => None,
+    queued_turns.iter().find_map(|q| {
+        (matches!(q.state, QueuedState::Pending) && q.turn.key == target)
+            .then(|| (q.turn.execution_operation.clone(), q.turn.prompt.clone()))
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn queued_prompt(
-    key: TurnKey,
-    prompt: Prompt,
-    carried_steers: Vec<(String, Prompt)>,
-    execution_operation: Option<ExecutionOperation>,
-    cancel_on_admission: bool,
-    thinking: Thinking,
-    service_tier: ServiceTier,
-    parent: Option<nanocode_trace::Span>,
-    events: EventSink,
-    result: oneshot::Sender<Result<TurnResult>>,
+pub(super) fn queue_turn(
+    mut turn: PromptCommand,
+    default_thinking: Thinking,
+    default_service_tier: ServiceTier,
 ) -> QueuedTurn {
-    if cancel_on_admission {
-        QueuedTurn::Cancelled {
-            key,
-            prompt,
-            execution_operation,
-            cancellation_committed: false,
-            thinking,
-            service_tier,
-            parent,
-            events,
-            result,
-        }
+    turn.thinking.get_or_insert(default_thinking);
+    turn.service_tier.get_or_insert(default_service_tier);
+    let state = if turn.cancel_on_admission {
+        turn.carried_steers.clear();
+        QueuedState::Cancelled { committed: false }
     } else {
-        QueuedTurn::Pending {
-            key,
-            prompt,
-            carried_steers,
-            execution_operation,
-            thinking,
-            service_tier,
-            parent,
-            events,
-            result,
-        }
-    }
+        QueuedState::Pending
+    };
+    QueuedTurn { turn, state }
 }
 
 pub(super) fn cancel_queued_turn(
     queued_turns: &mut VecDeque<QueuedTurn>,
     target: TurnKey,
-    cancellation_committed: bool,
+    committed: bool,
 ) -> bool {
-    let Some(position) = queued_turns
-        .iter()
-        .position(|queued| matches!(queued, QueuedTurn::Pending { key, .. } if *key == target))
+    let Some(queued) = queued_turns
+        .iter_mut()
+        .find(|q| matches!(q.state, QueuedState::Pending) && q.turn.key == target)
     else {
         return false;
     };
-    let Some(queued) = queued_turns.remove(position) else {
-        return false;
-    };
-    let QueuedTurn::Pending {
-        key,
-        prompt,
-        execution_operation,
-        thinking,
-        service_tier,
-        parent,
-        events,
-        result,
-        ..
-    } = queued
-    else {
-        return false;
-    };
-    queued_turns.insert(
-        position,
-        QueuedTurn::Cancelled {
-            key,
-            prompt,
-            execution_operation,
-            cancellation_committed,
-            thinking,
-            service_tier,
-            parent,
-            events,
-            result,
-        },
-    );
+    queued.turn.carried_steers.clear();
+    queued.state = QueuedState::Cancelled { committed };
     true
 }
 
 pub(super) fn stop_queued_turns(queued_turns: &mut VecDeque<QueuedTurn>) {
-    let accepted = std::mem::take(queued_turns);
-    queued_turns.extend(accepted.into_iter().map(|queued| match queued {
-        QueuedTurn::Pending {
-            prompt,
-            execution_operation: Some(operation),
-            thinking,
-            service_tier,
-            events,
-            result,
-            ..
-        } if operation.survives_shutdown() => QueuedTurn::Stopped {
-            prompt,
-            operation_id: operation.into_id(),
-            thinking,
-            service_tier,
-            events,
-            result,
-        },
-        QueuedTurn::Pending {
-            key,
-            prompt,
-            execution_operation,
-            thinking,
-            service_tier,
-            parent,
-            events,
-            result,
-            ..
-        } => QueuedTurn::Cancelled {
-            key,
-            prompt,
-            execution_operation,
-            cancellation_committed: false,
-            thinking,
-            service_tier,
-            parent,
-            events,
-            result,
-        },
-        queued @ (QueuedTurn::Cancelled { .. } | QueuedTurn::Stopped { .. }) => queued,
-    }));
+    for queued in queued_turns.iter_mut() {
+        if matches!(queued.state, QueuedState::Pending) {
+            queued.turn.carried_steers.clear();
+            queued.state = match &queued.turn.execution_operation {
+                Some(op) if op.survives_shutdown() => {
+                    queued.turn.parent = None;
+                    QueuedState::Stopped {
+                        operation_id: op.id().to_owned(),
+                    }
+                }
+                _ => QueuedState::Cancelled { committed: false },
+            };
+        }
+    }
 }
 
 pub(super) async fn begin_shutdown(
@@ -237,53 +144,23 @@ pub(super) async fn begin_shutdown(
         match command {
             Command::Prompt {
                 accepted: Some(accepted),
-                result,
                 ..
-            } => {
-                drop(accepted.send(Err(NanocodeError::AgentStopped)));
-                drop(result);
-            }
+            } => drop(accepted.send(Err(NanocodeError::AgentStopped))),
             Command::Prompt {
-                key,
-                prompt,
-                carried_steers,
-                execution_operation,
+                turn,
                 accepted: None,
-                cancel_on_admission,
-                thinking,
-                service_tier,
-                parent,
-                events,
-                result,
-            } => {
-                queued_turns.push_back(queued_prompt(
-                    key,
-                    prompt,
-                    carried_steers,
-                    execution_operation,
-                    cancel_on_admission,
-                    thinking.unwrap_or(default_thinking),
-                    service_tier.unwrap_or(default_service_tier),
-                    parent,
-                    events,
-                    result,
-                ));
-            }
-            Command::RoutePrompt {
-                route_result,
-                turn_result,
-                ..
-            } => {
+            } => queued_turns.push_back(queue_turn(*turn, default_thinking, default_service_tier)),
+            Command::RoutePrompt { route_result, .. } => {
                 drop(route_result.send(Err(NanocodeError::AgentStopped)));
-                drop(turn_result);
+            }
+            Command::Control { result, .. } => drop(result.send(Err(NanocodeError::AgentStopped))),
+            Command::WithdrawSteer { result, .. } => {
+                drop(result.send(Err(NanocodeError::AgentStopped)));
             }
             Command::ChildSnapshot { result } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
-            Command::Fork { result, .. } => {
-                drop(result.send(Err(NanocodeError::AgentStopped)));
-            }
-            Command::Spawn { result, .. } => {
+            Command::Fork { result, .. } | Command::Spawn { result, .. } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
             Command::SpawnBatch { result, .. } => {
@@ -292,29 +169,11 @@ pub(super) async fn begin_shutdown(
             Command::AppendDeveloperMessage { result, .. } => {
                 result.fail(NanocodeError::AgentStopped);
             }
-            Command::Context { result } => {
-                drop(result.send(Err(NanocodeError::AgentStopped)));
-            }
+            Command::Context { result } => drop(result.send(Err(NanocodeError::AgentStopped))),
             Command::SideQuestion { result, .. } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
             Command::GenerateTitle { result, .. } => {
-                drop(result.send(Err(NanocodeError::AgentStopped)));
-            }
-            Command::WithdrawSteer { result, .. } => {
-                drop(result.send(Err(NanocodeError::AgentStopped)));
-            }
-            Command::SteerWithId { result, .. }
-            | Command::Steer { result, .. }
-            | Command::Cancel { result, .. }
-            | Command::CancelActive { result }
-            | Command::SetModel { result, .. }
-            | Command::SetThinking { result, .. }
-            | Command::SetAutoCompactTokenLimit { result, .. }
-            | Command::SetCompactionThinking { result, .. }
-            | Command::SetServiceTier { result, .. }
-            | Command::Preconnect { result }
-            | Command::Compact { result, .. } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
             Command::Shutdown => {}
@@ -323,116 +182,9 @@ pub(super) async fn begin_shutdown(
     stop_queued_turns(queued_turns);
 }
 
-fn spawn_facts_child(
-    child: BranchSpawner,
-    store: nanocode_durability::SharedStore,
-    session_id: SessionId,
-    workspace: Option<Arc<str>>,
-    result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
-) {
-    let task = async move {
-        drop(result.send(child.spawn_facts(store, session_id, workspace).await));
-    };
-    if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
-        nanocode_trace::warn!(target: "nanocode", %error, "facts-only child could not start");
-    }
-}
-
-fn spawn_facts_fork(
-    fork: BranchSpawner,
-    store: nanocode_durability::SharedStore,
-    session_id: SessionId,
-    workspace: Arc<str>,
-    initial: InitialResume,
-    origin: crate::Origin,
-    result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
-) {
-    let task = async move {
-        drop(
-            result.send(
-                fork.spawn_facts_fork(store, session_id, workspace, initial, origin)
-                    .await,
-            ),
-        );
-    };
-    if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
-        nanocode_trace::warn!(target: "nanocode", %error, "facts-only fork could not start");
-    }
-}
-
-fn spawn_facts_children(
-    children: Vec<(BranchSpawner, SessionId)>,
-    store: nanocode_durability::SharedStore,
-    workspace: Option<Arc<str>>,
-    observer: Option<Arc<SpawnObserver>>,
-    result: oneshot::Sender<Result<Vec<(Agent, AgentEvents)>>>,
-) {
-    let task = async move {
-        let mut spawned = Vec::with_capacity(children.len());
-        for (child, session_id) in children {
-            match child
-                .spawn_facts(store.clone(), session_id, workspace.clone())
-                .await
-            {
-                Ok(agent) => spawned.push(agent),
-                Err(error) => {
-                    drop(result.send(Err(error)));
-                    return;
-                }
-            }
-        }
-        if let Some(observer) = observer {
-            for (child, _) in &spawned {
-                observer(child.session_id());
-            }
-        }
-        drop(result.send(Ok(spawned)));
-    };
-    if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
-        nanocode_trace::warn!(target: "nanocode", %error, "facts-only children could not start");
-    }
-}
-
-fn spawn_side_question(
-    latest: Option<&Arc<CommittedSession>>,
-    spawner: &BranchSpawner,
-    defaults: TurnDefaults,
-    session_id: &str,
-    question: String,
-    result: oneshot::Sender<Result<nanocode_agent_core::SideAnswer>>,
-) {
-    let Some(latest) = latest.map(Arc::clone) else {
-        drop(result.send(Err(NanocodeError::InvalidRequest(
-            "a side question requires a completed turn".to_owned(),
-        ))));
-        return;
-    };
-    let config = Arc::clone(&spawner.config);
-    let images = spawner.images.clone();
-    let service = (spawner.service_factory)(Arc::clone(&config));
-    let thread_id = session_id.to_owned();
-    let origin = crate::client::transport::layer::origin::Origin {
-        context: spawner.host_context.as_ref().map(Arc::clone),
-        session: Some(Arc::from(session_id)),
-    };
-    let task = origin.scope(async move {
-        let outcome = latest
-            .model()
-            .side_question(
-                &config,
-                &images,
-                service,
-                defaults.model,
-                defaults.thinking,
-                defaults.service_tier,
-                &thread_id,
-                &question,
-            )
-            .await;
-        drop(result.send(outcome));
-    });
-    if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
-        nanocode_trace::warn!(target: "nanocode", %error, "side question could not start");
+fn spawn_background(label: &'static str, task: impl Future<Output = ()> + AgentSend + 'static) {
+    if let Err(error) = super::super::executor::spawn_driver(Box::pin(task)) {
+        nanocode_trace::warn!(target: "nanocode", %error, "{label} could not start");
     }
 }
 
@@ -465,6 +217,7 @@ pub(super) fn handle_idle_command(
     workspace: Option<Arc<str>>,
     execution: &Execution,
 ) {
+    let facts_store = || execution.policy().and_then(|p| p.facts_store());
     match command {
         Command::ChildSnapshot { result } => {
             drop(result.send(Ok(ChildState {
@@ -486,43 +239,37 @@ pub(super) fn handle_idle_command(
             policy,
             result,
         } => {
-            if let Some(store) = execution.facts_store().filter(|_| policy.is_none()) {
-                match spawner.facts_fork(
-                    point,
-                    latest,
-                    session_id,
-                    defaults.model,
-                    defaults.thinking,
-                    defaults.service_tier,
-                    spawner.host_context.as_ref().map(Arc::clone),
-                    origin,
-                ) {
-                    Ok((fork, workspace, initial)) => spawn_facts_fork(
-                        fork,
-                        store,
-                        child_session_id,
-                        workspace,
-                        initial,
-                        origin,
-                        result,
-                    ),
+            if let Some(store) = facts_store().filter(|_| policy.is_none()) {
+                match spawner.facts_fork(point, latest, session_id, defaults, origin) {
+                    Ok((fork, workspace, initial)) => {
+                        spawn_background("facts-only fork", async move {
+                            drop(
+                                result.send(
+                                    fork.spawn_facts_fork(
+                                        store,
+                                        child_session_id,
+                                        workspace,
+                                        initial,
+                                        origin,
+                                    )
+                                    .await,
+                                ),
+                            );
+                        });
+                    }
                     Err(error) => drop(result.send(Err(error))),
                 }
                 return;
             }
-            let outcome = spawner.spawn_fork(
+            drop(result.send(spawner.spawn_fork(
                 point,
                 latest,
                 session_id,
-                defaults.model,
-                defaults.thinking,
-                defaults.service_tier,
-                spawner.host_context.as_ref().map(Arc::clone),
+                defaults,
                 origin,
                 child_session_id,
                 policy,
-            );
-            drop(result.send(outcome));
+            )));
         }
         Command::Spawn {
             restore,
@@ -532,61 +279,37 @@ pub(super) fn handle_idle_command(
         } => {
             let stateless_http = options.stateless_http;
             let child = options.session_id.clone();
-            let facts = execution.facts_store().filter(|_| restore.is_none());
-            let settings = options.validate_harness().and_then(|()| {
-                if options
-                    .selected_family()
-                    .is_some_and(|family| family != crate::HarnessFamily::Codex)
-                {
-                    return Err(NanocodeError::InvalidRequest(
-                        "selected harness requires a configured child factory".into(),
-                    ));
-                }
-
-                let resolved = options.resolve(
-                    crate::ModelSelection::Codex(defaults.model),
-                    defaults.thinking,
-                )?;
-                let Some(model) = resolved
-                    .selected_harness_model()
-                    .and_then(|model| model.as_codex())
-                else {
-                    return Err(NanocodeError::InvalidRequest(
-                        "selected harness requires a configured child factory".into(),
-                    ));
-                };
-                let thinking = resolved.thinking.unwrap_or(defaults.thinking);
-                let reasoning_mode = crate::ModelSelection::Codex(model)
-                    .capabilities(crate::ModelTransport::Native)
-                    .normalize_reasoning_mode(
-                        resolved.selected_reasoning_mode().unwrap_or_default(),
-                    );
-                validate_model_thinking(model, thinking)?;
-                Ok((model, thinking, reasoning_mode))
-            });
+            let facts = facts_store().filter(|_| restore.is_none());
+            let settings = resolve_spawn_options(&options, defaults);
+            let inherited_host = host_context
+                .clone()
+                .or_else(|| spawner.codex.host_context.clone());
             if let Some(store) = facts {
-                let child = settings.and_then(|(model, thinking, reasoning_mode)| {
+                match settings.and_then(|(child_defaults, reasoning_mode)| {
                     spawner.clean_child(
                         session_id,
-                        model,
-                        thinking,
+                        child_defaults,
                         reasoning_mode,
-                        defaults.service_tier,
                         stateless_http,
-                        host_context.or_else(|| spawner.host_context.as_ref().map(Arc::clone)),
+                        inherited_host,
                         execution,
                         child.as_deref(),
                     )
-                });
-                match child {
+                }) {
                     Ok((child, child_session_id)) => {
-                        spawn_facts_child(child, store, child_session_id, workspace, result);
+                        spawn_background("facts-only child", async move {
+                            drop(
+                                result.send(
+                                    child.spawn_facts(store, child_session_id, workspace).await,
+                                ),
+                            );
+                        });
                     }
                     Err(error) => drop(result.send(Err(error))),
                 }
                 return;
             }
-            let outcome = settings.and_then(|(model, thinking, reasoning_mode)| {
+            let outcome = settings.and_then(|(child_defaults, reasoning_mode)| {
                 if let Some(snapshot) = restore {
                     return spawner.restore_child(
                         *snapshot,
@@ -599,12 +322,10 @@ pub(super) fn handle_idle_command(
                 spawner.spawn_clean(
                     workspace,
                     session_id,
-                    model,
-                    thinking,
+                    child_defaults,
                     reasoning_mode,
-                    defaults.service_tier,
                     stateless_http,
-                    host_context.or_else(|| spawner.host_context.as_ref().map(Arc::clone)),
+                    inherited_host,
                     execution,
                     child.as_deref(),
                 )
@@ -617,20 +338,16 @@ pub(super) fn handle_idle_command(
             host_context,
             result,
         } => {
-            if let Some(store) = execution
-                .facts_store()
+            if let Some(store) = facts_store()
                 .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsBatchInMemory))
             {
-                let host_context =
-                    host_context.or_else(|| spawner.host_context.as_ref().map(Arc::clone));
+                let host_context = host_context.or_else(|| spawner.codex.host_context.clone());
                 let children = (0..count)
                     .map(|_| {
                         spawner.clean_child(
                             session_id,
-                            defaults.model,
-                            defaults.thinking,
+                            defaults,
                             ReasoningMode::Standard,
-                            defaults.service_tier,
                             false,
                             host_context.clone(),
                             execution,
@@ -639,14 +356,32 @@ pub(super) fn handle_idle_command(
                     })
                     .collect::<Result<Vec<_>>>();
                 match children {
-                    Ok(children) => {
-                        spawn_facts_children(children, store, workspace, observer, result);
-                    }
+                    Ok(children) => spawn_background("facts-only children", async move {
+                        let mut spawned = Vec::with_capacity(children.len());
+                        for (child, child_id) in children {
+                            match child
+                                .spawn_facts(store.clone(), child_id, workspace.clone())
+                                .await
+                            {
+                                Ok(agent) => spawned.push(agent),
+                                Err(error) => {
+                                    drop(result.send(Err(error)));
+                                    return;
+                                }
+                            }
+                        }
+                        if let Some(observer) = observer {
+                            for (child, _) in &spawned {
+                                observer(child.session_id());
+                            }
+                        }
+                        drop(result.send(Ok(spawned)));
+                    }),
                     Err(error) => drop(result.send(Err(error))),
                 }
                 return;
             }
-            let outcome = spawner.spawn_clean_many(
+            drop(result.send(spawner.spawn_clean_many(
                 workspace,
                 session_id,
                 defaults,
@@ -654,11 +389,42 @@ pub(super) fn handle_idle_command(
                 observer.as_deref(),
                 host_context,
                 execution,
-            );
-            drop(result.send(outcome));
+            )));
         }
         Command::SideQuestion { question, result } => {
-            spawn_side_question(latest, spawner, defaults, session_id, question, result);
+            let Some(latest) = latest.cloned() else {
+                drop(result.send(Err(NanocodeError::InvalidRequest(
+                    "a side question requires a completed turn".to_owned(),
+                ))));
+                return;
+            };
+            let config = Arc::clone(&spawner.config);
+            let images = spawner.codex.images.clone();
+            let service = (spawner.service_factory)(Arc::clone(&config));
+            let thread_id = session_id.to_owned();
+            let origin = crate::client::transport::layer::origin::Origin {
+                context: spawner.codex.host_context.clone(),
+                session: Some(Arc::from(session_id)),
+            };
+            spawn_background(
+                "side question",
+                origin.scope(async move {
+                    let outcome = latest
+                        .model()
+                        .side_question(
+                            &config,
+                            &images,
+                            service,
+                            defaults.model,
+                            defaults.thinking,
+                            defaults.service_tier,
+                            &thread_id,
+                            &question,
+                        )
+                        .await;
+                    drop(result.send(outcome));
+                }),
+            );
         }
         Command::GenerateTitle {
             content,
@@ -669,69 +435,91 @@ pub(super) fn handle_idle_command(
             let config = ModelConfig::clone(&spawner.config);
             let service_factory = spawner.service_factory.clone();
             let provider_session_id = Arc::clone(&spawner.provider_session_id);
-            let task = crate::client::transport::layer::origin::Origin {
-                context: spawner.host_context.as_ref().map(Arc::clone),
+            let origin = crate::client::transport::layer::origin::Origin {
+                context: spawner.codex.host_context.clone(),
                 session: Some(Arc::from(session_id)),
-            }
-            .scope(async move {
-                let outcome = crate::model::run::generate_title(
-                    config,
-                    &*service_factory,
-                    &provider_session_id,
-                    model,
-                    thinking,
-                    &content,
-                )
-                .await;
-                drop(result.send(outcome));
-            });
-            if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
-                nanocode_trace::warn!(target: "nanocode", %error, "session title could not start");
-            }
+            };
+            spawn_background(
+                "session title",
+                origin.scope(async move {
+                    let outcome = crate::model::run::generate_title(
+                        config,
+                        &*service_factory,
+                        &provider_session_id,
+                        model,
+                        thinking,
+                        &content,
+                    )
+                    .await;
+                    drop(result.send(outcome));
+                }),
+            );
         }
-        Command::WithdrawSteer { result, .. } => {
-            drop(result.send(Ok(false)));
-        }
-        Command::SteerWithId { result, .. } | Command::Steer { result, .. } => {
-            drop(result.send(Err(NanocodeError::TurnNotSteerable)));
-        }
-        Command::RoutePrompt {
-            route_result,
-            turn_result,
-            ..
-        } => {
+        Command::WithdrawSteer { result, .. } => drop(result.send(Ok(false))),
+        Command::RoutePrompt { route_result, .. } => {
             drop(route_result.send(Err(NanocodeError::AgentStopped)));
-            drop(turn_result);
         }
-        Command::Cancel { result, .. } | Command::CancelActive { result } => {
-            drop(result.send(Err(NanocodeError::TurnNotCancellable)));
+        Command::Control { action, result } => {
+            let outcome = match action {
+                ControlAction::Steer { .. } => Err(NanocodeError::TurnNotSteerable),
+                ControlAction::Cancel(_) | ControlAction::CancelActive => {
+                    Err(NanocodeError::TurnNotCancellable)
+                }
+                ControlAction::SetModel(_) => Err(model_change_locked()),
+                ControlAction::Compact { .. } => Err(NanocodeError::AgentStopped),
+                ControlAction::SetThinking(_)
+                | ControlAction::SetAutoCompactTokenLimit(_)
+                | ControlAction::SetCompactionThinking(_)
+                | ControlAction::SetServiceTier(_)
+                | ControlAction::Preconnect => Ok(()),
+            };
+            drop(result.send(outcome));
         }
-        Command::SetThinking { result, .. }
-        | Command::SetAutoCompactTokenLimit { result, .. }
-        | Command::SetCompactionThinking { result, .. }
-        | Command::SetServiceTier { result, .. }
-        | Command::Preconnect { result } => {
-            drop(result.send(Ok(())));
-        }
-        Command::SetModel { result, .. } => {
-            drop(result.send(Err(model_change_locked())));
-        }
-        Command::Shutdown => {}
-        Command::Compact { result, .. } => {
-            drop(result.send(Err(NanocodeError::AgentStopped)));
-        }
-        Command::AppendDeveloperMessage { result, .. } => {
-            result.fail(NanocodeError::AgentStopped);
-        }
-        Command::Context { result } => {
-            drop(result.send(super::agent_session_context(
-                latest.map(AsRef::as_ref),
-                workspace.as_deref(),
-                &spawner.context_source,
-            )));
-        }
-        Command::Prompt { .. } => {}
+        Command::AppendDeveloperMessage { result, .. } => result.fail(NanocodeError::AgentStopped),
+        Command::Context { result } => drop(result.send(super::agent_session_context(
+            latest.map(AsRef::as_ref),
+            workspace.as_deref(),
+            &spawner.context_source,
+        ))),
+        Command::Shutdown | Command::Prompt { .. } => {}
     }
+}
+
+fn resolve_spawn_options(
+    options: &SpawnOptions,
+    defaults: TurnDefaults,
+) -> Result<(TurnDefaults, ReasoningMode)> {
+    options.validate_harness()?;
+    if options
+        .selected_family()
+        .is_some_and(|family| family != crate::HarnessFamily::Codex)
+    {
+        return Err(NanocodeError::InvalidRequest(
+            "selected harness requires a configured child factory".into(),
+        ));
+    }
+    let resolved = options.clone().resolve(
+        crate::ModelSelection::Codex(defaults.model),
+        defaults.thinking,
+    )?;
+    let Some(model) = resolved.selected_harness_model().and_then(|m| m.as_codex()) else {
+        return Err(NanocodeError::InvalidRequest(
+            "selected harness requires a configured child factory".into(),
+        ));
+    };
+    let thinking = resolved.thinking.unwrap_or(defaults.thinking);
+    let reasoning_mode = crate::ModelSelection::Codex(model)
+        .capabilities(crate::ModelTransport::Native)
+        .normalize_reasoning_mode(resolved.selected_reasoning_mode().unwrap_or_default());
+    validate_model_thinking(model, thinking)?;
+    Ok((
+        TurnDefaults {
+            model,
+            thinking,
+            service_tier: defaults.service_tier,
+        },
+        reasoning_mode,
+    ))
 }
 
 pub(super) fn model_change_locked() -> NanocodeError {

@@ -1,5 +1,10 @@
-use crate::composer::{Composer, ComposerAction};
-use crate::input::{KeyCode, KeyEvent, KeyModifiers};
+use crate::composer::{
+    Composer, ComposerAction,
+    ComposerAction::{Edited, Ignored, Moved},
+    line_bounds, line_end_at, line_start_at, next_grapheme, next_paragraph, prev_grapheme,
+    prev_paragraph,
+};
+use crate::input::{KeyCode, KeyCode::*, KeyEvent, KeyModifiers as M};
 use crate::terminal::CursorStyle;
 use crate::unicode;
 
@@ -49,1914 +54,839 @@ enum Operator {
     Yank,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Scope {
-    Inner,
-    Around,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FindKind {
-    Forward,
-    Backward,
-    TillForward,
-    TillBackward,
-}
-
-impl FindKind {
-    const fn reversed(self) -> Self {
-        match self {
-            Self::Forward => Self::Backward,
-            Self::Backward => Self::Forward,
-            Self::TillForward => Self::TillBackward,
-            Self::TillBackward => Self::TillForward,
-        }
+const fn op_of(ch: char) -> Option<Operator> {
+    match ch {
+        'd' => Some(Operator::Delete),
+        'c' => Some(Operator::Change),
+        'y' => Some(Operator::Yank),
+        _ => None,
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum NormalPending {
-    #[default]
-    None,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Pending {
     G,
     Replace,
-    Find(FindKind),
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum MotionPending {
-    #[default]
-    None,
-    G,
-    TextObject(Scope),
-    Find(FindKind),
+    TextObject(bool),
+    Find(bool, bool),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum State {
+enum Mode {
     Insert,
-    Normal {
-        count: Option<u32>,
-        pending: NormalPending,
-    },
-    Operator {
-        count: Option<u32>,
-        operator: Operator,
-        inner_count: Option<u32>,
-        pending: MotionPending,
-    },
-    Visual {
-        linewise: bool,
-        count: Option<u32>,
-        pending: MotionPending,
-    },
+    Normal,
+    Operator(Operator, Option<u32>),
+    Visual(bool),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RepeatAction {
-    DeleteChar {
-        forward: bool,
-        count: u32,
-    },
-    DeleteToLineEnd,
-    DeleteLines {
-        count: u32,
-    },
-    ReplaceChar {
-        ch: char,
-        count: u32,
-    },
-    ToggleCase {
-        count: u32,
-    },
-    JoinLines {
-        count: u32,
-    },
-    Put {
-        after: bool,
-    },
-    OperatorMotion {
-        operator: Operator,
-        motion: Motion,
-        count: u32,
-    },
-    OperatorTextObject {
-        operator: Operator,
-        scope: Scope,
-        object: char,
-    },
+enum Repeat {
+    DeleteChar(bool, u32),
+    DeleteLines(u32),
+    ReplaceChar(char, u32),
+    ToggleCase(u32),
+    JoinLines(u32),
+    Put(bool),
+    DeleteMotion(Motion, u32),
+    DeleteTextObject(bool, char),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Motion {
-    Left,
-    Right,
-    Up,
-    Down,
+    Horiz(bool),
+    Vert(bool),
     LineStart,
     FirstNonBlank,
     LineEnd,
-    WordForward { big: bool },
-    WordBackward { big: bool },
-    WordEnd { big: bool },
-    DocTop,
-    DocBottom,
-    ParagraphUp,
-    ParagraphDown,
+    Word(u8, bool),
+    DocLine(bool),
+    Para(bool),
     MatchBracket,
-    Find { kind: FindKind, ch: char },
+    Find(bool, bool, char),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Span {
-    start: usize,
-    end: usize,
-    linewise: bool,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct VimEngine {
-    enabled: bool,
-    state: State,
-    last_find: Option<(FindKind, char)>,
-    last_repeat: Option<RepeatAction>,
+    mode: Option<Mode>,
+    count: Option<u32>,
+    pending: Option<Pending>,
+    last_find: Option<(bool, bool, char)>,
+    last_repeat: Option<Repeat>,
     register_linewise: bool,
 }
 
-impl Default for VimEngine {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            state: State::Insert,
-            last_find: None,
-            last_repeat: None,
-            register_linewise: false,
-        }
-    }
-}
-
 impl VimEngine {
-    pub(crate) const fn editor_mode(&self) -> EditorMode {
-        if self.enabled {
-            EditorMode::Vim
-        } else {
-            EditorMode::Emacs
-        }
+    const fn set(&mut self, mode: Option<Mode>) {
+        self.mode = mode;
+        self.count = None;
+        self.pending = None;
     }
 
     pub(crate) const fn set_editor_mode(&mut self, mode: EditorMode) {
-        self.enabled = matches!(mode, EditorMode::Vim);
-        self.state = State::Insert;
+        self.set(match mode {
+            EditorMode::Vim => Some(Mode::Insert),
+            EditorMode::Emacs => None,
+        });
     }
 
     pub(crate) const fn mode(&self) -> Option<VimMode> {
-        if !self.enabled {
-            return None;
-        }
-        Some(match self.state {
-            State::Insert => VimMode::Insert,
-            State::Normal { .. } => VimMode::Normal,
-            State::Operator { .. } => VimMode::OperatorPending,
-            State::Visual {
-                linewise: false, ..
-            } => VimMode::Visual,
-            State::Visual { linewise: true, .. } => VimMode::VisualLine,
+        let Some(m) = self.mode else { return None };
+        Some(match m {
+            Mode::Insert => VimMode::Insert,
+            Mode::Normal => VimMode::Normal,
+            Mode::Operator(..) => VimMode::OperatorPending,
+            Mode::Visual(false) => VimMode::Visual,
+            Mode::Visual(true) => VimMode::VisualLine,
         })
     }
 
-    pub(crate) const fn cursor_style(&self) -> CursorStyle {
-        match self.mode() {
-            Some(mode) => mode.cursor_style(),
-            None => CursorStyle::Default,
-        }
-    }
-
     pub(crate) const fn reset_to_insert(&mut self) {
-        self.state = State::Insert;
-    }
-
-    pub(crate) const fn is_normal(&self) -> bool {
-        self.enabled && matches!(self.state, State::Normal { .. } | State::Operator { .. })
-    }
-
-    pub(crate) const fn is_visual_linewise(&self) -> bool {
-        self.enabled && matches!(self.state, State::Visual { linewise: true, .. })
-    }
-
-    pub(crate) const fn is_visual_charwise(&self) -> bool {
-        self.enabled
-            && matches!(
-                self.state,
-                State::Visual {
-                    linewise: false,
-                    ..
-                }
-            )
+        if self.mode.is_some() {
+            self.set(Some(Mode::Insert));
+        }
     }
 
     pub(crate) const fn captures_escape(&self) -> bool {
-        if !self.enabled {
-            return false;
+        match self.mode {
+            None => false,
+            Some(Mode::Normal) => self.count.is_some() || self.pending.is_some(),
+            Some(_) => true,
         }
-        !matches!(
-            self.state,
-            State::Normal {
-                count: None,
-                pending: NormalPending::None,
+    }
+
+    const fn cancel_pending(&mut self) {
+        self.count = None;
+        self.pending = None;
+        if matches!(self.mode, Some(Mode::Operator(..))) {
+            self.mode = Some(Mode::Normal);
+        }
+    }
+}
+
+pub(crate) fn handle_key(c: &mut Composer, key: KeyEvent) -> Option<ComposerAction> {
+    let mode = c.vim.mode?;
+    let ctrl = key.modifiers.contains(M::CONTROL);
+    let esc = key.code == Esc || (key.code == Char('[') && ctrl);
+    if mode == Mode::Insert {
+        return esc.then(|| {
+            switch_mode(c, false, true);
+            Moved
+        });
+    }
+    Some(step(c, mode, key, ctrl, esc))
+}
+
+fn step(c: &mut Composer, mode: Mode, key: KeyEvent, ctrl: bool, esc: bool) -> ComposerAction {
+    use Mode::{Normal, Operator as Op, Visual};
+    use Operator::*;
+    if esc || (ctrl && matches!(mode, Op(..))) {
+        match mode {
+            Normal if !c.vim.captures_escape() => return Ignored,
+            Visual(_) => switch_mode(c, false, false),
+            _ => c.vim.set(Some(Normal)),
+        }
+        return Moved;
+    }
+    if ctrl {
+        if mode == Normal {
+            c.vim.set(Some(Normal));
+            if key.code == Char('r') {
+                let a = c.redo();
+                clamp_normal_cursor(c);
+                return a;
             }
-        )
-    }
-}
-
-pub(crate) fn handle_key(composer: &mut Composer, key: KeyEvent) -> Option<ComposerAction> {
-    if composer.vim().editor_mode() != EditorMode::Vim {
-        return None;
-    }
-    let state = composer.vim().state;
-    match state {
-        State::Insert => handle_insert(composer, key),
-        State::Normal { count, pending } => Some(handle_normal(composer, key, count, pending)),
-        State::Operator {
-            count,
-            operator,
-            inner_count,
-            pending,
-        } => Some(handle_operator(
-            composer,
-            key,
-            count,
-            operator,
-            inner_count,
-            pending,
-        )),
-        State::Visual {
-            linewise,
-            count,
-            pending,
-        } => Some(handle_visual(composer, key, linewise, count, pending)),
-    }
-}
-
-fn is_escape(key: KeyEvent) -> bool {
-    key.code == KeyCode::Esc
-        || (key.code == KeyCode::Char('[') && key.modifiers.contains(KeyModifiers::CONTROL))
-}
-
-fn handle_insert(composer: &mut Composer, key: KeyEvent) -> Option<ComposerAction> {
-    if is_escape(key) {
-        enter_normal(composer, true);
-        return Some(ComposerAction::Moved);
-    }
-    None
-}
-
-fn enter_normal(composer: &mut Composer, back_step: bool) {
-    composer.clear_selection();
-    composer.end_typing_group();
-    if back_step {
-        let start = composer.line_start_at_cursor();
-        if composer.cursor() > start {
-            let prev = composer.previous_grapheme(composer.cursor());
-            composer.set_cursor(prev);
         }
+        return Ignored;
     }
-    clamp_normal_cursor(composer);
-    composer.vim_mut().state = State::Normal {
-        count: None,
-        pending: NormalPending::None,
-    };
-}
-
-fn enter_insert(composer: &mut Composer) {
-    composer.clear_selection();
-    composer.end_typing_group();
-    composer.vim_mut().state = State::Insert;
-}
-
-fn clamp_normal_cursor(composer: &mut Composer) {
-    let start = composer.line_start_at_cursor();
-    let end = composer.line_end_at_cursor();
-    assert!(start <= end);
-    if end > start && composer.cursor() >= end {
-        let prev = composer.previous_grapheme(end);
-        composer.set_cursor(prev);
-    }
-}
-
-fn push_digit(current: Option<u32>, digit: char) -> Option<u32> {
-    let value = digit.to_digit(10)?;
-    if current.is_none() && value == 0 {
-        return None;
-    }
-    let next = current
-        .unwrap_or(0)
-        .saturating_mul(10)
-        .saturating_add(value)
-        .min(COUNT_MAX);
-    Some(next)
-}
-
-fn handle_normal(
-    composer: &mut Composer,
-    key: KeyEvent,
-    count: Option<u32>,
-    pending: NormalPending,
-) -> ComposerAction {
-    if is_escape(key) {
-        if count.is_some() || pending != NormalPending::None {
-            composer.vim_mut().state = State::Normal {
-                count: None,
-                pending: NormalPending::None,
-            };
-            return ComposerAction::Moved;
+    let alt = key.modifiers.contains(M::ALT);
+    if mode == Normal && (alt || key.code == Enter && key.modifiers.contains(M::SHIFT)) {
+        if key.code != Enter {
+            return Ignored;
         }
-        return ComposerAction::Ignored;
+        switch_mode(c, true, false);
+        c.insert_str("\n");
+        return Edited;
     }
-    let control = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    if control {
-        return handle_normal_control(composer, key.code);
-    }
-    if alt {
-        return match key.code {
-            KeyCode::Enter => {
-                enter_insert(composer);
-                composer.insert_str("\n");
-                ComposerAction::Edited
+    if let Some(pending) = c.vim.pending.take() {
+        let Char(ch) = key.code else {
+            c.vim.cancel_pending();
+            return Ignored;
+        };
+        return match pending {
+            Pending::Replace => {
+                let n = c.vim.count.take().unwrap_or(1);
+                do_repeat(c, Repeat::ReplaceChar(ch, n))
             }
-            _ => ComposerAction::Ignored,
+            Pending::TextObject(around) => {
+                c.vim.cancel_pending();
+                let Some((s, e)) = text_object_range(&c.text, c.cursor, around, ch) else {
+                    return Ignored;
+                };
+                match mode {
+                    Op(op, _) => {
+                        if op == Delete {
+                            c.vim.last_repeat = Some(Repeat::DeleteTextObject(around, ch));
+                        }
+                        apply_op(c, op, (s, e, false))
+                    }
+                    Visual(_) => {
+                        c.anchor = Some(s);
+                        c.set_cursor(if e > s { prev_grapheme(&c.text, e) } else { s });
+                        Moved
+                    }
+                    _ => Ignored,
+                }
+            }
+            Pending::G if ch == 'g' => finish_motion(c, mode, Motion::DocLine(true)),
+            Pending::Find(fwd, till) => {
+                c.vim.last_find = Some((fwd, till, ch));
+                finish_motion(c, mode, Motion::Find(fwd, till, ch))
+            }
+            _ => {
+                c.vim.cancel_pending();
+                Ignored
+            }
         };
     }
-    match pending {
-        NormalPending::Replace => return handle_replace_char(composer, key.code, count),
-        NormalPending::Find(kind) => return handle_normal_find(composer, key.code, kind, count),
-        NormalPending::G => return handle_normal_g(composer, key.code, count),
-        NormalPending::None => {}
-    }
-    match key.code {
-        KeyCode::Enter if shift => {
-            enter_insert(composer);
-            composer.insert_str("\n");
-            ComposerAction::Edited
-        }
-        KeyCode::Enter => composer.submit_draft(),
-        KeyCode::Char(digit @ '0'..='9') => {
-            if let Some(next) = push_digit(count, digit) {
-                composer.vim_mut().state = State::Normal {
-                    count: Some(next),
-                    pending: NormalPending::None,
-                };
-                return ComposerAction::Moved;
-            }
-            apply_normal_motion(composer, Motion::LineStart, None)
-        }
-        code => handle_normal_command(composer, code, count),
-    }
-}
-
-fn handle_normal_control(composer: &mut Composer, code: KeyCode) -> ComposerAction {
-    composer.vim_mut().state = State::Normal {
-        count: None,
-        pending: NormalPending::None,
-    };
-    match code {
-        KeyCode::Char('r') => {
-            let action = composer.redo();
-            clamp_normal_cursor(composer);
-            action
-        }
-        _ => ComposerAction::Ignored,
-    }
-}
-
-fn handle_replace_char(
-    composer: &mut Composer,
-    code: KeyCode,
-    count: Option<u32>,
-) -> ComposerAction {
-    composer.vim_mut().state = State::Normal {
-        count: None,
-        pending: NormalPending::None,
-    };
-    let KeyCode::Char(ch) = code else {
-        return ComposerAction::Ignored;
-    };
-    let repeats = count.unwrap_or(1);
-    composer.vim_mut().last_repeat = Some(RepeatAction::ReplaceChar { ch, count: repeats });
-    replace_chars(composer, ch, repeats)
-}
-
-fn handle_normal_find(
-    composer: &mut Composer,
-    code: KeyCode,
-    kind: FindKind,
-    count: Option<u32>,
-) -> ComposerAction {
-    composer.vim_mut().state = State::Normal {
-        count: None,
-        pending: NormalPending::None,
-    };
-    let KeyCode::Char(ch) = code else {
-        return ComposerAction::Ignored;
-    };
-    composer.vim_mut().last_find = Some((kind, ch));
-    apply_normal_motion(composer, Motion::Find { kind, ch }, count)
-}
-
-fn handle_normal_g(composer: &mut Composer, code: KeyCode, count: Option<u32>) -> ComposerAction {
-    composer.vim_mut().state = State::Normal {
-        count: None,
-        pending: NormalPending::None,
-    };
-    match code {
-        KeyCode::Char('g') => apply_normal_motion(composer, Motion::DocTop, count),
-        _ => ComposerAction::Ignored,
-    }
-}
-
-fn handle_normal_command(
-    composer: &mut Composer,
-    code: KeyCode,
-    count: Option<u32>,
-) -> ComposerAction {
-    let repeats = count.unwrap_or(1);
-    match code {
-        KeyCode::Char('i') => {
-            enter_insert(composer);
-            ComposerAction::Moved
-        }
-        KeyCode::Char('I') => {
-            let target = first_non_blank(composer.text(), composer.line_start_at_cursor());
-            composer.set_cursor(target);
-            enter_insert(composer);
-            ComposerAction::Moved
-        }
-        KeyCode::Char('a') => {
-            let end = composer.line_end_at_cursor();
-            if composer.cursor() < end {
-                let next = composer.next_grapheme(composer.cursor());
-                composer.set_cursor(next);
-            }
-            enter_insert(composer);
-            ComposerAction::Moved
-        }
-        KeyCode::Char('A') => {
-            let end = composer.line_end_at_cursor();
-            composer.set_cursor(end);
-            enter_insert(composer);
-            ComposerAction::Moved
-        }
-        KeyCode::Char('o') => {
-            let end = composer.line_end_at_cursor();
-            composer.set_cursor(end);
-            composer.insert_str("\n");
-            enter_insert(composer);
-            ComposerAction::Edited
-        }
-        KeyCode::Char('O') => {
-            let start = composer.line_start_at_cursor();
-            composer.set_cursor(start);
-            composer.insert_str("\n");
-            composer.set_cursor(start);
-            enter_insert(composer);
-            ComposerAction::Edited
-        }
-        KeyCode::Char('v') => enter_visual(composer, false),
-        KeyCode::Char('V') => enter_visual(composer, true),
-        KeyCode::Char('g') => {
-            composer.vim_mut().state = State::Normal {
-                count,
-                pending: NormalPending::G,
+    match (mode, key.code) {
+        (Normal, Enter) => c.enter(),
+        (Normal, Char(ch @ ('i' | 'I' | 'a' | 'A' | 'o' | 'O'))) => {
+            let (ls, le) = line_bounds(&c.text, c.cursor);
+            let nl = matches!(ch, 'o' | 'O');
+            let pos = match ch {
+                'i' => c.cursor,
+                'I' => first_non_blank(&c.text, ls),
+                'a' => step_graphemes(&c.text, c.cursor, true, 1).0,
+                'A' | 'o' => le,
+                _ => ls,
             };
-            ComposerAction::Moved
-        }
-        KeyCode::Char('r') => {
-            composer.vim_mut().state = State::Normal {
-                count,
-                pending: NormalPending::Replace,
-            };
-            ComposerAction::Moved
-        }
-        KeyCode::Char(ch @ ('f' | 'F' | 't' | 'T')) => {
-            composer.vim_mut().state = State::Normal {
-                count,
-                pending: NormalPending::Find(find_kind(ch)),
-            };
-            ComposerAction::Moved
-        }
-        KeyCode::Char(ch @ ('d' | 'c' | 'y')) => {
-            composer.vim_mut().state = State::Operator {
-                count,
-                operator: operator_of(ch),
-                inner_count: None,
-                pending: MotionPending::None,
-            };
-            ComposerAction::Moved
-        }
-        _ => handle_normal_edit_or_motion(composer, code, count, repeats),
-    }
-}
-
-fn handle_normal_edit_or_motion(
-    composer: &mut Composer,
-    code: KeyCode,
-    count: Option<u32>,
-    repeats: u32,
-) -> ComposerAction {
-    composer.vim_mut().state = State::Normal {
-        count: None,
-        pending: NormalPending::None,
-    };
-    match code {
-        KeyCode::Char('x') => {
-            composer.vim_mut().last_repeat = Some(RepeatAction::DeleteChar {
-                forward: true,
-                count: repeats,
-            });
-            delete_chars(composer, true, repeats)
-        }
-        KeyCode::Char('X') => {
-            composer.vim_mut().last_repeat = Some(RepeatAction::DeleteChar {
-                forward: false,
-                count: repeats,
-            });
-            delete_chars(composer, false, repeats)
-        }
-        KeyCode::Char('s') => {
-            let action = delete_chars(composer, true, repeats);
-            enter_insert(composer);
-            action
-        }
-        KeyCode::Char('S') => {
-            let span = line_span(composer.text(), composer.cursor(), repeats);
-            apply_operator_span(composer, Operator::Change, span)
-        }
-        KeyCode::Char('D') => {
-            composer.vim_mut().last_repeat = Some(RepeatAction::DeleteToLineEnd);
-            delete_to_line_end(composer, Operator::Delete)
-        }
-        KeyCode::Char('C') => delete_to_line_end(composer, Operator::Change),
-        KeyCode::Char('Y') => delete_to_line_end(composer, Operator::Yank),
-        KeyCode::Char('~') => {
-            composer.vim_mut().last_repeat = Some(RepeatAction::ToggleCase { count: repeats });
-            toggle_case(composer, repeats)
-        }
-        KeyCode::Char('J') => {
-            composer.vim_mut().last_repeat = Some(RepeatAction::JoinLines { count: repeats });
-            join_lines(composer, repeats)
-        }
-        KeyCode::Char('p') => {
-            composer.vim_mut().last_repeat = Some(RepeatAction::Put { after: true });
-            put_register(composer, true)
-        }
-        KeyCode::Char('P') => {
-            composer.vim_mut().last_repeat = Some(RepeatAction::Put { after: false });
-            put_register(composer, false)
-        }
-        KeyCode::Char('u') => {
-            let action = composer.undo();
-            clamp_normal_cursor(composer);
-            action
-        }
-        KeyCode::Char('.') => repeat_last(composer),
-        KeyCode::Char(';') => repeat_find(composer, false, count),
-        KeyCode::Char(',') => repeat_find(composer, true, count),
-        _ => match simple_motion(code) {
-            Some(motion) => apply_normal_motion(composer, motion, count),
-            None => ComposerAction::Ignored,
-        },
-    }
-}
-
-fn handle_operator(
-    composer: &mut Composer,
-    key: KeyEvent,
-    count: Option<u32>,
-    operator: Operator,
-    inner_count: Option<u32>,
-    pending: MotionPending,
-) -> ComposerAction {
-    if is_escape(key) || key.modifiers.contains(KeyModifiers::CONTROL) {
-        composer.vim_mut().state = State::Normal {
-            count: None,
-            pending: NormalPending::None,
-        };
-        return ComposerAction::Moved;
-    }
-    let total = combine_counts(count, inner_count);
-    match pending {
-        MotionPending::TextObject(scope) => {
-            composer.vim_mut().state = State::Normal {
-                count: None,
-                pending: NormalPending::None,
-            };
-            let KeyCode::Char(object) = key.code else {
-                return ComposerAction::Ignored;
-            };
-            return apply_text_object_operator(composer, operator, scope, object);
-        }
-        MotionPending::Find(kind) => {
-            composer.vim_mut().state = State::Normal {
-                count: None,
-                pending: NormalPending::None,
-            };
-            let KeyCode::Char(ch) = key.code else {
-                return ComposerAction::Ignored;
-            };
-            composer.vim_mut().last_find = Some((kind, ch));
-            let motion = Motion::Find { kind, ch };
-            return apply_motion_operator(composer, operator, motion, total);
-        }
-        MotionPending::G => {
-            composer.vim_mut().state = State::Normal {
-                count: None,
-                pending: NormalPending::None,
-            };
-            return match key.code {
-                KeyCode::Char('g') => {
-                    apply_motion_operator(composer, operator, Motion::DocTop, total)
+            c.set_cursor(pos);
+            if nl {
+                c.insert_str("\n");
+                if ch == 'O' {
+                    c.set_cursor(pos);
                 }
-                _ => ComposerAction::Ignored,
-            };
-        }
-        MotionPending::None => {}
-    }
-    match key.code {
-        KeyCode::Char(digit @ '0'..='9') => {
-            if let Some(next) = push_digit(inner_count, digit) {
-                composer.vim_mut().state = State::Operator {
-                    count,
-                    operator,
-                    inner_count: Some(next),
-                    pending: MotionPending::None,
-                };
-                return ComposerAction::Moved;
             }
-            apply_motion_operator(composer, operator, Motion::LineStart, total)
+            switch_mode(c, true, false);
+            if nl { Edited } else { Moved }
         }
-        KeyCode::Char('i') => {
-            composer.vim_mut().state = State::Operator {
-                count,
-                operator,
-                inner_count,
-                pending: MotionPending::TextObject(Scope::Inner),
-            };
-            ComposerAction::Moved
-        }
-        KeyCode::Char('a') => {
-            composer.vim_mut().state = State::Operator {
-                count,
-                operator,
-                inner_count,
-                pending: MotionPending::TextObject(Scope::Around),
-            };
-            ComposerAction::Moved
-        }
-        KeyCode::Char('g') => {
-            composer.vim_mut().state = State::Operator {
-                count,
-                operator,
-                inner_count,
-                pending: MotionPending::G,
-            };
-            ComposerAction::Moved
-        }
-        KeyCode::Char(ch @ ('f' | 'F' | 't' | 'T')) => {
-            composer.vim_mut().state = State::Operator {
-                count,
-                operator,
-                inner_count,
-                pending: MotionPending::Find(find_kind(ch)),
-            };
-            ComposerAction::Moved
-        }
-        KeyCode::Char(ch) if matches_operator(operator, ch) => {
-            let lines = total.unwrap_or(1);
-            if operator == Operator::Delete {
-                composer.vim_mut().last_repeat = Some(RepeatAction::DeleteLines { count: lines });
-            }
-            let span = line_span(composer.text(), composer.cursor(), lines);
-            apply_operator_span(composer, operator, span)
-        }
-        KeyCode::Char(';') => apply_find_operator(composer, operator, false, total),
-        KeyCode::Char(',') => apply_find_operator(composer, operator, true, total),
-        code => match simple_motion(code) {
-            Some(motion) => apply_motion_operator(composer, operator, motion, total),
-            None => {
-                composer.vim_mut().state = State::Normal {
-                    count: None,
-                    pending: NormalPending::None,
-                };
-                ComposerAction::Ignored
-            }
-        },
-    }
-}
-
-fn enter_visual(composer: &mut Composer, linewise: bool) -> ComposerAction {
-    let cursor = composer.cursor();
-    composer.set_anchor(Some(cursor));
-    composer.vim_mut().state = State::Visual {
-        linewise,
-        count: None,
-        pending: MotionPending::None,
-    };
-    ComposerAction::Moved
-}
-
-fn handle_visual(
-    composer: &mut Composer,
-    key: KeyEvent,
-    linewise: bool,
-    count: Option<u32>,
-    pending: MotionPending,
-) -> ComposerAction {
-    if is_escape(key) {
-        enter_normal(composer, false);
-        return ComposerAction::Moved;
-    }
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        return ComposerAction::Ignored;
-    }
-    match pending {
-        MotionPending::TextObject(scope) => {
-            composer.vim_mut().state = State::Visual {
-                linewise,
-                count: None,
-                pending: MotionPending::None,
-            };
-            let KeyCode::Char(object) = key.code else {
-                return ComposerAction::Ignored;
-            };
-            return select_text_object(composer, scope, object);
-        }
-        MotionPending::Find(kind) => {
-            composer.vim_mut().state = State::Visual {
-                linewise,
-                count: None,
-                pending: MotionPending::None,
-            };
-            let KeyCode::Char(ch) = key.code else {
-                return ComposerAction::Ignored;
-            };
-            composer.vim_mut().last_find = Some((kind, ch));
-            return apply_visual_motion(composer, Motion::Find { kind, ch }, linewise, count);
-        }
-        MotionPending::G => {
-            composer.vim_mut().state = State::Visual {
-                linewise,
-                count: None,
-                pending: MotionPending::None,
-            };
-            return match key.code {
-                KeyCode::Char('g') => {
-                    apply_visual_motion(composer, Motion::DocTop, linewise, count)
+        (Normal | Visual(_), Char(ch @ ('v' | 'V'))) => {
+            let want = ch == 'V';
+            if mode == Visual(want) {
+                switch_mode(c, false, false);
+            } else {
+                if mode == Normal {
+                    c.anchor = Some(c.cursor);
                 }
-                _ => ComposerAction::Ignored,
-            };
-        }
-        MotionPending::None => {}
-    }
-    match key.code {
-        KeyCode::Char('v') if !linewise => {
-            enter_normal(composer, false);
-            ComposerAction::Moved
-        }
-        KeyCode::Char('v') => {
-            composer.vim_mut().state = State::Visual {
-                linewise: false,
-                count: None,
-                pending: MotionPending::None,
-            };
-            ComposerAction::Moved
-        }
-        KeyCode::Char('V') if linewise => {
-            enter_normal(composer, false);
-            ComposerAction::Moved
-        }
-        KeyCode::Char('V') => {
-            composer.vim_mut().state = State::Visual {
-                linewise: true,
-                count: None,
-                pending: MotionPending::None,
-            };
-            ComposerAction::Moved
-        }
-        KeyCode::Char('o') => {
-            if let Some(anchor) = composer.anchor() {
-                let cursor = composer.cursor();
-                composer.set_anchor(Some(cursor));
-                composer.set_cursor(anchor);
+                c.vim.set(Some(Visual(want)));
             }
-            ComposerAction::Moved
+            Moved
         }
-        KeyCode::Char(digit @ '0'..='9') => {
-            if let Some(next) = push_digit(count, digit) {
-                composer.vim_mut().state = State::Visual {
-                    linewise,
-                    count: Some(next),
-                    pending: MotionPending::None,
-                };
-                return ComposerAction::Moved;
+        (Normal, Char('r')) => {
+            c.vim.pending = Some(Pending::Replace);
+            Moved
+        }
+        (Normal, Char(ch)) if op_of(ch).is_some() => {
+            let outer = c.vim.count.take();
+            c.vim.mode = Some(Op(op_of(ch).unwrap(), outer));
+            Moved
+        }
+        (Op(op, outer), Char(ch)) if op_of(ch) == Some(op) => {
+            let lines = mul_count(outer, c.vim.count.take()).unwrap_or(1);
+            if op == Delete {
+                c.vim.last_repeat = Some(Repeat::DeleteLines(lines));
             }
-            apply_visual_motion(composer, Motion::LineStart, linewise, None)
+            apply_op(c, op, line_span(&c.text, c.cursor, lines))
         }
-        KeyCode::Char('i') => {
-            composer.vim_mut().state = State::Visual {
-                linewise,
-                count,
-                pending: MotionPending::TextObject(Scope::Inner),
+        (Visual(_), Char('o')) => {
+            if let Some(a) = c.anchor.replace(c.cursor) {
+                c.set_cursor(a);
+            }
+            Moved
+        }
+        (Visual(lw), Char(ch @ ('d' | 'x' | 'c' | 's' | 'y'))) => {
+            let op = match ch {
+                'd' | 'x' => Delete,
+                'c' | 's' => Change,
+                _ => Yank,
             };
-            ComposerAction::Moved
-        }
-        KeyCode::Char('a') => {
-            composer.vim_mut().state = State::Visual {
-                linewise,
-                count,
-                pending: MotionPending::TextObject(Scope::Around),
+            let Some((s, e)) = visual_span(c, lw) else {
+                switch_mode(c, false, false);
+                return Ignored;
             };
-            ComposerAction::Moved
+            c.clear_selection();
+            apply_op(c, op, (s, e, lw))
         }
-        KeyCode::Char('g') => {
-            composer.vim_mut().state = State::Visual {
-                linewise,
-                count,
-                pending: MotionPending::G,
-            };
-            ComposerAction::Moved
+        (_, Char(d @ '0'..='9')) => {
+            let n = c.vim.count.unwrap_or(0);
+            if n > 0 || d != '0' {
+                c.vim.count = Some((n * 10 + (d as u32 - b'0' as u32)).min(COUNT_MAX));
+                Moved
+            } else {
+                finish_motion(c, mode, Motion::LineStart)
+            }
         }
-        KeyCode::Char(ch @ ('f' | 'F' | 't' | 'T')) => {
-            composer.vim_mut().state = State::Visual {
-                linewise,
-                count,
-                pending: MotionPending::Find(find_kind(ch)),
-            };
-            ComposerAction::Moved
+        (Op(..) | Visual(_), Char(ch @ ('i' | 'a'))) => {
+            c.vim.pending = Some(Pending::TextObject(ch == 'a'));
+            Moved
         }
-        KeyCode::Char('d' | 'x') => apply_visual_operator(composer, Operator::Delete, linewise),
-        KeyCode::Char('c' | 's') => apply_visual_operator(composer, Operator::Change, linewise),
-        KeyCode::Char('y') => apply_visual_operator(composer, Operator::Yank, linewise),
-        KeyCode::Char(';') => repeat_visual_find(composer, false, linewise, count),
-        KeyCode::Char(',') => repeat_visual_find(composer, true, linewise, count),
-        code => match simple_motion(code) {
-            Some(motion) => apply_visual_motion(composer, motion, linewise, count),
-            None => ComposerAction::Ignored,
-        },
+        (_, Char('g')) => {
+            c.vim.pending = Some(Pending::G);
+            Moved
+        }
+        (_, Char(ch @ ('f' | 'F' | 't' | 'T'))) => {
+            c.vim.pending = Some(Pending::Find(
+                matches!(ch, 'f' | 't'),
+                matches!(ch, 't' | 'T'),
+            ));
+            Moved
+        }
+        (_, Char(ch @ (';' | ','))) => {
+            if let Some((fwd, till, target)) = c.vim.last_find {
+                finish_motion(c, mode, Motion::Find(fwd ^ (ch == ','), till, target))
+            } else {
+                if !matches!(mode, Visual(_)) {
+                    c.vim.set(Some(Normal));
+                }
+                Ignored
+            }
+        }
+        (_, code) if simple_motion(code).is_some() => {
+            finish_motion(c, mode, simple_motion(code).unwrap())
+        }
+        (Normal, code) => {
+            let n = c.vim.count.take().unwrap_or(1);
+            match code {
+                Char(ch @ ('x' | 'X')) => do_repeat(c, Repeat::DeleteChar(ch == 'x', n)),
+                Char('s') => {
+                    let a = run_repeat(c, Repeat::DeleteChar(true, n));
+                    switch_mode(c, true, false);
+                    a
+                }
+                Char('S') => apply_op(c, Change, line_span(&c.text, c.cursor, n)),
+                Char(ch @ ('D' | 'C' | 'Y')) => {
+                    let op = match ch {
+                        'D' => Delete,
+                        'C' => Change,
+                        _ => Yank,
+                    };
+                    motion_op(c, op, Motion::LineEnd, Some(1))
+                }
+                Char('~') => do_repeat(c, Repeat::ToggleCase(n)),
+                Char('J') => do_repeat(c, Repeat::JoinLines(n)),
+                Char(ch @ ('p' | 'P')) => do_repeat(c, Repeat::Put(ch == 'p')),
+                Char('u') => {
+                    let a = c.undo();
+                    clamp_normal_cursor(c);
+                    a
+                }
+                Char('.') => c.vim.last_repeat.map_or(Ignored, |a| run_repeat(c, a)),
+                _ => Ignored,
+            }
+        }
+        (Op(..), _) => {
+            c.vim.set(Some(Normal));
+            Ignored
+        }
+        _ => Ignored,
     }
 }
 
-fn find_kind(ch: char) -> FindKind {
-    match ch {
-        'f' => FindKind::Forward,
-        'F' => FindKind::Backward,
-        't' => FindKind::TillForward,
-        'T' => FindKind::TillBackward,
-        _ => unreachable!(),
+fn switch_mode(c: &mut Composer, insert: bool, back_step: bool) {
+    c.clear_selection();
+    c.end_typing();
+    if insert {
+        c.vim.reset_to_insert();
+        return;
+    }
+    if back_step && c.cursor > line_start_at(&c.text, c.cursor) {
+        c.set_cursor(prev_grapheme(&c.text, c.cursor));
+    }
+    clamp_normal_cursor(c);
+    c.vim.set(Some(Mode::Normal));
+}
+
+fn clamp_normal_cursor(c: &mut Composer) {
+    let (s, e) = line_bounds(&c.text, c.cursor);
+    if e > s && c.cursor >= e {
+        c.set_cursor(prev_grapheme(&c.text, e));
     }
 }
 
-fn operator_of(ch: char) -> Operator {
-    match ch {
-        'd' => Operator::Delete,
-        'c' => Operator::Change,
-        'y' => Operator::Yank,
-        _ => unreachable!(),
-    }
-}
-
-const fn matches_operator(operator: Operator, ch: char) -> bool {
-    matches!(
-        (operator, ch),
-        (Operator::Delete, 'd') | (Operator::Change, 'c') | (Operator::Yank, 'y')
-    )
-}
-
-fn combine_counts(first: Option<u32>, second: Option<u32>) -> Option<u32> {
-    match (first, second) {
-        (Some(a), Some(b)) => Some(a.saturating_mul(b).min(COUNT_MAX)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+fn mul_count(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.saturating_mul(y).min(COUNT_MAX)),
+        (x, y) => x.or(y),
     }
 }
 
 const fn simple_motion(code: KeyCode) -> Option<Motion> {
+    use Motion::*;
     match code {
-        KeyCode::Char('h') | KeyCode::Left => Some(Motion::Left),
-        KeyCode::Char('l') | KeyCode::Right => Some(Motion::Right),
-        KeyCode::Char('k') | KeyCode::Up => Some(Motion::Up),
-        KeyCode::Char('j') | KeyCode::Down => Some(Motion::Down),
-        KeyCode::Char('^') => Some(Motion::FirstNonBlank),
-        KeyCode::Char('$') | KeyCode::End => Some(Motion::LineEnd),
-        KeyCode::Home => Some(Motion::LineStart),
-        KeyCode::Char('w') => Some(Motion::WordForward { big: false }),
-        KeyCode::Char('W') => Some(Motion::WordForward { big: true }),
-        KeyCode::Char('b') => Some(Motion::WordBackward { big: false }),
-        KeyCode::Char('B') => Some(Motion::WordBackward { big: true }),
-        KeyCode::Char('e') => Some(Motion::WordEnd { big: false }),
-        KeyCode::Char('E') => Some(Motion::WordEnd { big: true }),
-        KeyCode::Char('G') => Some(Motion::DocBottom),
-        KeyCode::Char('{') => Some(Motion::ParagraphUp),
-        KeyCode::Char('}') => Some(Motion::ParagraphDown),
-        KeyCode::Char('%') => Some(Motion::MatchBracket),
+        Char('h') | Left => Some(Horiz(false)),
+        Char('l') | Right => Some(Horiz(true)),
+        Char('k') | Up => Some(Vert(true)),
+        Char('j') | Down => Some(Vert(false)),
+        Char('^') => Some(FirstNonBlank),
+        Char('$') | End => Some(LineEnd),
+        Home => Some(LineStart),
+        Char('w') => Some(Word(0, false)),
+        Char('W') => Some(Word(0, true)),
+        Char('b') => Some(Word(1, false)),
+        Char('B') => Some(Word(1, true)),
+        Char('e') => Some(Word(2, false)),
+        Char('E') => Some(Word(2, true)),
+        Char('G') => Some(DocLine(false)),
+        Char('{') => Some(Para(true)),
+        Char('}') => Some(Para(false)),
+        Char('%') => Some(MatchBracket),
         _ => None,
     }
 }
 
-fn repeat_find(composer: &mut Composer, reverse: bool, count: Option<u32>) -> ComposerAction {
-    let Some((kind, ch)) = composer.vim().last_find else {
-        return ComposerAction::Ignored;
-    };
-    let kind = if reverse { kind.reversed() } else { kind };
-    apply_normal_motion(composer, Motion::Find { kind, ch }, count)
-}
-
-fn repeat_visual_find(
-    composer: &mut Composer,
-    reverse: bool,
-    linewise: bool,
-    count: Option<u32>,
-) -> ComposerAction {
-    let Some((kind, ch)) = composer.vim().last_find else {
-        return ComposerAction::Ignored;
-    };
-    let kind = if reverse { kind.reversed() } else { kind };
-    apply_visual_motion(composer, Motion::Find { kind, ch }, linewise, count)
-}
-
-fn apply_find_operator(
-    composer: &mut Composer,
-    operator: Operator,
-    reverse: bool,
-    count: Option<u32>,
-) -> ComposerAction {
-    let Some((kind, ch)) = composer.vim().last_find else {
-        composer.vim_mut().state = State::Normal {
-            count: None,
-            pending: NormalPending::None,
-        };
-        return ComposerAction::Ignored;
-    };
-    let kind = if reverse { kind.reversed() } else { kind };
-    apply_motion_operator(composer, operator, Motion::Find { kind, ch }, count)
-}
-
-fn apply_normal_motion(
-    composer: &mut Composer,
-    motion: Motion,
-    count: Option<u32>,
-) -> ComposerAction {
-    composer.vim_mut().state = State::Normal {
-        count: None,
-        pending: NormalPending::None,
-    };
-    if let Some(target) = resolve_motion(composer, motion, count, false) {
-        composer.set_cursor(target);
-        if !matches!(motion, Motion::Up | Motion::Down) {
-            composer.clear_preferred_column();
+fn finish_motion(c: &mut Composer, mode: Mode, m: Motion) -> ComposerAction {
+    let count = c.vim.count.take();
+    match mode {
+        Mode::Operator(op, outer) => {
+            c.vim.mode = Some(Mode::Normal);
+            motion_op(c, op, m, mul_count(outer, count))
         }
-        clamp_normal_cursor(composer);
-        ComposerAction::Moved
-    } else {
-        ComposerAction::Ignored
-    }
-}
-
-fn apply_visual_motion(
-    composer: &mut Composer,
-    motion: Motion,
-    linewise: bool,
-    count: Option<u32>,
-) -> ComposerAction {
-    composer.vim_mut().state = State::Visual {
-        linewise,
-        count: None,
-        pending: MotionPending::None,
-    };
-    if let Some(target) = resolve_motion(composer, motion, count, false) {
-        composer.set_cursor(target);
-        if !matches!(motion, Motion::Up | Motion::Down) {
-            composer.clear_preferred_column();
+        Mode::Normal | Mode::Visual(_) => {
+            let Some(target) = resolve_motion(c, m, count, false) else {
+                return Ignored;
+            };
+            c.set_cursor(target);
+            if !matches!(m, Motion::Vert(_)) {
+                c.preferred_column = None;
+            }
+            clamp_normal_cursor(c);
+            Moved
         }
-        clamp_normal_cursor(composer);
-        ComposerAction::Moved
+        Mode::Insert => Ignored,
+    }
+}
+
+fn motion_op(c: &mut Composer, op: Operator, m: Motion, count: Option<u32>) -> ComposerAction {
+    use Motion::*;
+    let start = c.cursor;
+    let Some(target) = resolve_motion(c, m, count, op == Operator::Change) else {
+        return Ignored;
+    };
+    let (lo, mut hi) = (start.min(target), start.max(target));
+    let span = if matches!(m, Vert(_) | DocLine(_) | Para(_)) {
+        (line_start_at(&c.text, lo), line_end_at(&c.text, hi), true)
     } else {
-        ComposerAction::Ignored
+        if matches!(m, LineEnd | Word(2, _) | MatchBracket | Find(true, _, _))
+            && c.text.as_bytes().get(hi).is_some_and(|&b| b != b'\n')
+        {
+            hi = next_grapheme(&c.text, hi);
+        }
+        (lo, hi, false)
+    };
+    if op == Operator::Delete {
+        c.vim.last_repeat = Some(Repeat::DeleteMotion(m, count.unwrap_or(1)));
     }
+    apply_op(c, op, span)
 }
 
-fn apply_motion_operator(
-    composer: &mut Composer,
-    operator: Operator,
-    motion: Motion,
-    count: Option<u32>,
-) -> ComposerAction {
-    composer.vim_mut().state = State::Normal {
-        count: None,
-        pending: NormalPending::None,
-    };
-    let repeats = count.unwrap_or(1);
-    let Some(span) = motion_span(composer, motion, count, operator == Operator::Change) else {
-        return ComposerAction::Ignored;
-    };
-    if operator == Operator::Delete {
-        composer.vim_mut().last_repeat = Some(RepeatAction::OperatorMotion {
-            operator,
-            motion,
-            count: repeats,
-        });
+pub(crate) fn visual_span(c: &Composer, lw: bool) -> Option<(usize, usize)> {
+    let a = c.anchor?;
+    let (lo, hi) = (a.min(c.cursor), a.max(c.cursor));
+    if lw {
+        return Some((line_start_at(&c.text, lo), line_end_at(&c.text, hi)));
     }
-    apply_operator_span(composer, operator, span)
-}
-
-fn apply_text_object_operator(
-    composer: &mut Composer,
-    operator: Operator,
-    scope: Scope,
-    object: char,
-) -> ComposerAction {
-    let Some((start, end)) = text_object_range(composer.text(), composer.cursor(), scope, object)
-    else {
-        return ComposerAction::Ignored;
-    };
-    if operator == Operator::Delete {
-        composer.vim_mut().last_repeat = Some(RepeatAction::OperatorTextObject {
-            operator,
-            scope,
-            object,
-        });
-    }
-    apply_operator_span(
-        composer,
-        operator,
-        Span {
-            start,
-            end,
-            linewise: false,
-        },
-    )
-}
-
-fn select_text_object(composer: &mut Composer, scope: Scope, object: char) -> ComposerAction {
-    let Some((start, end)) = text_object_range(composer.text(), composer.cursor(), scope, object)
-    else {
-        return ComposerAction::Ignored;
-    };
-    composer.set_anchor(Some(start));
-    let cursor = if end > start {
-        composer.previous_grapheme(end)
-    } else {
-        start
-    };
-    composer.set_cursor(cursor);
-    ComposerAction::Moved
-}
-
-fn apply_visual_operator(
-    composer: &mut Composer,
-    operator: Operator,
-    linewise: bool,
-) -> ComposerAction {
-    let Some((start, end)) = visual_span(composer, linewise) else {
-        enter_normal(composer, false);
-        return ComposerAction::Ignored;
-    };
-    composer.clear_selection();
-    apply_operator_span(
-        composer,
-        operator,
-        Span {
-            start,
-            end,
-            linewise,
-        },
-    )
-}
-
-pub(crate) fn visual_span(composer: &Composer, linewise: bool) -> Option<(usize, usize)> {
-    let anchor = composer.anchor()?;
-    let cursor = composer.cursor();
-    let (lo, hi) = if anchor <= cursor {
-        (anchor, cursor)
-    } else {
-        (cursor, anchor)
-    };
-    let text = composer.text();
-    if linewise {
-        let start = line_start_at(text, lo);
-        let end = line_end_at(text, hi);
-        return Some((start, end));
-    }
-    if text.is_empty() {
+    if c.text.is_empty() {
         return None;
     }
-    let end = if hi < text.len() && text.as_bytes()[hi] != b'\n' {
-        composer.next_grapheme(hi)
+    let e = if c.text.as_bytes().get(hi).is_some_and(|&x| x != b'\n') {
+        next_grapheme(&c.text, hi)
     } else {
         hi
     };
-    Some((lo, end))
+    Some((lo, e))
 }
 
-fn apply_operator_span(composer: &mut Composer, operator: Operator, span: Span) -> ComposerAction {
-    assert!(span.start <= span.end);
-    assert!(span.end <= composer.text().len());
-    match operator {
-        Operator::Yank => {
-            composer.set_killed(composer.text()[span.start..span.end].to_owned());
-            composer.vim_mut().register_linewise = span.linewise;
-            composer.set_cursor(span.start);
-            enter_normal(composer, false);
-            ComposerAction::Moved
-        }
-        Operator::Delete => {
-            let (start, end) = expand_linewise_delete(composer.text(), span);
-            composer.set_killed(composer.text()[span.start..span.end].to_owned());
-            composer.vim_mut().register_linewise = span.linewise;
-            if start < end {
-                composer.replace_range_edit(start, end, "");
-            }
-            enter_normal(composer, false);
-            ComposerAction::Edited
-        }
-        Operator::Change => {
-            composer.set_killed(composer.text()[span.start..span.end].to_owned());
-            composer.vim_mut().register_linewise = span.linewise;
-            if span.start < span.end {
-                composer.replace_range_edit(span.start, span.end, "");
-            } else {
-                composer.set_cursor(span.start);
-            }
-            enter_insert(composer);
-            ComposerAction::Edited
-        }
+fn apply_op(c: &mut Composer, op: Operator, (s, e, lw): (usize, usize, bool)) -> ComposerAction {
+    use Operator::*;
+    assert!(s <= e && e <= c.text.len());
+    c.killed = c.text[s..e].to_owned();
+    c.vim.register_linewise = lw;
+    if op == Yank {
+        c.set_cursor(s);
+        switch_mode(c, false, false);
+        return Moved;
     }
-}
-
-const fn expand_linewise_delete(text: &str, span: Span) -> (usize, usize) {
-    if !span.linewise {
-        return (span.start, span.end);
-    }
-    if span.end < text.len() && text.as_bytes()[span.end] == b'\n' {
-        (span.start, span.end + 1)
-    } else if span.start > 0 && text.as_bytes()[span.start - 1] == b'\n' {
-        (span.start - 1, span.end)
-    } else {
-        (span.start, span.end)
-    }
-}
-
-fn delete_chars(composer: &mut Composer, forward: bool, count: u32) -> ComposerAction {
-    let line_start = composer.line_start_at_cursor();
-    let line_end = composer.line_end_at_cursor();
-    let cursor = composer.cursor();
-    let (start, end) = if forward {
-        let mut end = cursor;
-        for _ in 0..count {
-            if end >= line_end {
-                break;
-            }
-            end = composer.next_grapheme(end);
-        }
-        (cursor, end)
-    } else {
-        let mut start = cursor;
-        for _ in 0..count {
-            if start <= line_start {
-                break;
-            }
-            start = composer.previous_grapheme(start);
-        }
-        (start, cursor)
+    let (ds, de) = match (op == Delete && lw, c.text.as_bytes().get(e), s > 0) {
+        (true, Some(&b'\n'), _) => (s, e + 1),
+        (true, _, true) if c.text.as_bytes()[s - 1] == b'\n' => (s - 1, e),
+        _ => (s, e),
     };
-    if start == end {
-        return ComposerAction::Ignored;
+    if ds < de {
+        c.replace(ds, de, "", false);
+    } else if op == Change {
+        c.set_cursor(s);
     }
-    composer.set_killed(composer.text()[start..end].to_owned());
-    composer.vim_mut().register_linewise = false;
-    composer.replace_range_edit(start, end, "");
-    clamp_normal_cursor(composer);
-    ComposerAction::Edited
+    switch_mode(c, op == Change, false);
+    Edited
 }
 
-fn delete_to_line_end(composer: &mut Composer, operator: Operator) -> ComposerAction {
-    let start = composer.cursor();
-    let end = composer.line_end_at_cursor();
-    apply_operator_span(
-        composer,
-        operator,
-        Span {
-            start,
-            end,
-            linewise: false,
-        },
-    )
+fn do_repeat(c: &mut Composer, action: Repeat) -> ComposerAction {
+    c.vim.last_repeat = Some(action);
+    run_repeat(c, action)
 }
 
-fn replace_chars(composer: &mut Composer, ch: char, count: u32) -> ComposerAction {
-    let line_end = composer.line_end_at_cursor();
-    let start = composer.cursor();
-    let mut end = start;
-    let mut matched = 0;
-    for _ in 0..count {
-        if end >= line_end {
-            break;
-        }
-        end = composer.next_grapheme(end);
-        matched += 1;
-    }
-    if matched < count || start == end {
-        return ComposerAction::Ignored;
-    }
-    let replacement: String = std::iter::repeat_n(ch, matched as usize).collect();
-    composer.replace_range_edit(start, end, &replacement);
-    let last = composer.previous_grapheme(composer.cursor());
-    composer.set_cursor(last);
-    clamp_normal_cursor(composer);
-    ComposerAction::Edited
-}
-
-fn toggle_case(composer: &mut Composer, count: u32) -> ComposerAction {
-    let line_end = composer.line_end_at_cursor();
-    let start = composer.cursor();
-    let mut end = start;
-    for _ in 0..count {
-        if end >= line_end {
-            break;
-        }
-        end = composer.next_grapheme(end);
-    }
-    if start == end {
-        return ComposerAction::Ignored;
-    }
-    let flipped: String = composer.text()[start..end]
-        .chars()
-        .flat_map(|ch| {
-            if ch.is_lowercase() {
-                ch.to_uppercase().collect::<Vec<_>>()
-            } else if ch.is_uppercase() {
-                ch.to_lowercase().collect::<Vec<_>>()
-            } else {
-                vec![ch]
-            }
-        })
-        .collect();
-    composer.replace_range_edit(start, end, &flipped);
-    clamp_normal_cursor(composer);
-    ComposerAction::Edited
-}
-
-fn join_lines(composer: &mut Composer, count: u32) -> ComposerAction {
-    let joins = count.max(1);
-    let mut changed = false;
-    for _ in 0..joins {
-        let end = composer.line_end_at_cursor();
-        if end >= composer.text().len() {
-            break;
-        }
-        let next_start = end + 1;
-        let next_non_blank = first_non_blank(composer.text(), next_start);
-        let separator = if end > composer.line_start_at_cursor()
-            && !composer.text()[..end].ends_with(' ')
-            && next_non_blank < composer.text().len()
-            && composer.text().as_bytes()[next_non_blank] != b'\n'
-        {
-            " "
-        } else {
-            ""
-        };
-        composer.replace_range_edit(end, next_non_blank, separator);
-        composer.set_cursor(end);
-        changed = true;
-    }
-    if changed {
-        clamp_normal_cursor(composer);
-        ComposerAction::Edited
-    } else {
-        ComposerAction::Ignored
-    }
-}
-
-fn put_register(composer: &mut Composer, after: bool) -> ComposerAction {
-    let text = composer.killed().to_owned();
-    if text.is_empty() {
-        return ComposerAction::Ignored;
-    }
-    let linewise = composer.vim().register_linewise;
-    if linewise {
-        if after {
-            let end = composer.line_end_at_cursor();
-            let inserted = format!("\n{text}");
-            composer.replace_range_edit(end, end, &inserted);
-            composer.set_cursor(first_non_blank(composer.text(), end + 1));
-        } else {
-            let start = composer.line_start_at_cursor();
-            let inserted = format!("{text}\n");
-            composer.replace_range_edit(start, start, &inserted);
-            composer.set_cursor(first_non_blank(composer.text(), start));
-        }
-        clamp_normal_cursor(composer);
-        return ComposerAction::Edited;
-    }
-    let insert_at = if after && composer.cursor() < composer.line_end_at_cursor() {
-        composer.next_grapheme(composer.cursor())
-    } else {
-        composer.cursor()
-    };
-    composer.replace_range_edit(insert_at, insert_at, &text);
-    let end = composer.cursor();
-    if end > insert_at {
-        composer.set_cursor(composer.previous_grapheme(end));
-    }
-    clamp_normal_cursor(composer);
-    ComposerAction::Edited
-}
-
-fn repeat_last(composer: &mut Composer) -> ComposerAction {
-    let Some(action) = composer.vim().last_repeat else {
-        return ComposerAction::Ignored;
-    };
+fn run_repeat(c: &mut Composer, action: Repeat) -> ComposerAction {
     match action {
-        RepeatAction::DeleteChar { forward, count } => delete_chars(composer, forward, count),
-        RepeatAction::DeleteToLineEnd => delete_to_line_end(composer, Operator::Delete),
-        RepeatAction::DeleteLines { count } => {
-            let span = line_span(composer.text(), composer.cursor(), count);
-            apply_operator_span(composer, Operator::Delete, span)
-        }
-        RepeatAction::ReplaceChar { ch, count } => replace_chars(composer, ch, count),
-        RepeatAction::ToggleCase { count } => toggle_case(composer, count),
-        RepeatAction::JoinLines { count } => join_lines(composer, count),
-        RepeatAction::Put { after } => put_register(composer, after),
-        RepeatAction::OperatorMotion {
-            operator,
-            motion,
-            count,
-        } => apply_motion_operator(composer, operator, motion, Some(count)),
-        RepeatAction::OperatorTextObject {
-            operator,
-            scope,
-            object,
-        } => apply_text_object_operator(composer, operator, scope, object),
-    }
-}
-
-fn motion_span(
-    composer: &mut Composer,
-    motion: Motion,
-    count: Option<u32>,
-    for_change: bool,
-) -> Option<Span> {
-    let start = composer.cursor();
-    let target = resolve_motion(composer, motion, count, for_change)?;
-    let linewise = matches!(
-        motion,
-        Motion::Up
-            | Motion::Down
-            | Motion::DocTop
-            | Motion::DocBottom
-            | Motion::ParagraphUp
-            | Motion::ParagraphDown
-    );
-    let inclusive = matches!(
-        motion,
-        Motion::LineEnd
-            | Motion::WordEnd { .. }
-            | Motion::MatchBracket
-            | Motion::Find {
-                kind: FindKind::Forward | FindKind::TillForward,
-                ..
-            }
-    );
-    let (lo, mut hi) = if start <= target {
-        (start, target)
-    } else {
-        (target, start)
-    };
-    if linewise {
-        let text = composer.text();
-        return Some(Span {
-            start: line_start_at(text, lo),
-            end: line_end_at(text, hi),
-            linewise: true,
-        });
-    }
-    if inclusive && hi < composer.text().len() && composer.text().as_bytes()[hi] != b'\n' {
-        hi = composer.next_grapheme(hi);
-    }
-    Some(Span {
-        start: lo,
-        end: hi,
-        linewise: false,
-    })
-}
-
-fn resolve_motion(
-    composer: &mut Composer,
-    motion: Motion,
-    count: Option<u32>,
-    for_change: bool,
-) -> Option<usize> {
-    let repeats = count.unwrap_or(1) as usize;
-    let text = composer.text();
-    let cursor = composer.cursor();
-    match motion {
-        Motion::Left => {
-            let line_start = line_start_at(text, cursor);
-            let mut pos = cursor;
-            for _ in 0..repeats {
-                if pos <= line_start {
-                    break;
-                }
-                pos = previous_grapheme_in(text, pos);
-            }
-            Some(pos)
-        }
-        Motion::Right => {
-            let line_end = line_end_at(text, cursor);
-            let mut pos = cursor;
-            for _ in 0..repeats {
-                if pos >= line_end {
-                    break;
-                }
-                pos = next_grapheme_in(text, pos);
-            }
-            Some(pos)
-        }
-        Motion::Up => move_logical_lines(composer, true, repeats),
-        Motion::Down => move_logical_lines(composer, false, repeats),
-        Motion::LineStart => Some(line_start_at(text, cursor)),
-        Motion::FirstNonBlank => Some(first_non_blank(text, line_start_at(text, cursor))),
-        Motion::LineEnd => {
-            let end = line_end_at(text, cursor);
-            let start = line_start_at(text, cursor);
-            Some(if end > start {
-                previous_grapheme_in(text, end)
+        Repeat::DeleteChar(fwd, n) => {
+            let (other, _) = step_graphemes(&c.text, c.cursor, fwd, n as usize);
+            let (s, e) = (c.cursor.min(other), c.cursor.max(other));
+            return if s == e {
+                Ignored
             } else {
-                start
-            })
-        }
-        Motion::WordForward { big } => Some(word_forward(text, cursor, repeats, big, for_change)),
-        Motion::WordBackward { big } => Some(word_backward(text, cursor, repeats, big)),
-        Motion::WordEnd { big } => Some(word_end(text, cursor, repeats, big)),
-        Motion::DocTop => Some(goto_line(text, count.unwrap_or(1) as usize)),
-        Motion::DocBottom => Some(match count {
-            Some(line) => goto_line(text, line as usize),
-            None => first_non_blank(text, line_start_at(text, text.len())),
-        }),
-        Motion::ParagraphUp => {
-            let mut pos = cursor;
-            for _ in 0..repeats {
-                pos = composer.previous_paragraph_from(pos);
-            }
-            Some(pos)
-        }
-        Motion::ParagraphDown => {
-            let mut pos = cursor;
-            for _ in 0..repeats {
-                pos = composer.next_paragraph_from(pos);
-            }
-            Some(pos)
-        }
-        Motion::MatchBracket => match_bracket(text, cursor),
-        Motion::Find { kind, ch } => find_on_line(text, cursor, kind, ch, repeats),
-    }
-}
-
-fn move_logical_lines(composer: &mut Composer, up: bool, count: usize) -> Option<usize> {
-    let text = composer.text();
-    let cursor = composer.cursor();
-    let current_start = line_start_at(text, cursor);
-    let column = composer
-        .preferred_column()
-        .unwrap_or_else(|| unicode::width(&text[current_start..cursor]));
-    let mut target_start = current_start;
-    for _ in 0..count {
-        if up {
-            let Some(prev_end) = target_start.checked_sub(1) else {
-                break;
+                apply_op(c, Operator::Delete, (s, e, false))
             };
-            target_start = line_start_at(text, prev_end);
-        } else {
-            let end = line_end_at(text, target_start);
-            if end >= text.len() {
-                break;
-            }
-            target_start = end + 1;
         }
-    }
-    if target_start == current_start {
-        return None;
-    }
-    let target_end = line_end_at(text, target_start);
-    let offset = column_offset(&text[target_start..target_end], column);
-    composer.set_preferred_column(Some(column));
-    Some(target_start + offset)
-}
-
-fn column_offset(line: &str, target: usize) -> usize {
-    let mut width = 0;
-    let mut last = 0;
-    for (index, grapheme) in unicode::grapheme_indices(line) {
-        if width >= target {
-            return index;
+        Repeat::DeleteLines(n) => {
+            return apply_op(c, Operator::Delete, line_span(&c.text, c.cursor, n));
         }
-        width += unicode::width(grapheme);
-        last = index;
-    }
-    last
-}
-
-fn goto_line(text: &str, one_based: usize) -> usize {
-    let target = one_based.saturating_sub(1);
-    let mut line_start = 0;
-    for (index, line) in text.split('\n').enumerate() {
-        if index == target {
-            return first_non_blank(text, line_start);
-        }
-        line_start += line.len() + 1;
-    }
-    first_non_blank(text, line_start_at(text, text.len()))
-}
-
-fn line_span(text: &str, cursor: usize, count: u32) -> Span {
-    let start = line_start_at(text, cursor);
-    let mut end = line_end_at(text, cursor);
-    for _ in 1..count {
-        if end >= text.len() {
-            break;
-        }
-        end = line_end_at(text, end + 1);
-    }
-    Span {
-        start,
-        end,
-        linewise: true,
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum CharClass {
-    Space,
-    Word,
-    Punct,
-}
-
-fn classify(ch: char, big: bool) -> CharClass {
-    if ch.is_whitespace() {
-        CharClass::Space
-    } else if big || ch.is_alphanumeric() || ch == '_' {
-        CharClass::Word
-    } else {
-        CharClass::Punct
-    }
-}
-
-fn word_forward(text: &str, mut pos: usize, count: usize, big: bool, for_change: bool) -> usize {
-    let len = text.len();
-    for step in 0..count {
-        if pos >= len {
-            return len;
-        }
-        let Some(first) = text[pos..].chars().next() else {
-            return len;
-        };
-        let start_class = classify(first, big);
-        if start_class != CharClass::Space {
-            while let Some(ch) = text[pos..].chars().next() {
-                if classify(ch, big) != start_class {
-                    break;
-                }
-                pos += ch.len_utf8();
-            }
-            if for_change && step + 1 == count {
-                return pos;
-            }
-        }
-        while let Some(ch) = text[pos..].chars().next() {
-            if classify(ch, big) != CharClass::Space {
-                break;
-            }
-            pos += ch.len_utf8();
-        }
-    }
-    pos
-}
-
-fn word_backward(text: &str, mut pos: usize, count: usize, big: bool) -> usize {
-    for _ in 0..count {
-        if pos == 0 {
-            return 0;
-        }
-        while pos > 0 {
-            let prev = previous_char(text, pos);
-            let ch = text[prev..pos].chars().next().unwrap_or(' ');
-            if classify(ch, big) != CharClass::Space {
-                break;
-            }
-            pos = prev;
-        }
-        if pos == 0 {
-            return 0;
-        }
-        let prev = previous_char(text, pos);
-        let target_class = classify(text[prev..pos].chars().next().unwrap_or(' '), big);
-        while pos > 0 {
-            let next = previous_char(text, pos);
-            let ch = text[next..pos].chars().next().unwrap_or(' ');
-            if classify(ch, big) != target_class {
-                break;
-            }
-            pos = next;
-        }
-    }
-    pos
-}
-
-fn word_end(text: &str, mut pos: usize, count: usize, big: bool) -> usize {
-    let len = text.len();
-    for _ in 0..count {
-        if pos >= len {
-            return len;
-        }
-        let next = next_grapheme_in(text, pos);
-        pos = next;
-        while let Some(ch) = text[pos..].chars().next() {
-            if classify(ch, big) != CharClass::Space {
-                break;
-            }
-            pos += ch.len_utf8();
-        }
-        let Some(first) = text[pos..].chars().next() else {
-            return previous_grapheme_in(text, len);
-        };
-        let class = classify(first, big);
-        let mut last = pos;
-        while let Some(ch) = text[pos..].chars().next() {
-            if classify(ch, big) != class {
-                break;
-            }
-            last = pos;
-            pos += ch.len_utf8();
-        }
-        pos = last;
-    }
-    pos
-}
-
-fn find_on_line(
-    text: &str,
-    cursor: usize,
-    kind: FindKind,
-    target: char,
-    count: usize,
-) -> Option<usize> {
-    let line_start = line_start_at(text, cursor);
-    let line_end = line_end_at(text, cursor);
-    let mut found = None;
-    match kind {
-        FindKind::Forward | FindKind::TillForward => {
-            let start = if cursor < line_end {
-                next_grapheme_in(text, cursor)
-            } else {
-                return None;
-            };
-            let mut seen = 0;
-            for (offset, ch) in text[start..line_end].char_indices() {
-                if ch == target {
-                    seen += 1;
-                    if seen == count {
-                        found = Some(start + offset);
-                        break;
-                    }
-                }
-            }
-            let pos = found?;
-            if kind == FindKind::TillForward {
-                Some(previous_grapheme_in(text, pos))
-            } else {
-                Some(pos)
-            }
-        }
-        FindKind::Backward | FindKind::TillBackward => {
-            let mut seen = 0;
-            for (offset, ch) in text[line_start..cursor].char_indices().rev() {
-                if ch == target {
-                    seen += 1;
-                    if seen == count {
-                        found = Some(line_start + offset);
-                        break;
-                    }
-                }
-            }
-            let pos = found?;
-            if kind == FindKind::TillBackward {
-                Some(next_grapheme_in(text, pos))
-            } else {
-                Some(pos)
-            }
-        }
-    }
-}
-
-fn match_bracket(text: &str, cursor: usize) -> Option<usize> {
-    let line_end = line_end_at(text, cursor);
-    let (start, ch) = text[cursor..line_end]
-        .char_indices()
-        .find(|(_, ch)| matches!(ch, '(' | ')' | '[' | ']' | '{' | '}'))
-        .map(|(offset, ch)| (cursor + offset, ch))?;
-    let (open, close, forward) = match ch {
-        '(' => ('(', ')', true),
-        ')' => ('(', ')', false),
-        '[' => ('[', ']', true),
-        ']' => ('[', ']', false),
-        '{' => ('{', '}', true),
-        '}' => ('{', '}', false),
-        _ => return None,
-    };
-    let mut depth = 0_usize;
-    if forward {
-        for (offset, current) in text[start..].char_indices() {
-            if current == open {
-                depth += 1;
-            } else if current == close {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(start + offset);
-                }
-            }
-        }
-    } else {
-        for (offset, current) in text[..=start].char_indices().rev() {
-            if current == close {
-                depth += 1;
-            } else if current == open {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(offset);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn text_object_range(
-    text: &str,
-    cursor: usize,
-    scope: Scope,
-    object: char,
-) -> Option<(usize, usize)> {
-    match object {
-        'w' => word_object(text, cursor, scope, false),
-        'W' => word_object(text, cursor, scope, true),
-        '"' | '\'' | '`' => quote_object(text, cursor, scope, object),
-        '(' | ')' | 'b' => pair_object(text, cursor, scope, '(', ')'),
-        '[' | ']' => pair_object(text, cursor, scope, '[', ']'),
-        '{' | '}' | 'B' => pair_object(text, cursor, scope, '{', '}'),
-        '<' | '>' => pair_object(text, cursor, scope, '<', '>'),
-        _ => None,
-    }
-}
-
-fn word_object(text: &str, cursor: usize, scope: Scope, big: bool) -> Option<(usize, usize)> {
-    if text.is_empty() || cursor >= text.len() {
-        return None;
-    }
-    let ch = text[cursor..].chars().next()?;
-    let class = classify(ch, big);
-    let mut start = cursor;
-    while start > 0 {
-        let prev = previous_char(text, start);
-        let prev_ch = text[prev..start].chars().next()?;
-        if classify(prev_ch, big) != class {
-            break;
-        }
-        start = prev;
-    }
-    let mut end = cursor;
-    while let Some(next_ch) = text[end..].chars().next() {
-        if classify(next_ch, big) != class {
-            break;
-        }
-        end += next_ch.len_utf8();
-    }
-    if scope == Scope::Around && class != CharClass::Space {
-        let after = end;
-        while let Some(next_ch) = text[end..].chars().next() {
-            if next_ch == '\n' || !next_ch.is_whitespace() {
-                break;
-            }
-            end += next_ch.len_utf8();
-        }
-        if end == after {
-            while start > 0 {
-                let prev = previous_char(text, start);
-                let prev_ch = text[prev..start].chars().next()?;
-                if prev_ch == '\n' || !prev_ch.is_whitespace() {
-                    break;
-                }
-                start = prev;
-            }
-        }
-    }
-    Some((start, end))
-}
-
-fn quote_object(text: &str, cursor: usize, scope: Scope, quote: char) -> Option<(usize, usize)> {
-    let line_start = line_start_at(text, cursor);
-    let line_end = line_end_at(text, cursor);
-    let positions: Vec<usize> = text[line_start..line_end]
-        .char_indices()
-        .filter_map(|(offset, ch)| (ch == quote).then_some(line_start + offset))
-        .collect();
-    for pair in positions.as_chunks::<2>().0 {
-        let (open, close) = (pair[0], pair[1]);
-        if cursor <= close {
-            return Some(match scope {
-                Scope::Inner => (open + quote.len_utf8(), close),
-                Scope::Around => (open, close + quote.len_utf8()),
+        Repeat::DeleteMotion(m, n) => return motion_op(c, Operator::Delete, m, Some(n)),
+        Repeat::DeleteTextObject(around, obj) => {
+            return text_object_range(&c.text, c.cursor, around, obj).map_or(Ignored, |(s, e)| {
+                apply_op(c, Operator::Delete, (s, e, false))
             });
         }
+        Repeat::ReplaceChar(ch, n) => {
+            let (s, (e, m)) = (
+                c.cursor,
+                step_graphemes(&c.text, c.cursor, true, n as usize),
+            );
+            if m < n as usize || s == e {
+                return Ignored;
+            }
+            c.replace(s, e, &ch.to_string().repeat(m), false);
+            c.set_cursor(prev_grapheme(&c.text, c.cursor));
+        }
+        Repeat::ToggleCase(n) => {
+            let (s, (e, _)) = (
+                c.cursor,
+                step_graphemes(&c.text, c.cursor, true, n as usize),
+            );
+            if s == e {
+                return Ignored;
+            }
+            let mut f = String::with_capacity(e - s);
+            for ch in c.text[s..e].chars() {
+                match (ch.is_lowercase(), ch.is_uppercase()) {
+                    (true, _) => f.extend(ch.to_uppercase()),
+                    (_, true) => f.extend(ch.to_lowercase()),
+                    _ => f.push(ch),
+                }
+            }
+            c.replace(s, e, &f, false);
+        }
+        Repeat::JoinLines(n) => {
+            let mut any = false;
+            for _ in 0..n.max(1) {
+                let (ls, e) = line_bounds(&c.text, c.cursor);
+                if e >= c.text.len() {
+                    break;
+                }
+                let next = first_non_blank(&c.text, e + 1);
+                let sp = e > ls
+                    && !c.text[..e].ends_with(' ')
+                    && c.text.as_bytes().get(next).is_some_and(|&b| b != b'\n');
+                c.replace(e, next, if sp { " " } else { "" }, false);
+                c.set_cursor(e);
+                any = true;
+            }
+            if !any {
+                return Ignored;
+            }
+        }
+        Repeat::Put(after) => {
+            if c.killed.is_empty() {
+                return Ignored;
+            }
+            let text = c.killed.clone();
+            let (ls, le) = line_bounds(&c.text, c.cursor);
+            if c.vim.register_linewise {
+                let (pos, ins, line) = if after {
+                    (le, format!("\n{text}"), le + 1)
+                } else {
+                    (ls, format!("{text}\n"), ls)
+                };
+                c.replace(pos, pos, &ins, false);
+                c.set_cursor(first_non_blank(&c.text, line));
+            } else {
+                let at = if after {
+                    step_graphemes(&c.text, c.cursor, true, 1).0
+                } else {
+                    c.cursor
+                };
+                c.replace(at, at, &text, false);
+                if c.cursor > at {
+                    c.set_cursor(prev_grapheme(&c.text, c.cursor));
+                }
+            }
+        }
     }
-    None
+    clamp_normal_cursor(c);
+    Edited
 }
 
-fn pair_object(
-    text: &str,
-    cursor: usize,
-    scope: Scope,
-    open: char,
-    close: char,
-) -> Option<(usize, usize)> {
-    let mut depth = 0_usize;
-    let mut open_pos = None;
-    let end = next_grapheme_in(text, cursor);
-    for (offset, ch) in text[..end].char_indices().rev() {
-        if ch == close && offset != cursor {
-            depth += 1;
-        } else if ch == open {
-            if depth == 0 {
-                open_pos = Some(offset);
-                break;
+fn step_graphemes(text: &str, mut pos: usize, fwd: bool, count: usize) -> (usize, usize) {
+    let (ls, le) = line_bounds(text, pos);
+    let (lim, step): (usize, fn(&str, usize) -> usize) = if fwd {
+        (le, next_grapheme)
+    } else {
+        (ls, prev_grapheme)
+    };
+    let mut n = 0;
+    while n < count && pos != lim {
+        pos = step(text, pos);
+        n += 1;
+    }
+    (pos, n)
+}
+
+fn resolve_motion(c: &mut Composer, m: Motion, count: Option<u32>, change: bool) -> Option<usize> {
+    use Motion::*;
+    let n = count.unwrap_or(1) as usize;
+    let (text, cur) = (&c.text, c.cursor);
+    match m {
+        Horiz(fwd) => Some(step_graphemes(text, cur, fwd, n).0),
+        Vert(up) => move_logical_lines(c, up, n),
+        LineStart => Some(line_start_at(text, cur)),
+        FirstNonBlank => Some(first_non_blank(text, line_start_at(text, cur))),
+        LineEnd => {
+            let (s, e) = line_bounds(text, cur);
+            Some(if e > s { prev_grapheme(text, e) } else { s })
+        }
+        Word(kind, big) => Some(word_move(text, cur, n, kind, big, change)),
+        DocLine(top) => Some(first_non_blank(
+            text,
+            match count {
+                Some(l) if l <= 1 => 0,
+                Some(l) => memchr::memchr_iter(b'\n', text.as_bytes())
+                    .nth(l as usize - 2)
+                    .map_or_else(|| line_start_at(text, text.len()), |i| i + 1),
+                None if top => 0,
+                None => line_start_at(text, text.len()),
+            },
+        )),
+        Para(up) => Some((0..n).fold(cur, |p, _| {
+            if up {
+                prev_paragraph(text, p)
+            } else {
+                next_paragraph(text, p)
             }
-            depth -= 1;
+        })),
+        MatchBracket => match_bracket(text, cur),
+        Find(fwd, till, ch) => {
+            let (ls, le) = line_bounds(text, cur);
+            let nth = n.checked_sub(1)?;
+            let pos = if fwd {
+                let s = if cur < le {
+                    next_grapheme(text, cur)
+                } else {
+                    le
+                };
+                s + text[s..le].match_indices(ch).nth(nth)?.0
+            } else {
+                ls + text[ls..cur].rmatch_indices(ch).nth(nth)?.0
+            };
+            Some(match (till, fwd) {
+                (false, _) => pos,
+                (true, true) => prev_grapheme(text, pos),
+                (true, false) => next_grapheme(text, pos),
+            })
         }
     }
-    let start = open_pos?;
-    let mut depth = 0_usize;
-    let mut close_pos = None;
-    for (offset, ch) in text[start..].char_indices() {
-        if ch == open {
-            depth += 1;
-        } else if ch == close {
-            depth -= 1;
-            if depth == 0 {
-                close_pos = Some(start + offset);
-                break;
+}
+
+fn move_logical_lines(c: &mut Composer, up: bool, count: usize) -> Option<usize> {
+    let text = &c.text;
+    let cur = line_start_at(text, c.cursor);
+    let target = (0..count).fold(cur, |pos, _| match up {
+        true => pos.checked_sub(1).map_or(pos, |p| line_start_at(text, p)),
+        false => {
+            let e = line_end_at(text, pos);
+            if e < text.len() { e + 1 } else { pos }
+        }
+    });
+    if target == cur {
+        return None;
+    }
+    let col = c
+        .preferred_column
+        .unwrap_or_else(|| unicode::width(&text[cur..c.cursor]));
+    let (mut w, mut off) = (0, 0);
+    for (i, g) in unicode::grapheme_indices(&text[target..line_end_at(text, target)]) {
+        off = i;
+        if w >= col {
+            break;
+        }
+        w += unicode::width(g);
+    }
+    c.preferred_column = Some(col);
+    Some(target + off)
+}
+
+fn line_span(text: &str, cursor: usize, count: u32) -> (usize, usize, bool) {
+    let (s, e) = line_bounds(text, cursor);
+    let e = (1..count).fold(e, |e, _| line_end_at(text, (e + 1).min(text.len())));
+    (s, e, true)
+}
+
+fn classify(ch: char, big: bool) -> u8 {
+    match ch {
+        c if c.is_whitespace() => 0,
+        c if big || c.is_alphanumeric() || c == '_' => 1,
+        _ => 2,
+    }
+}
+
+fn skip_cls(text: &str, pos: usize, fwd: bool, big: bool, cls: u8) -> usize {
+    let p = |c: char| classify(c, big) == cls;
+    if fwd {
+        text.len() - text[pos..].trim_start_matches(p).len()
+    } else {
+        text[..pos].trim_end_matches(p).len()
+    }
+}
+
+fn word_move(text: &str, mut pos: usize, count: usize, kind: u8, big: bool, change: bool) -> usize {
+    for step in 0..count {
+        match kind {
+            0 => {
+                let Some(first) = text[pos..].chars().next() else {
+                    return text.len();
+                };
+                let cls = classify(first, big);
+                if cls != 0 {
+                    pos = skip_cls(text, pos, true, big, cls);
+                    if change && step + 1 == count {
+                        return pos;
+                    }
+                }
+                pos = skip_cls(text, pos, true, big, 0);
+            }
+            1 => {
+                pos = skip_cls(text, pos, false, big, 0);
+                let Some(ch) = text[..pos].chars().next_back() else {
+                    return 0;
+                };
+                pos = skip_cls(text, pos, false, big, classify(ch, big));
+            }
+            _ if pos >= text.len() => return text.len(),
+            _ => {
+                pos = skip_cls(text, next_grapheme(text, pos), true, big, 0);
+                let Some(ch) = text[pos..].chars().next() else {
+                    return prev_grapheme(text, text.len());
+                };
+                let end = skip_cls(text, pos, true, big, classify(ch, big));
+                pos = text[..end]
+                    .chars()
+                    .next_back()
+                    .map_or(pos, |c| end - c.len_utf8());
             }
         }
     }
-    let end = close_pos?;
-    Some(match scope {
-        Scope::Inner => (start + open.len_utf8(), end),
-        Scope::Around => (start, end + close.len_utf8()),
+    pos
+}
+
+fn scan_match(
+    mut iter: impl Iterator<Item = (usize, char)>,
+    inc: char,
+    dec: char,
+) -> Option<usize> {
+    let mut depth = 0_usize;
+    iter.find_map(|(off, ch)| match ch {
+        c if c == inc => {
+            depth += 1;
+            None
+        }
+        c if c == dec => {
+            depth -= 1;
+            (depth == 0).then_some(off)
+        }
+        _ => None,
     })
 }
 
-fn line_start_at(text: &str, offset: usize) -> usize {
-    text[..offset].rfind('\n').map_or(0, |index| index + 1)
-}
-
-fn line_end_at(text: &str, offset: usize) -> usize {
-    text[offset..]
-        .find('\n')
-        .map_or(text.len(), |index| offset + index)
-}
-
-fn first_non_blank(text: &str, line_start: usize) -> usize {
-    let end = line_end_at(text, line_start);
-    text[line_start..end]
+fn match_bracket(text: &str, cur: usize) -> Option<usize> {
+    let (off, ch) = text[cur..line_end_at(text, cur)]
         .char_indices()
-        .find(|(_, ch)| !matches!(ch, ' ' | '\t'))
-        .map_or(line_start, |(offset, _)| line_start + offset)
+        .find(|&(_, c)| matches!(c, '(' | ')' | '[' | ']' | '{' | '}'))?;
+    let s = cur + off;
+    let (o, cl) = match ch {
+        '(' | ')' => ('(', ')'),
+        '[' | ']' => ('[', ']'),
+        _ => ('{', '}'),
+    };
+    if ch == o {
+        scan_match(text[s..].char_indices(), o, cl).map(|x| s + x)
+    } else {
+        scan_match(text[..=s].char_indices().rev(), cl, o)
+    }
 }
 
-fn previous_char(text: &str, offset: usize) -> usize {
-    text[..offset]
-        .char_indices()
-        .next_back()
-        .map_or(0, |(index, _)| index)
+fn text_object_range(text: &str, cur: usize, around: bool, obj: char) -> Option<(usize, usize)> {
+    let pad = usize::from(around);
+    match obj {
+        'w' | 'W' => {
+            let big = obj == 'W';
+            let cls = classify(text.get(cur..)?.chars().next()?, big);
+            let (mut s, mut e) = (
+                skip_cls(text, cur, false, big, cls),
+                skip_cls(text, cur, true, big, cls),
+            );
+            if around && cls != 0 {
+                let ws = |c: char| c != '\n' && c.is_whitespace();
+                let after = text.len() - text[e..].trim_start_matches(ws).len();
+                if after > e {
+                    e = after;
+                } else {
+                    s = text[..s].trim_end_matches(ws).len();
+                }
+            }
+            Some((s, e))
+        }
+        '"' | '\'' | '`' => {
+            let (ls, le) = line_bounds(text, cur);
+            let mut it = text[ls..le].match_indices(obj).map(|(o, _)| ls + o);
+            while let (Some(o), Some(cl)) = (it.next(), it.next()) {
+                if cur <= cl {
+                    return Some((o + 1 - pad, cl + pad));
+                }
+            }
+            None
+        }
+        _ => {
+            let (open, close) = match obj {
+                '(' | ')' | 'b' => ('(', ')'),
+                '[' | ']' => ('[', ']'),
+                '{' | '}' | 'B' => ('{', '}'),
+                '<' | '>' => ('<', '>'),
+                _ => return None,
+            };
+            let back = text[..next_grapheme(text, cur)]
+                .char_indices()
+                .rev()
+                .filter(|&(o, ch)| !(ch == close && o == cur));
+            let s = scan_match(
+                std::iter::once((usize::MAX, close)).chain(back),
+                close,
+                open,
+            )?;
+            let e = s + scan_match(text[s..].char_indices(), open, close)?;
+            Some((s + 1 - pad, e + pad))
+        }
+    }
 }
 
-fn previous_grapheme_in(text: &str, offset: usize) -> usize {
-    unicode::grapheme_indices(&text[..offset])
-        .next_back()
-        .map_or(0, |(index, _)| index)
-}
-
-fn next_grapheme_in(text: &str, offset: usize) -> usize {
-    unicode::graphemes(&text[offset..])
-        .next()
-        .map_or(text.len(), |grapheme| offset + grapheme.len())
+fn first_non_blank(text: &str, ls: usize) -> usize {
+    text[ls..line_end_at(text, ls)]
+        .find(|c| !matches!(c, ' ' | '\t'))
+        .map_or(ls, |o| ls + o)
 }

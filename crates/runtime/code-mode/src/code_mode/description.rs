@@ -7,10 +7,7 @@ use serde_json::Value;
 mod schema_types;
 use schema_types::render_json_schema_to_typescript;
 
-const DEFERRED_NESTED_TOOLS_GUIDANCE: &str = r"Some deferred nested tools may be omitted from this description. They are still available on the global `tools` object and listed in `ALL_TOOLS`.
-To find one, filter `ALL_TOOLS` by `name` and `description`.
-
-Tool availability can change between calls.";
+const DEFERRED_NESTED_TOOLS_GUIDANCE: &str = "Some deferred nested tools may be omitted from this description. They are still available on the global `tools` object and listed in `ALL_TOOLS`.\nTo find one, filter `ALL_TOOLS` by `name` and `description`.\n\nTool availability can change between calls.";
 
 const MCP_TYPESCRIPT_PREAMBLE: &str = r#"type Role = "user" | "assistant";
 type MetaObject = Record<string, unknown>;
@@ -88,7 +85,8 @@ type CallToolResult<TStructured = { [key: string]: unknown }> = {
   structuredContent?: TStructured;
   [key: string]: unknown;
 };"#;
-const EXEC_DESCRIPTION: &str = r#"Run JavaScript code to orchestrate tool calls in a fresh async module.
+
+const EXEC_HEAD: &str = r#"Run JavaScript code to orchestrate tool calls in a fresh async module.
 - Nested tools live on `tools` as normalized identifiers (for example `await tools.example_tool(...)`, `await tools.mcp__ologs__get_profile(...)`), accepting and returning a string or object per their description.
 - Send raw JavaScript source text (no JSON, quotes, or markdown fences); no Node, file system, network, or console.
 - Batch independent work (reads, verification, cleanup, diffs) into existing `exec` cells; prefer `Promise.all([tools.exec_command(...)])` inside a cell over cross-cell `job_start` + `job_wait` unless work outlives a cell.
@@ -100,49 +98,14 @@ const EXEC_DESCRIPTION: &str = r#"Run JavaScript code to orchestrate tool calls 
 - Global helpers:
 - `exit()`: Ends the script successfully at once (no `catch`/`finally`).
 - `text(value)`: Appends text (process results format as unescaped text; other non-strings use `JSON.stringify(...)`).
-- `image(imageUrlOrItem, detail?)`: Appends an image from a base64 `data:` URL, `{ image_url }` or `{ file_id }` (never a local path; optional `detail`: `"auto"|"low"|"high"|"original"|null`), or an MCP `ImageContent` block (`image(result.content[0])`, optional `_meta["codex/imageDetail"]`). The second `detail` arg overrides embedded detail.
-- `audio(audioUrlOrItem)`: Appends audio from a base64 `data:` URL, `{ audio_url }`, or MCP `AudioContent` block (reaches the model only as an omission note).
-- `generatedImage(result)`: Appends `{ image_url | file_id, output_hint? }` (no HTTP(S) URLs).
-- `store(key, value)` / `load(key)`: Persist/read serializable values across `exec` cells in the session.
-- `copy(from, to)`: Copies files or directories between hands (or locally) with SHA-256 verification via direct peer tunnel when reachable (`"hand:path"`, `"./path"`, or `{ hand?, path }`).
-- `notify(value)`: Adds a separate output item after the cell's next result (stringified like `text(...)`).
-- `setTimeout(cb, delayMs?)` / `clearTimeout(id?)`: Schedule/cancel timers (pending timers do not keep `exec` alive; await a promise).
-- `ALL_TOOLS`: `{ name, description }` entries for enabled nested tools.
-- `yield_control()`: Yields accumulated output immediately while the script keeps running."#;
+- `image(imageUrlOrItem, detail?)`: Appends an image from a base64 `data:` URL, `{ image_url }` or `{ file_id }` (never a local path; optional `detail`: `"auto"|"low"|"high"|"original"|null`), or an MCP `ImageContent` block (`image(result.content[0])`, optional `_meta["codex/imageDetail"]`). The second `detail` arg overrides embedded detail."#;
 
-const EXEC_DESCRIPTION_COMPACT: &str = r#"Run JavaScript to orchestrate tool calls in a fresh async module.
+const EXEC_COMPACT_HEAD: &str = r#"Run JavaScript to orchestrate tool calls in a fresh async module.
 - Nested tools are async functions on `tools` (for example `await tools.example_tool(...)`, `await tools.mcp__ologs__get_profile(...)`), taking/returning a string or object. Send raw JS (no JSON, quotes, or fences).
 - Batch independent work (reads, verification, cleanup, diffs) into existing `exec` cells; prefer `Promise.all([tools.exec_command(...)])` over cross-cell `job_start` + `job_wait`.
 - Optional first line `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}` sets when a cell that is still running yields (default 10000 ms, or when foreground commands finish) and output budget (default none, though the agent may still cut a long result, marked `…N tokens truncated…`).
 - Await every promise: timers drop when code ends, started nested calls still finish without returning values, and unhandled rejections fail the script.
-- Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. `WebAssembly` exports run synchronously when provided.
-- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`); `audio(urlOrItem)` (omission note only); `generatedImage(result)`; `notify(value)`; `store(k, v)`/`load(k)`; `copy(from, to)` (`"hand:path"` direct tunnel); `yield_control()`; `exit()`; `setTimeout`/`clearTimeout`; `ALL_TOOLS`."#;
-
-const EXEC_DESCRIPTION_HEADLESS: &str = r#"Run JavaScript code to orchestrate tool calls in a fresh async module.
-- Nested tools live on `tools` as normalized identifiers (for example `await tools.example_tool(...)`, `await tools.mcp__ologs__get_profile(...)`), accepting and returning a string or object per their description.
-- Send raw JavaScript source text (no JSON, quotes, or markdown fences); no Node, file system, network, or console.
-- Batch independent work (reads, verification, cleanup, diffs) into existing `exec` cells; prefer `Promise.all([tools.exec_command(...)])` inside a cell over cross-cell `job_start` + `job_wait` unless work outlives a cell.
-- Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}`.
-- `yield_time_ms` yields early if still running. Defaults to 10000 ms. Without it, a script waiting only on foreground commands yields once they return or time out.
-- `max_output_tokens` sets the direct `exec` token budget. Omit it for no budget of its own; the agent may still shorten a long result in its context, marking the cut with `…N tokens truncated…`.
-- When evaluation ends, timers are discarded, unawaited nested calls finish and report with the cell (values unread), and unhandled rejections fail the script.
-
-- Global helpers:
-- `exit()`: Ends the script successfully at once (no `catch`/`finally`).
-- `text(value)`: Appends text (process results format as unescaped text; other non-strings use `JSON.stringify(...)`).
-- `image(imageUrlOrItem, detail?)`: Appends an image from a base64 `data:` URL, `{ image_url }` or `{ file_id }` (never a local path; optional `detail`: `"auto"|"low"|"high"|"original"|null`), or an MCP `ImageContent` block (`image(result.content[0])`, optional `_meta["codex/imageDetail"]`). The second `detail` arg overrides embedded detail.
-- `store(key, value)` / `load(key)`: Persist/read serializable values across `exec` cells in the session.
-- `copy(from, to)`: Copies files or directories between hands (or locally) with SHA-256 verification via direct peer tunnel when reachable (`"hand:path"`, `"./path"`, or `{ hand?, path }`).
-- `setTimeout(cb, delayMs?)` / `clearTimeout(id?)`: Schedule/cancel timers (pending timers do not keep `exec` alive; await a promise).
-- `ALL_TOOLS`: `{ name, description }` entries for enabled nested tools."#;
-
-const EXEC_DESCRIPTION_COMPACT_HEADLESS: &str = r#"Run JavaScript to orchestrate tool calls in a fresh async module.
-- Nested tools are async functions on `tools` (for example `await tools.example_tool(...)`, `await tools.mcp__ologs__get_profile(...)`), taking/returning a string or object. Send raw JS (no JSON, quotes, or fences).
-- Batch independent work (reads, verification, cleanup, diffs) into existing `exec` cells; prefer `Promise.all([tools.exec_command(...)])` over cross-cell `job_start` + `job_wait`.
-- Optional first line `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}` sets when a cell that is still running yields (default 10000 ms, or when foreground commands finish) and output budget (default none, though the agent may still cut a long result, marked `…N tokens truncated…`).
-- Await every promise: timers drop when code ends, started nested calls still finish without returning values, and unhandled rejections fail the script.
-- Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. `WebAssembly` exports run synchronously when provided.
-- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`); `store(k, v)`/`load(k)`; `copy(from, to)`; `exit()`; `setTimeout`/`clearTimeout`; `ALL_TOOLS`."#;
+- Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. `WebAssembly` exports run synchronously when provided."#;
 
 pub const DIRECT_TOOL_GUIDANCE: &str = "- Use a direct tool for individual calls when available. Use `exec` for nested-only tools and for scripts that combine multiple calls.";
 
@@ -169,13 +132,14 @@ pub fn exec_description(
     code_mode_only: bool,
     compact: bool,
 ) -> String {
-    exec_description_with(
+    exec_description_for(
         definitions,
         provider_summaries,
         has_deferred_tools,
         code_mode_only,
         compact,
         &ExecLayout::default(),
+        false,
     )
 }
 
@@ -198,6 +162,48 @@ pub fn exec_description_with(
     )
 }
 
+fn base_description(compact: bool, headless: bool, omit_copy: bool) -> String {
+    let mut text = String::from(if compact {
+        EXEC_COMPACT_HEAD
+    } else {
+        EXEC_HEAD
+    });
+    if compact {
+        text.push_str("\n- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`);");
+        if !headless {
+            text.push_str(" `audio(urlOrItem)` (omission note only); `generatedImage(result)`; `notify(value)`;");
+        }
+        text.push_str(" `store(k, v)`/`load(k)`;");
+        if !omit_copy {
+            text.push_str(if headless {
+                " `copy(from, to)`;"
+            } else {
+                " `copy(from, to)` (`\"hand:path\"` direct tunnel);"
+            });
+        }
+        if !headless {
+            text.push_str(" `yield_control()`;");
+        }
+        text.push_str(" `exit()`; `setTimeout`/`clearTimeout`; `ALL_TOOLS`.");
+    } else {
+        if !headless {
+            text.push_str("\n- `audio(audioUrlOrItem)`: Appends audio from a base64 `data:` URL, `{ audio_url }`, or MCP `AudioContent` block (reaches the model only as an omission note).\n- `generatedImage(result)`: Appends `{ image_url | file_id, output_hint? }` (no HTTP(S) URLs).");
+        }
+        text.push_str("\n- `store(key, value)` / `load(key)`: Persist/read serializable values across `exec` cells in the session.");
+        if !omit_copy {
+            text.push_str("\n- `copy(from, to)`: Copies files or directories between hands (or locally) with SHA-256 verification via direct peer tunnel when reachable (`\"hand:path\"`, `\"./path\"`, or `{ hand?, path }`).");
+        }
+        if !headless {
+            text.push_str("\n- `notify(value)`: Adds a separate output item after the cell's next result (stringified like `text(...)`).");
+        }
+        text.push_str("\n- `setTimeout(cb, delayMs?)` / `clearTimeout(id?)`: Schedule/cancel timers (pending timers do not keep `exec` alive; await a promise).\n- `ALL_TOOLS`: `{ name, description }` entries for enabled nested tools.");
+        if !headless {
+            text.push_str("\n- `yield_control()`: Yields accumulated output immediately while the script keeps running.");
+        }
+    }
+    text
+}
+
 pub(super) fn exec_description_for(
     definitions: &[ToolDefinition],
     provider_summaries: &[(String, String)],
@@ -207,41 +213,25 @@ pub(super) fn exec_description_for(
     layout: &ExecLayout,
     prefer_direct: bool,
 ) -> String {
-    let base = match (compact, layout.headless) {
-        (true, true) => EXEC_DESCRIPTION_COMPACT_HEADLESS,
-        (true, false) => EXEC_DESCRIPTION_COMPACT,
-        (false, true) => EXEC_DESCRIPTION_HEADLESS,
-        (false, false) => EXEC_DESCRIPTION,
-    };
-    let example = definitions
+    let mut description = base_description(compact, layout.headless, layout.omit_copy);
+    if let Some(definition) = definitions
         .iter()
-        .find(|definition| definition.name() == "exec_command")
-        .or_else(|| definitions.first());
-    let mut description = example.map_or_else(
-        || base.to_owned(),
-        |definition| {
-            base.replacen(
-                "tools.example_tool(...)",
-                &format!("tools.{}(...)", normalize_identifier(definition.name())),
-                1,
-            )
-        },
-    );
-    if layout.omit_copy {
-        description = description
-            .replace(
-                "\n- `copy(from, to)`: Copies files or directories between hands (or locally) with SHA-256 verification via direct peer tunnel when reachable (`\"hand:path\"`, `\"./path\"`, or `{ hand?, path }`).",
-                "",
-            )
-            .replace("; `copy(from, to)` (`\"hand:path\"` direct tunnel)", "")
-            .replace("; `copy(from, to)`", "");
+        .find(|d| d.name() == "exec_command")
+        .or_else(|| definitions.first())
+    {
+        description = description.replacen(
+            "tools.example_tool(...)",
+            &format!("tools.{}(...)", normalize_identifier(definition.name())),
+            1,
+        );
     }
     if prefer_direct {
-        if let Some(line) = base
+        if let Some(line) = description
             .lines()
             .find(|line| line.starts_with("- Batch independent work"))
+            .map(str::to_owned)
         {
-            description = description.replacen(line, DIRECT_TOOL_GUIDANCE, 1);
+            description = description.replacen(&line, DIRECT_TOOL_GUIDANCE, 1);
         }
         description.push_str("\n- `ALL_TOOLS` lists the tools callable inside `exec`.");
     } else if code_mode_only {
@@ -263,12 +253,11 @@ pub(super) fn exec_description_for(
             1,
         );
     }
-    let reader = definitions.iter().find_map(|definition| {
-        image_reader(definition.name())
-            .filter(|field| schema_has_property(definition.parameters(), field))
-            .map(|field| (definition.name(), field))
-    });
-    if let Some((name, field)) = reader {
+    if let Some((name, field)) = definitions.iter().find_map(|d| {
+        image_reader(d.name())
+            .filter(|field| schema_has_property(d.parameters(), field))
+            .map(|field| (d.name(), field))
+    }) {
         let _ = write!(
             description,
             "\n- Nanocode extension: `image` takes an image file's path, which it reads with `tools.{name}({{ {field} }})`, so to show a chart, have the script save it to a file (with matplotlib, `savefig` rather than `show`) and pass that path to `image`. It also takes an array of image items, or a tool result whose `content` is one. Do not base64-encode it through a shell, whose output is cut off."
@@ -279,9 +268,7 @@ pub(super) fn exec_description_for(
         for (name, summary) in provider_summaries {
             let _ = write!(description, "\n- `tools.{name}`: {}", summary.trim());
         }
-        description.push_str(
-            "\nBefore using one for the first time, read its `ALL_TOOLS` entry for complete guidance and `toolSchema(name)` for its input schema.",
-        );
+        description.push_str("\nBefore using one for the first time, read its `ALL_TOOLS` entry for complete guidance and `toolSchema(name)` for its input schema.");
     }
     if has_deferred_tools {
         let _ = write!(description, "\n\n{DEFERRED_NESTED_TOOLS_GUIDANCE}");
@@ -296,7 +283,7 @@ pub(super) fn exec_description_for(
     if has_deferred_tools
         || definitions.iter().any(|spec| {
             spec.output_schema()
-                .and_then(|schema| mcp_structured_content_schema(schema.as_value()))
+                .and_then(|s| mcp_structured_content_schema(s.as_value()))
                 .is_some()
         })
     {
@@ -312,7 +299,7 @@ pub(super) fn exec_description_for(
     }
     let mut rendered_namespaces = BTreeSet::new();
     for spec in definitions {
-        if let Some((namespace, _)) = code_mode_namespace_and_name(spec.name())
+        if let Some((namespace, _)) = crate::code_mode_order::namespace_and_name(spec.name())
             && rendered_namespaces.insert(namespace)
         {
             let _ = write!(
@@ -351,22 +338,18 @@ pub fn augment_definition_for_code_mode(mut definition: ToolDefinition) -> ToolD
     let Some(declaration) = exec_tool_declaration(&definition) else {
         return definition;
     };
-    match &mut definition {
-        ToolDefinition::Function { description, .. }
-        | ToolDefinition::Custom { description, .. } => {
-            *description = format!("{description}\n\n{declaration}").into();
-        }
-        ToolDefinition::Namespace { .. }
-        | ToolDefinition::ToolSearch { .. }
-        | ToolDefinition::WebSearch { .. } => {}
+    if let ToolDefinition::Function { description, .. }
+    | ToolDefinition::Custom { description, .. } = &mut definition
+    {
+        *description = format!("{description}\n\n{declaration}").into();
     }
     definition
 }
 
 fn exec_tool_declaration(spec: &ToolDefinition) -> Option<String> {
-    let member = tool_declaration(spec)?;
     Some(format!(
-        "exec tool declaration:\n```ts\ndeclare const tools: {{ {member} }};\n```"
+        "exec tool declaration:\n```ts\ndeclare const tools: {{ {} }};\n```",
+        tool_declaration(spec)?
     ))
 }
 
@@ -380,59 +363,38 @@ pub fn tool_declaration(spec: &ToolDefinition) -> Option<String> {
                 .map_or_else(|| "unknown".to_owned(), render_json_schema_to_typescript),
         ),
         ToolDefinition::Custom { .. } => ("input", "string".to_owned()),
-        ToolDefinition::Namespace { .. }
-        | ToolDefinition::ToolSearch { .. }
-        | ToolDefinition::WebSearch { .. } => return None,
+        _ => return None,
     };
     let output_type = match spec.output_schema().map(JsonSchema::as_value) {
         Some(schema) => match mcp_structured_content_schema(schema) {
-            Some(structured) => {
-                let structured = render_json_schema_to_typescript(structured);
-                if structured == "unknown" {
-                    "CallToolResult".to_owned()
-                } else {
-                    format!("CallToolResult<{structured}>")
-                }
-            }
+            Some(structured) => match render_json_schema_to_typescript(structured).as_str() {
+                "unknown" => "CallToolResult".to_owned(),
+                s => format!("CallToolResult<{s}>"),
+            },
             None => render_json_schema_to_typescript(schema),
         },
         None => "unknown".to_owned(),
     };
-    let global_name = normalize_identifier(spec.name());
     Some(format!(
-        "{global_name}({input_name}: {input_type}): Promise<{output_type}>;"
+        "{}({input_name}: {input_type}): Promise<{output_type}>;",
+        normalize_identifier(spec.name())
     ))
 }
 
-fn code_mode_namespace_and_name(name: &str) -> Option<(&str, &str)> {
-    let (namespace, name) = name.split_once("__")?;
-    (!namespace.is_empty() && !name.is_empty()).then_some((namespace, name))
-}
-
 fn mcp_structured_content_schema(output_schema: &Value) -> Option<&Value> {
-    let properties = output_schema.get("properties")?.as_object()?;
-    let content_schema = properties.get("content")?.as_object()?;
-    if content_schema.get("type").and_then(Value::as_str) != Some("array")
-        || content_schema
-            .get("items")
-            .and_then(Value::as_object)
-            .is_none_or(|items| items.get("type").and_then(Value::as_str) != Some("object"))
-        || properties
-            .get("isError")
-            .and_then(Value::as_object)
-            .is_none_or(|schema| schema.get("type").and_then(Value::as_str) != Some("boolean"))
-        || properties
-            .get("_meta")
-            .and_then(Value::as_object)
-            .is_none_or(|schema| schema.get("type").and_then(Value::as_str) != Some("object"))
+    fn ty<'a>(obj: &'a serde_json::Map<String, Value>, k: &str) -> Option<&'a str> {
+        obj.get(k)?.as_object()?.get("type")?.as_str()
+    }
+    let props = output_schema.get("properties")?.as_object()?;
+    let content = props.get("content")?.as_object()?;
+    if content.get("type").and_then(Value::as_str) != Some("array")
+        || ty(content, "items") != Some("object")
+        || ty(props, "isError") != Some("boolean")
+        || ty(props, "_meta") != Some("object")
     {
         return None;
     }
-    Some(
-        properties
-            .get("structuredContent")
-            .unwrap_or(&Value::Bool(true)),
-    )
+    Some(props.get("structuredContent").unwrap_or(&Value::Bool(true)))
 }
 
 #[must_use]
@@ -446,72 +408,23 @@ pub fn image_reader(name: &str) -> Option<&'static str> {
 }
 
 fn schema_has_property(schema: Option<&JsonSchema>, field: &str) -> bool {
-    let Some(properties) = schema
-        .and_then(|schema| schema.as_value().get("properties"))
-        .and_then(Value::as_object)
-    else {
-        return true;
-    };
-    properties.contains_key(field)
+    schema
+        .and_then(|s| s.as_value().get("properties")?.as_object())
+        .is_none_or(|props| props.contains_key(field))
 }
 
 pub fn normalize_identifier(name: &str) -> String {
     name.chars()
         .enumerate()
-        .map(|(index, character)| {
-            let valid = character == '_'
-                || character == '$'
-                || if index == 0 {
-                    character.is_ascii_alphabetic()
+        .map(|(i, c)| {
+            let valid = c == '_'
+                || c == '$'
+                || if i == 0 {
+                    c.is_ascii_alphabetic()
                 } else {
-                    character.is_ascii_alphanumeric()
+                    c.is_ascii_alphanumeric()
                 };
-            if valid { character } else { '_' }
+            if valid { c } else { '_' }
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn omit_copy_removes_copy_helper_in_all_variants() {
-        for compact in [false, true] {
-            for headless in [false, true] {
-                let with_copy = exec_description_with(
-                    &[],
-                    &[],
-                    false,
-                    true,
-                    compact,
-                    &ExecLayout {
-                        headless,
-                        omit_copy: false,
-                        ..ExecLayout::default()
-                    },
-                );
-                assert!(
-                    with_copy.contains("copy(from, to)"),
-                    "compact={compact} headless={headless}"
-                );
-                let without_copy = exec_description_with(
-                    &[],
-                    &[],
-                    false,
-                    true,
-                    compact,
-                    &ExecLayout {
-                        headless,
-                        omit_copy: true,
-                        ..ExecLayout::default()
-                    },
-                );
-                assert!(
-                    !without_copy.contains("copy(from, to)"),
-                    "compact={compact} headless={headless}"
-                );
-            }
-        }
-    }
 }

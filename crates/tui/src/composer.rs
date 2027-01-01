@@ -1,4 +1,4 @@
-use crate::input::{KeyCode, KeyEvent, KeyModifiers};
+use crate::input::{KeyCode, KeyEvent, KeyModifiers as M};
 use crate::ui::{
     buffer::Buffer,
     layout::{Position, Rect},
@@ -6,19 +6,17 @@ use crate::ui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
-use nanocode_sync::SwapOption;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use crate::{
     format::normalize_line_endings, history::History, terminal::CursorStyle, theme::Theme, unicode,
     vim::VimEngine,
 };
+use nanocode_sync::SwapOption;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub use crate::vim::{EditorMode, VimMode};
 
-const PROMPT: &str = "› ";
-const CONTINUATION: &str = "  ";
 const UNDO_EDITS_MAX: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,28 +28,38 @@ pub enum ComposerAction {
 }
 
 #[derive(Debug, Default)]
-pub struct Composer {
-    text: String,
-    cursor: usize,
-    anchor: Option<usize>,
-    history: History,
-    placeholder: String,
-    bare: bool,
-    preferred_column: Option<usize>,
-    undo: Vec<Edit>,
-    redo: Vec<Edit>,
-    killed: String,
-    vim: VimEngine,
-    layout: SwapOption<(usize, Arc<[Row]>)>,
+struct ViewCache {
+    layout: SwapOption<(usize, Arc<[Range<usize>]>)>,
     width: AtomicUsize,
     view_rows: AtomicUsize,
     scroll: AtomicUsize,
 }
 
-#[derive(Clone, Debug)]
-struct Row {
-    start: usize,
-    end: usize,
+impl Clone for ViewCache {
+    fn clone(&self) -> Self {
+        Self {
+            layout: SwapOption::new(self.layout.load_full()),
+            width: AtomicUsize::new(self.width.load(Relaxed)),
+            view_rows: AtomicUsize::new(self.view_rows.load(Relaxed)),
+            scroll: AtomicUsize::new(self.scroll.load(Relaxed)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Composer {
+    pub(crate) text: String,
+    pub(crate) cursor: usize,
+    pub(crate) anchor: Option<usize>,
+    history: History,
+    placeholder: String,
+    bare: bool,
+    pub(crate) preferred_column: Option<usize>,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+    pub(crate) killed: String,
+    pub(crate) vim: VimEngine,
+    view: ViewCache,
 }
 
 #[derive(Clone, Debug)]
@@ -62,28 +70,6 @@ struct Edit {
     cursor_before: usize,
     cursor_after: usize,
     typing: bool,
-}
-
-impl Clone for Composer {
-    fn clone(&self) -> Self {
-        Self {
-            text: self.text.clone(),
-            cursor: self.cursor,
-            anchor: self.anchor,
-            history: self.history.clone(),
-            placeholder: self.placeholder.clone(),
-            bare: self.bare,
-            preferred_column: self.preferred_column,
-            undo: self.undo.clone(),
-            redo: self.redo.clone(),
-            killed: self.killed.clone(),
-            vim: self.vim.clone(),
-            layout: SwapOption::new(self.layout.load_full()),
-            width: AtomicUsize::new(self.width.load(Ordering::Relaxed)),
-            view_rows: AtomicUsize::new(self.view_rows.load(Ordering::Relaxed)),
-            scroll: AtomicUsize::new(self.scroll.load(Ordering::Relaxed)),
-        }
-    }
 }
 
 impl Composer {
@@ -103,11 +89,7 @@ impl Composer {
     }
 
     const fn prompt(&self) -> (&'static str, &'static str) {
-        if self.bare {
-            ("", "")
-        } else {
-            (PROMPT, CONTINUATION)
-        }
+        if self.bare { ("", "") } else { ("› ", "  ") }
     }
 
     #[must_use]
@@ -147,7 +129,10 @@ impl Composer {
 
     #[must_use]
     pub const fn editor_mode(&self) -> EditorMode {
-        self.vim.editor_mode()
+        match self.vim.mode() {
+            Some(_) => EditorMode::Vim,
+            None => EditorMode::Emacs,
+        }
     }
 
     pub const fn set_editor_mode(&mut self, mode: EditorMode) {
@@ -162,7 +147,10 @@ impl Composer {
 
     #[must_use]
     pub const fn cursor_style(&self) -> CursorStyle {
-        self.vim.cursor_style()
+        match self.vim.mode() {
+            Some(m) => m.cursor_style(),
+            None => CursorStyle::Default,
+        }
     }
 
     #[must_use]
@@ -172,35 +160,32 @@ impl Composer {
 
     #[must_use]
     pub const fn vim_normal(&self) -> bool {
-        self.vim.is_normal()
+        matches!(
+            self.vim.mode(),
+            Some(VimMode::Normal | VimMode::OperatorPending)
+        )
     }
 
     pub fn take(&mut self) -> String {
-        self.layout.store(None);
         self.cursor = 0;
-        self.anchor = None;
-        self.preferred_column = None;
         self.undo.clear();
         self.redo.clear();
+        self.changed();
         self.vim.reset_to_insert();
-        self.scroll.store(0, Ordering::Relaxed);
+        self.view.scroll.store(0, Relaxed);
         self.history.reset();
         std::mem::take(&mut self.text)
     }
 
     pub fn insert_str(&mut self, text: &str) {
-        let text = normalize_line_endings(text);
-        self.replace_selection(&text, false);
+        self.replace_selection(&normalize_line_endings(text), false);
     }
 
     #[must_use]
     pub fn mention(&self, sigil: char) -> Option<(usize, &str)> {
         let before = &self.text[..self.cursor];
-        let start = before.rfind(char::is_whitespace).map_or(0, |index| {
-            index + before[index..].chars().next().map_or(1, char::len_utf8)
-        });
-        let token = &before[start..];
-        token.strip_prefix(sigil).map(|query| (start, query))
+        let s = before.trim_end_matches(|c: char| !c.is_whitespace()).len();
+        before[s..].strip_prefix(sigil).map(|q| (s, q))
     }
 
     pub fn replace_before_cursor(&mut self, start: usize, replacement: &str) {
@@ -216,14 +201,13 @@ impl Composer {
 
     #[must_use]
     pub fn selection(&self) -> Option<&str> {
-        self.selection_range()
-            .map(|(start, end)| &self.text[start..end])
+        self.selection_range().map(|(s, e)| &self.text[s..e])
     }
 
     pub fn cut(&mut self) -> Option<String> {
-        let (start, end) = self.selection_range()?;
-        let text = self.text[start..end].to_owned();
-        self.replace(start, end, "", false);
+        let (s, e) = self.selection_range()?;
+        let text = self.text[s..e].to_owned();
+        self.replace(s, e, "", false);
         Some(text)
     }
 
@@ -243,127 +227,149 @@ impl Composer {
 
     #[must_use]
     pub fn overflows(&self) -> bool {
-        let rows = self.current_rows();
-        rows.len() > self.view_rows.load(Ordering::Relaxed)
+        let w = self.view.width.load(Relaxed);
+        self.rows(if w == 0 { usize::MAX } else { w }).len() > self.view.view_rows.load(Relaxed)
     }
 
     pub fn undo(&mut self) -> ComposerAction {
-        let Some(mut edit) = self.undo.pop() else {
-            return ComposerAction::Ignored;
-        };
-        let end = edit.start + edit.inserted.len();
-        assert_eq!(
-            self.text.get(edit.start..end),
-            Some(edit.inserted.as_str()),
-            "an undo step finds the text it inserted"
-        );
-        self.text.replace_range(edit.start..end, &edit.removed);
-        self.cursor = edit.cursor_before;
-        self.changed();
-        edit.typing = false;
-        self.redo.push(edit);
-        ComposerAction::Edited
+        self.step_history(true)
     }
 
     pub fn redo(&mut self) -> ComposerAction {
-        let Some(edit) = self.redo.pop() else {
+        self.step_history(false)
+    }
+
+    fn step_history(&mut self, undo: bool) -> ComposerAction {
+        let Some(mut e) = (if undo { &mut self.undo } else { &mut self.redo }).pop() else {
             return ComposerAction::Ignored;
         };
-        let end = edit.start + edit.removed.len();
-        assert_eq!(
-            self.text.get(edit.start..end),
-            Some(edit.removed.as_str()),
-            "a redo step finds the text it removed"
-        );
-        self.text.replace_range(edit.start..end, &edit.inserted);
-        self.cursor = edit.cursor_after;
+        let (exp, repl, cur) = if undo {
+            (&e.inserted, &e.removed, e.cursor_before)
+        } else {
+            (&e.removed, &e.inserted, e.cursor_after)
+        };
+        let rng = e.start..e.start + exp.len();
+        assert_eq!(self.text.get(rng.clone()), Some(exp.as_str()));
+        self.text.replace_range(rng, repl);
+        self.cursor = cur;
         self.changed();
-        self.undo.push(edit);
+        e.typing = false;
+        (if undo { &mut self.redo } else { &mut self.undo }).push(e);
         ComposerAction::Edited
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ComposerAction {
+        use ComposerAction::*;
+        use KeyCode::*;
         if let Some(action) = crate::vim::handle_key(self, key) {
             return action;
         }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let command = key.modifiers.contains(KeyModifiers::SUPER);
-        if command {
-            return self.command_key(key.code, shift);
-        }
-        match key.code {
-            KeyCode::Enter if shift || alt => self.edit(|composer| composer.insert_str("\n")),
-            KeyCode::Enter => self.enter(),
-            KeyCode::Char('j') if control => self.edit(|composer| composer.insert_str("\n")),
-            KeyCode::Char('_' | '7') if control => self.undo(),
-            KeyCode::Char('-') if control && shift => self.undo(),
-            KeyCode::Char('y') if control => self.yank(),
-            KeyCode::Char('n') if control => self.history_newer(),
-            KeyCode::Char('a') if control => self.moved(shift, Self::line_start),
-            KeyCode::Char('e') if control => self.moved(shift, Self::line_end),
-            KeyCode::Char('b') if control => self.moved(shift, Self::left),
-            KeyCode::Char('f') if control => self.moved(shift, Self::right),
-            KeyCode::Char('b') if alt => self.moved(shift, Self::word_left),
-            KeyCode::Char('f') if alt => self.moved(shift, Self::word_right),
-            KeyCode::Char('u') if control => self.kill_to_line_start(),
-            KeyCode::Char('k') if control => self.kill_to_line_end(),
-            KeyCode::Char('w') if control => self.kill_whitespace_word_back(),
-            KeyCode::Char('h') if control => self.delete_back(),
-            KeyCode::Char('d') if control => self.delete_forward(),
-            KeyCode::Char('d') if alt => self.delete_word_forward(),
-            KeyCode::Char(character) if !control => {
-                let mut bytes = [0; 4];
-                let typed = character.encode_utf8(&mut bytes);
-                self.edit(|composer| composer.replace_selection(typed, true))
+        let m = key.modifiers;
+        let (sup, ctrl, alt, shift) = (
+            m.contains(M::SUPER),
+            m.contains(M::CONTROL),
+            m.contains(M::ALT),
+            m.contains(M::SHIFT),
+        );
+        let (cur, len) = (self.cursor, self.text.len());
+        let (ls, le) = line_bounds(&self.text, cur);
+        match (key.code, sup, ctrl, alt) {
+            (Char('Z'), true, _, _) => self.redo(),
+            (Char('z'), true, _, _) if shift => self.redo(),
+            (Char('z'), true, _, _) | (Char('_' | '7'), false, true, _) => self.undo(),
+            (Char('-'), false, true, _) if shift => self.undo(),
+            (Char('a'), true, _, _) => self.select_all(),
+            (Backspace, true, _, _) | (Char('u'), false, true, _) => self.kill_line(false),
+            (Delete, true, _, _) | (Char('k'), false, true, _) => self.kill_line(true),
+            (Left, true, _, _) | (Char('a'), false, true, _) | (Home, false, false, _) => {
+                self.move_to(shift, ls)
             }
-            KeyCode::Tab if !control && !alt => {
-                self.edit(|composer| composer.replace_selection("    ", false))
+            (Right, true, _, _) | (Char('e'), false, true, _) | (End, false, false, _) => {
+                self.move_to(shift, le)
             }
-            KeyCode::Backspace if alt || control => self.delete_word_back(),
-            KeyCode::Backspace => self.delete_back(),
-            KeyCode::Delete if alt || control => self.delete_word_forward(),
-            KeyCode::Delete => self.delete_forward(),
-            KeyCode::Left if control || alt => self.moved(shift, Self::word_left),
-            KeyCode::Right if control || alt => self.moved(shift, Self::word_right),
-            KeyCode::Left => self.horizontal(shift, false),
-            KeyCode::Right => self.horizontal(shift, true),
-            KeyCode::Home if control => self.moved(shift, Self::draft_start),
-            KeyCode::End if control => self.moved(shift, Self::draft_end),
-            KeyCode::Home => self.moved(shift, Self::line_start),
-            KeyCode::End => self.moved(shift, Self::line_end),
-            KeyCode::Up if alt => self.moved(shift, Self::paragraph_up),
-            KeyCode::Down if alt => self.moved(shift, Self::paragraph_down),
-            KeyCode::Up => self.vertical(true, shift),
-            KeyCode::Down => self.vertical(false, shift),
-            KeyCode::PageUp => self.page(true, shift),
-            KeyCode::PageDown => self.page(false, shift),
-            _ => ComposerAction::Ignored,
+            (Up, true, _, _) | (Home, false, true, _) => self.move_to(shift, 0),
+            (Down, true, _, _) | (End, false, true, _) => self.move_to(shift, len),
+            (_, true, _, _) => Ignored,
+            (Enter, _, _, a) if a || shift => self.insert_nl(),
+            (Char('j'), _, true, _) => self.insert_nl(),
+            (Enter, _, _, _) => self.enter(),
+            (Char('y'), _, true, _) if !self.killed.is_empty() => {
+                let k = self.killed.clone();
+                self.replace_selection(&k, false);
+                self.edited()
+            }
+            (Char('n'), _, true, _) if self.history.is_browsing() => self.history_step(false),
+            (Char('b'), _, true, _) => self.move_to(shift, prev_grapheme(&self.text, cur)),
+            (Char('f'), _, true, _) => self.move_to(shift, next_grapheme(&self.text, cur)),
+            (Char('b'), _, false, true) | (Left, _, true, _) | (Left, _, false, true) => {
+                self.move_to(shift, self.word_bound(false, false))
+            }
+            (Char('f'), _, false, true) | (Right, _, true, _) | (Right, _, false, true) => {
+                self.move_to(shift, self.word_bound(true, false))
+            }
+            (Char('w'), _, true, _) => {
+                let s = self.text[ls..cur]
+                    .trim_end_matches(|c: char| c.is_ascii_whitespace())
+                    .trim_end_matches(|c: char| !c.is_ascii_whitespace())
+                    .len();
+                self.remove_range(ls + s, cur, true)
+            }
+            (Backspace, _, true, _) | (Backspace, _, false, true) => {
+                self.remove_range(self.word_bound(false, false), cur, false)
+            }
+            (Char('h'), _, true, _) | (Backspace, _, false, false) => {
+                self.remove_range(prev_grapheme(&self.text, cur), cur, false)
+            }
+            (Char('d'), _, true, _) | (Delete, _, false, false) => {
+                self.remove_range(cur, next_grapheme(&self.text, cur), false)
+            }
+            (Char('d'), _, false, true) | (Delete, _, true, _) | (Delete, _, false, true) => {
+                self.remove_range(cur, self.word_bound(true, true), false)
+            }
+            (Char(ch), _, false, _) => {
+                self.replace_selection(ch.encode_utf8(&mut [0; 4]), true);
+                self.edited()
+            }
+            (Tab, _, false, false) => {
+                self.replace_selection("    ", false);
+                self.edited()
+            }
+            (Left | Right, _, false, false) => {
+                let fwd = key.code == Right;
+                let t = match self.selection_range() {
+                    Some((s, e)) if !shift => [s, e][usize::from(fwd)],
+                    _ if fwd => next_grapheme(&self.text, cur),
+                    _ => prev_grapheme(&self.text, cur),
+                };
+                self.move_to(shift, t)
+            }
+            (Up, _, _, true) => self.move_to(shift, prev_paragraph(&self.text, cur)),
+            (Down, _, _, true) => self.move_to(shift, next_paragraph(&self.text, cur)),
+            (Up | Down | PageUp | PageDown, _, _, _) => {
+                let up = matches!(key.code, Up | PageUp);
+                let page = matches!(key.code, PageUp | PageDown);
+                let vr = self.view.view_rows.load(Relaxed);
+                let (step, edge) = (if page { vr.max(1) } else { 1 }, if up { 0 } else { len });
+                if !page && self.history.is_browsing() && !shift {
+                    self.history_step(up)
+                } else if self.move_rows(up, step, shift) {
+                    Moved
+                } else if page || shift || cur != edge {
+                    self.move_to(shift, edge)
+                } else if up {
+                    self.history_step(true)
+                } else {
+                    Ignored
+                }
+            }
+            _ => Ignored,
         }
     }
 
-    fn command_key(&mut self, code: KeyCode, shift: bool) -> ComposerAction {
-        match code {
-            KeyCode::Char('z' | 'Z') if shift => self.redo(),
-            KeyCode::Char('Z') => self.redo(),
-            KeyCode::Char('z') => self.undo(),
-            KeyCode::Char('a') => self.select_all(),
-            KeyCode::Left => self.moved(shift, Self::line_start),
-            KeyCode::Right => self.moved(shift, Self::line_end),
-            KeyCode::Up => self.moved(shift, Self::draft_start),
-            KeyCode::Down => self.moved(shift, Self::draft_end),
-            KeyCode::Backspace => self.kill_to_line_start(),
-            KeyCode::Delete => self.kill_to_line_end(),
-            _ => ComposerAction::Ignored,
-        }
-    }
-
-    fn enter(&mut self) -> ComposerAction {
+    pub(crate) fn enter(&mut self) -> ComposerAction {
         if self.selection_range().is_none() && self.text[..self.cursor].ends_with('\\') {
-            return self.edit(|composer| {
-                composer.replace(composer.cursor - 1, composer.cursor, "\n", false);
-            });
+            self.replace(self.cursor - 1, self.cursor, "\n", false);
+            return self.edited();
         }
         if self.text.trim().is_empty() {
             return ComposerAction::Ignored;
@@ -373,160 +379,80 @@ impl Composer {
         ComposerAction::Submit(text)
     }
 
-    fn edit(&mut self, change: impl FnOnce(&mut Self)) -> ComposerAction {
-        change(self);
+    fn insert_nl(&mut self) -> ComposerAction {
+        self.insert_str("\n");
+        self.edited()
+    }
+
+    const fn edited(&mut self) -> ComposerAction {
         self.preferred_column = None;
         ComposerAction::Edited
     }
 
-    fn moved(&mut self, select: bool, movement: impl FnOnce(&mut Self)) -> ComposerAction {
+    fn move_to(&mut self, select: bool, target: usize) -> ComposerAction {
         self.start_motion(select);
-        movement(self);
+        self.cursor = target;
         self.preferred_column = None;
         ComposerAction::Moved
     }
 
     fn start_motion(&mut self, select: bool) {
-        if select {
-            self.anchor.get_or_insert(self.cursor);
-        } else {
-            self.anchor = None;
-        }
+        self.anchor = select.then(|| self.anchor.unwrap_or(self.cursor));
         self.end_typing();
     }
 
-    fn end_typing(&mut self) {
+    pub(crate) fn end_typing(&mut self) {
         if let Some(last) = self.undo.last_mut() {
             last.typing = false;
         }
     }
 
-    fn horizontal(&mut self, select: bool, forward: bool) -> ComposerAction {
-        match self.selection_range() {
-            Some((start, end)) if !select => self.moved(false, |composer| {
-                composer.cursor = if forward { end } else { start };
-            }),
-            _ if forward => self.moved(select, Self::right),
-            _ => self.moved(select, Self::left),
-        }
-    }
-
     fn selection_range(&self) -> Option<(usize, usize)> {
-        if self.vim.is_visual_linewise() {
-            return crate::vim::visual_span(self, true);
+        match self.vim.mode() {
+            Some(VimMode::Visual) => return crate::vim::visual_span(self, false),
+            Some(VimMode::VisualLine) => return crate::vim::visual_span(self, true),
+            _ => {}
         }
-        if self.vim.is_visual_charwise() {
-            return crate::vim::visual_span(self, false);
-        }
-        let anchor = self.anchor?;
-        assert!(
-            anchor <= self.text.len(),
-            "the selection anchor lies in the draft"
-        );
-        match anchor.cmp(&self.cursor) {
-            std::cmp::Ordering::Less => Some((anchor, self.cursor)),
-            std::cmp::Ordering::Greater => Some((self.cursor, anchor)),
-            std::cmp::Ordering::Equal => None,
-        }
-    }
-
-    pub(crate) const fn vim(&self) -> &VimEngine {
-        &self.vim
-    }
-
-    pub(crate) const fn vim_mut(&mut self) -> &mut VimEngine {
-        &mut self.vim
-    }
-
-    pub(crate) const fn anchor(&self) -> Option<usize> {
-        self.anchor
-    }
-
-    pub(crate) fn set_anchor(&mut self, anchor: Option<usize>) {
-        if let Some(offset) = anchor {
-            assert!(offset <= self.text.len());
-            assert!(self.text.is_char_boundary(offset));
-        }
-        self.anchor = anchor;
+        let a = self.anchor?;
+        assert!(a <= self.text.len());
+        (a != self.cursor).then(|| (a.min(self.cursor), a.max(self.cursor)))
     }
 
     pub(crate) fn set_cursor(&mut self, offset: usize) {
-        assert!(offset <= self.text.len());
-        assert!(self.text.is_char_boundary(offset));
+        assert!(offset <= self.text.len() && self.text.is_char_boundary(offset));
         self.cursor = offset;
     }
 
-    pub(crate) const fn preferred_column(&self) -> Option<usize> {
-        self.preferred_column
-    }
-
-    pub(crate) const fn set_preferred_column(&mut self, column: Option<usize>) {
-        self.preferred_column = column;
-    }
-
-    pub(crate) const fn clear_preferred_column(&mut self) {
-        self.preferred_column = None;
-    }
-
-    pub(crate) fn killed(&self) -> &str {
-        &self.killed
-    }
-
-    pub(crate) fn set_killed(&mut self, text: String) {
-        self.killed = text;
-    }
-
-    pub(crate) fn line_start_at_cursor(&self) -> usize {
-        self.line_start_offset()
-    }
-
-    pub(crate) fn line_end_at_cursor(&self) -> usize {
-        self.line_end_offset()
-    }
-
-    pub(crate) fn previous_grapheme(&self, offset: usize) -> usize {
-        self.previous_boundary(offset)
-    }
-
-    pub(crate) fn next_grapheme(&self, offset: usize) -> usize {
-        self.next_boundary(offset)
-    }
-
-    pub(crate) fn end_typing_group(&mut self) {
-        self.end_typing();
-    }
-
-    pub(crate) fn replace_range_edit(&mut self, start: usize, end: usize, inserted: &str) {
-        self.replace(start, end, inserted, false);
-    }
-
-    pub(crate) fn submit_draft(&mut self) -> ComposerAction {
-        self.enter()
-    }
-
-    pub(crate) fn previous_paragraph_from(&self, cursor: usize) -> usize {
-        previous_paragraph_start(&self.text, cursor)
-    }
-
-    pub(crate) fn next_paragraph_from(&self, cursor: usize) -> usize {
-        next_paragraph_start(&self.text, cursor)
-    }
-
-    fn replace(&mut self, start: usize, end: usize, inserted: &str, typing: bool) {
-        assert!(start <= end, "an edit's range starts before it ends");
-        assert!(end <= self.text.len(), "an edit's range lies in the draft");
-        if start == end && inserted.is_empty() || self.text[start..end] == *inserted {
+    pub(crate) fn replace(&mut self, start: usize, end: usize, ins: &str, typing: bool) {
+        assert!(start <= end && end <= self.text.len());
+        if self.text[start..end] == *ins {
             return;
         }
         let cursor_before = self.cursor;
         let removed = self.text[start..end].to_owned();
-        self.text.replace_range(start..end, inserted);
-        self.cursor = start + inserted.len();
+        self.text.replace_range(start..end, ins);
+        self.cursor = start + ins.len();
         self.changed();
-        self.record(Edit {
+        self.redo.clear();
+        if let Some(last) = self.undo.last_mut()
+            && typing
+            && removed.is_empty()
+            && last.typing
+            && last.cursor_after == cursor_before
+            && last.start + last.inserted.len() == start
+            && !last.inserted.ends_with(char::is_whitespace)
+        {
+            last.inserted.push_str(ins);
+            last.cursor_after = self.cursor;
+            return;
+        }
+        if self.undo.len() == UNDO_EDITS_MAX {
+            self.undo.remove(0);
+        }
+        self.undo.push(Edit {
             start,
             removed,
-            inserted: inserted.to_owned(),
+            inserted: ins.to_owned(),
             cursor_before,
             cursor_after: self.cursor,
             typing,
@@ -534,139 +460,52 @@ impl Composer {
     }
 
     fn changed(&mut self) {
-        self.layout.store(None);
+        self.view.layout.store(None);
         self.anchor = None;
         self.preferred_column = None;
     }
 
-    fn record(&mut self, edit: Edit) {
-        self.redo.clear();
-        if let Some(last) = self.undo.last_mut()
-            && edit.typing
-            && edit.removed.is_empty()
-            && last.typing
-            && last.cursor_after == edit.cursor_before
-            && last.start + last.inserted.len() == edit.start
-            && !last.inserted.ends_with(char::is_whitespace)
-        {
-            last.inserted.push_str(&edit.inserted);
-            last.cursor_after = edit.cursor_after;
-            return;
-        }
-        if self.undo.len() == UNDO_EDITS_MAX {
-            self.undo.remove(0);
-        }
-        self.undo.push(edit);
-    }
-
     fn replace_selection(&mut self, inserted: &str, typing: bool) {
-        let (start, end) = self.selection_range().unwrap_or((self.cursor, self.cursor));
-        self.replace(start, end, inserted, typing);
+        let (s, e) = self.selection_range().unwrap_or((self.cursor, self.cursor));
+        self.replace(s, e, inserted, typing);
     }
 
-    fn delete(&mut self, start: usize, end: usize) -> ComposerAction {
-        let (start, end) = self.selection_range().unwrap_or((start, end));
-        if start == end {
+    fn remove_range(&mut self, start: usize, end: usize, save_kill: bool) -> ComposerAction {
+        let (s, e) = self.selection_range().unwrap_or((start, end));
+        if s == e {
             return ComposerAction::Ignored;
         }
-        self.edit(|composer| composer.replace(start, end, "", false))
-    }
-
-    fn kill(&mut self, start: usize, end: usize) -> ComposerAction {
-        let (start, end) = self.selection_range().unwrap_or((start, end));
-        if start == end {
-            return ComposerAction::Ignored;
+        if save_kill {
+            self.killed = self.text[s..e].to_owned();
         }
-        self.killed = self.text[start..end].to_owned();
-        self.edit(|composer| composer.replace(start, end, "", false))
+        self.replace(s, e, "", false);
+        self.edited()
     }
 
-    fn yank(&mut self) -> ComposerAction {
-        if self.killed.is_empty() {
-            return ComposerAction::Ignored;
-        }
-        let killed = std::mem::take(&mut self.killed);
-        self.edit(|composer| composer.replace_selection(&killed, false));
-        self.killed = killed;
-        ComposerAction::Edited
-    }
-
-    fn delete_back(&mut self) -> ComposerAction {
-        self.delete(self.previous_boundary(self.cursor), self.cursor)
-    }
-
-    fn delete_forward(&mut self) -> ComposerAction {
-        self.delete(self.cursor, self.next_boundary(self.cursor))
-    }
-
-    fn delete_word_back(&mut self) -> ComposerAction {
-        self.delete(self.word_left_offset(), self.cursor)
-    }
-
-    fn delete_word_forward(&mut self) -> ComposerAction {
-        let after = &self.text[self.cursor..];
-        let rest = after.trim_start_matches(is_word);
-        let rest = rest.trim_start_matches(|character: char| !is_word(character));
-        self.delete(self.cursor, self.text.len() - rest.len())
-    }
-
-    fn kill_to_line_start(&mut self) -> ComposerAction {
-        let start = self.line_start_offset();
-        let start = if start == self.cursor && start > 0 {
-            start - 1
+    fn kill_line(&mut self, to_end: bool) -> ComposerAction {
+        let (c, (ls, le)) = (self.cursor, line_bounds(&self.text, self.cursor));
+        let (s, e) = if to_end {
+            (c, le + usize::from(le == c && le < self.text.len()))
         } else {
-            start
+            (ls - usize::from(ls == c && ls > 0), c)
         };
-        self.kill(start, self.cursor)
+        self.remove_range(s, e, true)
     }
 
-    fn kill_to_line_end(&mut self) -> ComposerAction {
-        let end = self.line_end_offset();
-        let end = if end == self.cursor && end < self.text.len() {
-            end + 1
+    fn word_bound(&self, fwd: bool, word_first: bool) -> usize {
+        let a = |c: char| (c.is_alphanumeric() || c == '_') == word_first;
+        let b = |c: char| (c.is_alphanumeric() || c == '_') != word_first;
+        let (t, c) = (&self.text, self.cursor);
+        if fwd {
+            t.len() - t[c..].trim_start_matches(a).trim_start_matches(b).len()
         } else {
-            end
-        };
-        self.kill(self.cursor, end)
-    }
-
-    fn kill_whitespace_word_back(&mut self) -> ComposerAction {
-        let line_start = self.line_start_offset();
-        let before = &self.text[line_start..self.cursor];
-        let trimmed = before.trim_end_matches(|character: char| character.is_ascii_whitespace());
-        let start = trimmed
-            .rfind(|character: char| character.is_ascii_whitespace())
-            .map_or(0, |index| index + 1);
-        self.kill(line_start + start, self.cursor)
-    }
-
-    fn current_rows(&self) -> Arc<[Row]> {
-        match self.width.load(Ordering::Relaxed) {
-            0 => self.rows(usize::MAX),
-            width => self.rows(width),
+            t[..c].trim_end_matches(a).trim_end_matches(b).len()
         }
-    }
-
-    fn row_offset(&self, rows: &[Row], index: usize, column: usize) -> usize {
-        let row = &rows[index];
-        let mut width = 0;
-        for (offset, grapheme) in unicode::grapheme_indices(&self.text[row.start..row.end]) {
-            width += unicode::width(grapheme);
-            if width > column {
-                return row.start + offset;
-            }
-        }
-        if rows
-            .get(index + 1)
-            .is_some_and(|next| next.start == row.end)
-        {
-            return self.previous_boundary(row.end);
-        }
-        row.end
     }
 
     fn move_rows(&mut self, up: bool, count: usize, select: bool) -> bool {
-        let rows = self.current_rows();
+        let w = self.view.width.load(Relaxed);
+        let rows = self.rows(if w == 0 { usize::MAX } else { w });
         let (row, _) = self.cursor_cell(&rows);
         let target = if up {
             row.saturating_sub(count)
@@ -676,217 +515,89 @@ impl Composer {
         if target == row {
             return false;
         }
-        let column = self
+        let col = self
             .preferred_column
             .unwrap_or_else(|| unicode::width(&self.text[rows[row].start..self.cursor]));
         self.start_motion(select);
-        self.cursor = self.row_offset(&rows, target, column);
-        self.preferred_column = Some(column);
+        let (dest, mut acc) = (&rows[target], 0);
+        let wrap = rows.get(target + 1).is_some_and(|n| n.start == dest.end);
+        let end = if wrap {
+            prev_grapheme(&self.text, dest.end)
+        } else {
+            dest.end
+        };
+        self.cursor = unicode::grapheme_indices(&self.text[dest.clone()])
+            .find_map(|(o, g)| {
+                acc += unicode::width(g);
+                (acc > col).then_some(dest.start + o)
+            })
+            .unwrap_or(end);
+        self.preferred_column = Some(col);
         true
     }
 
-    fn vertical(&mut self, up: bool, select: bool) -> ComposerAction {
-        if self.history.is_browsing() && !select {
-            return self.history_step(up);
-        }
-        if self.move_rows(up, 1, select) {
-            return ComposerAction::Moved;
-        }
-        let edge = if up { 0 } else { self.text.len() };
-        if select || self.cursor != edge {
-            return self.moved(select, |composer| composer.cursor = edge);
-        }
-        if up {
-            return self.history_step(true);
-        }
-        ComposerAction::Ignored
-    }
-
-    fn page(&mut self, up: bool, select: bool) -> ComposerAction {
-        let page = self.view_rows.load(Ordering::Relaxed).max(1);
-        if self.move_rows(up, page, select) {
-            return ComposerAction::Moved;
-        }
-        let edge = if up { 0 } else { self.text.len() };
-        self.moved(select, |composer| composer.cursor = edge)
-    }
-
-    fn history_newer(&mut self) -> ComposerAction {
-        if !self.history.is_browsing() {
-            return ComposerAction::Ignored;
-        }
-        self.history_step(false)
-    }
-
     fn history_step(&mut self, up: bool) -> ComposerAction {
-        let entry = if up {
-            self.history.older(&self.text).map(str::to_owned)
+        let e = if up {
+            self.history.older(&self.text)
         } else {
-            self.history.newer().map(str::to_owned)
+            self.history.newer()
         };
-        match entry {
-            Some(entry) => {
-                self.text = entry;
-                self.cursor = self.text.len();
-                self.undo.clear();
-                self.redo.clear();
-                self.changed();
-                ComposerAction::Edited
-            }
-            None => ComposerAction::Ignored,
-        }
-    }
-
-    fn previous_boundary(&self, offset: usize) -> usize {
-        unicode::grapheme_indices(&self.text[..offset])
-            .next_back()
-            .map_or(0, |(index, _)| index)
-    }
-
-    fn next_boundary(&self, offset: usize) -> usize {
-        unicode::graphemes(&self.text[offset..])
-            .next()
-            .map_or(self.text.len(), |grapheme| offset + grapheme.len())
-    }
-
-    fn left(&mut self) {
-        self.cursor = self.previous_boundary(self.cursor);
-    }
-
-    fn right(&mut self) {
-        self.cursor = self.next_boundary(self.cursor);
-    }
-
-    fn line_start_offset(&self) -> usize {
-        line_start_at(&self.text, self.cursor)
-    }
-
-    fn line_end_offset(&self) -> usize {
-        line_end_at(&self.text, self.cursor)
-    }
-
-    fn line_start(&mut self) {
-        self.cursor = self.line_start_offset();
-    }
-
-    fn line_end(&mut self) {
-        self.cursor = self.line_end_offset();
-    }
-
-    const fn draft_start(&mut self) {
-        self.cursor = 0;
-    }
-
-    const fn draft_end(&mut self) {
+        let Some(entry) = e.map(str::to_owned) else {
+            return ComposerAction::Ignored;
+        };
+        self.text = entry;
         self.cursor = self.text.len();
+        self.undo.clear();
+        self.redo.clear();
+        self.changed();
+        ComposerAction::Edited
     }
 
-    fn paragraph_up(&mut self) {
-        self.cursor = previous_paragraph_start(&self.text, self.cursor);
-    }
-
-    fn paragraph_down(&mut self) {
-        self.cursor = next_paragraph_start(&self.text, self.cursor);
-    }
-
-    fn word_left_offset(&self) -> usize {
-        let before = &self.text[..self.cursor];
-        let trimmed = before.trim_end_matches(|character: char| !is_word(character));
-        trimmed
-            .rfind(|character: char| !is_word(character))
-            .map_or(0, |index| {
-                index + trimmed[index..].chars().next().map_or(1, char::len_utf8)
-            })
-    }
-
-    fn word_right_offset(&self) -> usize {
-        let after = &self.text[self.cursor..];
-        let skipped = after.len()
-            - after
-                .trim_start_matches(|character: char| !is_word(character))
-                .len();
-        let rest = &after[skipped..];
-        let word = rest
-            .find(|character: char| !is_word(character))
-            .unwrap_or(rest.len());
-        self.cursor + skipped + word
-    }
-
-    fn word_left(&mut self) {
-        self.cursor = self.word_left_offset();
-    }
-
-    fn word_right(&mut self) {
-        self.cursor = self.word_right_offset();
-    }
-
-    fn rows(&self, width: usize) -> Arc<[Row]> {
-        if let Some(cached) = self.layout.load_full()
-            && cached.0 == width
+    fn rows(&self, width: usize) -> Arc<[Range<usize>]> {
+        if let Some(c) = self.view.layout.load_full()
+            && c.0 == width
         {
-            return Arc::clone(&cached.1);
+            return Arc::clone(&c.1);
         }
-        let content = width.saturating_sub(unicode::width(self.prompt().0)).max(1);
-        let mut rows = Vec::new();
-        let mut line_start = 0;
+        let cap = width.saturating_sub(unicode::width(self.prompt().0)).max(1);
+        let (mut rows, mut ls) = (Vec::new(), 0);
         for line in self.text.split('\n') {
             if crate::text::ascii_prefix(line, false) == line.len() {
-                for start in (0..line.len()).step_by(content) {
-                    rows.push(Row {
-                        start: line_start + start,
-                        end: line_start + (start + content).min(line.len()),
-                    });
+                for s in (0..line.len().max(1)).step_by(cap) {
+                    rows.push(ls + s..ls + (s + cap).min(line.len()));
                 }
-                if line.is_empty() {
-                    rows.push(Row {
-                        start: line_start,
-                        end: line_start,
-                    });
+            } else {
+                let (mut rs, mut rw) = (ls, 0);
+                for (i, g) in unicode::grapheme_indices(line) {
+                    let gw = unicode::width(g);
+                    if rw + gw > cap && rw > 0 {
+                        rows.push(rs..ls + i);
+                        (rs, rw) = (ls + i, 0);
+                    }
+                    rw += gw;
                 }
-                line_start += line.len() + 1;
-                continue;
+                rows.push(rs..ls + line.len());
             }
-            let mut row_start = line_start;
-            let mut row_width = 0;
-            for (index, grapheme) in unicode::grapheme_indices(line) {
-                let grapheme_width = unicode::width(grapheme);
-                if row_width + grapheme_width > content && row_width > 0 {
-                    rows.push(Row {
-                        start: row_start,
-                        end: line_start + index,
-                    });
-                    row_start = line_start + index;
-                    row_width = 0;
-                }
-                row_width += grapheme_width;
-            }
-            rows.push(Row {
-                start: row_start,
-                end: line_start + line.len(),
-            });
-            line_start += line.len() + 1;
+            ls += line.len() + 1;
         }
-        let rows: Arc<[Row]> = rows.into();
-        self.layout
+        let rows: Arc<[Range<usize>]> = rows.into();
+        self.view
+            .layout
             .store(Some(Arc::new((width, Arc::clone(&rows)))));
         rows
     }
 
-    fn cursor_cell(&self, rows: &[Row]) -> (usize, usize) {
-        let cursor = self.cursor;
+    fn cursor_cell(&self, rows: &[Range<usize>]) -> (usize, usize) {
+        let (cur, pw) = (self.cursor, unicode::width(self.prompt().0));
         rows.iter()
             .enumerate()
-            .find(|(index, row)| {
-                row.start <= cursor
-                    && (cursor < row.end
-                        || cursor == row.end
-                            && rows.get(index + 1).is_none_or(|next| next.start != cursor))
+            .find(|(i, r)| {
+                r.start <= cur
+                    && (cur < r.end
+                        || cur == r.end && rows.get(i + 1).is_none_or(|n| n.start != cur))
             })
-            .map_or((0, unicode::width(self.prompt().0)), |(index, row)| {
-                (
-                    index,
-                    unicode::width(self.prompt().0) + unicode::width(&self.text[row.start..cursor]),
-                )
+            .map_or((0, pw), |(i, r)| {
+                (i, pw + unicode::width(&self.text[r.start..cur]))
             })
     }
 
@@ -895,14 +606,14 @@ impl Composer {
         let _span =
             nanocode_trace::info_span!("tui.composer.layout", width, text.bytes = self.text.len())
                 .entered();
-        self.width.store(usize::from(width), Ordering::Relaxed);
+        self.view.width.store(usize::from(width), Relaxed);
         u16::try_from(self.rows(usize::from(width)).len()).unwrap_or(u16::MAX)
     }
 
     pub fn render(
         &self,
         area: Rect,
-        buffer: &mut Buffer,
+        buf: &mut Buffer,
         theme: &Theme,
         active: bool,
     ) -> Option<Position> {
@@ -917,159 +628,129 @@ impl Composer {
         if area.width == 0 || area.height == 0 {
             return None;
         }
-        self.width.store(usize::from(area.width), Ordering::Relaxed);
-        self.view_rows
-            .store(usize::from(area.height), Ordering::Relaxed);
-        let prompt_style = Style::default()
-            .fg(if active {
-                theme.accent()
-            } else {
-                theme.muted()
-            })
-            .add_modifier(Modifier::BOLD);
+        let (w, vis) = (usize::from(area.width), usize::from(area.height));
+        self.view.width.store(w, Relaxed);
+        self.view.view_rows.store(vis, Relaxed);
+        let (p0, p1) = self.prompt();
+        let fg = if active {
+            theme.accent()
+        } else {
+            theme.muted()
+        };
+        let p_st = Style::default().fg(fg).add_modifier(Modifier::BOLD);
         if self.text.is_empty() {
-            self.scroll.store(0, Ordering::Relaxed);
-            Paragraph::new(Line::from(vec![
-                Span::styled(self.prompt().0, prompt_style),
-                Span::styled(self.placeholder.clone(), Style::default().fg(theme.muted())),
-            ]))
-            .render(area, buffer);
-            return active
-                .then(|| Position::new(area.x + unicode::width(self.prompt().0) as u16, area.y));
+            self.view.scroll.store(0, Relaxed);
+            let muted = Style::default().fg(theme.muted());
+            let line = Line::from(vec![
+                Span::styled(p0, p_st),
+                Span::styled(self.placeholder.clone(), muted),
+            ]);
+            Paragraph::new(line).render(area, buf);
+            return active.then(|| Position::new(area.x + unicode::width(p0) as u16, area.y));
         }
-        let rows = self.rows(usize::from(area.width));
-        let (cursor_row, cursor_column) = self.cursor_cell(&rows);
-        let visible = usize::from(area.height);
-        let offset = self.scroll_offset(rows.len(), cursor_row, visible);
-        let text_style = Style::default().fg(theme.text());
-        let selected_style = text_style.add_modifier(Modifier::REVERSED);
-        let selection = self.selection_range();
-        let lines = rows
+        let rows = self.rows(w);
+        let (crow, ccol) = self.cursor_cell(&rows);
+        let sc = &self.view.scroll;
+        let max_off = rows.len().saturating_sub(vis);
+        let off = sc
+            .load(Relaxed)
+            .min(max_off)
+            .clamp(crow.saturating_sub(vis - 1), crow);
+        sc.store(off, Relaxed);
+        let (t_st, sel) = (Style::default().fg(theme.text()), self.selection_range());
+        let s_st = t_st.add_modifier(Modifier::REVERSED);
+        let lines: Vec<_> = rows[off..(off + vis).min(rows.len())]
             .iter()
-            .skip(offset)
-            .take(visible)
             .enumerate()
-            .map(|(index, row)| {
-                let prefix = if index + offset == 0 {
-                    Span::styled(self.prompt().0, prompt_style)
+            .map(|(i, r)| {
+                let pre = if i + off == 0 {
+                    Span::styled(p0, p_st)
                 } else {
-                    Span::raw(self.prompt().1)
+                    Span::raw(p1)
                 };
-                let mut spans = vec![prefix];
-                let (start, end) = selection.map_or((row.end, row.end), |(start, end)| {
-                    (
-                        start.clamp(row.start, row.end),
-                        end.clamp(row.start, row.end),
-                    )
+                let (s, e) = sel.map_or((r.end, r.end), |(a, b)| {
+                    (a.clamp(r.start, r.end), b.clamp(r.start, r.end))
                 });
-                for (range, style) in [
-                    (row.start..start, text_style),
-                    (start..end, selected_style),
-                    (end..row.end, text_style),
-                ] {
-                    if !range.is_empty() {
-                        spans.push(Span::styled(self.text[range].to_owned(), style));
+                let mut spans = vec![pre];
+                for (seg, st) in [(r.start..s, t_st), (s..e, s_st), (e..r.end, t_st)] {
+                    if !seg.is_empty() {
+                        spans.push(Span::styled(self.text[seg].to_owned(), st));
                     }
                 }
                 Line::from(spans)
             })
-            .collect::<Vec<_>>();
-        Paragraph::new(lines).render(area, buffer);
-        let column = u16::try_from(cursor_column)
-            .unwrap_or(u16::MAX)
-            .min(area.width - 1);
-        let row = u16::try_from(cursor_row - offset).unwrap_or(0);
-        active.then(|| Position::new(area.x + column, area.y + row))
-    }
-
-    fn scroll_offset(&self, rows: usize, cursor_row: usize, visible: usize) -> usize {
-        let last = rows.saturating_sub(visible);
-        let offset = self.scroll.load(Ordering::Relaxed).min(last);
-        let offset = if cursor_row < offset {
-            cursor_row
-        } else if cursor_row >= offset + visible {
-            cursor_row + 1 - visible
-        } else {
-            offset
-        };
-        self.scroll.store(offset, Ordering::Relaxed);
-        offset
+            .collect();
+        Paragraph::new(lines).render(area, buf);
+        let col = u16::try_from(ccol).unwrap_or(u16::MAX).min(area.width - 1);
+        let dy = u16::try_from(crow - off).unwrap_or(0);
+        active.then(|| Position::new(area.x + col, area.y + dy))
     }
 }
 
-fn is_word(character: char) -> bool {
-    character.is_alphanumeric() || character == '_'
+pub(crate) fn prev_grapheme(text: &str, offset: usize) -> usize {
+    unicode::grapheme_indices(&text[..offset])
+        .next_back()
+        .map_or(0, |(i, _)| i)
 }
 
-fn line_start_at(text: &str, offset: usize) -> usize {
-    text[..offset].rfind('\n').map_or(0, |index| index + 1)
+pub(crate) fn next_grapheme(text: &str, offset: usize) -> usize {
+    unicode::graphemes(&text[offset..])
+        .next()
+        .map_or(text.len(), |g| offset + g.len())
 }
 
-fn line_end_at(text: &str, offset: usize) -> usize {
-    text[offset..]
-        .find('\n')
-        .map_or(text.len(), |index| offset + index)
+pub(crate) fn line_start_at(text: &str, offset: usize) -> usize {
+    text[..offset].rfind('\n').map_or(0, |i| i + 1)
 }
 
-fn previous_line_start(text: &str, line_start: usize) -> Option<usize> {
-    line_start
-        .checked_sub(1)
-        .map(|end| line_start_at(text, end))
+pub(crate) fn line_end_at(text: &str, offset: usize) -> usize {
+    text[offset..].find('\n').map_or(text.len(), |i| offset + i)
 }
 
-fn is_blank_line(text: &str, line_start: usize) -> bool {
-    text[line_start..line_end_at(text, line_start)]
+pub(crate) fn line_bounds(text: &str, offset: usize) -> (usize, usize) {
+    (line_start_at(text, offset), line_end_at(text, offset))
+}
+
+fn is_blank(text: &str, ls: usize) -> bool {
+    text[ls..line_end_at(text, ls)]
         .bytes()
-        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
 }
 
-fn paragraph_start(text: &str, line_start: usize) -> usize {
-    let mut start = line_start;
-    while let Some(previous) = previous_line_start(text, start)
-        && !is_blank_line(text, previous)
+fn para_head(text: &str, mut line: usize) -> Option<usize> {
+    while is_blank(text, line) {
+        line = line_start_at(text, line.checked_sub(1)?);
+    }
+    while let Some(prev) = line.checked_sub(1).map(|e| line_start_at(text, e))
+        && !is_blank(text, prev)
     {
-        start = previous;
+        line = prev;
     }
-    start
+    Some(line)
 }
 
-fn previous_paragraph_start(text: &str, cursor: usize) -> usize {
-    let mut line = line_start_at(text, cursor);
-    while is_blank_line(text, line) {
-        let Some(previous) = previous_line_start(text, line) else {
-            return 0;
-        };
-        line = previous;
-    }
-    let start = paragraph_start(text, line);
-    if cursor > start {
-        return start;
-    }
-    let Some(mut previous) = previous_line_start(text, start) else {
+pub(crate) fn prev_paragraph(text: &str, cursor: usize) -> usize {
+    let Some(s) = para_head(text, line_start_at(text, cursor)) else {
         return 0;
     };
-    while is_blank_line(text, previous) {
-        let Some(earlier) = previous_line_start(text, previous) else {
-            return 0;
-        };
-        previous = earlier;
+    if cursor > s {
+        return s;
     }
-    paragraph_start(text, previous)
+    s.checked_sub(1)
+        .and_then(|e| para_head(text, line_start_at(text, e)))
+        .unwrap_or(0)
 }
 
-fn next_paragraph_start(text: &str, cursor: usize) -> usize {
-    let mut line = line_start_at(text, cursor);
-    let mut blank = false;
-    loop {
+pub(crate) fn next_paragraph(text: &str, cursor: usize) -> usize {
+    let (mut line, mut blank) = (line_start_at(text, cursor), false);
+    while line < text.len() {
         let end = line_end_at(text, line);
-        let line_blank = is_blank_line(text, line);
-        if blank && !line_blank {
+        let lb = is_blank(text, line);
+        if blank && !lb {
             return line;
         }
-        blank |= line_blank;
-        if end == text.len() {
-            return text.len();
-        }
-        line = end + 1;
+        blank |= lb;
+        line = (end + 1).min(text.len());
     }
+    text.len()
 }

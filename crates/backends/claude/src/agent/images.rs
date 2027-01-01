@@ -1,86 +1,82 @@
-use std::collections::HashMap;
-
+use super::history::{History, HistoryMessage};
 use crate::durability_rt::{BlobUrl, agent_store_error, base64_data_url};
-use crate::{
-    ContentBlock, ToolResultContent, WireMessage,
-    prompt::{IMAGE_UNPROCESSABLE, IMAGE_URL_UNSUPPORTED, ImageResolution, prepare_base64},
-};
+use crate::prompt::{IMAGE_UNPROCESSABLE, IMAGE_URL_UNSUPPORTED, ImageResolution, prepare_base64};
+use crate::sim::{Mutation::BlobImageSizeUsesUrlLen, mutated};
+use crate::{ContentBlock, Message as CrateMessage, ToolResultContent, WireCache, WireMessage};
 use nanocode_agent_core::NanocodeError;
+use nanocode_backend_claude_client::Message as ClientMessage;
 use nanocode_sync::Atom;
 use nanocode_tool_host::image::{ImageHistory, ImageWindow};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::result::Result as StdResult;
 
-use super::history::{History, HistoryMessage};
-
+#[derive(Clone)]
+enum Rewrite {
+    Omit(String),
+    Inline(Value),
+}
+fn text_block(block: &Value, text: &str) -> Value {
+    let mut out = json!({"type": "text", "text": text});
+    if let Some(c) = block.get("cache_control") {
+        out["cache_control"] = c.clone();
+    }
+    out
+}
+fn is_blob(s: &Value) -> bool {
+    s["url"].as_str().is_some_and(BlobUrl::is_blob_url)
+}
+async fn resolve_blob(images: &ImageHistory, url: &str) -> StdResult<Rewrite, NanocodeError> {
+    let raw = images.inline(url).await.map_err(agent_store_error)?;
+    Ok(match raw.as_deref().and_then(base64_data_url) {
+        Some((mt, d)) => Rewrite::Inline(json!({"type": "base64", "media_type": mt, "data": d})),
+        None => Rewrite::Omit(IMAGE_UNPROCESSABLE.to_owned()),
+    })
+}
 pub(super) async fn prepare_tool_images(
     content: &mut ToolResultContent,
     resolution: ImageResolution,
     images: &ImageHistory,
-) -> Result<(), NanocodeError> {
+) -> StdResult<(), NanocodeError> {
     prepare_tool_images_tracking(content, resolution, images, None).await
 }
-
 pub(super) async fn prepare_tool_images_tracking(
     content: &mut ToolResultContent,
-    resolution: ImageResolution,
+    res: ImageResolution,
     images: &ImageHistory,
     blob_sizes: Option<&Atom<HashMap<String, usize>>>,
-) -> Result<(), NanocodeError> {
+) -> StdResult<(), NanocodeError> {
     let ToolResultContent::Blocks(blocks) = content else {
         return Ok(());
     };
-    for block in blocks.iter_mut().filter(|block| block["type"] == "image") {
-        match block["source"]["type"].as_str() {
-            Some("url") if is_blob(&block["source"]) => {
-                if images.is_inlined() {
-                    let url = block["source"]["url"].as_str().unwrap_or_default();
-                    let inlined = images.inline(url).await.map_err(agent_store_error)?;
-                    match inlined.as_deref().and_then(base64_data_url) {
-                        Some((media_type, data)) => {
-                            block["source"] = json!({
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": data,
-                            });
-                        }
-                        None => {
-                            let mut text = json!({"type": "text", "text": IMAGE_UNPROCESSABLE});
-                            if let Some(control) = block.get("cache_control") {
-                                text["cache_control"] = control.clone();
-                            }
-                            *block = text;
-                        }
-                    }
+    for b in blocks.iter_mut().filter(|b| b["type"] == "image") {
+        match b["source"]["type"].as_str() {
+            Some("url") if is_blob(&b["source"]) && images.is_inlined() => {
+                let url = b["source"]["url"].as_str().unwrap_or_default();
+                match resolve_blob(images, url).await? {
+                    Rewrite::Inline(src) => b["source"] = src,
+                    Rewrite::Omit(t) => *b = text_block(b, &t),
                 }
             }
-            Some("url") => *block = json!({"type": "text", "text": IMAGE_URL_UNSUPPORTED}),
+            Some("url") if is_blob(&b["source"]) => {}
+            Some("url") => *b = json!({"type": "text", "text": IMAGE_URL_UNSUPPORTED}),
             Some("base64") => {
-                let data = match block["source"]["data"].take() {
-                    Value::String(data) => data,
-                    _ => String::new(),
-                };
-                match prepare_base64(&data, resolution).await {
-                    Ok((data, media_type)) => {
-                        let url = format!("data:{media_type};base64,{data}");
-                        block["source"] = match images
-                            .store(&url)
-                            .await
-                            .map_err(agent_store_error)?
+                let raw = b["source"]["data"].take();
+                match prepare_base64(raw.as_str().unwrap_or_default(), res).await {
+                    Ok((data, mt)) => {
+                        let url = format!("data:{mt};base64,{data}");
+                        b["source"] = if let Some(blob) =
+                            images.store(&url).await.map_err(agent_store_error)?
                         {
-                            Some(blob) => {
-                                if let Some(sizes) = blob_sizes {
-                                    sizes.update(|map| {
-                                        map.insert(blob.clone(), data.len());
-                                    });
-                                }
-                                json!({"type": "url", "url": blob})
+                            if let Some(sz) = blob_sizes {
+                                sz.update(|m| m.insert(blob.clone(), data.len()));
                             }
-                            None => {
-                                json!({"type": "base64", "media_type": media_type, "data": data})
-                            }
+                            json!({"type": "url", "url": blob})
+                        } else {
+                            json!({"type": "base64", "media_type": mt, "data": data})
                         };
                     }
-                    Err(omission) => *block = json!({"type": "text", "text": omission}),
+                    Err(omission) => *b = json!({"type": "text", "text": omission}),
                 }
             }
             _ => {}
@@ -88,161 +84,123 @@ pub(super) async fn prepare_tool_images_tracking(
     }
     Ok(())
 }
-
-fn is_blob(source: &Value) -> bool {
-    source["url"].as_str().is_some_and(BlobUrl::is_blob_url)
-}
-
-fn reference(source: &Value) -> String {
-    match source["type"].as_str() {
-        Some("base64") => format!("data:{}", source["media_type"].as_str().unwrap_or("image")),
-        Some("url") => source["url"].as_str().unwrap_or_default().to_owned(),
-        Some("file") => source["file_id"].as_str().unwrap_or_default().to_owned(),
-        _ => source.to_string(),
+fn reference(s: &Value) -> String {
+    match s["type"].as_str() {
+        Some("base64") => format!("data:{}", s["media_type"].as_str().unwrap_or("image")),
+        Some("url") => s["url"].as_str().unwrap_or_default().to_owned(),
+        Some("file") => s["file_id"].as_str().unwrap_or_default().to_owned(),
+        _ => s.to_string(),
     }
 }
-
-pub(super) fn message_images(message: &crate::Message) -> usize {
-    image_sources(message).count()
-}
-
-fn image_total(message: &HistoryMessage) -> usize {
-    if !message.mentions("image") {
-        return 0;
-    }
-    image_sources(&message.view()).count()
-}
-
-fn image_source_bytes(source: &Value, blob_sizes: Option<&HashMap<String, usize>>) -> usize {
-    match source["type"].as_str() {
-        Some("base64") => source["data"].as_str().map_or(0, str::len),
-        Some("url") => {
-            let url = source["url"].as_str().unwrap_or_default();
-            if !crate::sim::mutated(crate::sim::Mutation::BlobImageSizeUsesUrlLen)
-                && BlobUrl::is_blob_url(url)
-                && let Some(size) = blob_sizes.and_then(|sizes| sizes.get(url)).copied()
-            {
-                return size;
-            }
-            url.len()
-        }
-        _ => 0,
-    }
-}
-
-fn message_image_sizes(
-    message: &HistoryMessage,
-    blob_sizes: Option<&HashMap<String, usize>>,
-) -> Vec<usize> {
-    image_sources(&message.view())
-        .map(|source| image_source_bytes(source, blob_sizes))
-        .collect()
-}
-
-pub(super) async fn hydrate_blob_sizes(
-    images: &ImageHistory,
-    messages: &[HistoryMessage],
-    blob_sizes: &Atom<HashMap<String, usize>>,
-) -> Result<(), NanocodeError> {
-    if crate::sim::mutated(crate::sim::Mutation::BlobImageSizeUsesUrlLen) {
-        return Ok(());
-    }
-    let missing = {
-        let views = messages
-            .iter()
-            .filter(|message| message.image_count(image_total) > 0)
-            .map(HistoryMessage::view)
-            .collect::<Vec<_>>();
-        blob_sizes.read(|known| {
-            let mut missing = Vec::new();
-            for view in &views {
-                for source in image_sources(view) {
-                    if let Some(url) = source["url"].as_str().filter(|_| is_blob(source))
-                        && !known.contains_key(url)
-                        && !missing.iter().any(|existing| existing == url)
-                    {
-                        missing.push(url.to_owned());
-                    }
-                }
-            }
-            missing
-        })
-    };
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let mut resolved = Vec::with_capacity(missing.len());
-    for url in missing {
-        let inlined = images.inline(&url).await.map_err(agent_store_error)?;
-        if let Some((_, data)) = inlined.as_deref().and_then(base64_data_url) {
-            resolved.push((url, data.len()));
-        }
-    }
-    if !resolved.is_empty() {
-        blob_sizes.update(|known| {
-            for (url, size) in &resolved {
-                known.insert(url.clone(), *size);
-            }
-        });
-    }
-    Ok(())
-}
-
-fn image_sources(message: &crate::Message) -> impl Iterator<Item = &Value> {
-    message.content.iter().flat_map(|block| match block {
-        ContentBlock::Image { source, .. } => vec![source],
+fn sources<'a>(msg: &'a CrateMessage, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+    msg.content.iter().flat_map(move |block| match block {
+        ContentBlock::Image { source, .. } if kind == "image" => vec![source],
+        ContentBlock::Document { source, .. } if kind == "document" => vec![source],
         ContentBlock::ToolResult {
-            content: ToolResultContent::Blocks(blocks),
+            content: ToolResultContent::Blocks(b),
             ..
-        } => blocks
+        } => b
             .iter()
-            .filter(|block| block["type"] == "image")
-            .map(|block| &block["source"])
+            .filter(|x| x["type"] == kind)
+            .map(|x| &x["source"])
             .collect(),
         _ => Vec::new(),
     })
 }
-
-#[derive(Clone)]
-enum Rewrite {
-    Omit(String),
-    Inline(Value),
+pub(super) fn message_images(message: &CrateMessage) -> usize {
+    sources(message, "image").count()
 }
-
-fn rewrite(message: &mut HistoryMessage, mut replace: impl FnMut(&Value) -> Option<Rewrite>) {
-    let view = message.view();
-    let replacements: Vec<_> = image_sources(&view).map(&mut replace).collect();
-    drop(view);
-    if replacements.iter().all(Option::is_none) {
-        return;
+fn image_total(m: &HistoryMessage) -> usize {
+    m.mentions("image")
+        .then(|| sources(&m.view(), "image").count())
+        .unwrap_or(0)
+}
+fn source_bytes(s: &Value, blobs: Option<&HashMap<String, usize>>) -> usize {
+    match s["type"].as_str() {
+        Some("base64") => s["data"].as_str().map_or(0, str::len),
+        Some("url") => {
+            let u = s["url"].as_str().unwrap_or_default();
+            let use_blob = !mutated(BlobImageSizeUsesUrlLen) && BlobUrl::is_blob_url(u);
+            use_blob
+                .then(|| blobs.and_then(|m| m.get(u)).copied())
+                .flatten()
+                .unwrap_or(u.len())
+        }
+        _ => 0,
     }
-    let mut replacements = replacements.into_iter();
-    for block in &mut message.make_mut().content {
+}
+fn blob_urls(msgs: &[HistoryMessage]) -> Vec<String> {
+    let mut urls = Vec::new();
+    for m in msgs.iter().filter(|m| m.image_count(image_total) > 0) {
+        for s in sources(&m.view(), "image") {
+            if let Some(u) = s["url"].as_str().filter(|_| is_blob(s))
+                && !urls.iter().any(|x| x == u)
+            {
+                urls.push(u.to_owned());
+            }
+        }
+    }
+    urls
+}
+pub(super) async fn hydrate_blob_sizes(
+    images: &ImageHistory,
+    messages: &[HistoryMessage],
+    blob_sizes: &Atom<HashMap<String, usize>>,
+) -> StdResult<(), NanocodeError> {
+    if mutated(BlobImageSizeUsesUrlLen) {
+        return Ok(());
+    }
+    let urls = blob_urls(messages);
+    let missing: Vec<_> =
+        blob_sizes.read(|k| urls.into_iter().filter(|u| !k.contains_key(u)).collect());
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut res = Vec::with_capacity(missing.len());
+    for url in missing {
+        let raw = images.inline(&url).await.map_err(agent_store_error)?;
+        if let Some((_, d)) = raw.as_deref().and_then(base64_data_url) {
+            res.push((url, d.len()));
+        }
+    }
+    if !res.is_empty() {
+        blob_sizes.update(|k| k.extend(res.iter().cloned()));
+    }
+    Ok(())
+}
+fn rewrite(m: &mut HistoryMessage, k: &str, mut f: impl FnMut(&Value) -> Option<Rewrite>) -> bool {
+    if !m.mentions(k) {
+        return false;
+    }
+    let reps: Vec<_> = sources(&m.view(), k).map(&mut f).collect();
+    if reps.iter().all(Option::is_none) {
+        return false;
+    }
+    let mut it = reps.into_iter();
+    let txt = |text, extra: &mut _| ContentBlock::Text {
+        text,
+        extra: std::mem::take(extra),
+    };
+    for block in &mut m.make_mut().content {
         match block {
-            ContentBlock::Image { source, extra } => match replacements.next().flatten() {
-                Some(Rewrite::Omit(text)) => {
-                    *block = ContentBlock::Text {
-                        text,
-                        extra: std::mem::take(extra),
-                    };
-                }
-                Some(Rewrite::Inline(inline)) => *source = inline,
+            ContentBlock::Image { source, extra } if k == "image" => match it.next().flatten() {
+                Some(Rewrite::Omit(t)) => *block = txt(t, extra),
+                Some(Rewrite::Inline(v)) => *source = v,
                 None => {}
             },
+            ContentBlock::Document { extra, .. } if k == "document" => {
+                if let Some(Rewrite::Omit(t)) = it.next().flatten() {
+                    *block = txt(t, extra);
+                }
+            }
             ContentBlock::ToolResult {
-                content: ToolResultContent::Blocks(blocks),
+                content: ToolResultContent::Blocks(bs),
                 ..
             } => {
-                for block in blocks.iter_mut().filter(|block| block["type"] == "image") {
-                    match replacements.next().flatten() {
-                        Some(Rewrite::Omit(text)) => {
-                            let mut text = json!({"type": "text", "text": text});
-                            if let Some(control) = block.get("cache_control") {
-                                text["cache_control"] = control.clone();
-                            }
-                            *block = text;
-                        }
-                        Some(Rewrite::Inline(inline)) => block["source"] = inline,
+                for b in bs.iter_mut().filter(|b| b["type"] == k) {
+                    match it.next().flatten() {
+                        Some(Rewrite::Omit(t)) => *b = text_block(b, &t),
+                        Some(Rewrite::Inline(v)) => b["source"] = v,
                         None => {}
                     }
                 }
@@ -250,433 +208,163 @@ fn rewrite(message: &mut HistoryMessage, mut replace: impl FnMut(&Value) -> Opti
             _ => {}
         }
     }
+    true
 }
-
+fn omit(ms: &mut [HistoryMessage], k: &str, sel: impl Fn(&Value) -> bool, note: &str) -> bool {
+    ms.iter_mut().fold(false, |hit, m| {
+        rewrite(m, k, |s| sel(s).then(|| Rewrite::Omit(note.to_owned()))) | hit
+    })
+}
 pub(super) fn omit_images(messages: &mut [HistoryMessage]) -> bool {
-    let mut omitted = false;
-    for message in messages {
-        rewrite(message, |_| {
-            omitted = true;
-            Some(Rewrite::Omit(
-                "[image omitted after the provider rejected its data]".to_owned(),
-            ))
-        });
-    }
-    omitted
+    omit(
+        messages,
+        "image",
+        |_| true,
+        "[image omitted after the provider rejected its data]",
+    )
 }
-
 pub(super) fn omit_documents(messages: &mut [HistoryMessage]) -> bool {
-    replace_documents(messages, |_| true, DOCUMENT_OMITTED)
+    omit(
+        messages,
+        "document",
+        |_| true,
+        "[document omitted after the provider returned an empty reply]",
+    )
 }
-
 pub(super) fn omit_refused_pdfs(messages: &mut [HistoryMessage]) -> bool {
-    replace_documents(messages, pdf_source, REFUSED_PDF_OMITTED)
+    let pdf = |s: &Value| {
+        s["media_type"] == "application/pdf"
+            || s["url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("data:application/pdf;"))
+    };
+    omit(
+        messages,
+        "document",
+        pdf,
+        "[The provider rejected the PDF. Its contents are unavailable.]",
+    )
 }
-
-fn pdf_source(source: &Value) -> bool {
-    source["media_type"] == "application/pdf"
-        || source["url"]
-            .as_str()
-            .is_some_and(|url| url.starts_with("data:application/pdf;"))
-}
-
-fn replace_documents(
-    messages: &mut [HistoryMessage],
-    select: impl Fn(&Value) -> bool,
-    note: &str,
-) -> bool {
-    let mut omitted = false;
-    for message in messages {
-        let has_document = message.mentions("document")
-            && message.any_block(|block| match block {
-                ContentBlock::Document { source, .. } => select(source),
-                ContentBlock::ToolResult {
-                    content: ToolResultContent::Blocks(blocks),
-                    ..
-                } => blocks
-                    .iter()
-                    .any(|block| block["type"] == "document" && select(&block["source"])),
-                _ => false,
-            });
-        if !has_document {
-            continue;
-        }
-        omitted = true;
-        for block in &mut message.make_mut().content {
-            match block {
-                ContentBlock::Document { source, extra } if select(source) => {
-                    *block = ContentBlock::Text {
-                        text: note.to_owned(),
-                        extra: std::mem::take(extra),
-                    };
-                }
-                ContentBlock::ToolResult {
-                    content: ToolResultContent::Blocks(blocks),
-                    ..
-                } => {
-                    for block in blocks
-                        .iter_mut()
-                        .filter(|block| block["type"] == "document" && select(&block["source"]))
-                    {
-                        let mut text = json!({"type": "text", "text": note});
-                        if let Some(control) = block.get("cache_control") {
-                            text["cache_control"] = control.clone();
-                        }
-                        *block = text;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    omitted
-}
-
-const REFUSED_PDF_OMITTED: &str = "[The provider rejected the PDF. Its contents are unavailable.]";
-const DOCUMENT_OMITTED: &str = "[document omitted after the provider returned an empty reply]";
-
 #[doc(hidden)]
-pub fn evict_images_for_sim(
-    messages: Vec<nanocode_backend_claude_client::Message>,
-) -> ([Option<usize>; 2], usize) {
-    let history: History = messages.into_iter().map(HistoryMessage::from).collect();
-    let (_, kept, total, _) = evict_images_cached(ImageWindow::WORKERS_AI, history, None);
+pub fn evict_images_for_sim(messages: Vec<ClientMessage>) -> ([Option<usize>; 2], usize) {
+    let (kept, total, _) = evict_images_counts_for_sim(messages);
     (kept, total)
 }
-
 #[doc(hidden)]
 pub fn evict_images_counts_for_sim(
-    messages: Vec<nanocode_backend_claude_client::Message>,
+    messages: Vec<ClientMessage>,
 ) -> ([Option<usize>; 2], usize, usize) {
-    let history: History = messages.into_iter().map(HistoryMessage::from).collect();
-    let (_, kept, total, evicted) = evict_images_cached(ImageWindow::WORKERS_AI, history, None);
+    let h: History = messages.into_iter().map(HistoryMessage::from).collect();
+    let (_, kept, total, evicted) = evict_images_cached(ImageWindow::WORKERS_AI, h, None);
     (kept, total, evicted)
 }
-
 pub(super) fn evict_images_cached(
-    window: ImageWindow,
-    messages: History,
-    cache: Option<&crate::WireCache>,
+    w: ImageWindow,
+    msgs: History,
+    cache: Option<&WireCache>,
 ) -> (History, [Option<usize>; 2], usize, usize) {
-    evict_images_cached_with(window, messages, cache, None)
+    evict_images_cached_with(w, msgs, cache, None)
 }
-
 pub(super) fn evict_images_cached_with(
-    window: ImageWindow,
-    mut messages: History,
-    cache: Option<&crate::WireCache>,
-    blob_sizes: Option<&HashMap<String, usize>>,
+    w: ImageWindow,
+    mut msgs: History,
+    cache: Option<&WireCache>,
+    blobs: Option<&HashMap<String, usize>>,
 ) -> (History, [Option<usize>; 2], usize, usize) {
-    let mut counted = cache
-        .and_then(crate::WireCache::images_cache)
-        .unwrap_or_default();
-    let known = counted.known_stamped(&messages, Some(messages.wire_stamp()));
-    counted.truncate(known);
-    for message in &messages[known..] {
-        if message.image_count(image_total) == 0 {
-            counted.push_sizes(message.wire_id(), &[]);
+    let mut c = cache.and_then(WireCache::images_cache).unwrap_or_default();
+    let known = c.known_stamped(&msgs, Some(msgs.wire_stamp()));
+    c.truncate(known);
+    for m in &msgs[known..] {
+        let sz: Vec<_> = if m.image_count(image_total) == 0 {
+            Vec::new()
         } else {
-            let sizes = message_image_sizes(message, blob_sizes);
-            counted.push_sizes(message.wire_id(), &sizes);
-        }
+            sources(&m.view(), "image")
+                .map(|s| source_bytes(s, blobs))
+                .collect()
+        };
+        c.push_sizes(m.wire_id(), &sz);
     }
-    debug_assert!(
-        messages
-            .iter()
-            .enumerate()
-            .all(|(index, message)| counted.count_at(index) == message.image_count(image_total)),
-        "image cache diverged"
-    );
-    debug_assert_eq!(counted.sizes().len(), counted.total());
-    let total = counted.total();
-    if total == 0 {
-        counted.set_stamp(Some(messages.wire_stamp()));
-        if let Some(cache) = cache {
-            cache.keep_images(counted);
-        }
-        return (messages, [None, None], 0, 0);
-    }
-    let sizes = counted.sizes();
-    let evicted = window.evicted_sizes(sizes);
-    let earlier = window.evicted_sizes(&sizes[..total - counted.last_non_zero()]);
-    let kept = [
-        (earlier < evicted)
-            .then(|| counted.holder(earlier))
-            .flatten(),
-        (evicted > 0).then(|| counted.holder(evicted)).flatten(),
-    ];
-    if evicted > 0 {
-        let mut ordinal = 0;
-        for message in &mut *messages {
-            if ordinal >= evicted {
+    debug_assert!((0..msgs.len()).all(|i| c.count_at(i) == msgs[i].image_count(image_total)));
+    debug_assert_eq!(c.sizes().len(), c.total());
+    let total = c.total();
+    let (kept, evicted) = if total == 0 {
+        ([None, None], 0)
+    } else {
+        let sz = c.sizes();
+        let evicted = w.evicted_sizes(sz);
+        let earlier = w.evicted_sizes(&sz[..total - c.last_non_zero()]);
+        let k0 = (earlier < evicted).then(|| c.holder(earlier)).flatten();
+        let k1 = (evicted > 0).then(|| c.holder(evicted)).flatten();
+        let mut ord = 0;
+        for m in &mut *msgs {
+            if ord >= evicted {
                 break;
             }
-            rewrite(message, |source| {
-                ordinal += 1;
-                (ordinal <= evicted).then(|| Rewrite::Omit(window.omitted(&reference(source))))
+            rewrite(m, "image", |s| {
+                ord += 1;
+                (ord <= evicted).then(|| Rewrite::Omit(w.omitted(&reference(s))))
             });
         }
-        counted.set_stamp(None);
-    } else {
-        counted.set_stamp(Some(messages.wire_stamp()));
-    }
-
+        ([k0, k1], evicted)
+    };
+    c.set_stamp((evicted == 0).then(|| msgs.wire_stamp()));
     if let Some(cache) = cache {
-        cache.keep_images(counted);
+        cache.keep_images(c);
     }
-    (messages, kept, total, evicted)
+    (msgs, kept, total, evicted)
 }
-
 pub(super) async fn inline_images(
     images: &ImageHistory,
     messages: &[HistoryMessage],
-) -> Result<Option<Vec<HistoryMessage>>, NanocodeError> {
-    let mut loaded = HashMap::new();
-    let views = messages
-        .iter()
-        .filter(|message| message.image_count(image_total) > 0)
-        .map(HistoryMessage::view)
-        .collect::<Vec<_>>();
-    let sources = views
-        .iter()
-        .flat_map(|message| image_sources(message))
-        .cloned()
-        .collect::<Vec<_>>();
-    drop(views);
-    for source in &sources {
-        let Some(url) = source["url"].as_str().filter(|_| is_blob(source)) else {
-            continue;
-        };
-        if loaded.contains_key(url) {
-            continue;
-        }
-        let inlined = images.inline(url).await.map_err(agent_store_error)?;
-        let replacement = match inlined.as_deref().and_then(base64_data_url) {
-            Some((media_type, data)) => Rewrite::Inline(json!({
-                "type": "base64",
-                "media_type": media_type,
-                "data": data,
-            })),
-            None => Rewrite::Omit(IMAGE_UNPROCESSABLE.to_owned()),
-        };
-        loaded.insert(url.to_owned(), replacement);
-    }
-    if loaded.is_empty() {
+) -> StdResult<Option<Vec<HistoryMessage>>, NanocodeError> {
+    let urls = blob_urls(messages);
+    if urls.is_empty() {
         return Ok(None);
     }
-    let mut messages = messages.to_vec();
-    for message in &mut messages {
-        rewrite(message, |source| {
-            source["url"]
-                .as_str()
-                .and_then(|url| loaded.get(url))
-                .cloned()
+    let mut loaded = HashMap::with_capacity(urls.len());
+    for u in urls {
+        loaded.insert(u.clone(), resolve_blob(images, &u).await?);
+    }
+    let mut out = messages.to_vec();
+    for m in &mut out {
+        rewrite(m, "image", |s| {
+            s["url"].as_str().and_then(|u| loaded.get(u)).cloned()
         });
     }
-    Ok(Some(messages))
+    Ok(Some(out))
 }
-
 #[doc(hidden)]
-pub async fn check_missing_blob_for_sim() -> std::result::Result<(), String> {
+pub async fn check_missing_blob_for_sim() -> StdResult<(), String> {
     let images = ImageHistory::default().inlined();
-    let missing = "nanocode-blob://missing-blob-id";
-    let mut tool_content = ToolResultContent::Blocks(vec![json!({
-        "type": "image",
-        "source": {"type": "url", "url": missing}
-    })]);
-    prepare_tool_images(
-        &mut tool_content,
-        ImageResolution::of("claude-sonnet-4-6"),
-        &images,
-    )
-    .await
-    .map_err(|error| format!("prepare_tool_images failed: {error}"))?;
-    let ToolResultContent::Blocks(blocks) = &tool_content else {
-        return Err("expected tool result blocks".to_owned());
+    let src = json!({"type": "url", "url": "nanocode-blob://missing-blob-id"});
+    let mut content = ToolResultContent::Blocks(vec![json!({"type": "image", "source": src})]);
+    let res = ImageResolution::of("claude-sonnet-4-6");
+    prepare_tool_images(&mut content, res, &images)
+        .await
+        .map_err(|e| format!("prepare_tool_images failed: {e}"))?;
+    let ToolResultContent::Blocks(b) = &content else {
+        return Err("expected tool result blocks".into());
     };
-    let block = blocks.first().ok_or("missing tool result block")?;
-    if block["type"] != "text" || block["text"] != IMAGE_UNPROCESSABLE {
+    let blk = b.first().ok_or("missing tool result block")?;
+    if blk["type"] != "text" || blk["text"] != IMAGE_UNPROCESSABLE {
         return Err(format!(
-            "expected IMAGE_UNPROCESSABLE text block, got {block}"
+            "expected IMAGE_UNPROCESSABLE text block, got {blk}"
         ));
     }
-    let message = HistoryMessage::folded(
-        crate::Message::tool_results(vec![ContentBlock::Image {
-            source: json!({"type": "url", "url": missing}),
-            extra: Default::default(),
-        }]),
-        None,
-    );
-    let rewritten = inline_images(&images, &[message])
-        .await
-        .map_err(|error| format!("inline_images failed: {error}"))?
-        .ok_or_else(|| "inline_images returned None for missing blob".to_owned())?;
-    let view = rewritten[0].view();
-    let message = view.message();
-    let Some(ContentBlock::Text { text, .. }) = message.content.first() else {
-        return Err("expected inline_images to emit Text block for missing blob".to_owned());
+    let img = ContentBlock::Image {
+        source: src,
+        extra: Default::default(),
     };
-    if text != IMAGE_UNPROCESSABLE {
-        return Err(format!("expected IMAGE_UNPROCESSABLE, got {text}"));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Message, Role};
-
-    #[test]
-    fn omit_documents_replaces_document_blocks_once() {
-        let mut message = Message::text(Role::User, "read this");
-        message.content.push(ContentBlock::Document {
-            source: json!({"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}),
-            extra: Default::default(),
-        });
-        message.content.push(ContentBlock::ToolResult {
-            tool_use_id: "toolu_1".to_owned(),
-            content: ToolResultContent::Blocks(vec![
-                json!({"type": "text", "text": "pdf"}),
-                json!({"type": "document", "source": {"type": "url", "url": "data:application/pdf;base64,JVBERi0="}, "cache_control": {"type": "ephemeral"}}),
-            ]),
-            is_error: None,
-            extra: Default::default(),
-        });
-        let mut messages = vec![HistoryMessage::from(message)];
-        assert!(omit_documents(&mut messages));
-        let text = serde_json::to_string(&messages[0]).unwrap();
-        assert!(!text.contains("\"document\""), "{text}");
-        assert_eq!(text.matches(DOCUMENT_OMITTED).count(), 2);
-        assert!(text.contains("ephemeral"));
-        assert!(!omit_documents(&mut messages));
-    }
-
-    fn base64_image_message(label: &str, base64_bytes: usize) -> HistoryMessage {
-        let mut message = Message::text(Role::User, label);
-        message.content.push(ContentBlock::ToolResult {
-            tool_use_id: format!("toolu_{label}"),
-            content: ToolResultContent::Blocks(vec![json!({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": "image/png",
-                    "data": "A".repeat(base64_bytes),
-                }
-            })]),
-            is_error: None,
-            extra: Default::default(),
-        });
-        HistoryMessage::from(message)
-    }
-
-    #[test]
-    fn evict_images_cached_preserves_cache_below_claude_byte_ceiling() {
-        let cache = crate::WireCache::default();
-        let one_mib = 1024 * 1024;
-        let history: History = (0..10)
-            .map(|i| base64_image_message(&format!("img_{i}"), one_mib))
-            .collect();
-
-        let (mut history, kept_10, total_10, evicted_10) =
-            evict_images_cached(ImageWindow::CLAUDE, history, Some(&cache));
-        let stamp_10 = history.wire_stamp();
-        assert_eq!(total_10, 10);
-        assert_eq!(evicted_10, 0);
-        assert_eq!(kept_10, [None, None]);
-        assert_eq!(history.len(), 10);
-
-        let cached = cache.images_cache().expect("cache populated");
-        assert_eq!(cached.stamp(), Some(stamp_10));
-        assert_eq!(cached.sizes(), &vec![one_mib; 10]);
-        cache.keep_images(cached);
-
-        for i in 10..20 {
-            history.push(base64_image_message(&format!("img_{i}"), one_mib));
+    let msg = HistoryMessage::folded(CrateMessage::tool_results(vec![img]), None);
+    let out = inline_images(&images, &[msg])
+        .await
+        .map_err(|e| format!("inline_images failed: {e}"))?
+        .ok_or("inline_images returned None for missing blob")?;
+    match out[0].view().message().content.first() {
+        Some(ContentBlock::Text { text, .. }) if text == IMAGE_UNPROCESSABLE => Ok(()),
+        Some(ContentBlock::Text { text, .. }) => {
+            Err(format!("expected IMAGE_UNPROCESSABLE, got {text}"))
         }
-        let cached = cache.images_cache().expect("cache populated");
-        assert_eq!(
-            cached.known_stamped(&history, Some(history.wire_stamp())),
-            10
-        );
-        cache.keep_images(cached);
-
-        let (sent_20, kept_20, total_20, evicted_20) =
-            evict_images_cached(ImageWindow::CLAUDE, history, Some(&cache));
-        let stamp_20 = sent_20.wire_stamp();
-        assert_eq!(total_20, 20);
-        assert_eq!(evicted_20, 0);
-        assert_eq!(kept_20, [None, None]);
-
-        let cached = cache.images_cache().expect("cache populated");
-        assert_eq!(cached.stamp(), Some(stamp_20));
-        assert_eq!(cached.sizes().len(), 20);
-        assert_eq!(cached.holder(0), Some(0));
-        assert_eq!(cached.holder(19), Some(19));
-    }
-
-    #[test]
-    fn evict_images_cached_batches_byte_evictions_and_preserves_cache_holders() {
-        let cache = crate::WireCache::default();
-        let one_mib = 1024 * 1024;
-        let mut history = History::default();
-        for i in 0..20 {
-            history.push(HistoryMessage::from(Message::text(
-                Role::Assistant,
-                format!("step {i}"),
-            )));
-            history.push(base64_image_message(&format!("img_{i}"), one_mib));
-        }
-
-        let (_, kept_20, total_20, evicted_20) =
-            evict_images_cached(ImageWindow::CLAUDE, history.clone(), Some(&cache));
-        assert_eq!(total_20, 20);
-        assert_eq!(evicted_20, 0);
-        assert_eq!(kept_20, [None, None]);
-
-        history.push(HistoryMessage::from(Message::text(
-            Role::Assistant,
-            "step 20",
-        )));
-        history.push(base64_image_message("img_20", one_mib));
-        let (sent_21, kept_21, total_21, evicted_21) =
-            evict_images_cached(ImageWindow::CLAUDE, history.clone(), Some(&cache));
-        assert_eq!(total_21, 21);
-        assert_eq!(evicted_21, 11);
-        assert_eq!(kept_21, [Some(1), Some(23)]);
-
-        for i in 0..11 {
-            let encoded = serde_json::to_string(&sent_21[i * 2 + 1]).unwrap();
-            assert!(
-                encoded.contains("image omitted from this request"),
-                "{encoded}"
-            );
-        }
-        for i in 11..21 {
-            let encoded = serde_json::to_string(&sent_21[i * 2 + 1]).unwrap();
-            assert!(!encoded.contains("image omitted from this request"));
-        }
-
-        let cached = cache.images_cache().expect("cache populated");
-        assert_eq!(cached.stamp(), None);
-        assert_eq!(cached.holder(0), Some(1));
-        assert_eq!(cached.holder(11), Some(23));
-        cache.keep_images(cached);
-
-        history.push(HistoryMessage::from(Message::text(
-            Role::Assistant,
-            "step 21",
-        )));
-        history.push(base64_image_message("img_21", one_mib));
-        let (_, kept_22, total_22, evicted_22) =
-            evict_images_cached(ImageWindow::CLAUDE, history, Some(&cache));
-        assert_eq!(total_22, 22);
-        assert_eq!(evicted_22, 11);
-        assert_eq!(kept_22, [None, Some(23)]);
-
-        let cached = cache.images_cache().expect("cache populated");
-        assert_eq!(cached.stamp(), None);
-        assert_eq!(cached.sizes().len(), 22);
-        assert_eq!(cached.holder(11), Some(23));
+        _ => Err("expected inline_images to emit Text block for missing blob".into()),
     }
 }

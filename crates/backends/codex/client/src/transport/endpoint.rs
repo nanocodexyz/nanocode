@@ -54,39 +54,31 @@ impl fmt::Display for EndpointError {
 
 impl std::error::Error for EndpointError {}
 
-struct Endpoint<'a> {
-    origin: &'a str,
-    path: &'a str,
-}
-
-impl<'a> Endpoint<'a> {
-    fn parse(url: &'a str) -> Result<Self, EndpointError> {
-        let url = url.trim();
-        if url.contains('#') {
-            return Err(EndpointError::Fragment);
-        }
-        let uri: Uri = url.parse().map_err(|_| EndpointError::NotAbsolute)?;
-        let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
-            return Err(EndpointError::NotAbsolute);
-        };
-        if authority.as_str().contains('@') {
-            return Err(EndpointError::Credentials);
-        }
-        let host = authority.host();
-        if host.is_empty() || (authority.as_str() != host && authority.port_u16().is_none()) {
-            return Err(EndpointError::NotAbsolute);
-        }
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return Err(EndpointError::Scheme);
-        }
-        if uri.query().is_some() {
-            return Err(EndpointError::Query);
-        }
-        let url = url.trim_end_matches('/');
-        let path_length = uri.path().trim_end_matches('/').len();
-        let (origin, path) = url.split_at(url.len() - path_length);
-        Ok(Self { origin, path })
+fn parse_endpoint(url: &str) -> Result<(&str, &str), EndpointError> {
+    let url = url.trim();
+    if url.contains('#') {
+        return Err(EndpointError::Fragment);
     }
+    let uri: Uri = url.parse().map_err(|_| EndpointError::NotAbsolute)?;
+    let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+        return Err(EndpointError::NotAbsolute);
+    };
+    if authority.as_str().contains('@') {
+        return Err(EndpointError::Credentials);
+    }
+    let host = authority.host();
+    if host.is_empty() || (authority.as_str() != host && authority.port_u16().is_none()) {
+        return Err(EndpointError::NotAbsolute);
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(EndpointError::Scheme);
+    }
+    if uri.query().is_some() {
+        return Err(EndpointError::Query);
+    }
+    let url = url.trim_end_matches('/');
+    let path_len = uri.path().trim_end_matches('/').len();
+    Ok(url.split_at(url.len() - path_len))
 }
 
 impl ApiFormat {
@@ -118,18 +110,13 @@ impl ApiFormat {
     }
 
     pub fn endpoint(self, url: &str) -> Result<String, EndpointError> {
-        let endpoint = Endpoint::parse(url)?;
-        match Self::ALL
-            .into_iter()
-            .find(|format| endpoint.path.ends_with(format.leaf()))
-        {
-            Some(format) if format == self => Ok(format!("{}{}", endpoint.origin, endpoint.path)),
+        let (origin, path) = parse_endpoint(url)?;
+        match Self::ALL.into_iter().find(|fmt| path.ends_with(fmt.leaf())) {
+            Some(fmt) if fmt == self => Ok(format!("{origin}{path}")),
             Some(_) => Err(EndpointError::FormatMismatch(self)),
             None => Ok(format!(
-                "{}{}{}{}",
-                endpoint.origin,
-                endpoint.path,
-                self.version(endpoint.path),
+                "{origin}{path}{}{}",
+                self.version(path),
                 self.leaf()
             )),
         }
@@ -154,7 +141,7 @@ impl FromStr for ApiFormat {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
-            .find(|format| format.as_str() == value)
+            .find(|fmt| fmt.as_str() == value)
             .ok_or_else(|| {
                 format!(
                     "invalid API format {value:?}; expected openai-chat, openai-responses or anthropic"
@@ -164,20 +151,22 @@ impl FromStr for ApiFormat {
 }
 
 pub fn models_endpoint(url: &str) -> Result<String, EndpointError> {
-    let endpoint = Endpoint::parse(url)?;
-    if endpoint.path.ends_with(MODELS) {
-        return Ok(format!("{}{}", endpoint.origin, endpoint.path));
+    let (origin, path) = parse_endpoint(url)?;
+    if path.ends_with(MODELS) {
+        return Ok(format!("{origin}{path}"));
     }
     let path = [ApiFormat::OpenAiChat, ApiFormat::OpenAiResponses]
         .into_iter()
-        .find_map(|format| endpoint.path.strip_suffix(format.leaf()))
-        .unwrap_or(endpoint.path);
-    let version = ApiFormat::OpenAiChat.version(path);
-    Ok(format!("{}{path}{version}{MODELS}", endpoint.origin))
+        .find_map(|fmt| path.strip_suffix(fmt.leaf()))
+        .unwrap_or(path);
+    Ok(format!(
+        "{origin}{path}{}{MODELS}",
+        ApiFormat::OpenAiChat.version(path)
+    ))
 }
 
 pub(crate) fn is_custom(url: &str) -> bool {
-    Endpoint::parse(url).is_ok() && !super::anthropic::is_openai_default_url(url)
+    parse_endpoint(url).is_ok() && !super::anthropic::is_openai_default_url(url)
 }
 
 pub(crate) fn responses_url(api_base_url: &str) -> String {

@@ -22,8 +22,7 @@ impl History {
 
     pub fn push(&mut self, entry: impl Into<String>) -> bool {
         let entry = entry.into();
-        self.position = None;
-        self.draft.clear();
+        self.reset();
         if entry.trim().is_empty() || self.entries.last() == Some(&entry) {
             return false;
         }
@@ -32,27 +31,27 @@ impl History {
     }
 
     pub fn older(&mut self, current: &str) -> Option<&str> {
-        let index = match self.position {
+        let i = match self.position {
             None => {
                 let last = self.entries.len().checked_sub(1)?;
                 self.draft = current.to_owned();
                 last
             }
             Some(0) => return None,
-            Some(index) => index - 1,
+            Some(i) => i - 1,
         };
-        self.position = Some(index);
-        self.entries.get(index).map(String::as_str)
+        self.position = Some(i);
+        self.entries.get(i).map(String::as_str)
     }
 
     pub fn newer(&mut self) -> Option<&str> {
-        let index = self.position?;
-        if index + 1 < self.entries.len() {
-            self.position = Some(index + 1);
-            return self.entries.get(index + 1).map(String::as_str);
+        let next = self.position? + 1;
+        if next < self.entries.len() {
+            self.position = Some(next);
+            return self.entries.get(next).map(String::as_str);
         }
         self.position = None;
-        Some(self.draft.as_str())
+        Some(&self.draft)
     }
 
     #[must_use]

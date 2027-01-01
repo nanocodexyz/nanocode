@@ -39,9 +39,6 @@ impl fmt::Display for ParseColorError {
 
 impl std::error::Error for ParseColorError {}
 
-const HEX_COLOR_LENGTH: usize = 7;
-const HEX_RADIX: u32 = 16;
-
 impl FromStr for Color {
     type Err = ParseColorError;
 
@@ -76,22 +73,18 @@ impl FromStr for Color {
             _ => {
                 if let Ok(index) = text.parse::<u8>() {
                     Self::Indexed(index)
-                } else if let Some((red, green, blue)) = hex_color(text) {
-                    Self::Rgb(red, green, blue)
+                } else if let Some(hex) = text.strip_prefix('#').filter(|hex| hex.len() == 6) {
+                    let ch = |range| u8::from_str_radix(hex.get(range)?, 16).ok();
+                    let (Some(r), Some(g), Some(b)) = (ch(0..2), ch(2..4), ch(4..6)) else {
+                        return Err(ParseColorError);
+                    };
+                    Self::Rgb(r, g, b)
                 } else {
                     return Err(ParseColorError);
                 }
             }
         })
     }
-}
-
-fn hex_color(text: &str) -> Option<(u8, u8, u8)> {
-    if !text.starts_with('#') || text.len() != HEX_COLOR_LENGTH {
-        return None;
-    }
-    let channel = |range| u8::from_str_radix(text.get(range)?, HEX_RADIX).ok();
-    Some((channel(1..3)?, channel(3..5)?, channel(5..7)?))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -153,7 +146,6 @@ impl Modifier {
 
 impl BitOr for Modifier {
     type Output = Self;
-
     fn bitor(self, other: Self) -> Self {
         self.union(other)
     }
@@ -167,7 +159,6 @@ impl BitOrAssign for Modifier {
 
 impl Sub for Modifier {
     type Output = Self;
-
     fn sub(self, other: Self) -> Self {
         self.difference(other)
     }

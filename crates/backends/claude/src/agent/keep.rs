@@ -1,18 +1,9 @@
-use super::{
-    CACHE_LIFETIME, HOUR_CACHE_LIFETIME, MessagesRequest, Result, State, WireScratch, add_usage,
-    images, provider_error, spawn_task,
-};
-use crate::FrozenWireProfile;
-use nanocode_agent_core::{ClaudeModel, Origin};
-use nanocode_platform::sleep;
-use nanocode_sync::Notify;
-use nanocode_trace::Instrument as _;
-use std::{
-    sync::{Arc, Weak, atomic::Ordering},
-    time::Duration,
-};
-
-const MAX_HEADLESS_BUSY_REFRESHES: u64 = 3;
+use super::*;
+use crate::sim::{KeepTask, Mutation::HeadlessKeepaliveContinues, mutated};
+use crate::{CacheTtl, FrozenWireProfile, Speed};
+use Ordering::SeqCst;
+use nanocode_agent_core::ClaudeModel;
+use nanocode_trace::field::Empty;
 
 pub(super) struct KeptRequest {
     pub(super) request: Arc<MessagesRequest>,
@@ -21,219 +12,162 @@ pub(super) struct KeptRequest {
     pub(super) origin: Option<Arc<str>>,
     pub(super) reach: Duration,
 }
-
 impl State {
-    pub(super) fn spent_aside(&self) -> Option<crate::Usage> {
-        let refreshed = self.refreshed.update(Option::take);
-        let side = super::SPENT_ASIDE.update(|spent| spent.remove(self.session_id.as_str()));
-        match (refreshed, side) {
-            (Some(mut total), Some(side)) => {
-                add_usage(&mut total, &side);
-                Some(total)
-            }
-            (refreshed, side) => refreshed.or(side),
+    pub(super) fn spent_aside(&self) -> Option<Usage> {
+        let mut r = self.refreshed.update(Option::take);
+        let s = SPENT_ASIDE.update(|m| m.remove(self.session_id.as_str()));
+        if let (Some(total), Some(side)) = (&mut r, &s) {
+            add_usage(total, side);
         }
+        r.or(s)
     }
-
     pub(super) fn keep(&self, kept: KeptRequest) {
         if self.refresh_due(&kept).is_none() {
             self.kept.set(None);
             return;
         }
         self.kept.set(Some(Arc::new(kept)));
-        self.refreshes.store(0, Ordering::SeqCst);
+        self.refreshes.store(0, SeqCst);
         self.kept_changed.notify_waiters();
-        self.keep_watching();
+        if !self.keeping.swap(true, SeqCst) {
+            match self.this.get() {
+                Some(s) => spawn_task(Box::pin(keep_cache(
+                    Weak::clone(s),
+                    Arc::clone(&self.kept_changed),
+                ))),
+                None => self.keeping.store(false, SeqCst),
+            }
+        }
     }
-
     fn kept_wait(&self) -> Option<Duration> {
         let kept = Option::clone(&self.kept.get())?;
-        let wait = self.refresh_due(&kept);
-        if wait.is_none() {
-            self.kept.update(|current| {
-                if current
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &kept))
-                {
-                    *current = None;
+        self.refresh_due(&kept).or_else(|| {
+            self.kept.update(|cur| {
+                if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, &kept)) {
+                    *cur = None;
                 }
             });
-        }
-        wait
+            None
+        })
     }
-
-    fn keep_watching(&self) {
-        if self.keeping.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        match self.this.get() {
-            Some(state) => spawn_task(Box::pin(keep_cache(
-                Weak::clone(state),
-                Arc::clone(&self.kept_changed),
-            ))),
-            None => self.keeping.store(false, Ordering::SeqCst),
-        }
-    }
-
     pub(super) fn refresh_due(&self, kept: &KeptRequest) -> Option<Duration> {
-        let one_hour = kept.request.cache_control.as_ref()?.ttl == Some(crate::CacheTtl::OneHour);
-        let continues = (!self.headless
-            || crate::sim::mutated(crate::sim::Mutation::HeadlessKeepaliveContinues))
-            && (self.lineage.depth == 0
-                || matches!(self.lineage.origin, Origin::Fork | Origin::SideConversation));
+        let req = &kept.request;
+        let one_hour = req.cache_control.as_ref()?.ttl == Some(CacheTtl::OneHour);
+        let root_or_fork = self.lineage.depth == 0
+            || matches!(self.lineage.origin, Origin::Fork | Origin::SideConversation);
+        let continues = (!self.headless || mutated(HeadlessKeepaliveContinues)) && root_or_fork;
         if !continues && !self.conversation.busy() {
             return None;
         }
-        let mut allowed = kept
-            .request
-            .model
-            .parse::<ClaudeModel>()
-            .ok()?
-            .cache_refreshes(one_hour, kept.request.speed == Some(crate::Speed::Fast))?;
+        let model: ClaudeModel = req.model.parse().ok()?;
+        let mut allowed = model.cache_refreshes(one_hour, req.speed == Some(Speed::Fast))?;
         if !continues {
-            allowed = allowed.min(MAX_HEADLESS_BUSY_REFRESHES);
+            allowed = allowed.min(3);
         }
-        if self.refreshes.load(Ordering::SeqCst) >= allowed {
-            return None;
-        }
-        let lifetime = if one_hour {
+        let life = if one_hour {
             HOUR_CACHE_LIFETIME
         } else {
             CACHE_LIFETIME
         };
-        let elapsed = nanocode_platform::elapsed(self.requested.read(|requested| *requested)?);
-        if elapsed >= lifetime {
-            return None;
-        }
-        Some(
-            lifetime
-                .saturating_sub(kept.reach.saturating_mul(2))
-                .saturating_sub(elapsed),
-        )
+        let elapsed = nanocode_platform::elapsed(self.requested.read(|r| *r)?);
+        let reach = kept.reach.saturating_mul(2);
+        (self.refreshes.load(SeqCst) < allowed && elapsed < life)
+            .then(|| life.saturating_sub(reach).saturating_sub(elapsed))
     }
-
     async fn refresh_kept(&self) {
-        let Some(kept) = Option::clone(&self.kept.get()) else {
+        let Some(kept) = Option::clone(&self.kept.get())
+            .filter(|k| self.refresh_due(k).is_some_and(|w| w.is_zero()))
+        else {
             return;
         };
-        if self.refresh_due(&kept).is_none_or(|wait| !wait.is_zero()) {
-            return;
-        }
         let started = nanocode_platform::now();
         let span = nanocode_trace::info_span!(
             "claude.cache.refresh",
             session.id = self.session_id.as_str(),
             model = kept.request.model.as_str(),
-            cached_input_tokens = nanocode_trace::field::Empty,
-            cache_write_input_tokens = nanocode_trace::field::Empty,
-            input_tokens = nanocode_trace::field::Empty,
+            cached_input_tokens = Empty,
+            cache_write_input_tokens = Empty,
+            input_tokens = Empty,
         );
-        let refreshed = self.refresh(&kept).instrument(span.clone()).await;
-        match refreshed {
-            Ok(mut usage) => {
-                usage.estimated_cost = self.estimate_cost(Some(&kept.request), &usage);
-                self.refreshed.update(|spent| match spent {
-                    Some(spent) => add_usage(spent, &usage),
-                    None => *spent = Some(usage.clone()),
-                });
-                span.record("cached_input_tokens", usage.cache_read_input_tokens);
-                span.record(
-                    "cache_write_input_tokens",
-                    usage.cache_creation_input_tokens,
-                );
-                span.record("input_tokens", usage.input_tokens);
-                if usage.cache_read_input_tokens == 0 || usage.cache_creation_input_tokens > 0 {
-                    nanocode_trace::warn!(
-                        session_id = %self.session_id,
-                        read = usage.cache_read_input_tokens,
-                        written = usage.cache_creation_input_tokens,
-                        "a prompt cache refresh arrived after the cache lapsed; refreshing stops until the next request"
-                    );
-                    self.refreshes.store(u64::MAX, Ordering::SeqCst);
-                    return;
-                }
-                self.requested.update(|requested| {
-                    if requested.is_none_or(|at| at < started) {
-                        *requested = Some(started);
-                    }
-                });
-                self.requested_at
-                    .store(nanocode_platform::unix_millis() / 1000, Ordering::SeqCst);
-                self.refreshes.fetch_add(1, Ordering::SeqCst);
-            }
-            Err(error) => {
-                nanocode_trace::warn!(
-                    session_id = %self.session_id,
-                    %error,
-                    "a prompt cache refresh failed; refreshing stops until the next request"
-                );
-                self.refreshes.store(u64::MAX, Ordering::SeqCst);
-            }
-        }
-    }
-
-    async fn refresh(&self, kept: &KeptRequest) -> Result<crate::Usage> {
-        let client = self.client.restore_wire_profile(kept.wire_profile.as_ref());
-        let mut request = MessagesRequest::clone(&kept.request);
-        request.max_tokens = 0;
-        let inlined = images::inline_images(&self.images, &kept.sent).await?;
-        let wire = client
-            .prepare_cached_wire(
-                &request,
-                inlined.as_deref().unwrap_or(&kept.sent),
-                false,
-                Some(&self.wire_cache),
+        let refreshed = async {
+            let client = self.client.restore_wire_profile(kept.wire_profile.as_ref());
+            let mut req = MessagesRequest::clone(&kept.request);
+            req.max_tokens = 0;
+            let inlined = images::inline_images(&self.images, &kept.sent).await?;
+            let msgs = inlined.as_deref().unwrap_or(&kept.sent);
+            let wire = client
+                .prepare_cached_wire(&req, msgs, false, Some(&self.wire_cache))
+                .map_err(provider_error)?;
+            let origin = nanocode_http::layer::origin::Origin {
+                context: kept.origin.clone(),
+                session: Some(Arc::from(self.session_id.as_str())),
+            };
+            Ok::<_, NanocodeError>(
+                origin
+                    .scope(client.create_prepared(&wire))
+                    .await
+                    .map_err(provider_error)?
+                    .usage,
             )
-            .map_err(provider_error)?;
-        let origin = nanocode_http::layer::origin::Origin {
-            context: kept.origin.clone(),
-            session: Some(Arc::from(self.session_id.as_str())),
+        }
+        .instrument(span.clone())
+        .await;
+        let mut u = match refreshed {
+            Ok(u) => u,
+            Err(error) => {
+                nanocode_trace::warn!(session_id = %self.session_id, %error, "a prompt cache refresh failed; refreshing stops until the next request");
+                self.refreshes.store(u64::MAX, SeqCst);
+                return;
+            }
         };
-        origin
-            .scope(client.create_prepared(&wire))
-            .await
-            .map(|response| response.usage)
-            .map_err(provider_error)
+        u.estimated_cost = self.estimate_cost(Some(&kept.request), &u);
+        self.refreshed.update(|spent| match spent {
+            Some(spent) => add_usage(spent, &u),
+            None => *spent = Some(u.clone()),
+        });
+        let cw = u.cache_creation_input_tokens;
+        span.record("cached_input_tokens", u.cache_read_input_tokens);
+        span.record("cache_write_input_tokens", cw);
+        span.record("input_tokens", u.input_tokens);
+        if u.cache_read_input_tokens == 0 || cw > 0 {
+            nanocode_trace::warn!(session_id = %self.session_id, read = u.cache_read_input_tokens, written = cw, "a prompt cache refresh arrived after the cache lapsed; refreshing stops until the next request");
+            self.refreshes.store(u64::MAX, SeqCst);
+            return;
+        }
+        self.requested.update(|r| {
+            if r.is_none_or(|at| at < started) {
+                *r = Some(started);
+            }
+        });
+        self.requested_at
+            .store(nanocode_platform::unix_millis() / 1000, SeqCst);
+        self.refreshes.fetch_add(1, SeqCst);
     }
 }
-
 async fn keep_cache(state: Weak<State>, changed: Arc<Notify>) {
-    let _counted = crate::sim::KeepTask::started();
+    let _counted = KeepTask::started();
+    let active = || state.upgrade().filter(|s| !s.life.stopped());
     loop {
-        let notified = changed.notified();
-        let mut notified = std::pin::pin!(notified);
+        let mut notified = std::pin::pin!(changed.notified());
         notified.as_mut().enable();
-        let wait = match state.upgrade() {
-            Some(state) if !state.life.stopped() => match state.kept_wait() {
-                Some(wait) => wait,
-                None => {
-                    state.keeping.store(false, Ordering::SeqCst);
-                    if state.kept_wait().is_some() && !state.keeping.swap(true, Ordering::SeqCst) {
-                        continue;
-                    }
-                    return;
-                }
-            },
-            _ => return,
+        let Some(s) = active() else { return };
+        let Some(wait) = s.kept_wait() else {
+            s.keeping.store(false, SeqCst);
+            if s.kept_wait().is_some() && !s.keeping.swap(true, SeqCst) {
+                continue;
+            }
+            return;
         };
+        drop(s);
         nanocode_sync::select! {
             () = &mut notified => continue,
             () = sleep(wait) => {}
         }
-        let Some(state) = state.upgrade() else {
-            return;
-        };
-        if state.life.stopped() {
-            return;
-        }
-        state.refresh_kept().await;
+        let Some(s) = active() else { return };
+        s.refresh_kept().await;
     }
 }
-
 impl Drop for State {
-    /// Wakes a keep task waiting for the cache to come due, so it finds the agent gone and ends.
-    /// Otherwise a dropped agent's task sleeps out the cache lifetime (up to an hour), holding
-    /// its future, its wait on kept_changed and the agent's allocation through its weak handle.
     fn drop(&mut self) {
         self.kept_changed.notify_waiters();
     }

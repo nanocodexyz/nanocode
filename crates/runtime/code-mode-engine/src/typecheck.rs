@@ -1,7 +1,9 @@
 use serde_json::Value;
 
-use crate::cell::CellTools;
-use crate::schema::{AdditionalProps, CompiledSchema, TypeMask};
+use crate::{
+    cell::CellTools,
+    schema::{AdditionalProps, CompiledSchema, PropRule, TypeMask},
+};
 
 const MAX_DEPTH: u32 = 64;
 
@@ -13,23 +15,13 @@ enum AdditionalTy {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct PropTy {
-    name: Box<str>,
-    ty: Ty,
-    optional: bool,
-}
+struct PropTy(Box<str>, Ty, bool);
 
 #[derive(Clone, Debug, PartialEq)]
 struct ObjTy {
     props: Vec<PropTy>,
     additional: AdditionalTy,
     closed: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct FuncTy {
-    params: Vec<(Box<str>, Ty, bool)>,
-    ret: Box<Ty>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,117 +39,201 @@ enum Ty {
     Promise(Box<Self>),
     Object(ObjTy),
     Union(Box<[Self]>),
-    Func(FuncTy),
+    Func(Vec<(Box<str>, Self)>, Box<Self>),
+}
+
+fn closed_obj(props: Vec<PropTy>) -> Ty {
+    Ty::Object(ObjTy {
+        props,
+        additional: AdditionalTy::Deny,
+        closed: true,
+    })
+}
+
+fn missing_prop(line: u32, prop: &str, desc: &str) -> String {
+    format!("TypeError at line {line}: property '{prop}' does not exist on type {desc}")
+}
+
+fn merge_prop(props: &mut Vec<PropTy>, incoming: PropTy) {
+    if let Some(ex) = props.iter_mut().find(|p| p.0 == incoming.0) {
+        ex.1 = incoming.1;
+    } else {
+        props.push(incoming);
+    }
+}
+
+fn has_word(list: &str, needle: &str) -> bool {
+    list.split_whitespace().any(|w| w == needle)
+}
+
+fn lookup_method(prop: &str, groups: &[(&str, Ty)]) -> Option<Ty> {
+    groups
+        .iter()
+        .find_map(|(names, ret)| has_word(names, prop).then(|| Ty::func_ret(ret.clone())))
+}
+
+fn prim_prop(ty: &Ty, prop: &str) -> Option<Ty> {
+    match ty {
+        Ty::String | Ty::StrLit(_) if prop == "length" => Some(Ty::Number),
+        Ty::String | Ty::StrLit(_) => lookup_method(
+            prop,
+            &[
+                (
+                    "trim trimStart trimEnd trimLeft trimRight slice substring substr toLowerCase toUpperCase toLocaleLowerCase toLocaleUpperCase replace replaceAll padStart padEnd repeat charAt concat normalize at toString valueOf",
+                    Ty::String,
+                ),
+                ("split", Ty::arr(Ty::String)),
+                ("includes startsWith endsWith", Ty::Bool),
+                (
+                    "indexOf lastIndexOf search charCodeAt codePointAt localeCompare",
+                    Ty::Number,
+                ),
+                ("match matchAll", Ty::Any),
+            ],
+        ),
+        Ty::Array(_) | Ty::Tuple(_) if prop == "length" => Some(Ty::Number),
+        Ty::Array(_) | Ty::Tuple(_) => {
+            let elem = ty.elem_ty().unwrap_or(Ty::Any);
+            lookup_method(
+                prop,
+                &[
+                    ("join toString toLocaleString", Ty::String),
+                    ("includes some every", Ty::Bool),
+                    (
+                        "indexOf lastIndexOf findIndex findLastIndex push unshift",
+                        Ty::Number,
+                    ),
+                    (
+                        "pop shift at find findLast",
+                        Ty::union(vec![elem.clone(), Ty::Undefined]),
+                    ),
+                    (
+                        "slice filter concat reverse toReversed sort toSorted splice toSpliced fill copyWithin with",
+                        Ty::arr(elem),
+                    ),
+                    ("forEach", Ty::Undefined),
+                    (
+                        "map flatMap reduce reduceRight flat entries keys values",
+                        Ty::Any,
+                    ),
+                ],
+            )
+        }
+        Ty::Int | Ty::Number => lookup_method(
+            prop,
+            &[
+                (
+                    "toFixed toExponential toPrecision toString toLocaleString",
+                    Ty::String,
+                ),
+                ("valueOf", Ty::Number),
+            ],
+        ),
+        Ty::Bool => lookup_method(prop, &[("toString", Ty::String), ("valueOf", Ty::Bool)]),
+        _ => None,
+    }
 }
 
 impl Ty {
+    fn arr(inner: Self) -> Self {
+        Self::Array(Box::new(inner))
+    }
+
+    fn promise(inner: Self) -> Self {
+        Self::Promise(Box::new(inner))
+    }
+
+    fn elem_ty(&self) -> Option<Self> {
+        match self {
+            Self::Array(e) => Some(e.as_ref().clone()),
+            Self::Tuple(es) => Some(Self::union(es.to_vec())),
+            _ => None,
+        }
+    }
+
+    fn any_func() -> Self {
+        Self::func_ret(Self::Any)
+    }
+
+    fn func_ret(ret: Self) -> Self {
+        Self::Func(Vec::new(), Box::new(ret))
+    }
+
     fn from_schema(schema: &CompiledSchema, is_output: bool, depth: u32) -> Self {
         if depth >= MAX_DEPTH {
             return Self::Any;
         }
-        if !schema.any_of.is_empty() {
-            let arms: Vec<Self> = schema
-                .any_of
-                .iter()
-                .map(|s| Self::from_schema(s, is_output, depth + 1))
-                .collect();
-            return Self::union(arms);
-        }
-        if !schema.one_of.is_empty() {
-            let arms: Vec<Self> = schema
-                .one_of
-                .iter()
-                .map(|s| Self::from_schema(s, is_output, depth + 1))
-                .collect();
-            return Self::union(arms);
+        let sub = |s| Self::from_schema(s, is_output, depth + 1);
+        let branches = if !schema.any_of.is_empty() {
+            &schema.any_of[..]
+        } else {
+            &schema.one_of[..]
+        };
+        if !branches.is_empty() {
+            return Self::union(branches.iter().map(sub).collect());
         }
         if let Some(val) = &schema.const_value {
-            return Self::from_json_value(val);
+            return Self::from_json(val);
         }
         if let Some(allowed) = &schema.enum_values {
-            let arms: Vec<Self> = allowed.iter().map(Self::from_json_value).collect();
-            return Self::union(arms);
+            return Self::union(allowed.iter().map(Self::from_json).collect());
         }
-
         let mask = schema.types;
-        if mask.is_any()
+        let explicit = !mask.is_any();
+        let has_add = !matches!(
+            schema.additional,
+            AdditionalProps::Allow | AdditionalProps::Implicit
+        );
+        if !explicit
             && schema.properties.is_empty()
             && schema.items.is_none()
             && schema.prefix_items.is_empty()
-            && matches!(
-                schema.additional,
-                AdditionalProps::Allow | AdditionalProps::Implicit
-            )
+            && !has_add
         {
             return Self::Any;
         }
-
         let mut arms = Vec::new();
-        if mask.allows_null() && !mask.is_any() {
-            arms.push(Self::Null);
+        if explicit {
+            for (bit, ty) in [
+                (TypeMask::NULL, Self::Null),
+                (TypeMask::BOOL, Self::Bool),
+                (TypeMask::STR, Self::String),
+            ] {
+                if mask.allows(bit) {
+                    arms.push(ty);
+                }
+            }
+            if mask.allows(TypeMask::NUM) {
+                arms.push(Self::Number);
+            } else if mask.allows(TypeMask::INT) {
+                arms.push(Self::Int);
+            }
         }
-        if mask.allows_bool() && !mask.is_any() {
-            arms.push(Self::Bool);
-        }
-        if mask.allows_num() && !mask.is_any() {
-            arms.push(Self::Number);
-        } else if mask.allows_int() && !mask.is_any() {
-            arms.push(Self::Int);
-        }
-        if mask.allows_str() && !mask.is_any() {
-            arms.push(Self::String);
-        }
-        if (mask.allows_arr() && !mask.is_any())
+        if (explicit && mask.allows(TypeMask::ARR))
             || schema.items.is_some()
             || !schema.prefix_items.is_empty()
         {
-            if !schema.prefix_items.is_empty() {
-                let elems: Vec<Self> = schema
-                    .prefix_items
-                    .iter()
-                    .map(|s| Self::from_schema(s, is_output, depth + 1))
-                    .collect();
-                arms.push(Self::Tuple(elems.into_boxed_slice()));
-            } else if let Some(item) = &schema.items {
-                arms.push(Self::Array(Box::new(Self::from_schema(
-                    item,
-                    is_output,
-                    depth + 1,
-                ))));
+            arms.push(if !schema.prefix_items.is_empty() {
+                Self::Tuple(schema.prefix_items.iter().map(sub).collect())
             } else {
-                arms.push(Self::Array(Box::new(Self::Any)));
-            }
+                Self::arr(schema.items.as_deref().map_or(Self::Any, sub))
+            });
         }
-        if (mask.allows_obj() && !mask.is_any())
-            || !schema.properties.is_empty()
-            || !matches!(
-                schema.additional,
-                AdditionalProps::Allow | AdditionalProps::Implicit
-            )
-        {
-            let mut props = Vec::with_capacity(schema.properties.len());
-            for (k, v) in schema.properties.iter() {
-                let is_req = schema.required.iter().any(|r| r.as_ref() == k.as_ref());
-                props.push(PropTy {
-                    name: k.clone(),
-                    ty: Self::from_schema(v, is_output, depth + 1),
-                    optional: !is_req,
-                });
-            }
+        if (explicit && mask.allows(TypeMask::OBJ)) || !schema.properties.is_empty() || has_add {
+            let props: Vec<_> = schema
+                .properties
+                .iter()
+                .map(|(k, v)| PropTy(k.clone(), sub(v), !schema.required.iter().any(|r| r == k)))
+                .collect();
             let (additional, closed) = match &schema.additional {
                 AdditionalProps::Deny => (AdditionalTy::Deny, true),
-                AdditionalProps::Allow => (AdditionalTy::AllowAny, false),
-                AdditionalProps::Implicit => {
-                    if is_output && !props.is_empty() {
-                        (AdditionalTy::Deny, true)
-                    } else {
-                        (AdditionalTy::AllowAny, false)
-                    }
+                AdditionalProps::Implicit if is_output && !props.is_empty() => {
+                    (AdditionalTy::Deny, true)
                 }
-                AdditionalProps::Schema(sub) => (
-                    AdditionalTy::Typed(Box::new(Self::from_schema(sub, is_output, depth + 1))),
-                    false,
-                ),
+                AdditionalProps::Allow | AdditionalProps::Implicit => {
+                    (AdditionalTy::AllowAny, false)
+                }
+                AdditionalProps::Schema(s) => (AdditionalTy::Typed(Box::new(sub(s))), false),
             };
             arms.push(Self::Object(ObjTy {
                 props,
@@ -165,27 +241,17 @@ impl Ty {
                 closed,
             }));
         }
-
-        if arms.is_empty() {
-            Self::Any
-        } else {
-            Self::union(arms)
-        }
+        Self::union(arms)
     }
 
-    fn from_json_value(v: &Value) -> Self {
+    fn from_json(v: &Value) -> Self {
         match v {
             Value::Null => Self::Null,
             Value::Bool(_) => Self::Bool,
-            Value::Number(n) => {
-                if n.is_i64() || n.is_u64() {
-                    Self::Int
-                } else {
-                    Self::Number
-                }
-            }
-            Value::String(s) => Self::StrLit(s.clone().into_boxed_str()),
-            Value::Array(_) => Self::Array(Box::new(Self::Any)),
+            Value::Number(n) if n.is_i64() || n.is_u64() => Self::Int,
+            Value::Number(_) => Self::Number,
+            Value::String(s) => Self::StrLit(s.as_str().into()),
+            Value::Array(_) => Self::arr(Self::Any),
             Value::Object(_) => Self::Object(ObjTy {
                 props: Vec::new(),
                 additional: AdditionalTy::AllowAny,
@@ -197,24 +263,19 @@ impl Ty {
     fn union(items: Vec<Self>) -> Self {
         let mut flat = Vec::new();
         for item in items {
+            let mut push = |t: Self| {
+                if !flat.contains(&t) {
+                    flat.push(t);
+                }
+            };
             match item {
-                Self::Union(inner) => {
-                    for sub in inner.into_vec() {
-                        if !flat.contains(&sub) {
-                            flat.push(sub);
-                        }
-                    }
-                }
-                other => {
-                    if !flat.contains(&other) {
-                        flat.push(other);
-                    }
-                }
+                Self::Union(inner) => inner.into_vec().into_iter().for_each(push),
+                other => push(other),
             }
         }
         match flat.len() {
             0 => Self::Any,
-            1 => flat.into_iter().next().unwrap_or(Self::Any),
+            1 => flat.pop().unwrap_or(Self::Any),
             _ => Self::Union(flat.into_boxed_slice()),
         }
     }
@@ -222,126 +283,96 @@ impl Ty {
     fn unwrap_promise(&self) -> Self {
         match self {
             Self::Promise(inner) => inner.as_ref().clone(),
-            Self::Union(arms) => {
-                let mapped: Vec<Self> = arms.iter().map(Self::unwrap_promise).collect();
-                Self::union(mapped)
-            }
+            Self::Union(arms) => Self::union(arms.iter().map(Self::unwrap_promise).collect()),
             other => other.clone(),
         }
     }
 
     fn strip_nullish(&self) -> Self {
-        match self {
-            Self::Union(arms) => {
-                let kept: Vec<Self> = arms
-                    .iter()
-                    .filter(|t| !matches!(t, Self::Null | Self::Undefined))
-                    .cloned()
-                    .collect();
-                if kept.is_empty() {
-                    Self::Undefined
-                } else {
-                    Self::union(kept)
-                }
-            }
-            other => other.clone(),
+        let Self::Union(arms) = self else {
+            return self.clone();
+        };
+        let kept: Vec<_> = arms
+            .iter()
+            .filter(|t| !matches!(t, Self::Null | Self::Undefined))
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            Self::Undefined
+        } else {
+            Self::union(kept)
         }
     }
 
     fn describe(&self) -> String {
         match self {
-            Self::Any => "any".to_owned(),
-            Self::Null => "null".to_owned(),
-            Self::Undefined => "undefined".to_owned(),
-            Self::Bool => "boolean".to_owned(),
-            Self::Int => "integer".to_owned(),
-            Self::Number => "number".to_owned(),
-            Self::String => "string".to_owned(),
+            Self::Any => "any".into(),
+            Self::Null => "null".into(),
+            Self::Undefined => "undefined".into(),
+            Self::Bool => "boolean".into(),
+            Self::Int => "integer".into(),
+            Self::Number => "number".into(),
+            Self::String => "string".into(),
             Self::StrLit(s) => format!("\"{s}\""),
-            Self::Array(elem) => format!("{}[]", elem.describe()),
-            Self::Tuple(elems) => {
-                let parts: Vec<String> = elems.iter().map(Self::describe).collect();
-                format!("[{}]", parts.join(", "))
-            }
-            Self::Promise(inner) => format!("Promise<{}>", inner.describe()),
+            Self::Array(e) => format!("{}[]", e.describe()),
+            Self::Tuple(es) => format!(
+                "[{}]",
+                es.iter().map(Self::describe).collect::<Vec<_>>().join(", ")
+            ),
+            Self::Promise(i) => format!("Promise<{}>", i.describe()),
+            Self::Object(obj) if obj.props.is_empty() => "object".into(),
             Self::Object(obj) => {
-                if obj.props.is_empty() {
-                    return "object".to_owned();
-                }
-                let limit = obj.props.len().min(8);
-                let mut parts: Vec<String> = obj.props[..limit]
+                let lim = obj.props.len().min(8);
+                let mut parts: Vec<_> = obj.props[..lim]
                     .iter()
-                    .map(|p| {
-                        if p.optional {
-                            format!("{}?", p.name)
-                        } else {
-                            p.name.to_string()
-                        }
-                    })
+                    .map(|p| format!("{}{}", p.0, if p.2 { "?" } else { "" }))
                     .collect();
-                if obj.props.len() > limit {
-                    parts.push(format!("... +{} more", obj.props.len() - limit));
+                if obj.props.len() > lim {
+                    parts.push(format!("... +{} more", obj.props.len() - lim));
                 }
                 format!("{{ {} }}", parts.join(", "))
             }
-            Self::Union(arms) => {
-                let parts: Vec<String> = arms.iter().map(Self::describe).collect();
-                parts.join(" | ")
-            }
-            Self::Func(_) => "function".to_owned(),
+            Self::Union(arms) => arms
+                .iter()
+                .map(Self::describe)
+                .collect::<Vec<_>>()
+                .join(" | "),
+            Self::Func(..) => "function".into(),
         }
     }
 
     fn is_assignable_to(&self, target: &Self, depth: u32) -> bool {
-        if depth >= MAX_DEPTH {
+        if depth >= MAX_DEPTH || matches!(self, Self::Any) || matches!(target, Self::Any) {
             return true;
         }
-        if matches!(self, Self::Any) || matches!(target, Self::Any) {
-            return true;
+        let d = depth + 1;
+        if let Self::Union(src) = self {
+            return src.iter().all(|a| a.is_assignable_to(target, d));
         }
-        if let Self::Union(src_arms) = self {
-            return src_arms
-                .iter()
-                .all(|arm| arm.is_assignable_to(target, depth + 1));
-        }
-        if let Self::Union(dst_arms) = target {
-            return dst_arms
-                .iter()
-                .any(|arm| self.is_assignable_to(arm, depth + 1));
+        if let Self::Union(dst) = target {
+            return dst.iter().any(|a| self.is_assignable_to(a, d));
         }
         match (self, target) {
             (Self::Null, Self::Null)
             | (Self::Undefined, Self::Undefined)
             | (Self::Bool, Self::Bool)
-            | (Self::Int, Self::Int | Self::Number)
-            | (Self::Number, Self::Number | Self::Int)
-            | (Self::String, Self::String)
-            | (Self::StrLit(_), Self::String)
-            | (Self::Func(_), Self::Func(_)) => true,
+            | (Self::Int | Self::Number, Self::Int | Self::Number)
+            | (Self::String | Self::StrLit(_), Self::String)
+            | (Self::Func(..), Self::Func(..)) => true,
             (Self::StrLit(a), Self::StrLit(b)) => a == b,
-            (Self::Array(a), Self::Array(b)) => a.is_assignable_to(b, depth + 1),
-            (Self::Tuple(elems), Self::Array(b)) => {
-                elems.iter().all(|e| e.is_assignable_to(b, depth + 1))
+            (Self::Array(a), Self::Array(b)) | (Self::Promise(a), Self::Promise(b)) => {
+                a.is_assignable_to(b, d)
             }
+            (Self::Tuple(es), Self::Array(b)) => es.iter().all(|e| e.is_assignable_to(b, d)),
             (Self::Tuple(a), Self::Tuple(b)) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .zip(b.iter())
-                        .all(|(x, y)| x.is_assignable_to(y, depth + 1))
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.is_assignable_to(y, d))
             }
-            (Self::Promise(a), Self::Promise(b)) => a.is_assignable_to(b, depth + 1),
-            (Self::Object(src), Self::Object(dst)) => {
-                for req in &dst.props {
-                    if let Some(found) = src.props.iter().find(|p| p.name == req.name) {
-                        if !found.ty.is_assignable_to(&req.ty, depth + 1) {
-                            return false;
-                        }
-                    } else if !req.optional && src.closed {
-                        return false;
-                    }
-                }
-                true
-            }
+            (Self::Object(src), Self::Object(dst)) => dst.props.iter().all(|req| {
+                src.props
+                    .iter()
+                    .find(|p| p.0 == req.0)
+                    .map_or(req.2 || !src.closed, |f| f.1.is_assignable_to(&req.1, d))
+            }),
             _ => false,
         }
     }
@@ -356,66 +387,49 @@ impl Ty {
             return Ok(());
         }
         if let Self::Union(arms) = self {
-            for arm in arms.iter() {
-                arm.check_against_schema(schema, is_root, depth + 1)?;
-            }
-            return Ok(());
-        }
-        if !schema.any_of.is_empty() {
-            if schema
-                .any_of
+            return arms
                 .iter()
-                .any(|sub| self.check_against_schema(sub, is_root, depth + 1).is_ok())
-            {
-                return Ok(());
-            }
-            return Err(format!(
-                "type '{}' does not match any allowed variant",
-                self.describe()
-            ));
+                .try_for_each(|a| a.check_against_schema(schema, is_root, depth + 1));
         }
-        if !schema.one_of.is_empty() {
-            if schema
-                .one_of
-                .iter()
-                .any(|sub| self.check_against_schema(sub, is_root, depth + 1).is_ok())
-            {
-                return Ok(());
+        for branches in [&schema.any_of[..], &schema.one_of[..]] {
+            if !branches.is_empty() {
+                return branches
+                    .iter()
+                    .any(|s| self.check_against_schema(s, is_root, depth + 1).is_ok())
+                    .then_some(())
+                    .ok_or_else(|| {
+                        format!(
+                            "type '{}' does not match any allowed variant",
+                            self.describe()
+                        )
+                    });
             }
-            return Err(format!(
-                "type '{}' does not match any allowed variant",
-                self.describe()
-            ));
         }
-
         let mask = schema.types;
         if !mask.is_any() {
             let ok = match self {
                 Self::Any => true,
-                Self::Null => mask.allows_null(),
-                Self::Undefined => false,
-                Self::Bool => mask.allows_bool(),
-                Self::Int => mask.allows_int() || mask.allows_num(),
-                Self::Number => mask.allows_num() || mask.allows_int(),
-                Self::String | Self::StrLit(_) => mask.allows_str(),
-                Self::Array(_) | Self::Tuple(_) => mask.allows_arr(),
-                Self::Object(_) => mask.allows_obj(),
-                Self::Promise(_) | Self::Func(_) | Self::Union(_) => false,
+                Self::Null => mask.allows(TypeMask::NULL),
+                Self::Bool => mask.allows(TypeMask::BOOL),
+                Self::Int | Self::Number => mask.allows(TypeMask::INT | TypeMask::NUM),
+                Self::String | Self::StrLit(_) => mask.allows(TypeMask::STR),
+                Self::Array(_) | Self::Tuple(_) => mask.allows(TypeMask::ARR),
+                Self::Object(_) => mask.allows(TypeMask::OBJ),
+                _ => false,
             };
             if !ok {
                 return Err(format!(
                     "expected {}, got {}",
-                    describe_mask(mask),
+                    mask.describe(),
                     self.describe()
                 ));
             }
         }
-
         if let Self::StrLit(s) = self {
-            if let Some(Value::String(expected)) = &schema.const_value
-                && s.as_ref() != expected.as_str()
+            if let Some(Value::String(exp)) = &schema.const_value
+                && s.as_ref() != exp
             {
-                return Err(format!("expected \"{expected}\", got \"{s}\""));
+                return Err(format!("expected \"{exp}\", got \"{s}\""));
             }
             if let Some(allowed) = &schema.enum_values
                 && !allowed.iter().any(|v| v.as_str() == Some(s.as_ref()))
@@ -423,333 +437,170 @@ impl Ty {
                 return Err(format!("\"{s}\" is not an allowed enum value"));
             }
         }
-
+        let check = |ty: &Self, s: &CompiledSchema| ty.check_against_schema(s, false, depth + 1);
         if let Self::Object(obj) = self {
             if obj.closed {
-                for req in schema.required.iter() {
-                    if !obj.props.iter().any(|p| p.name.as_ref() == req.as_ref()) {
+                for req in &schema.required {
+                    if !obj.props.iter().any(|p| p.0.as_ref() == req.as_ref()) {
                         return Err(format!("missing required property '{req}'"));
                     }
                 }
             }
-            for prop in &obj.props {
-                if let Some(prop_schema) = schema.lookup_property(&prop.name) {
-                    prop.ty
-                        .check_against_schema(prop_schema, false, depth + 1)
-                        .map_err(|e| format!("{}: {e}", prop.name))?;
-                } else if is_root && !schema.declares_hand && prop.name.as_ref() == "hand" {
-                    if !matches!(prop.ty, Self::Any | Self::String | Self::StrLit(_)) {
-                        return Err("hand: expected string for hand routing".to_owned());
+            for p in &obj.props {
+                match schema.property_rule(&p.0, is_root) {
+                    PropRule::Schema(sub) => {
+                        check(&p.1, sub).map_err(|e| format!("{}: {e}", p.0))?
                     }
-                } else {
-                    match &schema.additional {
-                        AdditionalProps::Allow | AdditionalProps::Implicit => {}
-                        AdditionalProps::Deny => {
-                            return Err(format!("unknown property '{}'", prop.name));
-                        }
-                        AdditionalProps::Schema(sub) => {
-                            prop.ty
-                                .check_against_schema(sub, false, depth + 1)
-                                .map_err(|e| format!("{}: {e}", prop.name))?;
-                        }
+                    PropRule::HandRouting
+                        if !matches!(p.1, Self::Any | Self::String | Self::StrLit(_)) =>
+                    {
+                        return Err("hand: expected string for hand routing".into());
                     }
+                    PropRule::Deny => return Err(format!("unknown property '{}'", p.0)),
+                    _ => {}
                 }
             }
         }
-
-        if let (Self::Array(elem), Some(item_schema)) = (self, &schema.items) {
-            elem.check_against_schema(item_schema, false, depth + 1)
-                .map_err(|e| format!("[]: {e}"))?;
-        }
-        if let (Self::Tuple(elems), Some(item_schema)) = (self, &schema.items) {
-            for (idx, elem) in elems.iter().enumerate() {
-                elem.check_against_schema(item_schema, false, depth + 1)
-                    .map_err(|e| format!("[{idx}]: {e}"))?;
+        if let Some(item_schema) = &schema.items {
+            match self {
+                Self::Array(e) => check(e, item_schema).map_err(|e| format!("[]: {e}"))?,
+                Self::Tuple(es) => {
+                    for (idx, e) in es.iter().enumerate() {
+                        check(e, item_schema).map_err(|e| format!("[{idx}]: {e}"))?;
+                    }
+                }
+                _ => {}
             }
         }
-
         Ok(())
     }
 
-    fn property(&self, prop: &str, optional_chain: bool, line: u32) -> Result<Self, String> {
+    fn property(&self, prop: &str, opt: bool, line: u32) -> Result<Self, String> {
+        let is_proto = has_word(
+            "toString valueOf hasOwnProperty isPrototypeOf propertyIsEnumerable toLocaleString constructor",
+            prop,
+        );
         match self {
             Self::Any => Ok(Self::Any),
-            Self::Promise(_) => {
-                if matches!(prop, "then" | "catch" | "finally") {
-                    Ok(Self::any_func())
-                } else {
-                    Err(format!(
-                        "TypeError at line {line}: property '{prop}' does not exist on {} (did you forget 'await'?)",
-                        self.describe()
-                    ))
-                }
+            Self::Promise(_) if matches!(prop, "then" | "catch" | "finally") => {
+                Ok(Self::any_func())
             }
-            Self::Null | Self::Undefined => {
-                if optional_chain {
-                    Ok(Self::Undefined)
-                } else {
-                    Err(format!(
-                        "TypeError at line {line}: cannot read property '{prop}' of {}",
-                        self.describe()
-                    ))
-                }
-            }
+            Self::Promise(_) => Err(format!(
+                "TypeError at line {line}: property '{prop}' does not exist on {} (did you forget 'await'?)",
+                self.describe()
+            )),
+            Self::Null | Self::Undefined if opt => Ok(Self::Undefined),
+            Self::Null | Self::Undefined => Err(format!(
+                "TypeError at line {line}: cannot read property '{prop}' of {}",
+                self.describe()
+            )),
             Self::Object(obj) => {
-                if let Some(found) = obj.props.iter().find(|p| p.name.as_ref() == prop) {
-                    return Ok(found.ty.clone());
+                if let Some(found) = obj.props.iter().find(|p| p.0.as_ref() == prop) {
+                    return Ok(found.1.clone());
                 }
-                if is_object_proto(prop) {
+                if is_proto {
                     return Ok(Self::any_func());
                 }
                 match &obj.additional {
                     AdditionalTy::AllowAny => Ok(Self::Any),
                     AdditionalTy::Typed(t) => Ok(t.as_ref().clone()),
-                    AdditionalTy::Deny => Err(format!(
-                        "TypeError at line {line}: property '{prop}' does not exist on type {}",
-                        self.describe()
-                    )),
+                    AdditionalTy::Deny => Err(missing_prop(line, prop, &self.describe())),
                 }
             }
-            Self::String | Self::StrLit(_) => string_property(prop, line),
-            Self::Array(elem) => array_property(elem, prop, line),
-            Self::Tuple(elems) => {
-                let elem = Self::union(elems.to_vec());
-                array_property(&elem, prop, line)
-            }
-            Self::Int | Self::Number => number_property(prop, line),
-            Self::Bool => bool_property(prop, line),
-            Self::Func(_) => {
-                if matches!(
-                    prop,
-                    "call" | "apply" | "bind" | "toString" | "name" | "length"
-                ) {
-                    Ok(if matches!(prop, "name") {
-                        Self::String
-                    } else if prop == "length" {
-                        Self::Number
-                    } else {
-                        Self::any_func()
-                    })
-                } else {
-                    Ok(Self::Any)
-                }
-            }
+            Self::Func(..) => Ok(match prop {
+                "name" => Self::String,
+                "length" => Self::Number,
+                "call" | "apply" | "bind" | "toString" => Self::any_func(),
+                _ => Self::Any,
+            }),
             Self::Union(arms) => {
                 if arms.iter().any(|a| matches!(a, Self::Any)) {
                     return Ok(Self::Any);
                 }
-                let mut found = Vec::new();
-                let mut first_err: Option<String> = None;
-                for arm in arms.iter() {
-                    if matches!(arm, Self::Null | Self::Undefined) {
-                        continue;
-                    }
-                    match arm.property(prop, optional_chain, line) {
+                let (mut found, mut first_err) = (Vec::new(), None);
+                for arm in arms
+                    .iter()
+                    .filter(|a| !matches!(a, Self::Null | Self::Undefined))
+                {
+                    match arm.property(prop, opt, line) {
                         Ok(ty) => found.push(ty),
-                        Err(err) => {
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                        }
+                        Err(err) if first_err.is_none() => first_err = Some(err),
+                        Err(_) => {}
                     }
                 }
                 if !found.is_empty() {
                     Ok(Self::union(found))
-                } else if optional_chain {
+                } else if opt {
                     Ok(Self::Undefined)
                 } else {
-                    Err(first_err.unwrap_or_else(|| {
-                        format!(
-                            "TypeError at line {line}: property '{prop}' does not exist on type {}",
-                            self.describe()
-                        )
-                    }))
+                    Err(first_err.unwrap_or_else(|| missing_prop(line, prop, &self.describe())))
+                }
+            }
+            _ => {
+                if let Some(ty) = prim_prop(self, prop) {
+                    Ok(ty)
+                } else if is_proto {
+                    Ok(Self::any_func())
+                } else {
+                    let desc = match self {
+                        Self::String | Self::StrLit(_) => "string".into(),
+                        Self::Int | Self::Number => "number".into(),
+                        Self::Bool => "boolean".into(),
+                        Self::Tuple(es) => format!("{}[]", Self::union(es.to_vec()).describe()),
+                        _ => self.describe(),
+                    };
+                    Err(missing_prop(line, prop, &desc))
                 }
             }
         }
     }
-
-    fn any_func() -> Self {
-        Self::Func(FuncTy {
-            params: Vec::new(),
-            ret: Box::new(Self::Any),
-        })
-    }
-
-    fn func_returning(ret: Self) -> Self {
-        Self::Func(FuncTy {
-            params: Vec::new(),
-            ret: Box::new(ret),
-        })
-    }
-}
-
-fn describe_mask(mask: TypeMask) -> String {
-    let mut parts = Vec::new();
-    if mask.allows_null() {
-        parts.push("null");
-    }
-    if mask.allows_bool() {
-        parts.push("boolean");
-    }
-    if mask.allows_num() {
-        parts.push("number");
-    } else if mask.allows_int() {
-        parts.push("integer");
-    }
-    if mask.allows_str() {
-        parts.push("string");
-    }
-    if mask.allows_arr() {
-        parts.push("array");
-    }
-    if mask.allows_obj() {
-        parts.push("object");
-    }
-    if parts.is_empty() {
-        "any".to_owned()
-    } else {
-        parts.join(" | ")
-    }
-}
-
-fn is_object_proto(prop: &str) -> bool {
-    matches!(
-        prop,
-        "toString"
-            | "valueOf"
-            | "hasOwnProperty"
-            | "isPrototypeOf"
-            | "propertyIsEnumerable"
-            | "toLocaleString"
-            | "constructor"
-    )
-}
-
-fn string_property(prop: &str, line: u32) -> Result<Ty, String> {
-    match prop {
-        "length" => Ok(Ty::Number),
-        "trim" | "trimStart" | "trimEnd" | "trimLeft" | "trimRight" | "slice" | "substring"
-        | "substr" | "toLowerCase" | "toUpperCase" | "toLocaleLowerCase" | "toLocaleUpperCase"
-        | "replace" | "replaceAll" | "padStart" | "padEnd" | "repeat" | "charAt" | "concat"
-        | "normalize" | "at" | "toString" | "valueOf" => Ok(Ty::func_returning(Ty::String)),
-        "split" => Ok(Ty::func_returning(Ty::Array(Box::new(Ty::String)))),
-        "includes" | "startsWith" | "endsWith" => Ok(Ty::func_returning(Ty::Bool)),
-        "indexOf" | "lastIndexOf" | "search" | "charCodeAt" | "codePointAt" | "localeCompare" => {
-            Ok(Ty::func_returning(Ty::Number))
-        }
-        "match" | "matchAll" => Ok(Ty::any_func()),
-        p if is_object_proto(p) => Ok(Ty::any_func()),
-        _ => Err(format!(
-            "TypeError at line {line}: property '{prop}' does not exist on type string"
-        )),
-    }
-}
-
-fn array_property(elem: &Ty, prop: &str, line: u32) -> Result<Ty, String> {
-    match prop {
-        "length" => Ok(Ty::Number),
-        "join" | "toString" | "toLocaleString" => Ok(Ty::func_returning(Ty::String)),
-        "includes" | "some" | "every" => Ok(Ty::func_returning(Ty::Bool)),
-        "indexOf" | "lastIndexOf" | "findIndex" | "findLastIndex" | "push" | "unshift" => {
-            Ok(Ty::func_returning(Ty::Number))
-        }
-        "pop" | "shift" | "at" | "find" | "findLast" => Ok(Ty::func_returning(Ty::union(vec![
-            elem.clone(),
-            Ty::Undefined,
-        ]))),
-        "slice" | "filter" | "concat" | "reverse" | "toReversed" | "sort" | "toSorted"
-        | "splice" | "toSpliced" | "fill" | "copyWithin" | "with" => {
-            Ok(Ty::func_returning(Ty::Array(Box::new(elem.clone()))))
-        }
-        "forEach" => Ok(Ty::func_returning(Ty::Undefined)),
-        "map" | "flatMap" | "reduce" | "reduceRight" | "flat" | "entries" | "keys" | "values" => {
-            Ok(Ty::any_func())
-        }
-        p if is_object_proto(p) => Ok(Ty::any_func()),
-        _ => Err(format!(
-            "TypeError at line {line}: property '{prop}' does not exist on type {}[]",
-            elem.describe()
-        )),
-    }
-}
-
-fn number_property(prop: &str, line: u32) -> Result<Ty, String> {
-    match prop {
-        "toFixed" | "toExponential" | "toPrecision" | "toString" | "toLocaleString" => {
-            Ok(Ty::func_returning(Ty::String))
-        }
-        "valueOf" => Ok(Ty::func_returning(Ty::Number)),
-        p if is_object_proto(p) => Ok(Ty::any_func()),
-        _ => Err(format!(
-            "TypeError at line {line}: property '{prop}' does not exist on type number"
-        )),
-    }
-}
-
-fn bool_property(prop: &str, line: u32) -> Result<Ty, String> {
-    match prop {
-        "toString" => Ok(Ty::func_returning(Ty::String)),
-        "valueOf" => Ok(Ty::func_returning(Ty::Bool)),
-        p if is_object_proto(p) => Ok(Ty::any_func()),
-        _ => Err(format!(
-            "TypeError at line {line}: property '{prop}' does not exist on type boolean"
-        )),
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum TokKind {
+pub(crate) enum TokKind {
     Ident(Box<str>),
     Str(Box<str>),
     Int(i64),
-    Float,
-    LParen,
-    RParen,
-    LBrace,
-    RBrace,
-    LBracket,
-    RBracket,
-    Dot,
+    Float(f64),
+    Punct(u8),
     OptDot,
     Spread,
-    Comma,
-    Colon,
-    Semi,
-    Question,
     Nullish,
     Arrow,
-    Eq,
     EqEq,
-    EqEqEq,
-    Bang,
     BangEq,
-    BangEqEq,
-    Lt,
-    LtEq,
-    Gt,
-    GtEq,
-    Amp,
+    Cmp,
     AmpAmp,
-    Pipe,
     PipePipe,
-    Plus,
-    Minus,
-    PlusPlus,
-    MinusMinus,
-    Star,
-    Slash,
-    Percent,
+    IncDec,
+    MulOp,
     AssignOp,
     Template(Vec<Vec<Tok>>),
     Regex,
     Eof,
 }
 
+use TokKind::*;
+
 #[derive(Clone, Debug, PartialEq)]
-struct Tok {
-    kind: TokKind,
-    line: u32,
+pub(crate) struct Tok {
+    pub(crate) kind: TokKind,
+    pub(crate) line: u32,
+}
+
+pub(crate) fn lex(src: &str) -> Vec<Tok> {
+    let mut lexer = Lexer {
+        bytes: src.as_bytes(),
+        pos: 0,
+        line: 1,
+    };
+    let mut out = Vec::with_capacity(src.len() / 4 + 8);
+    lexer.lex_until(&mut out, false);
+    out.push(Tok {
+        kind: Eof,
+        line: lexer.line,
+    });
+    out
 }
 
 struct Lexer<'a> {
@@ -759,465 +610,231 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    const fn new(src: &'a str) -> Self {
-        Self {
-            bytes: src.as_bytes(),
-            pos: 0,
-            line: 1,
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
     fn peek_at(&self, off: usize) -> Option<u8> {
         self.bytes.get(self.pos.saturating_add(off)).copied()
     }
 
     fn bump(&mut self) -> Option<u8> {
-        let b = self.peek()?;
+        let b = self.peek_at(0)?;
         self.pos += 1;
-        if b == b'\n' {
-            self.line = self.line.saturating_add(1);
-        }
+        self.line += u32::from(b == b'\n');
         Some(b)
     }
 
-    fn tokenize(mut self) -> Vec<Tok> {
-        let mut out = Vec::with_capacity(self.bytes.len() / 4 + 8);
-        self.lex_until(&mut out, false);
-        out.push(Tok {
-            kind: TokKind::Eof,
-            line: self.line,
-        });
-        out
+    fn eat(&mut self, expected: u8) -> bool {
+        (self.peek_at(0) == Some(expected))
+            .then(|| self.bump())
+            .is_some()
+    }
+
+    fn pick(&mut self, ch: u8, yes: TokKind, no: TokKind) -> TokKind {
+        if self.eat(ch) { yes } else { no }
+    }
+
+    fn bump_while(&mut self, pred: impl Fn(u8) -> bool) {
+        while self.peek_at(0).is_some_and(&pred) {
+            self.bump();
+        }
     }
 
     fn lex_until(&mut self, out: &mut Vec<Tok>, stop_at_rbrace: bool) {
-        let mut brace_depth: u32 = 0;
-        let mut regex_allowed = true;
-        while let Some(b) = self.peek() {
-            match b {
+        let (mut brace_depth, mut regex_ok) = (0u32, true);
+        while let Some(b) = self.peek_at(0) {
+            let line = self.line;
+            let kind = match b {
                 b' ' | b'\t' | b'\r' | b'\n' => {
                     self.bump();
+                    continue;
                 }
                 b'/' if self.peek_at(1) == Some(b'/') => {
-                    while let Some(c) = self.bump() {
-                        if c == b'\n' {
-                            break;
-                        }
-                    }
+                    while self.bump().is_some_and(|c| c != b'\n') {}
+                    continue;
                 }
                 b'/' if self.peek_at(1) == Some(b'*') => {
-                    self.bump();
-                    self.bump();
+                    self.pos += 2;
                     while let Some(c) = self.bump() {
-                        if c == b'*' && self.peek() == Some(b'/') {
-                            self.bump();
+                        if c == b'*' && self.eat(b'/') {
                             break;
                         }
                     }
+                    continue;
                 }
-                b'/' if regex_allowed => {
-                    let line = self.line;
+                b'/' if regex_ok => {
                     self.bump();
                     let mut in_class = false;
                     while let Some(c) = self.bump() {
-                        if c == b'\\' {
-                            self.bump();
-                        } else if c == b'[' {
-                            in_class = true;
-                        } else if c == b']' {
-                            in_class = false;
-                        } else if c == b'/' && !in_class {
-                            break;
-                        } else if c == b'\n' {
-                            break;
+                        match c {
+                            b'\\' => {
+                                self.bump();
+                            }
+                            b'[' | b']' => in_class = c == b'[',
+                            b'\n' => break,
+                            b'/' if !in_class => break,
+                            _ => {}
                         }
                     }
-                    while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
-                        self.bump();
-                    }
-                    out.push(Tok {
-                        kind: TokKind::Regex,
-                        line,
-                    });
-                    regex_allowed = false;
+                    self.bump_while(|c| c.is_ascii_alphabetic());
+                    Regex
                 }
                 b'\'' | b'"' => {
-                    let line = self.line;
-                    let s = self.scan_string(b);
-                    out.push(Tok {
-                        kind: TokKind::Str(s.into_boxed_str()),
-                        line,
-                    });
-                    regex_allowed = false;
+                    self.bump();
+                    let mut s = String::new();
+                    while let Some(c) = self.bump() {
+                        if c == b {
+                            break;
+                        }
+                        match c {
+                            b'\\' => match self.bump() {
+                                Some(b'n') => s.push('\n'),
+                                Some(b'r') => s.push('\r'),
+                                Some(b't') => s.push('\t'),
+                                Some(o) => s.push(o as char),
+                                None => break,
+                            },
+                            _ => s.push(c as char),
+                        }
+                    }
+                    Str(s.into_boxed_str())
                 }
                 b'`' => {
-                    let line = self.line;
-                    let exprs = self.scan_template();
-                    out.push(Tok {
-                        kind: TokKind::Template(exprs),
-                        line,
-                    });
-                    regex_allowed = false;
-                }
-                b'0'..=b'9' => {
-                    let line = self.line;
-                    let kind = self.scan_number();
-                    out.push(Tok { kind, line });
-                    regex_allowed = false;
-                }
-                c if is_ident_start(c) => {
-                    let line = self.line;
-                    let start = self.pos;
-                    while self.peek().is_some_and(is_ident_continue) {
-                        self.bump();
+                    self.bump();
+                    let mut exprs = Vec::new();
+                    while let Some(c) = self.bump() {
+                        match c {
+                            b'`' => break,
+                            b'\\' => {
+                                self.bump();
+                            }
+                            b'$' if self.eat(b'{') => {
+                                let mut inner = Vec::new();
+                                self.lex_until(&mut inner, true);
+                                inner.push(Tok {
+                                    kind: Eof,
+                                    line: self.line,
+                                });
+                                exprs.push(inner);
+                            }
+                            _ => {}
+                        }
                     }
-                    let text = std::str::from_utf8(self.bytes.get(start..self.pos).unwrap_or(b""))
-                        .unwrap_or("");
-                    regex_allowed = matches!(
-                        text,
-                        "return"
-                            | "throw"
-                            | "case"
-                            | "typeof"
-                            | "void"
-                            | "delete"
-                            | "in"
-                            | "of"
-                            | "instanceof"
-                            | "new"
-                            | "await"
-                            | "yield"
-                            | "else"
-                    );
-                    out.push(Tok {
-                        kind: TokKind::Ident(text.into()),
-                        line,
-                    });
+                    Template(exprs)
+                }
+                b'0'..=b'9' => self.scan_number(),
+                c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
+                    let start = self.pos;
+                    self.bump_while(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$');
+                    Ident(
+                        std::str::from_utf8(&self.bytes[start..self.pos])
+                            .unwrap_or("")
+                            .into(),
+                    )
                 }
                 b'{' => {
-                    let line = self.line;
                     self.bump();
-                    brace_depth = brace_depth.saturating_add(1);
-                    out.push(Tok {
-                        kind: TokKind::LBrace,
-                        line,
-                    });
-                    regex_allowed = true;
+                    brace_depth += 1;
+                    Punct(b'{')
                 }
                 b'}' => {
-                    let line = self.line;
                     self.bump();
                     if stop_at_rbrace && brace_depth == 0 {
                         return;
                     }
                     brace_depth = brace_depth.saturating_sub(1);
-                    out.push(Tok {
-                        kind: TokKind::RBrace,
-                        line,
-                    });
-                    regex_allowed = true;
+                    Punct(b'}')
                 }
-                _ => {
-                    let line = self.line;
-                    let kind = self.scan_punct();
-                    regex_allowed = !matches!(kind, TokKind::RParen | TokKind::RBracket);
-                    out.push(Tok { kind, line });
-                }
-            }
+                _ => self.scan_punct(),
+            };
+            regex_ok = match &kind {
+                Ident(s) => has_word(
+                    "return throw case typeof void delete in of instanceof new await yield else",
+                    s,
+                ),
+                Str(_) | Template(_) | Int(_) | Float(_) | Regex | Punct(b')' | b']') => false,
+                _ => true,
+            };
+            out.push(Tok { kind, line });
         }
-    }
-
-    fn scan_string(&mut self, quote: u8) -> String {
-        self.bump();
-        let mut s = String::new();
-        while let Some(c) = self.bump() {
-            if c == quote {
-                break;
-            }
-            if c == b'\\' {
-                if let Some(esc) = self.bump() {
-                    match esc {
-                        b'n' => s.push('\n'),
-                        b'r' => s.push('\r'),
-                        b't' => s.push('\t'),
-                        other => s.push(other as char),
-                    }
-                }
-            } else {
-                s.push(c as char);
-            }
-        }
-        s
-    }
-
-    fn scan_template(&mut self) -> Vec<Vec<Tok>> {
-        self.bump();
-        let mut exprs = Vec::new();
-        while let Some(c) = self.bump() {
-            if c == b'`' {
-                break;
-            }
-            if c == b'\\' {
-                self.bump();
-            } else if c == b'$' && self.peek() == Some(b'{') {
-                self.bump();
-                let mut inner = Vec::new();
-                self.lex_until(&mut inner, true);
-                inner.push(Tok {
-                    kind: TokKind::Eof,
-                    line: self.line,
-                });
-                exprs.push(inner);
-            }
-        }
-        exprs
     }
 
     fn scan_number(&mut self) -> TokKind {
-        let start = self.pos;
-        let mut is_float = false;
-        if self.peek() == Some(b'0')
+        let (start, is_digit) = (self.pos, |c: u8| c.is_ascii_digit() || c == b'_');
+        if self.peek_at(0) == Some(b'0')
             && matches!(
                 self.peek_at(1),
                 Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
             )
         {
-            self.bump();
-            self.bump();
-            while self
-                .peek()
-                .is_some_and(|c| c.is_ascii_hexdigit() || c == b'_')
-            {
-                self.bump();
-            }
-            if self.peek() == Some(b'n') {
-                self.bump();
-            }
-            return TokKind::Int(0);
+            self.pos += 2;
+            self.bump_while(|c| c.is_ascii_hexdigit() || c == b'_');
+            self.eat(b'n');
+            return Int(0);
         }
-        while self.peek().is_some_and(|c| c.is_ascii_digit() || c == b'_') {
+        self.bump_while(is_digit);
+        if self.peek_at(0) == Some(b'.') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
             self.bump();
+            self.bump_while(is_digit);
         }
-        if self.peek() == Some(b'.') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
-            is_float = true;
+        if matches!(self.peek_at(0), Some(b'e' | b'E')) {
             self.bump();
-            while self.peek().is_some_and(|c| c.is_ascii_digit() || c == b'_') {
-                self.bump();
-            }
+            let _ = self.eat(b'+') || self.eat(b'-');
+            self.bump_while(is_digit);
         }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_float = true;
-            self.bump();
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.bump();
-            }
-            while self.peek().is_some_and(|c| c.is_ascii_digit() || c == b'_') {
-                self.bump();
-            }
+        if self.eat(b'n') {
+            return Int(0);
         }
-        if self.peek() == Some(b'n') {
-            self.bump();
-            return TokKind::Int(0);
-        }
-        if is_float {
-            TokKind::Float
+        let clean = std::str::from_utf8(&self.bytes[start..self.pos])
+            .unwrap_or("0")
+            .replace('_', "");
+        if clean.contains(['.', 'e', 'E']) {
+            Float(clean.parse().unwrap_or(0.0))
         } else {
-            let raw =
-                std::str::from_utf8(self.bytes.get(start..self.pos).unwrap_or(b"")).unwrap_or("0");
-            let parsed = raw.replace('_', "").parse::<i64>().unwrap_or(0);
-            TokKind::Int(parsed)
+            Int(clean.parse().unwrap_or(0))
         }
     }
 
     fn scan_punct(&mut self) -> TokKind {
-        let Some(b) = self.bump() else {
-            return TokKind::Eof;
-        };
+        let Some(b) = self.bump() else { return Eof };
         match b {
-            b'(' => TokKind::LParen,
-            b')' => TokKind::RParen,
-            b'[' => TokKind::LBracket,
-            b']' => TokKind::RBracket,
-            b',' => TokKind::Comma,
-            b':' => TokKind::Colon,
-            b';' => TokKind::Semi,
-            b'.' => {
-                if self.peek() == Some(b'.') && self.peek_at(1) == Some(b'.') {
-                    self.bump();
-                    self.bump();
-                    TokKind::Spread
-                } else {
-                    TokKind::Dot
-                }
+            b'(' | b')' | b'[' | b']' | b',' | b':' | b';' => Punct(b),
+            b'.' if self.peek_at(0) == Some(b'.') && self.peek_at(1) == Some(b'.') => {
+                self.pos += 2;
+                Spread
             }
-            b'?' => {
-                if self.peek() == Some(b'.') && !self.peek_at(1).is_some_and(|c| c.is_ascii_digit())
-                {
-                    self.bump();
-                    TokKind::OptDot
-                } else if self.peek() == Some(b'?') {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokKind::AssignOp
-                    } else {
-                        TokKind::Nullish
-                    }
-                } else {
-                    TokKind::Question
-                }
+            b'?' if self.peek_at(0) == Some(b'.')
+                && !self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                self.bump();
+                OptDot
             }
-            b'=' => {
-                if self.peek() == Some(b'>') {
-                    self.bump();
-                    TokKind::Arrow
-                } else if self.peek() == Some(b'=') {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokKind::EqEqEq
-                    } else {
-                        TokKind::EqEq
-                    }
-                } else {
-                    TokKind::Eq
-                }
+            b'?' if self.eat(b'?') => self.pick(b'=', AssignOp, Nullish),
+            b'=' if self.eat(b'>') => Arrow,
+            b'=' | b'!' if self.eat(b'=') => {
+                self.eat(b'=');
+                if b == b'=' { EqEq } else { BangEq }
             }
-            b'!' => {
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokKind::BangEqEq
-                    } else {
-                        TokKind::BangEq
-                    }
+            b'<' if self.eat(b'=') => Cmp,
+            b'<' if self.eat(b'<') => self.pick(b'=', AssignOp, Punct(b'<')),
+            b'>' => self.pick(b'=', Cmp, Punct(b'>')),
+            b'&' | b'|' => {
+                let tok = if self.eat(b) {
+                    if b == b'&' { AmpAmp } else { PipePipe }
                 } else {
-                    TokKind::Bang
-                }
+                    Punct(b)
+                };
+                self.pick(b'=', AssignOp, tok)
             }
-            b'<' => {
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokKind::LtEq
-                } else if self.peek() == Some(b'<') {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokKind::AssignOp
-                    } else {
-                        TokKind::Lt
-                    }
-                } else {
-                    TokKind::Lt
+            b'+' | b'-' if self.eat(b'=') => AssignOp,
+            b'+' | b'-' => self.pick(b, IncDec, Punct(b)),
+            b'*' | b'/' | b'%' => {
+                if b == b'*' {
+                    self.eat(b'*');
                 }
+                self.pick(b'=', AssignOp, MulOp)
             }
-            b'>' => {
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokKind::GtEq
-                } else {
-                    TokKind::Gt
-                }
-            }
-            b'&' => {
-                if self.peek() == Some(b'&') {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokKind::AssignOp
-                    } else {
-                        TokKind::AmpAmp
-                    }
-                } else if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokKind::AssignOp
-                } else {
-                    TokKind::Amp
-                }
-            }
-            b'|' => {
-                if self.peek() == Some(b'|') {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokKind::AssignOp
-                    } else {
-                        TokKind::PipePipe
-                    }
-                } else if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokKind::AssignOp
-                } else {
-                    TokKind::Pipe
-                }
-            }
-            b'+' => {
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokKind::AssignOp
-                } else if self.peek() == Some(b'+') {
-                    self.bump();
-                    TokKind::PlusPlus
-                } else {
-                    TokKind::Plus
-                }
-            }
-            b'-' => {
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokKind::AssignOp
-                } else if self.peek() == Some(b'-') {
-                    self.bump();
-                    TokKind::MinusMinus
-                } else {
-                    TokKind::Minus
-                }
-            }
-            b'*' => {
-                if self.peek() == Some(b'*') {
-                    self.bump();
-                }
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokKind::AssignOp
-                } else {
-                    TokKind::Star
-                }
-            }
-            b'/' => {
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokKind::AssignOp
-                } else {
-                    TokKind::Slash
-                }
-            }
-            b'%' => {
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokKind::AssignOp
-                } else {
-                    TokKind::Percent
-                }
-            }
-            _ => TokKind::Percent,
+            b'.' | b'?' | b'=' | b'!' | b'<' => Punct(b),
+            _ => MulOp,
         }
     }
-}
-
-#[inline]
-const fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
-}
-
-#[inline]
-const fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 #[derive(Clone)]
@@ -1227,9 +844,12 @@ struct Binding {
     explicit: bool,
 }
 
+type GuardPair = (Vec<(Box<str>, Ty)>, Vec<(Box<str>, Ty)>);
+
 struct Checker<'a> {
     toks: Vec<Tok>,
     pos: usize,
+    depth: u32,
     tools: &'a CellTools,
     scopes: Vec<Vec<Binding>>,
     type_aliases: Vec<(Box<str>, Ty)>,
@@ -1238,53 +858,23 @@ struct Checker<'a> {
 
 impl<'a> Checker<'a> {
     fn new(toks: Vec<Tok>, tools: &'a CellTools) -> Self {
-        let mut root = Vec::with_capacity(24);
-        root.push(Binding {
+        let mut root = vec![Binding {
             name: "ALL_TOOLS".into(),
-            ty: Ty::Array(Box::new(Ty::Object(ObjTy {
-                props: vec![
-                    PropTy {
-                        name: "name".into(),
-                        ty: Ty::String,
-                        optional: false,
-                    },
-                    PropTy {
-                        name: "description".into(),
-                        ty: Ty::String,
-                        optional: false,
-                    },
-                ],
-                additional: AdditionalTy::Deny,
-                closed: true,
-            }))),
+            ty: Ty::arr(closed_obj(vec![
+                PropTy("name".into(), Ty::String, false),
+                PropTy("description".into(), Ty::String, false),
+            ])),
             explicit: true,
-        });
-        for name in [
-            "text",
-            "image",
-            "audio",
-            "generatedImage",
-            "store",
-            "load",
-            "copy",
-            "notify",
-            "exit",
-            "yield_control",
-            "setTimeout",
-            "clearTimeout",
-            "require",
-            "fetch",
-            "structuredClone",
-        ] {
-            root.push(Binding {
-                name: name.into(),
-                ty: Ty::any_func(),
-                explicit: false,
-            });
-        }
+        }];
+        root.extend(
+            "text image audio generatedImage store load copy notify exit yield_control setTimeout clearTimeout require fetch structuredClone"
+                .split_whitespace()
+                .map(|n| Binding { name: n.into(), ty: Ty::any_func(), explicit: false }),
+        );
         Self {
             toks,
             pos: 0,
+            depth: 0,
             tools,
             scopes: vec![root],
             type_aliases: Vec::new(),
@@ -1293,42 +883,108 @@ impl<'a> Checker<'a> {
     }
 
     fn peek(&self) -> &TokKind {
-        self.toks.get(self.pos).map_or(&TokKind::Eof, |t| &t.kind)
+        self.peek_at(0)
     }
 
     fn peek_at(&self, off: usize) -> &TokKind {
         self.toks
             .get(self.pos.saturating_add(off))
-            .map_or(&TokKind::Eof, |t| &t.kind)
+            .map_or(&Eof, |t| &t.kind)
     }
 
     fn line(&self) -> u32 {
         self.toks.get(self.pos).map_or(1, |t| t.line)
     }
 
+    fn at(&self, b: u8) -> bool {
+        self.peek() == &Punct(b)
+    }
+
+    fn is_eof(&self) -> bool {
+        matches!(self.peek(), Eof)
+    }
+
     fn bump(&mut self) -> Tok {
-        if let Some(tok) = self.toks.get(self.pos) {
-            self.pos += 1;
-            tok.clone()
-        } else {
-            Tok {
-                kind: TokKind::Eof,
-                line: self.line(),
+        let tok = self.toks.get(self.pos).cloned().unwrap_or(Tok {
+            kind: Eof,
+            line: self.line(),
+        });
+        self.pos = (self.pos + 1).min(self.toks.len());
+        tok
+    }
+
+    fn bump_ident(&mut self) -> Option<Box<str>> {
+        matches!(self.peek(), Ident(_)).then(|| match self.bump().kind {
+            Ident(s) => s,
+            _ => unreachable!(),
+        })
+    }
+
+    fn bump_key(&mut self, allow_int: bool) -> Option<Box<str>> {
+        match self.peek().clone() {
+            Ident(s) | Str(s) => {
+                self.bump();
+                Some(s)
             }
+            Int(n) if allow_int => {
+                self.bump();
+                Some(n.to_string().into_boxed_str())
+            }
+            _ => None,
         }
     }
 
     fn is_ident(&self, expected: &str) -> bool {
-        matches!(self.peek(), TokKind::Ident(s) if s.as_ref() == expected)
+        matches!(self.peek(), Ident(s) if s.as_ref() == expected)
+    }
+
+    fn eat_id(&mut self, expected: &str) -> bool {
+        self.is_ident(expected).then(|| self.bump()).is_some()
     }
 
     fn eat(&mut self, kind: &TokKind) -> bool {
-        if self.peek() == kind {
-            self.bump();
-            true
-        } else {
-            false
+        (self.peek() == kind).then(|| self.bump()).is_some()
+    }
+
+    fn eat_p(&mut self, b: u8) -> bool {
+        self.eat(&Punct(b))
+    }
+
+    fn eat_type_ann(&mut self) -> Option<Ty> {
+        self.eat_p(b':').then(|| self.parse_type_expr())
+    }
+
+    fn check_paren(&mut self) -> Result<(), String> {
+        if self.eat_p(b'(') {
+            self.check_expr()?;
+            self.eat_p(b')');
         }
+        Ok(())
+    }
+
+    fn parse_list<T>(
+        &mut self,
+        open: u8,
+        close: u8,
+        allow_semi: bool,
+        mut item: impl FnMut(&mut Self) -> Result<Option<T>, String>,
+    ) -> Result<Vec<T>, String> {
+        self.eat_p(open);
+        let mut out = Vec::new();
+        while !self.is_eof() && !self.at(close) {
+            let start = self.pos;
+            if let Some(v) = item(self)? {
+                out.push(v);
+            }
+            let sep = self.eat_p(b',') || (allow_semi && self.eat_p(b';'));
+            if self.pos == start {
+                self.bump();
+            } else if !sep && !allow_semi {
+                break;
+            }
+        }
+        self.eat_p(close);
+        Ok(out)
     }
 
     fn push_scope(&mut self) {
@@ -1341,11 +997,27 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn with_guards<T>(
+        &mut self,
+        guards: &[(Box<str>, Ty)],
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if guards.is_empty() {
+            return f(self);
+        }
+        self.push_scope();
+        for (n, ty) in guards {
+            self.define(n, ty.clone(), true);
+        }
+        let r = f(self);
+        self.pop_scope();
+        r
+    }
+
     fn define(&mut self, name: &str, ty: Ty, explicit: bool) {
         if let Some(scope) = self.scopes.last_mut() {
-            if let Some(existing) = scope.iter_mut().find(|b| b.name.as_ref() == name) {
-                existing.ty = ty;
-                existing.explicit = explicit;
+            if let Some(ex) = scope.iter_mut().find(|b| b.name.as_ref() == name) {
+                (ex.ty, ex.explicit) = (ty, explicit);
             } else {
                 scope.push(Binding {
                     name: name.into(),
@@ -1357,35 +1029,16 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup(&self, name: &str) -> Option<&Binding> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(b) = scope.iter().find(|b| b.name.as_ref() == name) {
-                return Some(b);
-            }
-        }
-        None
-    }
-
-    fn lookup_mut(&mut self, name: &str) -> Option<&mut Binding> {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(b) = scope.iter_mut().find(|b| b.name.as_ref() == name) {
-                return Some(b);
-            }
-        }
-        None
-    }
-
-    fn lookup_type_alias(&self, name: &str) -> Option<Ty> {
-        self.type_aliases
+        self.scopes
             .iter()
             .rev()
-            .find(|(n, _)| n.as_ref() == name)
-            .map(|(_, t)| t.clone())
+            .find_map(|s| s.iter().find(|b| b.name.as_ref() == name))
     }
 
-    fn check_program(&mut self) -> Result<(), String> {
-        while !matches!(self.peek(), TokKind::Eof) {
+    fn check_stmts(&mut self, stop_rbrace: bool) -> Result<(), String> {
+        while !self.is_eof() && !(stop_rbrace && self.at(b'}')) {
             let start = self.pos;
-            self.check_stmt(0)?;
+            self.check_stmt()?;
             if self.pos == start {
                 self.bump();
             }
@@ -1393,833 +1046,589 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn check_stmt(&mut self, depth: u32) -> Result<(), String> {
-        if depth >= MAX_DEPTH {
+    fn check_stmt(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_DEPTH {
             self.bump();
             return Ok(());
         }
+        self.depth += 1;
+        let res = self.check_stmt_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn check_stmt_inner(&mut self) -> Result<(), String> {
         match self.peek() {
-            TokKind::Semi => {
+            Punct(b';') => {
                 self.bump();
-                Ok(())
             }
-            TokKind::LBrace => self.check_block(depth + 1),
-            TokKind::Ident(kw) => match kw.as_ref() {
+            Punct(b'{') => self.check_block()?,
+            Ident(kw) => match kw.as_ref() {
                 "export" => {
                     self.bump();
-                    if self.is_ident("default") {
-                        self.bump();
-                    }
-                    self.check_stmt(depth + 1)
+                    self.eat_id("default");
+                    self.check_stmt()?;
                 }
-                "import" => {
-                    self.skip_to_stmt_end();
-                    Ok(())
-                }
-                "type" if matches!(self.peek_at(1), TokKind::Ident(_)) => {
-                    self.parse_type_alias(depth + 1)
-                }
-                "interface" if matches!(self.peek_at(1), TokKind::Ident(_)) => {
-                    self.parse_interface(depth + 1)
-                }
-                "enum" | "declare" | "namespace" => {
-                    self.skip_decl_or_block();
-                    Ok(())
-                }
-                "const" | "let" | "var" => self.check_var_decl(depth + 1),
-                "async" if matches!(self.peek_at(1), TokKind::Ident(s) if s.as_ref() == "function") =>
-                {
+                "import" | "enum" | "declare" | "namespace" | "class" => self.skip_decl_or_block(),
+                "type" | "interface" if matches!(self.peek_at(1), Ident(_)) => {
+                    let is_iface = kw.as_ref() == "interface";
                     self.bump();
-                    self.check_fn_decl(true, depth + 1)
+                    if let Some(name) = self.bump_ident() {
+                        self.skip_delimited(b'<', b'>');
+                        let ty = if is_iface {
+                            while !self.at(b'{') && !self.is_eof() {
+                                self.bump();
+                            }
+                            Some(self.parse_object_type())
+                        } else {
+                            self.eat_p(b'=').then(|| self.parse_type_expr())
+                        };
+                        if let Some(ty) = ty {
+                            self.type_aliases.push((name, ty));
+                        }
+                    }
                 }
-                "function" => self.check_fn_decl(false, depth + 1),
-                "if" => self.check_if(depth + 1),
-                "for" => self.check_for(depth + 1),
+                "const" | "let" | "var" => self.check_var_decl()?,
+                "async" if matches!(self.peek_at(1), Ident(s) if s.as_ref() == "function") => {
+                    self.bump();
+                    self.check_fn_decl(true)?;
+                }
+                "function" => self.check_fn_decl(false)?,
+                "if" => {
+                    self.bump();
+                    let mut guards = (Vec::new(), Vec::new());
+                    if self.eat_p(b'(') {
+                        let start = self.pos;
+                        self.check_expr()?;
+                        guards = self.extract_type_guards(start, self.pos);
+                        self.eat_p(b')');
+                    }
+                    self.with_guards(&guards.0, Self::check_stmt)?;
+                    if self.eat_id("else") {
+                        self.with_guards(&guards.1, Self::check_stmt)?;
+                    }
+                }
+                "for" => self.check_for()?,
                 "while" => {
                     self.bump();
-                    if self.eat(&TokKind::LParen) {
-                        self.check_expr(depth + 1)?;
-                        self.eat(&TokKind::RParen);
-                    }
-                    self.check_stmt(depth + 1)
+                    self.check_paren()?;
+                    self.check_stmt()?;
                 }
                 "do" => {
                     self.bump();
-                    self.check_stmt(depth + 1)?;
-                    if self.is_ident("while") {
-                        self.bump();
-                        if self.eat(&TokKind::LParen) {
-                            self.check_expr(depth + 1)?;
-                            self.eat(&TokKind::RParen);
-                        }
+                    self.check_stmt()?;
+                    if self.eat_id("while") {
+                        self.check_paren()?;
                     }
-                    self.eat(&TokKind::Semi);
-                    Ok(())
                 }
-                "try" => self.check_try(depth + 1),
-                "switch" => self.check_switch(depth + 1),
+                "try" => {
+                    self.bump();
+                    self.check_block()?;
+                    if self.eat_id("catch") {
+                        self.push_scope();
+                        if self.eat_p(b'(') {
+                            if let Some(err) = self.bump_ident() {
+                                self.define(&err, Ty::Any, false);
+                            }
+                            self.eat_type_ann();
+                            self.eat_p(b')');
+                        }
+                        self.check_block()?;
+                        self.pop_scope();
+                    }
+                    if self.eat_id("finally") {
+                        self.check_block()?;
+                    }
+                }
+                "switch" => {
+                    self.bump();
+                    self.check_paren()?;
+                    if self.at(b'{') {
+                        self.check_block()?;
+                    }
+                }
+                "case" => {
+                    self.bump();
+                    self.check_expr()?;
+                    self.eat_p(b':');
+                }
+                "default" if self.peek_at(1) == &Punct(b':') => self.pos += 2,
                 "return" => {
                     let line = self.line();
                     self.bump();
-                    if matches!(self.peek(), TokKind::Semi | TokKind::RBrace | TokKind::Eof) {
-                        self.eat(&TokKind::Semi);
-                        return Ok(());
+                    if !matches!(self.peek(), Punct(b';' | b'}') | Eof) {
+                        let val = self.check_expr()?;
+                        if let Some(Some(exp)) = self.return_stack.last()
+                            && !val.is_assignable_to(exp, 0)
+                        {
+                            return Err(format!(
+                                "TypeError at line {line}: return type '{}' is not assignable to '{}'",
+                                val.describe(),
+                                exp.describe()
+                            ));
+                        }
                     }
-                    let val_ty = self.check_expr(depth + 1)?;
-                    if let Some(Some(expected)) = self.return_stack.last()
-                        && !val_ty.is_assignable_to(expected, 0)
-                    {
-                        return Err(format!(
-                            "TypeError at line {line}: return type '{}' is not assignable to '{}'",
-                            val_ty.describe(),
-                            expected.describe()
-                        ));
-                    }
-                    self.eat(&TokKind::Semi);
-                    Ok(())
                 }
                 "throw" => {
                     self.bump();
-                    self.check_expr(depth + 1)?;
-                    self.eat(&TokKind::Semi);
-                    Ok(())
+                    self.check_expr()?;
                 }
                 "break" | "continue" => {
                     self.bump();
-                    if matches!(self.peek(), TokKind::Ident(_)) {
-                        self.bump();
-                    }
-                    self.eat(&TokKind::Semi);
-                    Ok(())
+                    self.bump_ident();
                 }
-                "class" => {
-                    self.skip_decl_or_block();
-                    Ok(())
+                _ if self.peek_at(1) == &Punct(b':') => {
+                    self.pos += 2;
+                    self.check_stmt()?;
                 }
                 _ => {
-                    if matches!(self.peek_at(1), TokKind::Colon) {
-                        self.bump();
-                        self.bump();
-                        return self.check_stmt(depth + 1);
-                    }
-                    self.check_expr(depth + 1)?;
-                    self.eat(&TokKind::Semi);
-                    Ok(())
+                    self.check_expr()?;
                 }
             },
             _ => {
-                self.check_expr(depth + 1)?;
-                self.eat(&TokKind::Semi);
-                Ok(())
+                self.check_expr()?;
             }
         }
+        self.eat_p(b';');
+        Ok(())
     }
 
-    fn check_block(&mut self, depth: u32) -> Result<(), String> {
-        self.eat(&TokKind::LBrace);
+    fn check_block(&mut self) -> Result<(), String> {
+        self.eat_p(b'{');
         self.push_scope();
-        while !matches!(self.peek(), TokKind::RBrace | TokKind::Eof) {
-            let start = self.pos;
-            let res = self.check_stmt(depth + 1);
-            if res.is_err() {
-                self.pop_scope();
-                return res;
-            }
-            if self.pos == start {
-                self.bump();
-            }
-        }
-        self.eat(&TokKind::RBrace);
+        self.check_stmts(true)?;
+        self.eat_p(b'}');
         self.pop_scope();
         Ok(())
     }
 
-    fn parse_type_alias(&mut self, depth: u32) -> Result<(), String> {
-        self.bump();
-        let name = match self.bump().kind {
-            TokKind::Ident(s) => s,
-            _ => return Ok(()),
-        };
-        self.skip_type_params();
-        if self.eat(&TokKind::Eq) {
-            let ty = self.parse_type_expr(depth + 1);
-            self.type_aliases.push((name, ty));
-        }
-        self.eat(&TokKind::Semi);
-        Ok(())
-    }
-
-    fn parse_interface(&mut self, depth: u32) -> Result<(), String> {
-        self.bump();
-        let name = match self.bump().kind {
-            TokKind::Ident(s) => s,
-            _ => return Ok(()),
-        };
-        self.skip_type_params();
-        if self.is_ident("extends") {
-            self.bump();
-            while !matches!(self.peek(), TokKind::LBrace | TokKind::Eof) {
-                self.bump();
-            }
-        }
-        let ty = self.parse_object_type(depth + 1);
-        self.type_aliases.push((name, ty));
-        Ok(())
-    }
-
-    fn check_var_decl(&mut self, depth: u32) -> Result<(), String> {
+    fn check_var_decl(&mut self) -> Result<(), String> {
         self.bump();
         loop {
-            match self.peek() {
-                TokKind::LBrace => {
-                    let line = self.line();
-                    let bindings = self.parse_object_pattern();
-                    let ann = if self.eat(&TokKind::Colon) {
-                        Some(self.parse_type_expr(depth + 1))
+            let line = self.line();
+            let rhs = |this: &mut Self| -> Result<(Option<Ty>, Option<Ty>), String> {
+                Ok((
+                    this.eat_type_ann(),
+                    if this.eat_p(b'=') {
+                        Some(this.check_expr()?)
                     } else {
                         None
-                    };
-                    let init_ty = if self.eat(&TokKind::Eq) {
-                        self.check_expr(depth + 1)?
-                    } else {
-                        Ty::Any
-                    };
-                    let src_ty = ann.unwrap_or(init_ty);
-                    for (prop_key, local_name) in bindings {
-                        let prop_ty = src_ty.property(&prop_key, false, line)?;
-                        self.define(&local_name, prop_ty, false);
+                    },
+                ))
+            };
+            match self.peek() {
+                Punct(b'{') => {
+                    let bindings = self.parse_object_pattern();
+                    let (ann, init) = rhs(self)?;
+                    let src = ann.or(init).unwrap_or(Ty::Any);
+                    for (k, local) in bindings {
+                        let ty = src.property(&k, false, line)?;
+                        self.define(&local, ty, false);
                     }
                 }
-                TokKind::LBracket => {
+                Punct(b'[') => {
                     let names = self.parse_array_pattern();
-                    let ann = if self.eat(&TokKind::Colon) {
-                        Some(self.parse_type_expr(depth + 1))
-                    } else {
-                        None
-                    };
-                    let init_ty = if self.eat(&TokKind::Eq) {
-                        self.check_expr(depth + 1)?
-                    } else {
-                        Ty::Any
-                    };
-                    let src_ty = ann.unwrap_or(init_ty);
-                    for (idx, local_name) in names.into_iter().enumerate() {
-                        if let Some(local) = local_name {
-                            let elem_ty = match &src_ty {
-                                Ty::Tuple(elems) => elems.get(idx).cloned().unwrap_or(Ty::Any),
-                                Ty::Array(elem) => elem.as_ref().clone(),
+                    let (ann, init) = rhs(self)?;
+                    let src = ann.or(init).unwrap_or(Ty::Any);
+                    for (idx, local) in names.into_iter().enumerate() {
+                        if let Some(local) = local {
+                            let ty = match &src {
+                                Ty::Tuple(es) => es.get(idx).cloned().unwrap_or(Ty::Any),
+                                Ty::Array(e) => e.as_ref().clone(),
                                 _ => Ty::Any,
                             };
-                            self.define(&local, elem_ty, false);
+                            self.define(&local, ty, false);
                         }
                     }
                 }
-                TokKind::Ident(_) => {
-                    let tok = self.bump();
-                    let name = match tok.kind {
-                        TokKind::Ident(s) => s,
-                        _ => break,
-                    };
-                    let ann = if self.eat(&TokKind::Colon) {
-                        Some(self.parse_type_expr(depth + 1))
-                    } else {
-                        None
-                    };
-                    let init_ty = if self.eat(&TokKind::Eq) {
-                        Some(self.check_expr(depth + 1)?)
-                    } else {
-                        None
-                    };
-                    match (ann, init_ty) {
-                        (Some(expected), Some(actual)) => {
-                            if !actual.is_assignable_to(&expected, 0) {
-                                return Err(format!(
-                                    "TypeError at line {}: type '{}' is not assignable to type '{}'",
-                                    tok.line,
-                                    actual.describe(),
-                                    expected.describe()
-                                ));
-                            }
-                            self.define(&name, expected, true);
-                        }
-                        (Some(expected), None) => {
-                            self.define(&name, expected, true);
-                        }
-                        (None, Some(actual)) => {
-                            self.define(&name, actual, false);
-                        }
-                        (None, None) => {
-                            self.define(&name, Ty::Any, false);
-                        }
+                Ident(_) => {
+                    let Some(name) = self.bump_ident() else { break };
+                    let (ann, init) = rhs(self)?;
+                    if let (Some(exp), Some(act)) = (&ann, &init)
+                        && !act.is_assignable_to(exp, 0)
+                    {
+                        return Err(format!(
+                            "TypeError at line {line}: type '{}' is not assignable to type '{}'",
+                            act.describe(),
+                            exp.describe()
+                        ));
                     }
+                    let explicit = ann.is_some();
+                    self.define(&name, ann.or(init).unwrap_or(Ty::Any), explicit);
                 }
                 _ => break,
             }
-            if !self.eat(&TokKind::Comma) {
+            if !self.eat_p(b',') {
                 break;
             }
         }
-        self.eat(&TokKind::Semi);
         Ok(())
     }
 
     fn parse_object_pattern(&mut self) -> Vec<(Box<str>, Box<str>)> {
-        let mut out = Vec::new();
-        self.eat(&TokKind::LBrace);
-        while !matches!(self.peek(), TokKind::RBrace | TokKind::Eof) {
-            if self.eat(&TokKind::Spread) {
-                if let TokKind::Ident(rest) = self.bump().kind {
-                    self.define(&rest, Ty::Any, false);
+        self.parse_list(b'{', b'}', false, |this| {
+            if this.eat(&Spread) {
+                if let Some(rest) = this.bump_ident() {
+                    this.define(&rest, Ty::Any, false);
                 }
-                self.eat(&TokKind::Comma);
-                continue;
+                return Ok(None);
             }
-            let key = match self.bump().kind {
-                TokKind::Ident(s) | TokKind::Str(s) => s,
-                _ => {
-                    self.eat(&TokKind::Comma);
-                    continue;
-                }
+            let Some(key) = this.bump_key(false) else {
+                this.bump();
+                return Ok(None);
             };
-            let local = if self.eat(&TokKind::Colon) {
-                match self.peek() {
-                    TokKind::Ident(_) => match self.bump().kind {
-                        TokKind::Ident(s) => s,
-                        _ => key.clone(),
-                    },
-                    TokKind::LBrace | TokKind::LBracket => {
-                        self.skip_balanced();
-                        key.clone()
-                    }
-                    _ => key.clone(),
-                }
+            let local = if this.eat_p(b':') {
+                this.bump_ident().unwrap_or_else(|| {
+                    this.skip_balanced();
+                    key.clone()
+                })
             } else {
                 key.clone()
             };
-            if self.eat(&TokKind::Eq) {
-                self.skip_default_expr();
+            if this.eat_p(b'=') {
+                this.skip_default_expr();
             }
-            out.push((key, local));
-            self.eat(&TokKind::Comma);
-        }
-        self.eat(&TokKind::RBrace);
-        out
+            Ok(Some((key, local)))
+        })
+        .unwrap_or_default()
     }
 
     fn parse_array_pattern(&mut self) -> Vec<Option<Box<str>>> {
         let mut out = Vec::new();
-        self.eat(&TokKind::LBracket);
-        while !matches!(self.peek(), TokKind::RBracket | TokKind::Eof) {
-            if self.eat(&TokKind::Comma) {
+        self.eat_p(b'[');
+        while !self.at(b']') && !self.is_eof() {
+            if self.eat_p(b',') {
                 out.push(None);
                 continue;
             }
-            if self.eat(&TokKind::Spread) {
-                if let TokKind::Ident(rest) = self.bump().kind {
-                    self.define(&rest, Ty::Array(Box::new(Ty::Any)), false);
+            if self.eat(&Spread) {
+                if let Some(rest) = self.bump_ident() {
+                    self.define(&rest, Ty::arr(Ty::Any), false);
                 }
-                self.eat(&TokKind::Comma);
-                continue;
+            } else if let Some(s) = self.bump_ident() {
+                if self.eat_p(b'=') {
+                    self.skip_default_expr();
+                }
+                out.push(Some(s));
+            } else if matches!(self.peek(), Punct(b'{' | b'[')) {
+                self.skip_balanced();
+                if self.eat_p(b'=') {
+                    self.skip_default_expr();
+                }
+                out.push(None);
+            } else {
+                self.bump();
             }
-            match self.peek() {
-                TokKind::Ident(_) => {
-                    if let TokKind::Ident(s) = self.bump().kind {
-                        if self.eat(&TokKind::Eq) {
-                            self.skip_default_expr();
-                        }
-                        out.push(Some(s));
-                    }
-                }
-                TokKind::LBrace | TokKind::LBracket => {
-                    self.skip_balanced();
-                    if self.eat(&TokKind::Eq) {
-                        self.skip_default_expr();
-                    }
-                    out.push(None);
-                }
-                _ => {
-                    self.bump();
-                }
-            }
-            self.eat(&TokKind::Comma);
+            self.eat_p(b',');
         }
-        self.eat(&TokKind::RBracket);
+        self.eat_p(b']');
         out
     }
 
-    fn check_fn_decl(&mut self, is_async: bool, depth: u32) -> Result<(), String> {
-        self.bump();
-        let name = if let TokKind::Ident(_) = self.peek() {
-            match self.bump().kind {
-                TokKind::Ident(s) => Some(s),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        self.skip_type_params();
-        let params = self.parse_fn_params(depth + 1);
-        let ret_ann = if self.eat(&TokKind::Colon) {
-            Some(self.parse_type_expr(depth + 1))
-        } else {
-            None
-        };
-        let fn_ret = match &ret_ann {
-            Some(r) => r.clone(),
-            None if is_async => Ty::Promise(Box::new(Ty::Any)),
-            None => Ty::Any,
-        };
-        if let Some(fn_name) = name {
-            self.define(
-                &fn_name,
-                Ty::Func(FuncTy {
-                    params: params.clone(),
-                    ret: Box::new(fn_ret),
-                }),
-                true,
-            );
-        }
-        let body_expected = ret_ann.map(|r| if is_async { r.unwrap_promise() } else { r });
+    fn check_fn_body(
+        &mut self,
+        params: Vec<(Box<str>, Ty)>,
+        ret: Option<Ty>,
+        block_only: bool,
+    ) -> Result<Ty, String> {
         self.push_scope();
-        for (p_name, p_ty, _) in params {
-            let explicit = !matches!(p_ty, Ty::Any);
-            self.define(&p_name, p_ty, explicit);
+        for (name, ty) in params {
+            let explicit = !matches!(ty, Ty::Any);
+            self.define(&name, ty, explicit);
         }
-        self.return_stack.push(body_expected);
-        let res = if matches!(self.peek(), TokKind::LBrace) {
-            self.check_block(depth + 1)
+        let res = if self.at(b'{') {
+            self.return_stack.push(ret);
+            let r = self.check_block();
+            self.return_stack.pop();
+            r.map(|()| Ty::Any)
+        } else if block_only {
+            Ok(Ty::Any)
         } else {
-            Ok(())
+            self.check_expr()
         };
-        self.return_stack.pop();
         self.pop_scope();
         res
     }
 
-    fn parse_fn_params(&mut self, depth: u32) -> Vec<(Box<str>, Ty, bool)> {
-        let mut params = Vec::new();
-        self.eat(&TokKind::LParen);
-        while !matches!(self.peek(), TokKind::RParen | TokKind::Eof) {
-            let _is_rest = self.eat(&TokKind::Spread);
-            match self.peek() {
-                TokKind::Ident(_) => {
-                    let name = match self.bump().kind {
-                        TokKind::Ident(s) => s,
-                        _ => break,
-                    };
-                    let optional = self.eat(&TokKind::Question);
-                    let ty = if self.eat(&TokKind::Colon) {
-                        self.parse_type_expr(depth + 1)
-                    } else {
-                        Ty::Any
-                    };
-                    let has_default = if self.eat(&TokKind::Eq) {
-                        self.skip_default_expr();
-                        true
-                    } else {
-                        false
-                    };
-                    params.push((name, ty, optional || has_default));
-                }
-                TokKind::LBrace | TokKind::LBracket => {
-                    self.skip_balanced();
-                    let optional = self.eat(&TokKind::Question);
-                    let ty = if self.eat(&TokKind::Colon) {
-                        self.parse_type_expr(depth + 1)
-                    } else {
-                        Ty::Any
-                    };
-                    if self.eat(&TokKind::Eq) {
-                        self.skip_default_expr();
-                    }
-                    params.push(("_".into(), ty, optional));
-                }
-                _ => {
-                    self.bump();
-                }
+    fn check_fn_decl(&mut self, is_async: bool) -> Result<(), String> {
+        self.bump();
+        let name = self.bump_ident();
+        self.skip_delimited(b'<', b'>');
+        let params = self.parse_fn_params();
+        let ret_ann = self.eat_type_ann();
+        let fn_ret = ret_ann.clone().unwrap_or_else(|| {
+            if is_async {
+                Ty::promise(Ty::Any)
+            } else {
+                Ty::Any
             }
-            if !self.eat(&TokKind::Comma) {
-                break;
-            }
+        });
+        if let Some(fn_name) = name {
+            self.define(&fn_name, Ty::Func(params.clone(), Box::new(fn_ret)), true);
         }
-        self.eat(&TokKind::RParen);
-        params
+        let expected = ret_ann.map(|r| if is_async { r.unwrap_promise() } else { r });
+        self.check_fn_body(params, expected, true).map(drop)
     }
 
-    fn check_if(&mut self, depth: u32) -> Result<(), String> {
-        self.bump();
-        let mut guards = (Vec::new(), Vec::new());
-        if self.eat(&TokKind::LParen) {
-            let cond_start = self.pos;
-            self.check_expr(depth + 1)?;
-            let cond_end = self.pos;
-            guards = self.extract_type_guards(cond_start, cond_end);
-            self.eat(&TokKind::RParen);
-        }
-        if !guards.0.is_empty() {
-            self.push_scope();
-            for (name, ty) in &guards.0 {
-                self.define(name, ty.clone(), true);
-            }
-            let res = self.check_stmt(depth + 1);
-            self.pop_scope();
-            res?;
-        } else {
-            self.check_stmt(depth + 1)?;
-        }
-        if self.is_ident("else") {
-            self.bump();
-            if !guards.1.is_empty() {
-                self.push_scope();
-                for (name, ty) in &guards.1 {
-                    self.define(name, ty.clone(), true);
-                }
-                let res = self.check_stmt(depth + 1);
-                self.pop_scope();
-                res?;
+    fn parse_fn_params(&mut self) -> Vec<(Box<str>, Ty)> {
+        self.parse_list(b'(', b')', false, |this| {
+            this.eat(&Spread);
+            let name = if let Some(s) = this.bump_ident() {
+                s
+            } else if matches!(this.peek(), Punct(b'{' | b'[')) {
+                this.skip_balanced();
+                "_".into()
             } else {
-                self.check_stmt(depth + 1)?;
+                this.bump();
+                return Ok(None);
+            };
+            this.eat_p(b'?');
+            let ty = this.eat_type_ann().unwrap_or(Ty::Any);
+            if this.eat_p(b'=') {
+                this.skip_default_expr();
             }
-        }
-        Ok(())
+            Ok(Some((name, ty)))
+        })
+        .unwrap_or_default()
     }
 
     fn extract_type_guards(&self, start: usize, end: usize) -> GuardPair {
-        let slice = self.toks.get(start..end).unwrap_or(&[]);
-        let slice = strip_outer_parens(slice);
+        let slice = strip_outer_parens(self.toks.get(start..end).unwrap_or(&[]));
         if slice.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let parts = split_top_level_and(slice);
-        if parts.len() > 1 {
-            let mut then_guards = Vec::new();
-            for part in parts {
-                let (t, _) = self.extract_single_guard(strip_outer_parens(part));
-                then_guards.extend(t);
+        let (mut parts, mut delims, mut at) = (Vec::new(), [0u32; 3], 0);
+        for (i, tok) in slice.iter().enumerate() {
+            if matches!(tok.kind, AmpAmp) && delims == [0, 0, 0] {
+                parts.push(&slice[at..i]);
+                at = i + 1;
+            } else {
+                step_delims(&tok.kind, &mut delims);
             }
-            return (then_guards, Vec::new());
+        }
+        parts.push(&slice[at..]);
+        if parts.len() > 1 {
+            return (
+                parts
+                    .into_iter()
+                    .flat_map(|p| self.extract_single_guard(strip_outer_parens(p)).0)
+                    .collect(),
+                Vec::new(),
+            );
         }
         self.extract_single_guard(slice)
     }
 
     fn extract_single_guard(&self, slice: &[Tok]) -> GuardPair {
-        if slice.len() == 4 {
-            if matches!(&slice[0].kind, TokKind::Ident(s) if s.as_ref() == "typeof")
-                && let TokKind::Ident(name) = &slice[1].kind
-                && let TokKind::Str(tag) = &slice[3].kind
-            {
-                if matches!(slice[2].kind, TokKind::EqEqEq | TokKind::EqEq) {
-                    return self.build_typeof_guard(name, tag, false);
-                }
-                if matches!(slice[2].kind, TokKind::BangEqEq | TokKind::BangEq) {
-                    return self.build_typeof_guard(name, tag, true);
-                }
+        let make = |name: &str, narrowed: Ty, excluded: Option<Ty>, neg: bool| {
+            let mut t = vec![(Box::<str>::from(name), narrowed)];
+            let mut e = excluded
+                .map(|ty| vec![(Box::<str>::from(name), ty)])
+                .unwrap_or_default();
+            if neg {
+                std::mem::swap(&mut t, &mut e);
             }
-            if let TokKind::Str(tag) = &slice[0].kind
-                && matches!(&slice[2].kind, TokKind::Ident(s) if s.as_ref() == "typeof")
-                && let TokKind::Ident(name) = &slice[3].kind
-            {
-                if matches!(slice[1].kind, TokKind::EqEqEq | TokKind::EqEq) {
-                    return self.build_typeof_guard(name, tag, false);
+            (t, e)
+        };
+        if let [t0, t1, t2, t3] = slice {
+            let parsed = match (&t0.kind, &t1.kind, &t2.kind, &t3.kind) {
+                (Ident(t), Ident(n), op, Str(tag)) | (Str(tag), op, Ident(t), Ident(n))
+                    if t.as_ref() == "typeof" && matches!(op, EqEq | BangEq) =>
+                {
+                    Some((n.as_ref(), tag.as_ref(), matches!(op, BangEq)))
                 }
-                if matches!(slice[1].kind, TokKind::BangEqEq | TokKind::BangEq) {
-                    return self.build_typeof_guard(name, tag, true);
-                }
+                _ => None,
+            };
+            if let Some((name, tag, neg)) = parsed {
+                let existing = self.lookup(name).map(|b| &b.ty);
+                let (obj_narrow, excluded) =
+                    split_union(existing, |t| matches_typeof_tag(t, tag), Ty::Any);
+                let narrowed = match tag {
+                    "string" => Some(Ty::String),
+                    "number" => Some(Ty::Number),
+                    "boolean" => Some(Ty::Bool),
+                    "undefined" => Some(Ty::Undefined),
+                    "function" | "symbol" | "bigint" => Some(Ty::Any),
+                    "object" => Some(if matches!(existing, Some(Ty::Null)) {
+                        Ty::Any
+                    } else {
+                        obj_narrow
+                    }),
+                    _ => None,
+                };
+                return narrowed.map_or((Vec::new(), Vec::new()), |n| make(name, n, excluded, neg));
             }
         }
-        let (negated, rest) = if matches!(slice.first().map(|t| &t.kind), Some(TokKind::Bang)) {
+        let (neg, rest) = if matches!(slice.first().map(|t| &t.kind), Some(Punct(b'!'))) {
             (true, strip_outer_parens(&slice[1..]))
         } else {
             (false, slice)
         };
-        if rest.len() == 6
-            && matches!(&rest[0].kind, TokKind::Ident(s) if s.as_ref() == "Array")
-            && matches!(rest[1].kind, TokKind::Dot)
-            && matches!(&rest[2].kind, TokKind::Ident(s) if s.as_ref() == "isArray")
-            && matches!(rest[3].kind, TokKind::LParen)
-            && let TokKind::Ident(name) = &rest[4].kind
-            && matches!(rest[5].kind, TokKind::RParen)
+        if let [a, b, c, d, e, f] = rest
+            && matches!(
+                (&a.kind, &b.kind, &c.kind, &d.kind, &e.kind, &f.kind),
+                (Ident(a), Punct(b'.'), Ident(c), Punct(b'('), Ident(_), Punct(b')'))
+                    if a.as_ref() == "Array" && c.as_ref() == "isArray"
+            )
+            && let Ident(name) = &e.kind
         {
             let existing = self.lookup(name).map(|b| &b.ty);
-            let narrowed = narrow_is_array(existing);
-            let mut then_g = vec![(Box::<str>::from(name.as_ref()), narrowed)];
-            let mut else_g = exclude_array(existing)
-                .map(|t| vec![(name.clone(), t)])
-                .unwrap_or_default();
-            if negated {
-                std::mem::swap(&mut then_g, &mut else_g);
-            }
-            return (then_g, else_g);
+            let (n, ex) = split_union(
+                existing,
+                |t| matches!(t, Ty::Array(_) | Ty::Tuple(_)),
+                Ty::arr(Ty::Any),
+            );
+            return make(name, n, ex, neg);
         }
         (Vec::new(), Vec::new())
     }
 
-    fn build_typeof_guard(&self, name: &str, tag: &str, negated: bool) -> GuardPair {
-        let existing = self.lookup(name).map(|b| &b.ty);
-        let Some(narrowed) = narrow_typeof(tag, existing) else {
-            return (Vec::new(), Vec::new());
-        };
-        let mut then_g = vec![(Box::<str>::from(name.as_ref()), narrowed)];
-        let mut else_g = exclude_typeof(tag, existing)
-            .map(|t| vec![(Box::<str>::from(name.as_ref()), t)])
-            .unwrap_or_default();
-        if negated {
-            std::mem::swap(&mut then_g, &mut else_g);
-        }
-        (then_g, else_g)
-    }
-
-    fn check_for(&mut self, depth: u32) -> Result<(), String> {
+    fn check_for(&mut self) -> Result<(), String> {
         self.bump();
-        if self.is_ident("await") {
-            self.bump();
-        }
+        self.eat_id("await");
         self.push_scope();
-        if self.eat(&TokKind::LParen) {
-            let mut loop_var: Option<Box<str>> = None;
-            let mut init_done = false;
-            if matches!(self.peek(), TokKind::Ident(k) if matches!(k.as_ref(), "const" | "let" | "var"))
-            {
+        if self.eat_p(b'(') {
+            let (mut loop_var, mut init_done) = (None, false);
+            if matches!(self.peek(), Ident(k) if matches!(k.as_ref(), "const" | "let" | "var")) {
                 self.bump();
-                if let TokKind::Ident(name) = self.peek().clone() {
-                    if matches!(self.peek_at(1), TokKind::Ident(kw) if matches!(kw.as_ref(), "of" | "in"))
-                    {
+                if let Ident(name) = self.peek().clone() {
+                    if matches!(self.peek_at(1), Ident(kw) if matches!(kw.as_ref(), "of" | "in")) {
                         self.bump();
                         loop_var = Some(name);
                     } else {
-                        self.pos = self.pos.saturating_sub(1);
-                        self.check_var_decl(depth + 1)?;
+                        self.pos -= 1;
+                        self.check_var_decl()?;
                         init_done = true;
                     }
                 } else {
-                    self.skip_until_in_of_or_semi();
+                    while !matches!(self.peek(), Punct(b';' | b')') | Eof)
+                        && !self.is_ident("of")
+                        && !self.is_ident("in")
+                    {
+                        self.bump();
+                    }
                 }
             }
-            if self.is_ident("of") {
-                self.bump();
-                let iter_ty = self.check_expr(depth + 1)?;
+            let is_of = self.eat_id("of");
+            if is_of || self.eat_id("in") {
+                let iter_ty = self.check_expr()?;
                 if let Some(var) = loop_var {
-                    let elem_ty = match iter_ty {
-                        Ty::Array(e) => *e,
-                        Ty::Tuple(elems) => Ty::union(elems.into_vec()),
-                        Ty::String | Ty::StrLit(_) => Ty::String,
-                        _ => Ty::Any,
+                    let elem = if !is_of || matches!(iter_ty, Ty::String | Ty::StrLit(_)) {
+                        Ty::String
+                    } else {
+                        iter_ty.elem_ty().unwrap_or(Ty::Any)
                     };
-                    self.define(&var, elem_ty, false);
-                }
-            } else if self.is_ident("in") {
-                self.bump();
-                self.check_expr(depth + 1)?;
-                if let Some(var) = loop_var {
-                    self.define(&var, Ty::String, false);
+                    self.define(&var, elem, false);
                 }
             } else {
-                if !init_done {
-                    if !matches!(self.peek(), TokKind::Semi | TokKind::RParen) {
-                        let _ = self.check_expr(depth + 1)?;
+                for clause in usize::from(init_done)..3 {
+                    if !matches!(self.peek(), Punct(b';' | b')')) {
+                        self.check_expr()?;
                     }
-                    self.eat(&TokKind::Semi);
-                }
-                if !matches!(self.peek(), TokKind::Semi | TokKind::RParen) {
-                    let _ = self.check_expr(depth + 1)?;
-                }
-                self.eat(&TokKind::Semi);
-                if !matches!(self.peek(), TokKind::RParen) {
-                    let _ = self.check_expr(depth + 1)?;
+                    if clause < 2 {
+                        self.eat_p(b';');
+                    }
                 }
             }
-            self.eat(&TokKind::RParen);
+            self.eat_p(b')');
         }
-        let res = self.check_stmt(depth + 1);
+        let res = self.check_stmt();
         self.pop_scope();
         res
     }
 
-    fn check_try(&mut self, depth: u32) -> Result<(), String> {
-        self.bump();
-        self.check_block(depth + 1)?;
-        if self.is_ident("catch") {
-            self.bump();
-            self.push_scope();
-            if self.eat(&TokKind::LParen) {
-                if let TokKind::Ident(err_name) = self.bump().kind {
-                    self.define(&err_name, Ty::Any, false);
-                }
-                if self.eat(&TokKind::Colon) {
-                    let _ = self.parse_type_expr(depth + 1);
-                }
-                self.eat(&TokKind::RParen);
-            }
-            let res = self.check_block(depth + 1);
-            self.pop_scope();
-            res?;
-        }
-        if self.is_ident("finally") {
-            self.bump();
-            self.check_block(depth + 1)?;
-        }
-        Ok(())
-    }
-
-    fn check_switch(&mut self, depth: u32) -> Result<(), String> {
-        self.bump();
-        if self.eat(&TokKind::LParen) {
-            self.check_expr(depth + 1)?;
-            self.eat(&TokKind::RParen);
-        }
-        if self.eat(&TokKind::LBrace) {
-            self.push_scope();
-            while !matches!(self.peek(), TokKind::RBrace | TokKind::Eof) {
-                if self.is_ident("case") {
-                    self.bump();
-                    self.check_expr(depth + 1)?;
-                    self.eat(&TokKind::Colon);
-                } else if self.is_ident("default") {
-                    self.bump();
-                    self.eat(&TokKind::Colon);
-                } else {
-                    let start = self.pos;
-                    self.check_stmt(depth + 1)?;
-                    if self.pos == start {
-                        self.bump();
-                    }
-                }
-            }
-            self.eat(&TokKind::RBrace);
-            self.pop_scope();
-        }
-        Ok(())
-    }
-
-    fn check_expr(&mut self, depth: u32) -> Result<Ty, String> {
-        self.check_assign(depth)
-    }
-
-    fn check_assign(&mut self, depth: u32) -> Result<Ty, String> {
-        if depth >= MAX_DEPTH {
+    fn check_expr(&mut self) -> Result<Ty, String> {
+        if self.depth >= MAX_DEPTH {
             return Ok(Ty::Any);
         }
-        let target_ident = if let TokKind::Ident(name) = self.peek().clone()
-            && matches!(self.peek_at(1), TokKind::Eq | TokKind::AssignOp)
-        {
-            Some((name, self.line()))
-        } else {
-            None
-        };
-        let target_prop = if let TokKind::Ident(name) = self.peek().clone()
-            && matches!(self.peek_at(1), TokKind::Dot)
-            && let TokKind::Ident(prop) = self.peek_at(2).clone()
-            && matches!(self.peek_at(3), TokKind::Eq)
-        {
-            Some((name, prop))
-        } else if let TokKind::Ident(name) = self.peek().clone()
-            && matches!(self.peek_at(1), TokKind::LBracket)
-            && let TokKind::Str(prop) = self.peek_at(2).clone()
-            && matches!(self.peek_at(3), TokKind::RBracket)
-            && matches!(self.peek_at(4), TokKind::Eq)
-        {
-            Some((name, prop))
-        } else {
-            None
-        };
-        let lhs = self.check_ternary(depth + 1)?;
-        if self.eat(&TokKind::Eq) {
-            let rhs = self.check_assign(depth + 1)?;
-            if let Some((name, line)) = target_ident
-                && let Some(binding) = self.lookup(&name)
-                && binding.explicit
-                && !rhs.is_assignable_to(&binding.ty, 0)
+        self.depth += 1;
+        let res = self.check_expr_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn check_expr_inner(&mut self) -> Result<Ty, String> {
+        let (start, line) = (self.pos, self.line());
+        let lhs = self.check_ternary()?;
+        let len = self.pos.saturating_sub(start);
+        if self.eat_p(b'=') {
+            let rhs = self.check_expr()?;
+            let k = |o| self.toks.get(start + o).map(|t| &t.kind);
+            if len == 1
+                && let Some(Ident(name)) = k(0)
+                && let Some(b) = self.lookup(name)
+                && b.explicit
+                && !rhs.is_assignable_to(&b.ty, 0)
             {
                 return Err(format!(
                     "TypeError at line {line}: type '{}' is not assignable to '{}' (variable '{name}')",
                     rhs.describe(),
-                    binding.ty.describe()
+                    b.ty.describe()
                 ));
             }
-            if let Some((name, prop)) = target_prop
-                && let Some(binding) = self.lookup_mut(&name)
-                && !binding.explicit
-                && let Ty::Object(obj) = &mut binding.ty
-            {
-                if let Some(existing) = obj
-                    .props
+            let target_prop = match (len, k(0), k(1), k(2), k(3)) {
+                (3, Some(Ident(n)), Some(Punct(b'.')), Some(Ident(p)), _)
+                | (4, Some(Ident(n)), Some(Punct(b'[')), Some(Str(p)), Some(Punct(b']'))) => {
+                    Some((n.clone(), p.clone()))
+                }
+                _ => None,
+            };
+            if let Some((name, key)) = target_prop
+                && let Some(b) = self
+                    .scopes
                     .iter_mut()
-                    .find(|p| p.name.as_ref() == prop.as_ref())
-                {
-                    existing.ty = Ty::union(vec![existing.ty.clone(), rhs.clone()]);
+                    .rev()
+                    .find_map(|s| s.iter_mut().find(|b| b.name == name))
+                && !b.explicit
+                && let Ty::Object(obj) = &mut b.ty
+            {
+                if let Some(ex) = obj.props.iter_mut().find(|p| p.0 == key) {
+                    ex.1 = Ty::union(vec![ex.1.clone(), rhs.clone()]);
                 } else {
-                    obj.props.push(PropTy {
-                        name: prop,
-                        ty: rhs.clone(),
-                        optional: true,
-                    });
+                    obj.props.push(PropTy(key, rhs.clone(), true));
                 }
             }
             return Ok(rhs);
         }
-        if self.eat(&TokKind::AssignOp) {
-            let _ = self.check_assign(depth + 1)?;
-            return Ok(lhs);
+        if self.eat(&AssignOp) {
+            self.check_expr()?;
         }
         Ok(lhs)
     }
 
-    fn check_ternary(&mut self, depth: u32) -> Result<Ty, String> {
-        let cond_start = self.pos;
-        let cond = self.check_binary(depth + 1, 0)?;
-        let cond_end = self.pos;
-        if self.eat(&TokKind::Question) {
-            let (then_guards, else_guards) = self.extract_type_guards(cond_start, cond_end);
-            let then_ty = if !then_guards.is_empty() {
-                self.push_scope();
-                for (name, ty) in &then_guards {
-                    self.define(name, ty.clone(), true);
-                }
-                let res = self.check_expr(depth + 1);
-                self.pop_scope();
-                res?
-            } else {
-                self.check_expr(depth + 1)?
-            };
-            if self.eat(&TokKind::Colon) {
-                let else_ty = if !else_guards.is_empty() {
-                    self.push_scope();
-                    for (name, ty) in &else_guards {
-                        self.define(name, ty.clone(), true);
-                    }
-                    let res = self.check_expr(depth + 1);
-                    self.pop_scope();
-                    res?
-                } else {
-                    self.check_expr(depth + 1)?
-                };
-                return Ok(Ty::union(vec![then_ty, else_ty]));
-            }
-            return Ok(then_ty);
+    fn check_ternary(&mut self) -> Result<Ty, String> {
+        let start = self.pos;
+        let cond = self.check_binary(0)?;
+        let end = self.pos;
+        if !self.eat_p(b'?') {
+            return Ok(cond);
         }
-        Ok(cond)
+        let (then_g, else_g) = self.extract_type_guards(start, end);
+        let then_ty = self.with_guards(&then_g, Self::check_expr)?;
+        if self.eat_p(b':') {
+            let else_ty = self.with_guards(&else_g, Self::check_expr)?;
+            return Ok(Ty::union(vec![then_ty, else_ty]));
+        }
+        Ok(then_ty)
     }
 
-    fn check_binary(&mut self, depth: u32, min_prec: u8) -> Result<Ty, String> {
-        if depth >= MAX_DEPTH {
+    fn check_binary(&mut self, min_prec: u8) -> Result<Ty, String> {
+        if self.depth >= MAX_DEPTH {
             return Ok(Ty::Any);
         }
         let lhs_start = self.pos;
-        let mut lhs = self.check_unary(depth + 1)?;
+        let mut lhs = self.check_unary()?;
         loop {
-            if self.is_ident("as") && min_prec <= 12 {
-                self.bump();
-                if self.is_ident("const") {
-                    self.bump();
-                } else {
-                    lhs = self.parse_type_expr(depth + 1);
+            if min_prec <= 12 && self.eat_id("as") {
+                if !self.eat_id("const") {
+                    lhs = self.parse_type_expr();
                 }
                 continue;
             }
-            if self.is_ident("satisfies") && min_prec <= 12 {
+            if min_prec <= 12 && self.is_ident("satisfies") {
                 let line = self.line();
                 self.bump();
-                let target = self.parse_type_expr(depth + 1);
+                let target = self.parse_type_expr();
                 if !lhs.is_assignable_to(&target, 0) {
                     return Err(format!(
                         "TypeError at line {line}: type '{}' does not satisfy '{}'",
@@ -2237,308 +1646,159 @@ impl<'a> Checker<'a> {
             }
             let op_pos = self.pos;
             self.bump();
-            let rhs = if matches!(kind, BinOp::LogicalAnd) {
-                let (then_guards, _) = self.extract_type_guards(lhs_start, op_pos);
-                if !then_guards.is_empty() {
-                    self.push_scope();
-                    for (name, ty) in &then_guards {
-                        self.define(name, ty.clone(), true);
-                    }
-                    let res = self.check_binary(depth + 1, prec + 1);
-                    self.pop_scope();
-                    res?
-                } else {
-                    self.check_binary(depth + 1, prec + 1)?
-                }
+            let rhs = if matches!(kind, BinOp::And) {
+                let (then_g, _) = self.extract_type_guards(lhs_start, op_pos);
+                self.with_guards(&then_g, |this| this.check_binary(prec + 1))?
             } else {
-                self.check_binary(depth + 1, prec + 1)?
+                self.check_binary(prec + 1)?
             };
             lhs = match kind {
-                BinOp::LogicalOr => Ty::union(vec![lhs.strip_nullish(), rhs]),
-                BinOp::Nullish => Ty::union(vec![lhs.strip_nullish(), rhs]),
-                BinOp::LogicalAnd => rhs,
-                BinOp::Comparison => Ty::Bool,
-                BinOp::Add => {
-                    if matches!(lhs, Ty::String | Ty::StrLit(_))
-                        || matches!(rhs, Ty::String | Ty::StrLit(_))
-                    {
-                        Ty::String
-                    } else if matches!(lhs, Ty::Int) && matches!(rhs, Ty::Int) {
-                        Ty::Int
-                    } else if matches!(lhs, Ty::Number | Ty::Int)
-                        && matches!(rhs, Ty::Number | Ty::Int)
-                    {
-                        Ty::Number
-                    } else {
-                        Ty::Any
-                    }
-                }
+                BinOp::OrNullish => Ty::union(vec![lhs.strip_nullish(), rhs]),
+                BinOp::And => rhs,
+                BinOp::Cmp => Ty::Bool,
+                BinOp::Add => match (&lhs, &rhs) {
+                    (Ty::String | Ty::StrLit(_), _) | (_, Ty::String | Ty::StrLit(_)) => Ty::String,
+                    (Ty::Int, Ty::Int) => Ty::Int,
+                    (Ty::Number | Ty::Int, Ty::Number | Ty::Int) => Ty::Number,
+                    _ => Ty::Any,
+                },
                 BinOp::Arith => Ty::Number,
             };
         }
         Ok(lhs)
     }
 
-    fn check_unary(&mut self, depth: u32) -> Result<Ty, String> {
-        if depth >= MAX_DEPTH {
-            return Ok(Ty::Any);
-        }
-        if self.is_ident("await") {
-            self.bump();
-            let inner = self.check_unary(depth + 1)?;
-            return Ok(inner.unwrap_promise());
-        }
-        if self.is_ident("typeof") {
-            self.bump();
-            let _ = self.check_unary(depth + 1)?;
-            return Ok(Ty::String);
-        }
-        if self.is_ident("void") {
-            self.bump();
-            let _ = self.check_unary(depth + 1)?;
-            return Ok(Ty::Undefined);
-        }
-        if self.is_ident("delete") {
-            self.bump();
-            let _ = self.check_unary(depth + 1)?;
-            return Ok(Ty::Bool);
-        }
-        if self.is_ident("new") {
-            self.bump();
-            let _ = self.check_postfix(depth + 1)?;
+    fn check_unary(&mut self) -> Result<Ty, String> {
+        if self.depth >= MAX_DEPTH {
             return Ok(Ty::Any);
         }
         match self.peek() {
-            TokKind::Bang => {
+            Ident(kw) if kw.as_ref() == "await" => {
                 self.bump();
-                let _ = self.check_unary(depth + 1)?;
+                Ok(self.check_unary()?.unwrap_promise())
+            }
+            Ident(kw) if matches!(kw.as_ref(), "typeof" | "void" | "delete") => {
+                let ret = match kw.as_ref() {
+                    "typeof" => Ty::String,
+                    "void" => Ty::Undefined,
+                    _ => Ty::Bool,
+                };
+                self.bump();
+                self.check_unary()?;
+                Ok(ret)
+            }
+            Ident(kw) if kw.as_ref() == "new" => {
+                self.bump();
+                self.check_postfix()?;
+                Ok(Ty::Any)
+            }
+            Punct(b'!') => {
+                self.bump();
+                self.check_unary()?;
                 Ok(Ty::Bool)
             }
-            TokKind::Plus | TokKind::Minus | TokKind::PlusPlus | TokKind::MinusMinus => {
+            Punct(b'+' | b'-') | IncDec => {
                 self.bump();
-                let t = self.check_unary(depth + 1)?;
+                let t = self.check_unary()?;
                 Ok(if matches!(t, Ty::Int) {
                     Ty::Int
                 } else {
                     Ty::Number
                 })
             }
-            _ => self.check_postfix(depth + 1),
+            _ => self.check_postfix(),
         }
     }
 
-    fn check_postfix(&mut self, depth: u32) -> Result<Ty, String> {
-        if depth >= MAX_DEPTH {
-            return Ok(Ty::Any);
-        }
-        if self.is_ident("tools")
-            && matches!(self.peek_at(1), TokKind::Dot)
-            && let TokKind::Ident(method) = self.peek_at(2).clone()
-            && matches!(self.peek_at(3), TokKind::LParen)
-            && self.lookup("tools").is_none()
+    fn check_postfix(&mut self) -> Result<Ty, String> {
+        let base = if self.peek_at(1) == &Punct(b'.')
+            && let Ident(method) = self.peek_at(2).clone()
+            && self.peek_at(3) == &Punct(b'(')
+            && ((self.is_ident("tools") && self.lookup("tools").is_none())
+                || (self.is_ident("Promise") && matches!(method.as_ref(), "all" | "allSettled")))
         {
-            let line = self.line();
-            self.bump();
-            self.bump();
-            self.bump();
-            let ty = self.check_tool_call(&method, line, depth + 1)?;
-            return self.check_postfix_tail(ty, depth + 1);
-        }
-
-        if self.is_ident("Promise")
-            && matches!(self.peek_at(1), TokKind::Dot)
-            && let TokKind::Ident(method) = self.peek_at(2).clone()
-            && matches!(method.as_ref(), "all" | "allSettled")
-            && matches!(self.peek_at(3), TokKind::LParen)
-        {
-            self.bump();
-            self.bump();
-            self.bump();
-            let ty = self.check_promise_all(&method, depth + 1)?;
-            return self.check_postfix_tail(ty, depth + 1);
-        }
-
-        let base = self.check_primary(depth + 1)?;
-        self.check_postfix_tail(base, depth + 1)
-    }
-
-    fn check_tool_call(&mut self, method: &str, line: u32, depth: u32) -> Result<Ty, String> {
-        self.eat(&TokKind::LParen);
-        let arg_ty = if matches!(self.peek(), TokKind::RParen) {
-            None
-        } else {
-            let first = self.check_expr(depth + 1)?;
-            while self.eat(&TokKind::Comma) {
-                if matches!(self.peek(), TokKind::RParen) {
-                    break;
-                }
-                let _ = self.check_expr(depth + 1)?;
+            let (is_tools, line) = (self.is_ident("tools"), self.line());
+            self.pos += 3;
+            let arg = self.check_call_args()?.into_iter().next();
+            if is_tools {
+                self.check_tool_call(&method, arg, line)?
+            } else {
+                check_promise_all(method.as_ref() == "all", arg)
             }
-            Some(first)
+        } else {
+            self.check_primary()?
         };
-        self.eat(&TokKind::RParen);
+        self.check_postfix_tail(base)
+    }
 
-        if let Some((schema, is_function)) = self.tools.schema_for(method) {
-            match &arg_ty {
-                Some(ty) => {
-                    ty.check_against_schema(schema, true, 0).map_err(|e| {
-                        format!("Invalid arguments for tools.{method}(...) at line {line}: {e}")
-                    })?;
-                }
-                None => {
-                    let empty = if is_function {
-                        Ty::Object(ObjTy {
-                            props: Vec::new(),
-                            additional: AdditionalTy::Deny,
-                            closed: true,
-                        })
+    fn check_tool_call(&self, method: &str, arg: Option<Ty>, line: u32) -> Result<Ty, String> {
+        if let Some((schema, is_fn)) = self.tools.schema_for(method) {
+            let (ty, suf) = match arg {
+                Some(t) => (t, "..."),
+                None => (
+                    if is_fn {
+                        closed_obj(Vec::new())
                     } else {
                         Ty::Null
-                    };
-                    empty.check_against_schema(schema, true, 0).map_err(|e| {
-                        format!("Invalid arguments for tools.{method}() at line {line}: {e}")
-                    })?;
-                }
-            }
+                    },
+                    "",
+                ),
+            };
+            ty.check_against_schema(schema, true, 0).map_err(|e| {
+                format!("Invalid arguments for tools.{method}({suf}) at line {line}: {e}")
+            })?;
         }
-
-        let out_ty = self
-            .tools
-            .output_schema_for(method)
-            .map_or(Ty::Any, |s| Ty::from_schema(s, true, 0));
-        Ok(Ty::Promise(Box::new(out_ty)))
+        Ok(Ty::promise(
+            self.tools
+                .output_schema_for(method)
+                .map_or(Ty::Any, |s| Ty::from_schema(s, true, 0)),
+        ))
     }
 
-    fn check_promise_all(&mut self, method: &str, depth: u32) -> Result<Ty, String> {
-        self.eat(&TokKind::LParen);
-        let arg_ty = if matches!(self.peek(), TokKind::RParen) {
-            Ty::Any
-        } else {
-            let t = self.check_expr(depth + 1)?;
-            while self.eat(&TokKind::Comma) {
-                if matches!(self.peek(), TokKind::RParen) {
-                    break;
-                }
-                let _ = self.check_expr(depth + 1)?;
-            }
-            t
-        };
-        self.eat(&TokKind::RParen);
-
-        if method == "all" {
-            let resolved = match arg_ty {
-                Ty::Tuple(elems) => {
-                    let unwrapped: Vec<Ty> = elems.iter().map(Ty::unwrap_promise).collect();
-                    Ty::Tuple(unwrapped.into_boxed_slice())
-                }
-                Ty::Array(elem) => Ty::Array(Box::new(elem.unwrap_promise())),
-                _ => Ty::Array(Box::new(Ty::Any)),
-            };
-            Ok(Ty::Promise(Box::new(resolved)))
-        } else {
-            let settled_elem = |inner: Ty| {
-                Ty::Object(ObjTy {
-                    props: vec![
-                        PropTy {
-                            name: "status".into(),
-                            ty: Ty::union(vec![
-                                Ty::StrLit("fulfilled".into()),
-                                Ty::StrLit("rejected".into()),
-                            ]),
-                            optional: false,
-                        },
-                        PropTy {
-                            name: "value".into(),
-                            ty: inner,
-                            optional: true,
-                        },
-                        PropTy {
-                            name: "reason".into(),
-                            ty: Ty::Any,
-                            optional: true,
-                        },
-                    ],
-                    additional: AdditionalTy::Deny,
-                    closed: true,
-                })
-            };
-            let resolved = match arg_ty {
-                Ty::Tuple(elems) => {
-                    let mapped: Vec<Ty> = elems
-                        .iter()
-                        .map(|e| settled_elem(e.unwrap_promise()))
-                        .collect();
-                    Ty::Tuple(mapped.into_boxed_slice())
-                }
-                Ty::Array(elem) => Ty::Array(Box::new(settled_elem(elem.unwrap_promise()))),
-                _ => Ty::Array(Box::new(settled_elem(Ty::Any))),
-            };
-            Ok(Ty::Promise(Box::new(resolved)))
-        }
-    }
-
-    fn check_postfix_tail(&mut self, mut ty: Ty, depth: u32) -> Result<Ty, String> {
+    fn check_postfix_tail(&mut self, mut ty: Ty) -> Result<Ty, String> {
         loop {
             match self.peek() {
-                TokKind::Dot | TokKind::OptDot => {
-                    let optional_chain = matches!(self.peek(), TokKind::OptDot);
-                    let line = self.line();
+                Punct(b'.') | OptDot => {
+                    let (opt, line) = (matches!(self.peek(), OptDot), self.line());
                     self.bump();
-                    let prop = match self.bump().kind {
-                        TokKind::Ident(s) => s,
-                        _ => {
-                            ty = Ty::Any;
-                            continue;
-                        }
-                    };
-                    if matches!(self.peek(), TokKind::LParen)
-                        && matches!(
-                            prop.as_ref(),
-                            "map" | "flatMap" | "filter" | "find" | "forEach" | "some" | "every"
-                        )
-                        && let Some(elem_ty) = array_elem_type(&ty)
-                    {
-                        ty = self.check_array_callback(&prop, &elem_ty, depth + 1)?;
-                        continue;
-                    }
-                    if !optional_chain
-                        && matches!(self.peek(), TokKind::Eq)
-                        && matches!(ty, Ty::Object(_))
-                    {
+                    let Some(member) = self.bump_ident() else {
+                        self.bump();
                         ty = Ty::Any;
                         continue;
+                    };
+                    if self.at(b'(')
+                        && has_word("map flatMap filter find forEach some every", &member)
+                        && let Some(elem) = ty.elem_ty()
+                    {
+                        ty = self.check_array_cb(&member, elem)?;
+                    } else if !opt && self.at(b'=') && matches!(ty, Ty::Object(_)) {
+                        ty = Ty::Any;
+                    } else {
+                        ty = ty.property(&member, opt, line)?;
                     }
-                    ty = ty.property(&prop, optional_chain, line)?;
                 }
-                TokKind::LBracket => {
+                Punct(b'[') => {
                     let line = self.line();
                     self.bump();
                     let key_tok = self.peek().clone();
-                    let idx_ty = self.check_expr(depth + 1)?;
-                    self.eat(&TokKind::RBracket);
-                    ty = match (&ty, &key_tok, idx_ty) {
-                        (Ty::Tuple(elems), TokKind::Int(i), _) if *i >= 0 => {
-                            elems.get(*i as usize).cloned().unwrap_or(Ty::Undefined)
+                    self.check_expr()?;
+                    self.eat_p(b']');
+                    ty = match (&ty, &key_tok) {
+                        (Ty::Tuple(es), Int(i)) if *i >= 0 => {
+                            es.get(*i as usize).cloned().unwrap_or(Ty::Undefined)
                         }
-                        (Ty::Array(elem), _, _) => elem.as_ref().clone(),
-                        (Ty::Tuple(elems), _, _) => Ty::union(elems.to_vec()),
-                        (Ty::Object(_), TokKind::Str(k), _) => {
-                            if matches!(self.peek(), TokKind::Eq) {
-                                Ty::Any
-                            } else {
-                                ty.property(k, false, line)?
-                            }
-                        }
-                        (Ty::String | Ty::StrLit(_), _, _) => Ty::String,
+                        (Ty::Array(_) | Ty::Tuple(_), _) => ty.elem_ty().unwrap_or(Ty::Any),
+                        (Ty::Object(_), Str(k)) if !self.at(b'=') => ty.property(k, false, line)?,
+                        (Ty::String | Ty::StrLit(_), _) => Ty::String,
                         _ => Ty::Any,
                     };
                 }
-                TokKind::LParen => {
+                Punct(b'(') => {
                     let line = self.line();
-                    let args = self.check_call_args(depth + 1)?;
+                    let args = self.check_call_args()?;
                     ty = match ty {
-                        Ty::Func(func) => {
-                            for (arg, (p_name, p_ty, _)) in args.iter().zip(func.params.iter()) {
+                        Ty::Func(params, ret) => {
+                            for (arg, (p_name, p_ty)) in args.iter().zip(&params) {
                                 if !arg.is_assignable_to(p_ty, 0) {
                                     return Err(format!(
                                         "TypeError at line {line}: argument for '{p_name}' of type '{}' is not assignable to '{}'",
@@ -2547,16 +1807,16 @@ impl<'a> Checker<'a> {
                                     ));
                                 }
                             }
-                            *func.ret
+                            *ret
                         }
                         _ => Ty::Any,
                     };
                 }
-                TokKind::Bang if !matches!(self.peek_at(1), TokKind::Eq | TokKind::EqEq) => {
+                Punct(b'!') if !matches!(self.peek_at(1), Punct(b'=') | EqEq) => {
                     self.bump();
                     ty = ty.strip_nullish();
                 }
-                TokKind::PlusPlus | TokKind::MinusMinus => {
+                IncDec => {
                     self.bump();
                     ty = if matches!(ty, Ty::Int) {
                         Ty::Int
@@ -2570,375 +1830,192 @@ impl<'a> Checker<'a> {
         Ok(ty)
     }
 
-    fn check_array_callback(
-        &mut self,
-        method: &str,
-        elem_ty: &Ty,
-        depth: u32,
-    ) -> Result<Ty, String> {
-        self.eat(&TokKind::LParen);
-        let mut cb_ret = Ty::Any;
-        if !matches!(self.peek(), TokKind::RParen) {
-            if let Some(ret) = self.try_check_arrow(Some(elem_ty.clone()), depth + 1)? {
+    fn check_array_cb(&mut self, method: &str, elem: Ty) -> Result<Ty, String> {
+        let (mut first, mut cb_ret) = (true, Ty::Any);
+        self.parse_list(b'(', b')', false, |this| {
+            if std::mem::take(&mut first)
+                && let Some(ret) = this.try_check_arrow(Some(elem.clone()))?
+            {
                 cb_ret = ret;
             } else {
-                let _ = self.check_expr(depth + 1)?;
+                this.check_expr()?;
             }
-            while self.eat(&TokKind::Comma) {
-                if matches!(self.peek(), TokKind::RParen) {
-                    break;
-                }
-                let _ = self.check_expr(depth + 1)?;
-            }
-        }
-        self.eat(&TokKind::RParen);
+            Ok(Some(()))
+        })?;
         Ok(match method {
-            "map" => Ty::Array(Box::new(cb_ret)),
+            "map" => Ty::arr(cb_ret),
             "flatMap" => match cb_ret {
-                Ty::Array(inner) => Ty::Array(inner),
-                other => Ty::Array(Box::new(other)),
+                Ty::Array(i) => Ty::Array(i),
+                other => Ty::arr(other),
             },
-            "filter" => Ty::Array(Box::new(elem_ty.clone())),
-            "find" => Ty::union(vec![elem_ty.clone(), Ty::Undefined]),
+            "filter" => Ty::arr(elem),
+            "find" => Ty::union(vec![elem, Ty::Undefined]),
             "some" | "every" => Ty::Bool,
             "forEach" => Ty::Undefined,
             _ => Ty::Any,
         })
     }
 
-    fn check_call_args(&mut self, depth: u32) -> Result<Vec<Ty>, String> {
-        let mut args = Vec::new();
-        self.eat(&TokKind::LParen);
-        while !matches!(self.peek(), TokKind::RParen | TokKind::Eof) {
-            let _ = self.eat(&TokKind::Spread);
-            args.push(self.check_expr(depth + 1)?);
-            if !self.eat(&TokKind::Comma) {
-                break;
-            }
-        }
-        self.eat(&TokKind::RParen);
-        Ok(args)
+    fn check_call_args(&mut self) -> Result<Vec<Ty>, String> {
+        self.parse_list(b'(', b')', false, |this| {
+            this.eat(&Spread);
+            this.check_expr().map(Some)
+        })
     }
 
-    fn check_primary(&mut self, depth: u32) -> Result<Ty, String> {
-        if depth >= MAX_DEPTH {
-            return Ok(Ty::Any);
-        }
-        if let Some(ret) = self.try_check_arrow(None, depth + 1)? {
-            return Ok(Ty::func_returning(ret));
+    fn check_primary(&mut self) -> Result<Ty, String> {
+        if let Some(ret) = self.try_check_arrow(None)? {
+            return Ok(Ty::func_ret(ret));
         }
         match self.peek().clone() {
-            TokKind::Int(_) => {
+            Punct(b'(') => {
                 self.bump();
-                Ok(Ty::Int)
-            }
-            TokKind::Float => {
-                self.bump();
-                Ok(Ty::Number)
-            }
-            TokKind::Str(s) => {
-                self.bump();
-                Ok(Ty::StrLit(s))
-            }
-            TokKind::Regex => {
-                self.bump();
-                Ok(Ty::Any)
-            }
-            TokKind::Template(exprs) => {
-                self.bump();
-                for sub_toks in exprs {
-                    let mut sub = Checker {
-                        toks: sub_toks,
-                        pos: 0,
-                        tools: self.tools,
-                        scopes: self.scopes.clone(),
-                        type_aliases: self.type_aliases.clone(),
-                        return_stack: Vec::new(),
-                    };
-                    let _ = sub.check_expr(depth + 1)?;
-                }
-                Ok(Ty::String)
-            }
-            TokKind::LParen => {
-                self.bump();
-                let inner = self.check_expr(depth + 1)?;
-                self.eat(&TokKind::RParen);
+                let inner = self.check_expr()?;
+                self.eat_p(b')');
                 Ok(inner)
             }
-            TokKind::LBracket => self.check_array_lit(depth + 1),
-            TokKind::LBrace => self.check_object_lit(depth + 1),
-            TokKind::Ident(name) => match name.as_ref() {
-                "true" | "false" => {
-                    self.bump();
-                    Ok(Ty::Bool)
-                }
-                "null" => {
-                    self.bump();
-                    Ok(Ty::Null)
-                }
-                "undefined" => {
-                    self.bump();
-                    Ok(Ty::Undefined)
-                }
-                "async" if matches!(self.peek_at(1), TokKind::Ident(s) if s.as_ref() == "function") =>
-                {
-                    self.bump();
-                    self.check_fn_decl(true, depth + 1)?;
-                    Ok(Ty::any_func())
-                }
-                "function" => {
-                    self.check_fn_decl(false, depth + 1)?;
-                    Ok(Ty::any_func())
-                }
-                "class" => {
-                    self.skip_decl_or_block();
-                    Ok(Ty::Any)
-                }
-                _ => {
-                    self.bump();
-                    if let Some(binding) = self.lookup(&name) {
-                        Ok(binding.ty.clone())
+            Punct(b'[') => {
+                let (mut elems, mut spread) = (Vec::new(), false);
+                self.parse_list(b'[', b']', false, |this| {
+                    if this.eat(&Spread) {
+                        spread = true;
+                        match this.check_expr()? {
+                            Ty::Array(e) => elems.push(*e),
+                            Ty::Tuple(ts) => elems.extend(ts.into_vec()),
+                            _ => elems.push(Ty::Any),
+                        }
                     } else {
-                        Ok(Ty::Any)
+                        elems.push(this.check_expr()?);
                     }
-                }
-            },
-            _ => {
+                    Ok(Some(()))
+                })?;
+                Ok(if !spread && elems.len() <= 16 {
+                    Ty::Tuple(elems.into_boxed_slice())
+                } else {
+                    Ty::arr(Ty::union(elems))
+                })
+            }
+            Punct(b'{') => self.check_object_lit(),
+            Ident(ref name)
+                if name.as_ref() == "async"
+                    && matches!(self.peek_at(1), Ident(s) if s.as_ref() == "function") =>
+            {
                 self.bump();
+                self.check_fn_decl(true)?;
+                Ok(Ty::any_func())
+            }
+            Ident(ref name) if name.as_ref() == "function" => {
+                self.check_fn_decl(false)?;
+                Ok(Ty::any_func())
+            }
+            Ident(ref name) if name.as_ref() == "class" => {
+                self.skip_decl_or_block();
                 Ok(Ty::Any)
             }
+            tok => {
+                self.bump();
+                Ok(match tok {
+                    Int(_) => Ty::Int,
+                    Float(_) => Ty::Number,
+                    Str(s) => Ty::StrLit(s),
+                    Template(exprs) => {
+                        for toks in exprs {
+                            let saved = (
+                                std::mem::replace(&mut self.toks, toks),
+                                std::mem::replace(&mut self.pos, 0),
+                            );
+                            let res = self.check_expr();
+                            (self.toks, self.pos) = saved;
+                            res?;
+                        }
+                        Ty::String
+                    }
+                    Ident(name) => match name.as_ref() {
+                        "true" | "false" => Ty::Bool,
+                        "null" => Ty::Null,
+                        "undefined" => Ty::Undefined,
+                        other => self.lookup(other).map_or(Ty::Any, |b| b.ty.clone()),
+                    },
+                    _ => Ty::Any,
+                })
+            }
         }
     }
 
-    fn try_check_arrow(
-        &mut self,
-        inferred_first_param: Option<Ty>,
-        depth: u32,
-    ) -> Result<Option<Ty>, String> {
+    fn try_check_arrow(&mut self, inferred_first: Option<Ty>) -> Result<Option<Ty>, String> {
         let save = self.pos;
-        let is_async = if self.is_ident("async") {
-            self.bump();
-            true
-        } else {
-            false
-        };
-
-        let mut params: Vec<(Box<str>, Ty)> = Vec::new();
-        let matched = if let TokKind::Ident(name) = self.peek().clone()
-            && matches!(self.peek_at(1), TokKind::Arrow)
+        let is_async = self.eat_id("async");
+        let params = if let Ident(name) = self.peek().clone()
+            && matches!(self.peek_at(1), Arrow)
         {
-            self.bump();
-            self.bump();
-            params.push((name, inferred_first_param.unwrap_or(Ty::Any)));
-            true
-        } else if matches!(self.peek(), TokKind::LParen) && self.looks_like_arrow_params() {
-            let parsed = self.parse_fn_params(depth + 1);
-            let _ret_ann = if self.eat(&TokKind::Colon) {
-                Some(self.parse_type_expr(depth + 1))
-            } else {
-                None
-            };
-            if self.eat(&TokKind::Arrow) {
-                for (idx, (name, ty, _)) in parsed.into_iter().enumerate() {
-                    let final_ty = if idx == 0 && matches!(ty, Ty::Any) {
-                        inferred_first_param.clone().unwrap_or(Ty::Any)
-                    } else {
-                        ty
-                    };
-                    params.push((name, final_ty));
-                }
-                true
-            } else {
-                false
+            self.pos += 2;
+            vec![(name, inferred_first.unwrap_or(Ty::Any))]
+        } else if self.at(b'(') {
+            let mut parsed = self.parse_fn_params();
+            let closed = self
+                .toks
+                .get(self.pos.saturating_sub(1))
+                .is_some_and(|t| t.kind == Punct(b')'));
+            if closed {
+                self.eat_type_ann();
             }
+            if !closed || !self.eat(&Arrow) {
+                self.pos = save;
+                return Ok(None);
+            }
+            if let (Some((_, ty)), Some(inf)) = (parsed.first_mut(), inferred_first)
+                && matches!(ty, Ty::Any)
+            {
+                *ty = inf;
+            }
+            parsed
         } else {
-            false
-        };
-
-        if !matched {
             self.pos = save;
             return Ok(None);
-        }
-
-        self.push_scope();
-        for (name, ty) in params {
-            let explicit = !matches!(ty, Ty::Any);
-            self.define(&name, ty, explicit);
-        }
-        let body_ty = if matches!(self.peek(), TokKind::LBrace) {
-            self.return_stack.push(None);
-            let res = self.check_block(depth + 1);
-            self.return_stack.pop();
-            self.pop_scope();
-            res?;
-            Ty::Any
-        } else {
-            let res = self.check_expr(depth + 1);
-            self.pop_scope();
-            res?
         };
-        let final_ty = if is_async {
-            Ty::Promise(Box::new(body_ty))
-        } else {
-            body_ty
-        };
-        Ok(Some(final_ty))
+        let body = self.check_fn_body(params, None, false)?;
+        Ok(Some(if is_async { Ty::promise(body) } else { body }))
     }
 
-    fn looks_like_arrow_params(&self) -> bool {
-        let mut i = self.pos;
-        if !matches!(self.toks.get(i).map(|t| &t.kind), Some(TokKind::LParen)) {
-            return false;
-        }
-        let mut depth: u32 = 0;
-        while let Some(tok) = self.toks.get(i) {
-            match tok.kind {
-                TokKind::LParen => depth += 1,
-                TokKind::RParen => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                TokKind::Eof => return false,
-                _ => {}
-            }
-            i += 1;
-        }
-        if matches!(self.toks.get(i).map(|t| &t.kind), Some(TokKind::Arrow)) {
-            return true;
-        }
-        if matches!(self.toks.get(i).map(|t| &t.kind), Some(TokKind::Colon)) {
-            let mut j = i + 1;
-            let mut angle: u32 = 0;
-            let mut paren: u32 = 0;
-            let mut brace: u32 = 0;
-            while let Some(tok) = self.toks.get(j) {
-                match tok.kind {
-                    TokKind::Arrow if angle == 0 && paren == 0 && brace == 0 => return true,
-                    TokKind::Semi | TokKind::Eof => return false,
-                    TokKind::Lt => angle += 1,
-                    TokKind::Gt => angle = angle.saturating_sub(1),
-                    TokKind::LParen => paren += 1,
-                    TokKind::RParen => paren = paren.saturating_sub(1),
-                    TokKind::LBrace => brace += 1,
-                    TokKind::RBrace => brace = brace.saturating_sub(1),
-                    _ => {}
-                }
-                j += 1;
-            }
-        }
-        false
-    }
-
-    fn check_array_lit(&mut self, depth: u32) -> Result<Ty, String> {
-        self.eat(&TokKind::LBracket);
-        let mut elems = Vec::new();
-        let mut has_spread = false;
-        while !matches!(self.peek(), TokKind::RBracket | TokKind::Eof) {
-            if self.eat(&TokKind::Spread) {
-                has_spread = true;
-                let spread_ty = self.check_expr(depth + 1)?;
-                match spread_ty {
-                    Ty::Array(e) => elems.push(*e),
-                    Ty::Tuple(ts) => elems.extend(ts.into_vec()),
-                    _ => elems.push(Ty::Any),
-                }
-            } else {
-                elems.push(self.check_expr(depth + 1)?);
-            }
-            if !self.eat(&TokKind::Comma) {
-                break;
-            }
-        }
-        self.eat(&TokKind::RBracket);
-        if !has_spread && elems.len() <= 16 {
-            Ok(Ty::Tuple(elems.into_boxed_slice()))
-        } else {
-            Ok(Ty::Array(Box::new(Ty::union(elems))))
-        }
-    }
-
-    fn check_object_lit(&mut self, depth: u32) -> Result<Ty, String> {
-        self.eat(&TokKind::LBrace);
-        let mut props = Vec::new();
-        let mut closed = true;
-        while !matches!(self.peek(), TokKind::RBrace | TokKind::Eof) {
-            if self.eat(&TokKind::Spread) {
-                let spread_ty = self.check_expr(depth + 1)?;
-                if let Ty::Object(spread_obj) = spread_ty {
-                    for sp in spread_obj.props {
-                        if let Some(existing) =
-                            props.iter_mut().find(|p: &&mut PropTy| p.name == sp.name)
-                        {
-                            existing.ty = sp.ty;
-                        } else {
-                            props.push(sp);
-                        }
-                    }
-                    if !spread_obj.closed {
-                        closed = false;
-                    }
+    fn check_object_lit(&mut self) -> Result<Ty, String> {
+        let (mut props, mut closed) = (Vec::new(), true);
+        self.parse_list(b'{', b'}', false, |this| {
+            if this.eat(&Spread) {
+                if let Ty::Object(spread) = this.check_expr()? {
+                    spread
+                        .props
+                        .into_iter()
+                        .for_each(|p| merge_prop(&mut props, p));
+                    closed &= spread.closed;
                 } else {
                     closed = false;
                 }
-                if !self.eat(&TokKind::Comma) {
-                    break;
-                }
-                continue;
-            }
-            if matches!(self.peek(), TokKind::LBracket) {
+            } else if this.eat_p(b'[') {
                 closed = false;
-                self.bump();
-                let _ = self.check_expr(depth + 1)?;
-                self.eat(&TokKind::RBracket);
-                if self.eat(&TokKind::Colon) {
-                    let _ = self.check_expr(depth + 1)?;
+                this.check_expr()?;
+                this.eat_p(b']');
+                if this.eat_p(b':') {
+                    this.check_expr()?;
                 }
-                if !self.eat(&TokKind::Comma) {
-                    break;
-                }
-                continue;
-            }
-            let key = match self.peek().clone() {
-                TokKind::Ident(s) | TokKind::Str(s) => {
-                    self.bump();
-                    s
-                }
-                TokKind::Int(n) => {
-                    self.bump();
-                    n.to_string().into_boxed_str()
-                }
-                _ => {
-                    self.bump();
-                    continue;
-                }
-            };
-            let val_ty = if self.eat(&TokKind::Colon) {
-                self.check_expr(depth + 1)?
-            } else if matches!(self.peek(), TokKind::LParen) {
-                let _ = self.parse_fn_params(depth + 1);
-                if matches!(self.peek(), TokKind::LBrace) {
-                    self.check_block(depth + 1)?;
-                }
-                Ty::any_func()
+            } else if let Some(key) = this.bump_key(true) {
+                let val_ty = if this.eat_p(b':') {
+                    this.check_expr()?
+                } else if this.at(b'(') {
+                    this.parse_fn_params();
+                    if this.at(b'{') {
+                        this.check_block()?;
+                    }
+                    Ty::any_func()
+                } else {
+                    this.lookup(&key).map_or(Ty::Any, |b| b.ty.clone())
+                };
+                props.push(PropTy(key, val_ty, false));
             } else {
-                self.lookup(&key).map_or(Ty::Any, |b| b.ty.clone())
-            };
-            props.push(PropTy {
-                name: key,
-                ty: val_ty,
-                optional: false,
-            });
-            if !self.eat(&TokKind::Comma) {
-                break;
+                this.bump();
             }
-        }
-        self.eat(&TokKind::RBrace);
-        if props.is_empty() {
-            closed = false;
-        }
+            Ok(Some(()))
+        })?;
+        closed &= !props.is_empty();
         Ok(Ty::Object(ObjTy {
             props,
             additional: if closed {
@@ -2950,32 +2027,29 @@ impl<'a> Checker<'a> {
         }))
     }
 
-    fn parse_type_expr(&mut self, depth: u32) -> Ty {
-        if depth >= MAX_DEPTH {
+    fn parse_type_expr(&mut self) -> Ty {
+        if self.depth >= MAX_DEPTH {
             return Ty::Any;
         }
-        self.eat(&TokKind::Pipe);
-        let mut arms = vec![self.parse_type_intersection(depth + 1)];
-        while self.eat(&TokKind::Pipe) {
-            arms.push(self.parse_type_intersection(depth + 1));
+        self.depth += 1;
+        self.eat_p(b'|');
+        let mut arms = vec![self.parse_type_intersection()];
+        while self.eat_p(b'|') {
+            arms.push(self.parse_type_intersection());
         }
+        self.depth -= 1;
         Ty::union(arms)
     }
 
-    fn parse_type_intersection(&mut self, depth: u32) -> Ty {
-        let mut ty = self.parse_type_postfix(depth + 1);
-        while self.eat(&TokKind::Amp) {
-            let rhs = self.parse_type_postfix(depth + 1);
-            ty = match (ty, rhs) {
+    fn parse_type_intersection(&mut self) -> Ty {
+        let mut ty = self.parse_type_postfix();
+        while self.eat_p(b'&') {
+            ty = match (ty, self.parse_type_postfix()) {
                 (Ty::Object(mut a), Ty::Object(b)) => {
-                    for p in b.props {
-                        if let Some(ex) = a.props.iter_mut().find(|x| x.name == p.name) {
-                            ex.ty = p.ty;
-                        } else {
-                            a.props.push(p);
-                        }
-                    }
-                    a.closed = a.closed && b.closed;
+                    b.props
+                        .into_iter()
+                        .for_each(|p| merge_prop(&mut a.props, p));
+                    a.closed &= b.closed;
                     Ty::Object(a)
                 }
                 _ => Ty::Any,
@@ -2984,157 +2058,114 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    fn parse_type_postfix(&mut self, depth: u32) -> Ty {
-        let mut ty = self.parse_type_primary(depth + 1);
-        while matches!(self.peek(), TokKind::LBracket)
-            && matches!(self.peek_at(1), TokKind::RBracket)
-        {
-            self.bump();
-            self.bump();
-            ty = Ty::Array(Box::new(ty));
+    fn parse_type_postfix(&mut self) -> Ty {
+        let mut ty = self.parse_type_primary();
+        while self.at(b'[') && self.peek_at(1) == &Punct(b']') {
+            self.pos += 2;
+            ty = Ty::arr(ty);
         }
         ty
     }
 
-    fn parse_type_primary(&mut self, depth: u32) -> Ty {
-        if depth >= MAX_DEPTH {
+    fn type_arg(&mut self, idx: usize) -> Ty {
+        if !self.at(b'<') {
             return Ty::Any;
         }
+        self.parse_list(b'<', b'>', false, |this| Ok(Some(this.parse_type_expr())))
+            .unwrap_or_default()
+            .into_iter()
+            .nth(idx)
+            .unwrap_or(Ty::Any)
+    }
+
+    fn parse_type_primary(&mut self) -> Ty {
         match self.peek().clone() {
-            TokKind::Str(s) => {
+            Punct(b'{') => self.parse_object_type(),
+            Punct(b'[') => Ty::Tuple(
+                self.parse_list(b'[', b']', false, |this| Ok(Some(this.parse_type_expr())))
+                    .unwrap_or_default()
+                    .into_boxed_slice(),
+            ),
+            Punct(b'(') => {
                 self.bump();
-                Ty::StrLit(s)
-            }
-            TokKind::Int(_) => {
-                self.bump();
-                Ty::Int
-            }
-            TokKind::Float => {
-                self.bump();
-                Ty::Number
-            }
-            TokKind::LBrace => self.parse_object_type(depth + 1),
-            TokKind::LBracket => {
-                self.bump();
-                let mut elems = Vec::new();
-                while !matches!(self.peek(), TokKind::RBracket | TokKind::Eof) {
-                    elems.push(self.parse_type_expr(depth + 1));
-                    if !self.eat(&TokKind::Comma) {
-                        break;
-                    }
+                let inner = self.parse_type_expr();
+                self.eat_p(b')');
+                if self.eat(&Arrow) {
+                    Ty::func_ret(self.parse_type_expr())
+                } else {
+                    inner
                 }
-                self.eat(&TokKind::RBracket);
-                Ty::Tuple(elems.into_boxed_slice())
             }
-            TokKind::LParen => {
+            tok => {
                 self.bump();
-                let inner = self.parse_type_expr(depth + 1);
-                self.eat(&TokKind::RParen);
-                if self.eat(&TokKind::Arrow) {
-                    let ret = self.parse_type_expr(depth + 1);
-                    return Ty::func_returning(ret);
-                }
-                inner
-            }
-            TokKind::Ident(name) => {
-                self.bump();
-                match name.as_ref() {
-                    "any" | "unknown" | "never" | "object" => Ty::Any,
-                    "null" => Ty::Null,
-                    "undefined" | "void" => Ty::Undefined,
-                    "boolean" | "true" | "false" => Ty::Bool,
-                    "number" => Ty::Number,
-                    "string" => Ty::String,
-                    "Array" | "ReadonlyArray" => {
-                        let args = self.parse_type_args(depth + 1);
-                        Ty::Array(Box::new(args.into_iter().next().unwrap_or(Ty::Any)))
-                    }
-                    "Promise" => {
-                        let args = self.parse_type_args(depth + 1);
-                        Ty::Promise(Box::new(args.into_iter().next().unwrap_or(Ty::Any)))
-                    }
-                    "Record" => {
-                        let args = self.parse_type_args(depth + 1);
-                        let val_ty = args.into_iter().nth(1).unwrap_or(Ty::Any);
-                        Ty::Object(ObjTy {
+                match tok {
+                    Str(s) => Ty::StrLit(s),
+                    Int(_) => Ty::Int,
+                    Float(_) => Ty::Number,
+                    Ident(name) => match name.as_ref() {
+                        "any" | "unknown" | "never" | "object" => Ty::Any,
+                        "null" => Ty::Null,
+                        "undefined" | "void" => Ty::Undefined,
+                        "boolean" | "true" | "false" => Ty::Bool,
+                        "number" => Ty::Number,
+                        "string" => Ty::String,
+                        "Array" | "ReadonlyArray" => Ty::arr(self.type_arg(0)),
+                        "Promise" => Ty::promise(self.type_arg(0)),
+                        "Record" => Ty::Object(ObjTy {
                             props: Vec::new(),
-                            additional: AdditionalTy::Typed(Box::new(val_ty)),
+                            additional: AdditionalTy::Typed(Box::new(self.type_arg(1))),
                             closed: false,
-                        })
-                    }
-                    "readonly" => self.parse_type_postfix(depth + 1),
-                    "keyof" | "typeof" => {
-                        self.bump();
-                        Ty::Any
-                    }
-                    other => {
-                        let _ = self.parse_type_args(depth + 1);
-                        self.lookup_type_alias(other).unwrap_or(Ty::Any)
-                    }
+                        }),
+                        "readonly" => self.parse_type_postfix(),
+                        "keyof" | "typeof" => {
+                            self.bump();
+                            Ty::Any
+                        }
+                        other => {
+                            let _ = self.type_arg(0);
+                            self.type_aliases
+                                .iter()
+                                .rev()
+                                .find(|(n, _)| n.as_ref() == other)
+                                .map_or(Ty::Any, |(_, t)| t.clone())
+                        }
+                    },
+                    _ => Ty::Any,
                 }
-            }
-            _ => {
-                self.bump();
-                Ty::Any
             }
         }
     }
 
-    fn parse_object_type(&mut self, depth: u32) -> Ty {
-        self.eat(&TokKind::LBrace);
-        let mut props = Vec::new();
-        let mut additional = AdditionalTy::Deny;
-        let mut closed = true;
-        while !matches!(self.peek(), TokKind::RBrace | TokKind::Eof) {
-            if self.is_ident("readonly") {
-                self.bump();
-            }
-            if matches!(self.peek(), TokKind::LBracket) {
-                self.skip_balanced();
-                if self.eat(&TokKind::Colon) {
-                    let val_ty = self.parse_type_expr(depth + 1);
-                    additional = if matches!(val_ty, Ty::Any) {
+    fn parse_object_type(&mut self) -> Ty {
+        let (mut props, mut additional, mut closed) = (Vec::new(), AdditionalTy::Deny, true);
+        let _ = self.parse_list(b'{', b'}', true, |this| {
+            this.eat_id("readonly");
+            if this.at(b'[') {
+                this.skip_balanced();
+                if let Some(val) = this.eat_type_ann() {
+                    additional = if matches!(val, Ty::Any) {
                         AdditionalTy::AllowAny
                     } else {
-                        AdditionalTy::Typed(Box::new(val_ty))
+                        AdditionalTy::Typed(Box::new(val))
                     };
                     closed = false;
                 }
-                let _ = self.eat(&TokKind::Semi) || self.eat(&TokKind::Comma);
-                continue;
-            }
-            let key = match self.peek().clone() {
-                TokKind::Ident(s) | TokKind::Str(s) => {
-                    self.bump();
-                    s
-                }
-                _ => {
-                    self.bump();
-                    continue;
-                }
-            };
-            let optional = self.eat(&TokKind::Question);
-            let prop_ty = if self.eat(&TokKind::Colon) {
-                self.parse_type_expr(depth + 1)
-            } else if matches!(self.peek(), TokKind::LParen) {
-                let _ = self.parse_fn_params(depth + 1);
-                let ret = if self.eat(&TokKind::Colon) {
-                    self.parse_type_expr(depth + 1)
+            } else if let Some(key) = this.bump_key(false) {
+                let opt = this.eat_p(b'?');
+                let ty = if let Some(ty) = this.eat_type_ann() {
+                    ty
+                } else if this.at(b'(') {
+                    this.parse_fn_params();
+                    Ty::func_ret(this.eat_type_ann().unwrap_or(Ty::Any))
                 } else {
                     Ty::Any
                 };
-                Ty::func_returning(ret)
+                props.push(PropTy(key, ty, opt));
             } else {
-                Ty::Any
-            };
-            props.push(PropTy {
-                name: key,
-                ty: prop_ty,
-                optional,
-            });
-            let _ = self.eat(&TokKind::Semi) || self.eat(&TokKind::Comma);
-        }
-        self.eat(&TokKind::RBrace);
+                this.bump();
+            }
+            Ok(Some(()))
+        });
         Ty::Object(ObjTy {
             props,
             additional,
@@ -3142,201 +2173,141 @@ impl<'a> Checker<'a> {
         })
     }
 
-    fn parse_type_args(&mut self, depth: u32) -> Vec<Ty> {
-        let mut out = Vec::new();
-        if !self.eat(&TokKind::Lt) {
-            return out;
-        }
-        while !matches!(self.peek(), TokKind::Gt | TokKind::Eof) {
-            out.push(self.parse_type_expr(depth + 1));
-            if !self.eat(&TokKind::Comma) {
-                break;
-            }
-        }
-        self.eat(&TokKind::Gt);
-        out
-    }
-
-    fn skip_type_params(&mut self) {
-        if !self.eat(&TokKind::Lt) {
+    fn skip_delimited(&mut self, open: u8, close: u8) {
+        if !self.at(open) {
             return;
         }
-        let mut depth: u32 = 1;
-        while depth > 0 && !matches!(self.peek(), TokKind::Eof) {
+        let mut depth = 0u32;
+        while !self.is_eof() {
             match self.bump().kind {
-                TokKind::Lt => depth += 1,
-                TokKind::Gt => depth = depth.saturating_sub(1),
+                Punct(b) if b == open => depth += 1,
+                Punct(b) if b == close => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
                 _ => {}
             }
         }
     }
 
     fn skip_balanced(&mut self) {
-        let open = match self.peek() {
-            TokKind::LBrace => (TokKind::LBrace, TokKind::RBrace),
-            TokKind::LBracket => (TokKind::LBracket, TokKind::RBracket),
-            TokKind::LParen => (TokKind::LParen, TokKind::RParen),
-            _ => return,
-        };
-        let mut depth: u32 = 0;
-        while !matches!(self.peek(), TokKind::Eof) {
-            let k = self.bump().kind;
-            if k == open.0 {
-                depth += 1;
-            } else if k == open.1 {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    break;
-                }
-            }
+        match self.peek() {
+            Punct(b'{') => self.skip_delimited(b'{', b'}'),
+            Punct(b'[') => self.skip_delimited(b'[', b']'),
+            Punct(b'(') => self.skip_delimited(b'(', b')'),
+            _ => {}
         }
     }
 
     fn skip_default_expr(&mut self) {
-        let mut paren: u32 = 0;
-        let mut brace: u32 = 0;
-        let mut bracket: u32 = 0;
-        while !matches!(self.peek(), TokKind::Eof) {
-            match self.peek() {
-                TokKind::Comma | TokKind::RParen | TokKind::RBrace | TokKind::RBracket
-                    if paren == 0 && brace == 0 && bracket == 0 =>
-                {
-                    break;
-                }
-                TokKind::LParen => {
-                    paren += 1;
-                    self.bump();
-                }
-                TokKind::RParen => {
-                    paren = paren.saturating_sub(1);
-                    self.bump();
-                }
-                TokKind::LBrace => {
-                    brace += 1;
-                    self.bump();
-                }
-                TokKind::RBrace => {
-                    brace = brace.saturating_sub(1);
-                    self.bump();
-                }
-                TokKind::LBracket => {
-                    bracket += 1;
-                    self.bump();
-                }
-                TokKind::RBracket => {
-                    bracket = bracket.saturating_sub(1);
-                    self.bump();
-                }
-                _ => {
-                    self.bump();
-                }
+        let mut delims = [0u32; 3];
+        while !self.is_eof() {
+            if matches!(self.peek(), Punct(b',' | b')' | b'}' | b']')) && delims == [0, 0, 0] {
+                break;
             }
-        }
-    }
-
-    fn skip_to_stmt_end(&mut self) {
-        let mut brace: u32 = 0;
-        while !matches!(self.peek(), TokKind::Eof) {
-            match self.bump().kind {
-                TokKind::LBrace => brace += 1,
-                TokKind::RBrace => {
-                    brace = brace.saturating_sub(1);
-                    if brace == 0 {
-                        break;
-                    }
-                }
-                TokKind::Semi if brace == 0 => break,
-                _ => {}
-            }
+            let kind = self.bump().kind;
+            step_delims(&kind, &mut delims);
         }
     }
 
     fn skip_decl_or_block(&mut self) {
-        while !matches!(self.peek(), TokKind::LBrace | TokKind::Semi | TokKind::Eof) {
+        while !matches!(self.peek(), Punct(b'{' | b';') | Eof) {
             self.bump();
         }
-        if matches!(self.peek(), TokKind::LBrace) {
+        if self.at(b'{') {
             self.skip_balanced();
         } else {
-            self.eat(&TokKind::Semi);
-        }
-    }
-
-    fn skip_until_in_of_or_semi(&mut self) {
-        while !matches!(self.peek(), TokKind::Semi | TokKind::RParen | TokKind::Eof) {
-            if self.is_ident("of") || self.is_ident("in") {
-                break;
-            }
-            self.bump();
+            self.eat_p(b';');
         }
     }
 }
 
+fn check_promise_all(is_all: bool, arg: Option<Ty>) -> Ty {
+    let wrap = |inner: Ty| {
+        if is_all {
+            inner
+        } else {
+            closed_obj(vec![
+                PropTy(
+                    "status".into(),
+                    Ty::union(vec![
+                        Ty::StrLit("fulfilled".into()),
+                        Ty::StrLit("rejected".into()),
+                    ]),
+                    false,
+                ),
+                PropTy("value".into(), inner, true),
+                PropTy("reason".into(), Ty::Any, true),
+            ])
+        }
+    };
+    Ty::promise(match arg.unwrap_or(Ty::Any) {
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(|e| wrap(e.unwrap_promise())).collect()),
+        Ty::Array(e) => Ty::arr(wrap(e.unwrap_promise())),
+        _ => Ty::arr(wrap(Ty::Any)),
+    })
+}
+
+pub(crate) fn step_delims(kind: &TokKind, delims: &mut [u32; 3]) {
+    match kind {
+        Punct(b'(') => delims[0] += 1,
+        Punct(b')') => delims[0] = delims[0].saturating_sub(1),
+        Punct(b'{') => delims[1] += 1,
+        Punct(b'}') => delims[1] = delims[1].saturating_sub(1),
+        Punct(b'[') => delims[2] += 1,
+        Punct(b']') => delims[2] = delims[2].saturating_sub(1),
+        _ => {}
+    }
+}
+
 enum BinOp {
-    LogicalOr,
-    Nullish,
-    LogicalAnd,
-    Comparison,
+    OrNullish,
+    And,
+    Cmp,
     Add,
     Arith,
 }
 
 fn binary_prec(kind: &TokKind) -> Option<(u8, BinOp)> {
     match kind {
-        TokKind::Nullish => Some((1, BinOp::Nullish)),
-        TokKind::PipePipe => Some((2, BinOp::LogicalOr)),
-        TokKind::AmpAmp => Some((3, BinOp::LogicalAnd)),
-        TokKind::EqEq | TokKind::EqEqEq | TokKind::BangEq | TokKind::BangEqEq => {
-            Some((6, BinOp::Comparison))
-        }
-        TokKind::Lt | TokKind::LtEq | TokKind::Gt | TokKind::GtEq => Some((7, BinOp::Comparison)),
-        TokKind::Ident(s) if matches!(s.as_ref(), "in" | "instanceof") => {
-            Some((7, BinOp::Comparison))
-        }
-        TokKind::Plus => Some((9, BinOp::Add)),
-        TokKind::Minus => Some((9, BinOp::Arith)),
-        TokKind::Star | TokKind::Slash | TokKind::Percent => Some((10, BinOp::Arith)),
-        _ => None,
-    }
-}
-
-fn array_elem_type(ty: &Ty) -> Option<Ty> {
-    match ty {
-        Ty::Array(elem) => Some(elem.as_ref().clone()),
-        Ty::Tuple(elems) => Some(Ty::union(elems.to_vec())),
+        Nullish => Some((1, BinOp::OrNullish)),
+        PipePipe => Some((2, BinOp::OrNullish)),
+        AmpAmp => Some((3, BinOp::And)),
+        EqEq | BangEq => Some((6, BinOp::Cmp)),
+        Punct(b'<' | b'>') | Cmp => Some((7, BinOp::Cmp)),
+        Ident(s) if matches!(s.as_ref(), "in" | "instanceof") => Some((7, BinOp::Cmp)),
+        Punct(b'+') => Some((9, BinOp::Add)),
+        Punct(b'-') => Some((9, BinOp::Arith)),
+        MulOp => Some((10, BinOp::Arith)),
         _ => None,
     }
 }
 
 pub fn typecheck_source(source: &str, tools: &CellTools) -> Result<(), String> {
-    let toks = Lexer::new(source).tokenize();
-    let mut checker = Checker::new(toks, tools);
-    checker.check_program()
+    Checker::new(lex(source), tools).check_stmts(false)
 }
 
-type GuardPair = (Vec<(Box<str>, Ty)>, Vec<(Box<str>, Ty)>);
-
 fn strip_outer_parens(mut slice: &[Tok]) -> &[Tok] {
-    while slice.len() >= 2
-        && matches!(slice.first().map(|t| &t.kind), Some(TokKind::LParen))
-        && matches!(slice.last().map(|t| &t.kind), Some(TokKind::RParen))
+    while matches!(slice.first().map(|t| &t.kind), Some(Punct(b'(')))
+        && matches!(slice.last().map(|t| &t.kind), Some(Punct(b')')))
     {
-        let mut depth = 0i32;
-        let mut wraps_all = true;
+        let (mut depth, mut wraps) = (0i32, true);
         for (i, tok) in slice.iter().enumerate() {
             match tok.kind {
-                TokKind::LParen => depth += 1,
-                TokKind::RParen => {
+                Punct(b'(') => depth += 1,
+                Punct(b')') => {
                     depth -= 1;
                     if depth == 0 && i + 1 < slice.len() {
-                        wraps_all = false;
+                        wraps = false;
                         break;
                     }
                 }
                 _ => {}
             }
         }
-        if wraps_all && depth == 0 {
+        if wraps && depth == 0 {
             slice = &slice[1..slice.len() - 1];
         } else {
             break;
@@ -3345,211 +2316,42 @@ fn strip_outer_parens(mut slice: &[Tok]) -> &[Tok] {
     slice
 }
 
-fn split_top_level_and(slice: &[Tok]) -> Vec<&[Tok]> {
-    let mut parts = Vec::new();
-    let mut paren = 0i32;
-    let mut bracket = 0i32;
-    let mut brace = 0i32;
-    let mut start = 0usize;
-    for (i, tok) in slice.iter().enumerate() {
-        match tok.kind {
-            TokKind::LParen => paren += 1,
-            TokKind::RParen => paren -= 1,
-            TokKind::LBracket => bracket += 1,
-            TokKind::RBracket => bracket -= 1,
-            TokKind::LBrace => brace += 1,
-            TokKind::RBrace => brace -= 1,
-            TokKind::AmpAmp if paren == 0 && bracket == 0 && brace == 0 => {
-                parts.push(&slice[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&slice[start..]);
-    parts
-}
-
 fn matches_typeof_tag(ty: &Ty, tag: &str) -> bool {
     match tag {
         "string" => matches!(ty, Ty::String | Ty::StrLit(_)),
         "number" => matches!(ty, Ty::Number | Ty::Int),
         "boolean" => matches!(ty, Ty::Bool),
         "undefined" => matches!(ty, Ty::Undefined),
-        "function" => matches!(ty, Ty::Func(_)),
+        "function" => matches!(ty, Ty::Func(..)),
         "object" => matches!(ty, Ty::Object(_) | Ty::Array(_) | Ty::Tuple(_) | Ty::Null),
         _ => false,
     }
 }
 
-fn narrow_typeof(tag: &str, existing: Option<&Ty>) -> Option<Ty> {
-    match tag {
-        "string" => Some(Ty::String),
-        "number" => Some(Ty::Number),
-        "boolean" => Some(Ty::Bool),
-        "undefined" => Some(Ty::Undefined),
-        "function" | "symbol" | "bigint" => Some(Ty::Any),
-        "object" => match existing {
-            Some(Ty::Object(_) | Ty::Array(_) | Ty::Tuple(_)) => existing.cloned(),
-            Some(Ty::Union(arms)) => {
-                let kept: Vec<Ty> = arms
-                    .iter()
-                    .filter(|t| matches_typeof_tag(t, "object"))
-                    .cloned()
-                    .collect();
-                Some(if kept.is_empty() {
-                    Ty::Any
-                } else {
-                    Ty::union(kept)
-                })
-            }
-            _ => Some(Ty::Any),
-        },
-        _ => None,
-    }
-}
-
-fn exclude_typeof(tag: &str, existing: Option<&Ty>) -> Option<Ty> {
-    let Some(Ty::Union(arms)) = existing else {
-        return None;
-    };
-    let kept: Vec<Ty> = arms
-        .iter()
-        .filter(|t| !matches_typeof_tag(t, tag))
-        .cloned()
-        .collect();
-    if kept.is_empty() || kept.len() == arms.len() {
-        None
-    } else {
-        Some(Ty::union(kept))
-    }
-}
-
-fn narrow_is_array(existing: Option<&Ty>) -> Ty {
+fn split_union(
+    existing: Option<&Ty>,
+    pred: impl Fn(&Ty) -> bool,
+    fallback: Ty,
+) -> (Ty, Option<Ty>) {
     match existing {
-        Some(Ty::Array(_) | Ty::Tuple(_)) => existing.cloned().unwrap(),
         Some(Ty::Union(arms)) => {
-            let kept: Vec<Ty> = arms
-                .iter()
-                .filter(|t| matches!(t, Ty::Array(_) | Ty::Tuple(_)))
-                .cloned()
-                .collect();
-            if kept.is_empty() {
-                Ty::Array(Box::new(Ty::Any))
-            } else {
-                Ty::union(kept)
+            let (mut yes, mut no) = (Vec::new(), Vec::new());
+            for a in arms {
+                if pred(a) {
+                    yes.push(a.clone());
+                } else {
+                    no.push(a.clone());
+                }
             }
+            let narrow = if yes.is_empty() {
+                fallback
+            } else {
+                Ty::union(yes)
+            };
+            let excl = (!no.is_empty() && no.len() < arms.len()).then(|| Ty::union(no));
+            (narrow, excl)
         }
-        _ => Ty::Array(Box::new(Ty::Any)),
-    }
-}
-
-fn exclude_array(existing: Option<&Ty>) -> Option<Ty> {
-    let Some(Ty::Union(arms)) = existing else {
-        return None;
-    };
-    let kept: Vec<Ty> = arms
-        .iter()
-        .filter(|t| !matches!(t, Ty::Array(_) | Ty::Tuple(_)))
-        .cloned()
-        .collect();
-    if kept.is_empty() || kept.len() == arms.len() {
-        None
-    } else {
-        Some(Ty::union(kept))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn allows_dynamic_property_assignment_on_object_literal() {
-        let tools = CellTools::encode(&[]).unwrap();
-        let src = r#"
-function build(opts) {
-  const on = { source: opts.source, events: opts.events };
-  if (opts.filter !== undefined && opts.filter !== null) {
-    on.filter = opts.filter;
-  }
-  const f = on.filter;
-  return { on, f };
-}
-"#;
-        assert_eq!(typecheck_source(src, &tools), Ok(()));
-    }
-
-    #[test]
-    fn still_catches_unassigned_property_read_on_object_literal() {
-        let tools = CellTools::encode(&[]).unwrap();
-        let src = r#"
-const on = { source: "sauron", events: ["done"] };
-on.filter = { app: "pyramid" };
-const bad = on.nonexistent;
-"#;
-        let err = typecheck_source(src, &tools).unwrap_err();
-        assert!(err.contains("nonexistent"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn bracket_property_assignment_on_object_literal() {
-        let tools = CellTools::encode(&[]).unwrap();
-        let src = r#"
-const bag = { a: 1 };
-bag["b"] = "ok";
-const b = bag.b;
-"#;
-        assert_eq!(typecheck_source(src, &tools), Ok(()));
-    }
-
-    #[test]
-    fn for_loop_with_increment_and_if_body_does_not_misparse_block() {
-        let code = r#"
-const lines = ["a", "slate", "b"];
-const hits = [];
-for (let i = 0; i < lines.length; i++) {
-  if (/slate/i.test(lines[i])) {
-    hits.push(lines[i]);
-  }
-}
-text(hits.join(","));
-"#;
-        let tools = CellTools::encode(&[]).unwrap();
-        assert_eq!(typecheck_source(code, &tools), Ok(()));
-    }
-
-    #[test]
-    fn empty_object_literal_allows_dynamic_dictionary_access() {
-        let code = r#"
-const data = {};
-for (const k of ["spr", "icl"]) {
-  data[k] = 1;
-}
-text(data.spr);
-text(data["new|fact_card_program_daily|total"]);
-"#;
-        let tools = CellTools::encode(&[]).unwrap();
-        assert_eq!(typecheck_source(code, &tools), Ok(()));
-    }
-
-    #[test]
-    fn typeof_narrowing_in_ternary_if_and_and() {
-        let code = r#"
-const r = { answer: "ok", model: "x" };
-const a = typeof r === "string" ? r.slice(0, 4000) : JSON.stringify(r).slice(0, 4000);
-const b = typeof r !== "string" ? r.answer : r.slice(0, 10);
-const c = "string" === typeof r ? r.toUpperCase() : r.model;
-const d = typeof r === "string" && r.startsWith("a");
-if (typeof r === "string") {
-  text(r.slice(0, 5));
-} else {
-  text(r.answer);
-}
-const e = Array.isArray(r) ? r.map(x => x) : [r.answer];
-text(a, b, c, d, e);
-"#;
-        let tools = CellTools::encode(&[]).unwrap();
-        assert_eq!(typecheck_source(code, &tools), Ok(()));
+        Some(other) if pred(other) => (other.clone(), None),
+        _ => (fallback, None),
     }
 }

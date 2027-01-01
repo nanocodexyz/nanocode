@@ -10,10 +10,12 @@ use crate::ui::{
 };
 use crate::unicode;
 pub use grammar::{Syntax, SyntaxSet};
-use highlighter::FontStyle;
-pub use highlighter::{HighlightLines, HighlightState, Theme};
+pub use highlighter::{FontStyle, HighlightLines, HighlightState, Theme};
 pub use parser::{ParseError, ParseState};
-use std::{path::Path, sync::OnceLock};
+use std::{
+    path::Path,
+    sync::{Once, OnceLock},
+};
 
 pub struct Assets {
     pub syntaxes: SyntaxSet,
@@ -27,14 +29,11 @@ pub fn assets() -> &'static Assets {
 }
 
 pub fn prewarm() {
-    static START: std::sync::Once = std::sync::Once::new();
+    static START: Once = Once::new();
     START.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("tui-highlighting".to_owned())
-            .spawn(|| {
-                let _ = assets();
-                let _ = theme();
-            });
+            .spawn(|| _ = (assets(), theme()));
     });
 }
 
@@ -85,33 +84,29 @@ pub fn theme() -> &'static Theme {
 }
 
 pub fn syntax_for_token(syntaxes: &SyntaxSet, token: &str) -> &'static Syntax {
-    let token = token.split_ascii_whitespace().next().unwrap_or_default();
+    let tok = token.split_ascii_whitespace().next().unwrap_or_default();
     highlightable(
         syntaxes,
         syntaxes
-            .find_syntax_by_token(token)
-            .or_else(|| syntaxes.find_syntax_by_extension(token))
-            .or_else(|| syntaxes.find_syntax_by_name(token)),
+            .find_syntax_by_token(tok)
+            .or_else(|| syntaxes.find_syntax_by_extension(tok))
+            .or_else(|| syntaxes.find_syntax_by_name(tok)),
     )
 }
 
 pub fn syntax_for_path(syntaxes: &SyntaxSet, path: &str) -> &'static Syntax {
-    let path = Path::new(path);
-    let syntax = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| syntaxes.find_syntax_by_extension(name))
-        .or_else(|| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .and_then(|extension| syntaxes.find_syntax_by_extension(extension))
-        });
-    highlightable(syntaxes, syntax)
+    let p = Path::new(path);
+    let found = [p.file_name(), p.extension()]
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.to_str())
+        .find_map(|s| syntaxes.find_syntax_by_extension(s));
+    highlightable(syntaxes, found)
 }
 
 fn highlightable(syntaxes: &SyntaxSet, syntax: Option<&'static Syntax>) -> &'static Syntax {
     syntax
-        .filter(|syntax| !matches!(syntax.name, "Markdown" | "MultiMarkdown"))
+        .filter(|s| !matches!(s.name, "Markdown" | "MultiMarkdown"))
         .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
 }
 
@@ -140,28 +135,30 @@ pub(crate) fn runs(
     let Ok(regions) = highlighter.highlight_line(&line, syntaxes) else {
         return vec![(code_style(), text.len())];
     };
-    let regions = regions
-        .into_iter()
-        .map(|(style, region)| (style, region.trim_end_matches('\n')))
-        .filter(|(_, region)| !region.is_empty())
-        .collect::<Vec<_>>();
-    if regions.is_empty() {
-        return vec![(code_style(), 0)];
+    let (mut out, mut end, mut prev_ok) = (Vec::<(Style, usize)>::new(), 0, false);
+    for (style, region) in regions {
+        let region = region.trim_end_matches('\n');
+        if region.is_empty() {
+            continue;
+        }
+        end += region.len();
+        let ok = crate::text::ascii_prefix(region, false) == region.len();
+        if let Some(last) = out.last_mut()
+            && last.0 == style
+            && prev_ok
+            && ok
+        {
+            last.1 = end;
+        } else {
+            out.push((style, end));
+        }
+        prev_ok = ok;
     }
-    let joined = |left: &(Style, &str), right: &(Style, &str)| {
-        left.0 == right.0 && printable(left.1) && printable(right.1)
-    };
-    let mut end = 0;
-    let mut runs = Vec::with_capacity(regions.chunk_by(joined).count());
-    for run in regions.chunk_by(joined) {
-        end += run.iter().map(|(_, region)| region.len()).sum::<usize>();
-        runs.push((run[0].0, end));
+    if out.is_empty() {
+        vec![(code_style(), 0)]
+    } else {
+        out
     }
-    runs
-}
-
-fn printable(text: &str) -> bool {
-    crate::text::ascii_prefix(text, false) == text.len()
 }
 
 pub fn code_style() -> Style {
@@ -173,62 +170,49 @@ pub fn wrap(spans: Vec<Span<'static>>, width: u16) -> Vec<Vec<Span<'static>>> {
 }
 
 pub(crate) fn wrap_spans(spans: &[Span<'_>], width: u16) -> Vec<Vec<Span<'static>>> {
-    let mut lines = vec![Vec::<Span<'static>>::new()];
-    let mut used = 0_u16;
+    let (mut lines, mut used) = (vec![Vec::<Span<'static>>::new()], 0_u16);
+    let push = |lines: &mut Vec<Vec<Span<'static>>>, text: &str, style: Style| {
+        let line = lines.last_mut().expect("line");
+        if let Some(last) = line.last_mut()
+            && last.style == style
+        {
+            last.content.to_mut().push_str(text);
+        } else {
+            line.push(Span::styled(text.to_owned(), style));
+        }
+    };
     for span in spans {
         if width > 0 && crate::text::ascii_prefix(&span.content, false) == span.content.len() {
-            let mut remaining = span.content.as_ref();
-            while !remaining.is_empty() {
+            let mut rest = span.content.as_ref();
+            while !rest.is_empty() {
                 if used == width {
                     lines.push(Vec::new());
                     used = 0;
                 }
-                let length = remaining.len().min(usize::from(width - used));
-                push_grapheme(
-                    lines.last_mut().expect("a line always exists"),
-                    &remaining[..length],
-                    span.style,
-                );
-                used += length as u16;
-                remaining = &remaining[length..];
+                let take = rest.len().min(usize::from(width - used));
+                push(&mut lines, &rest[..take], span.style);
+                used += take as u16;
+                rest = &rest[take..];
             }
             continue;
         }
-        for grapheme in unicode::graphemes(&span.content) {
-            let grapheme_width = u16::try_from(unicode::width(grapheme)).unwrap_or(u16::MAX);
-            if grapheme_width > width {
+        for g in unicode::graphemes(&span.content) {
+            let gw = u16::try_from(unicode::width(g)).unwrap_or(u16::MAX);
+            if gw > width {
                 if used > 0 {
                     lines.push(Vec::new());
                 }
-                push_grapheme(
-                    lines.last_mut().expect("a line always exists"),
-                    "�",
-                    span.style,
-                );
+                push(&mut lines, "�", span.style);
                 used = 1;
                 continue;
             }
-            if used.saturating_add(grapheme_width) > width && used > 0 {
+            if used.saturating_add(gw) > width && used > 0 {
                 lines.push(Vec::new());
                 used = 0;
             }
-            push_grapheme(
-                lines.last_mut().expect("a line always exists"),
-                grapheme,
-                span.style,
-            );
-            used = used.saturating_add(grapheme_width);
+            push(&mut lines, g, span.style);
+            used = used.saturating_add(gw);
         }
     }
     lines
-}
-
-fn push_grapheme(spans: &mut Vec<Span<'static>>, grapheme: &str, style: Style) {
-    if let Some(last) = spans.last_mut()
-        && last.style == style
-    {
-        last.content.to_mut().push_str(grapheme);
-        return;
-    }
-    spans.push(Span::styled(grapheme.to_owned(), style));
 }

@@ -3,22 +3,14 @@ use std::{ops::Range, sync::Arc};
 use nanocode_agent_core::input::{Prompt, PromptInput};
 use nanocode_gatelog::{Block, Content, Entry, GateStore, InputClass, Outcome, Session, ValueKind};
 use nanocode_gates::{GateSession, Policy, prompt_id, unframed_slices};
-use nanocode_http::types::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 
-use super::Resumed;
-use crate::{
-    ANTHROPIC_VERSION, PreparedWire, SplicedWire, SubscriptionIdentity, ToolResultContent,
-    messages_headers,
+use super::{
+    Resumed,
+    common::{dbg_err, wire_headers},
 };
+use crate::{PreparedWire, SplicedWire, SubscriptionIdentity, ToolResultContent};
 
 const SHAPE: &str = "the spliced renderer does not render this session";
-const EPHEMERAL: &[u8] = br#"{"type":"ephemeral"}"#;
-const EPHEMERAL_FIVE_MINUTES: &[u8] = br#"{"type":"ephemeral","ttl":"5m"}"#;
-const EPHEMERAL_ONE_HOUR: &[u8] = br#"{"type":"ephemeral","ttl":"1h"}"#;
-
-fn valid_cache_control(bytes: &[u8]) -> bool {
-    bytes == EPHEMERAL || bytes == EPHEMERAL_FIVE_MINUTES || bytes == EPHEMERAL_ONE_HOUR
-}
 const REQUEST_FIELDS: [&str; 11] = [
     "model",
     "max_tokens",
@@ -38,6 +30,15 @@ const CACHE_BREAKPOINTS: usize = 4;
 
 type Fields<'a> = Vec<(&'a [u8], Range<usize>)>;
 
+fn valid_cache_control(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        br#"{"type":"ephemeral"}"#
+            | br#"{"type":"ephemeral","ttl":"5m"}"#
+            | br#"{"type":"ephemeral","ttl":"1h"}"#
+    )
+}
+
 fn end(bytes: &[u8], at: usize) -> Option<usize> {
     match *bytes.get(at)? {
         b'"' => {
@@ -52,8 +53,7 @@ fn end(bytes: &[u8], at: usize) -> Option<usize> {
         }
         open @ (b'{' | b'[') => {
             let close = if open == b'{' { b'}' } else { b']' };
-            let mut depth = 0_usize;
-            let mut index = at;
+            let (mut depth, mut index) = (0_usize, at);
             loop {
                 index += memchr::memchr3(b'"', open, close, bytes.get(index..)?)?;
                 match bytes[index] {
@@ -76,7 +76,7 @@ fn end(bytes: &[u8], at: usize) -> Option<usize> {
             let mut index = at;
             while bytes
                 .get(index)
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(byte))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b))
             {
                 index += 1;
             }
@@ -86,10 +86,10 @@ fn end(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 fn fields(bytes: &[u8], range: Range<usize>) -> Option<Fields<'_>> {
-    let mut out = Vec::new();
     if bytes.get(range.start) != Some(&b'{') {
         return None;
     }
+    let mut out = Vec::new();
     let mut at = range.start + 1;
     if bytes.get(at) == Some(&b'}') {
         return (at + 1 == range.end).then_some(out);
@@ -114,10 +114,10 @@ fn fields(bytes: &[u8], range: Range<usize>) -> Option<Fields<'_>> {
 }
 
 fn elements(bytes: &[u8], range: Range<usize>) -> Option<Vec<Range<usize>>> {
-    let mut out = Vec::new();
     if bytes.get(range.start) != Some(&b'[') {
         return None;
     }
+    let mut out = Vec::new();
     let mut at = range.start + 1;
     if bytes.get(at) == Some(&b']') {
         return (at + 1 == range.end).then_some(out);
@@ -136,12 +136,12 @@ fn elements(bytes: &[u8], range: Range<usize>) -> Option<Vec<Range<usize>>> {
 fn field(fields: &Fields<'_>, name: &str) -> Option<Range<usize>> {
     fields
         .iter()
-        .find(|(key, _)| *key == name.as_bytes())
-        .map(|(_, value)| value.clone())
+        .find(|(k, _)| *k == name.as_bytes())
+        .map(|(_, v)| v.clone())
 }
 
 fn present(bytes: &[u8], fields: &Fields<'_>, name: &str) -> bool {
-    field(fields, name).is_some_and(|value| &bytes[value] != b"null")
+    field(fields, name).is_some_and(|v| &bytes[v] != b"null")
 }
 
 fn text(bytes: &[u8], range: Range<usize>) -> Option<String> {
@@ -150,8 +150,8 @@ fn text(bytes: &[u8], range: Range<usize>) -> Option<String> {
         .flatten()
 }
 
-fn keys<'a>(fields: &'a Fields<'a>) -> impl Iterator<Item = &'a [u8]> {
-    fields.iter().map(|(key, _)| *key)
+fn parse_num<T: std::str::FromStr>(bytes: &[u8], range: Range<usize>) -> Option<T> {
+    std::str::from_utf8(&bytes[range]).ok()?.parse().ok()
 }
 
 fn quoted(out: &mut Vec<u8>, text: &str) -> Option<()> {
@@ -159,10 +159,9 @@ fn quoted(out: &mut Vec<u8>, text: &str) -> Option<()> {
 }
 
 fn first_message_compacted(messages: &[u8]) -> bool {
-    let Some(first_end) = end(messages, 0) else {
-        return false;
-    };
-    memchr::memmem::find(&messages[..first_end], br#""type":"compaction""#).is_some()
+    end(messages, 0).is_some_and(|first| {
+        memchr::memmem::find(&messages[..first], br#""type":"compaction""#).is_some()
+    })
 }
 
 struct Template<'a> {
@@ -197,16 +196,17 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
     let rendering = fields(body, rendering.clone())?;
     let request_range = field(&rendering, "request")?;
     let request = fields(body, request_range.clone())?;
-    if keys(&request).any(|key| !REQUEST_FIELDS.iter().any(|known| known.as_bytes() == key)) {
-        return None;
-    }
-    if &body[field(&request, "messages")?] != b"[]" {
+    if request
+        .iter()
+        .any(|(k, _)| !REQUEST_FIELDS.iter().any(|known| known.as_bytes() == *k))
+        || &body[field(&request, "messages")?] != b"[]"
+    {
         return None;
     }
     let automatic = field(&request, "cache_control")
-        .map(|control| &body[control])
-        .filter(|control| *control != b"null");
-    if automatic.is_some_and(|control| !valid_cache_control(control)) {
+        .map(|c| &body[c])
+        .filter(|c| *c != b"null");
+    if automatic.is_some_and(|c| !valid_cache_control(c)) {
         return None;
     }
     let after = if field(&request, "system").is_some() {
@@ -216,14 +216,13 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
     };
     let at = request
         .iter()
-        .find(|(key, _)| *key == after.as_bytes())
-        .map(|(key, _)| key.as_ptr() as usize - body.as_ptr() as usize)?;
+        .find(|(k, _)| *k == after.as_bytes())
+        .map(|(k, _)| k.as_ptr() as usize - body.as_ptr() as usize)?;
     let head = &body[request_range.start..at.checked_sub(2)?];
-    let system = field(&request, "system").map(|system| &body[system]);
+    let system = field(&request, "system").map(|s| &body[s]);
     let mut markers = 0;
     if let Some(system) = system {
-        let blocks = elements(system, 0..system.len())?;
-        for block in blocks {
+        for block in elements(system, 0..system.len())? {
             let block = fields(system, block)?;
             if let Some(control) = field(&block, "cache_control") {
                 if !valid_cache_control(&system[control]) {
@@ -237,27 +236,28 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         }
     }
     let mut tool_names = Vec::new();
-    let raw_tools = field(&request, "tools").map(|range| &body[range]);
+    let raw_tools = field(&request, "tools").map(|r| &body[r]);
     let tools = match field(&request, "tools") {
         None => None,
         Some(range) => {
             let raw = &body[range.clone()];
-            let tools = elements(body, range.clone())?;
-            let mut last = None;
-            for tool in &tools {
-                let tool = fields(body, tool.clone())?;
-                if keys(&tool).any(|key| !TOOL_FIELDS.iter().any(|known| known.as_bytes() == key)) {
+            let list = elements(body, range.clone())?;
+            for item in &list {
+                let tool = fields(body, item.clone())?;
+                if tool
+                    .iter()
+                    .any(|(k, _)| !TOOL_FIELDS.iter().any(|known| known.as_bytes() == *k))
+                {
                     return None;
                 }
                 tool_names.push(text(body, field(&tool, "name")?)?);
-                last = Some(tool);
             }
-            match (automatic, last) {
-                (Some(control), Some(_)) => {
+            match (automatic, list.last()) {
+                (Some(control), Some(last)) => {
                     if markers + 2 > CACHE_BREAKPOINTS {
                         return None;
                     }
-                    let close = tools.last()?.end - range.start - 1;
+                    let close = last.end - range.start - 1;
                     let mut out = Vec::with_capacity(raw.len() + control.len() + 17);
                     out.extend_from_slice(&raw[..close]);
                     out.extend_from_slice(b",\"cache_control\":");
@@ -269,79 +269,68 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
             }
         }
     };
-    let thinking = field(&request, "thinking")
-        .filter(|thinking| &body[thinking.clone()] != b"null")
-        .map(|thinking| fields(body, thinking))
-        .map_or(Some(None), |thinking| thinking.map(Some))?;
-    let output = field(&request, "output_config")
-        .filter(|output| &body[output.clone()] != b"null")
-        .map(|output| fields(body, output))
-        .map_or(Some(None), |output| output.map(Some))?;
-    let effort_updates = match field(&request, "effort_updates").map(|value| &body[value]) {
+    let opt_obj = |name| -> Option<Option<Fields<'_>>> {
+        match field(&request, name).filter(|r| &body[r.clone()] != b"null") {
+            Some(r) => Some(Some(fields(body, r)?)),
+            None => Some(None),
+        }
+    };
+    let thinking = opt_obj("thinking")?;
+    let output = opt_obj("output_config")?;
+    let effort_updates = match field(&request, "effort_updates").map(|v| &body[v]) {
         None | Some(b"false") => false,
         Some(b"true") => true,
         Some(_) => return None,
     };
     let policy = fields(body, field(&rendering, "policy")?)?;
-    let flag = |name: &str| -> Option<bool> {
-        match &body[field(&policy, name)?] {
-            b"true" => Some(true),
-            b"false" => Some(false),
-            _ => None,
-        }
-    };
-    if field(&policy, "clears").is_some_and(|value| &body[value] != b"false") {
+    if field(&policy, "clears").is_some_and(|v| &body[v] != b"false") {
         return None;
     }
-    let thinking_kept = &body[field(&policy, "thinking")?] == b"\"session\""
-        && !flag("omit_custom_model_thinking")?;
+    let omit_custom = match &body[field(&policy, "omit_custom_model_thinking")?] {
+        b"true" => true,
+        b"false" => false,
+        _ => return None,
+    };
+    let thinking_kept = &body[field(&policy, "thinking")?] == b"\"session\"" && !omit_custom;
     let total_tokens_reminder =
-        field(&policy, "total_tokens_reminder").is_some_and(|value| &body[value] == b"true");
+        field(&policy, "total_tokens_reminder").is_some_and(|v| &body[v] == b"true");
     let profile = fields(body, field(&rendering, "wire_profile")?)?;
     if &body[field(&profile, "enabled")?] != b"false" {
         return None;
     }
     let identity = fields(body, field(&profile, "identity")?)?;
-    let optional = |name: &str| -> Option<Option<String>> {
+    let optional_str = |name| -> Option<Option<String>> {
         match field(&identity, name) {
             None => Some(None),
-            Some(value) if &body[value.clone()] == b"null" => Some(None),
-            Some(value) => text(body, value).map(Some),
+            Some(v) if &body[v.clone()] == b"null" => Some(None),
+            Some(v) => text(body, v).map(Some),
         }
     };
-    let tool_result_tokens = std::str::from_utf8(&body[field(&rendering, "tool_result_tokens")?])
-        .ok()?
-        .parse()
-        .ok()?;
+    let model = field(&request, "model")?;
     Some(Template {
         agent: !tool_names.is_empty() || thinking.is_some(),
         cache_control: automatic,
         context_management: present(body, &request, "context_management"),
         effort_updates,
         head,
-        model: {
-            let model = field(&request, "model")?;
-            model.start - request_range.start..model.end - request_range.start
-        },
+        model: model.start - request_range.start..model.end - request_range.start,
         raw_tools,
         thinking_kept,
-        install: optional("installId")?,
-        account: optional("accountUuid")?,
+        install: optional_str("installId")?,
+        account: optional_str("accountUuid")?,
         profile_session: text(body, field(&profile, "session")?)?,
-        structured_outputs: output
-            .as_ref()
-            .is_some_and(|output| present(body, output, "format")),
+        structured_outputs: output.as_ref().is_some_and(|o| present(body, o, "format")),
         system,
         system_markers: markers,
         thinking: thinking.is_some(),
         thinking_binding: thinking
             .as_ref()
-            .is_some_and(|thinking| field(thinking, "block_binding").is_some()),
-        thinking_updates: thinking.as_ref().is_some_and(|thinking| {
-            field(thinking, "display").is_some_and(|display| &body[display] == b"\"updates\"")
-        }),
+            .is_some_and(|t| field(t, "block_binding").is_some()),
+        thinking_updates: thinking
+            .as_ref()
+            .is_some_and(|t| field(t, "display").is_some_and(|d| &body[d] == b"\"updates\"")),
         tool_names,
-        tool_result_tokens,
+        tool_result_tokens: parse_num(body, field(&rendering, "tool_result_tokens")?)?,
         tools,
         total_tokens_reminder,
     })
@@ -375,8 +364,8 @@ fn wire_order(speakers: &[Speaker]) -> Vec<usize> {
 }
 
 fn message(bytes: &[u8], range: Range<usize>, thinking: &mut bool) -> Option<Speaker> {
-    let message = fields(bytes, range)?;
-    let [(b"role", role), (b"content", content)] = message.as_slice() else {
+    let msg = fields(bytes, range)?;
+    let [(b"role", role), (b"content", content)] = msg.as_slice() else {
         return None;
     };
     let speaker = match &bytes[role.clone()] {
@@ -388,37 +377,33 @@ fn message(bytes: &[u8], range: Range<usize>, thinking: &mut bool) -> Option<Spe
     for block in elements(bytes, content.clone())? {
         let block = fields(bytes, block)?;
         match block.as_slice() {
-            [(b"type", kind), (b"text", value)] if &bytes[kind.clone()] == b"\"text\"" => {
-                text(bytes, value.clone())?;
+            [(b"type", k), (b"text", v)] if &bytes[k.clone()] == b"\"text\"" => {
+                text(bytes, v.clone())?;
             }
-            [(b"type", kind), (b"id", _), (b"name", _), (b"input", _)]
-                if &bytes[kind.clone()] == b"\"tool_use\"" => {}
-            [(b"type", kind), (b"thinking", _), (b"signature", _)]
-                if &bytes[kind.clone()] == b"\"thinking\"" =>
+            [(b"type", k), (b"id", _), (b"name", _), (b"input", _)]
+                if &bytes[k.clone()] == b"\"tool_use\"" => {}
+            [(b"type", k), (b"thinking", _), (b"signature", _)]
+                if &bytes[k.clone()] == b"\"thinking\"" =>
             {
                 *thinking = true;
             }
-            [(b"type", kind), (b"data", _)] if &bytes[kind.clone()] == b"\"redacted_thinking\"" => {
+            [(b"type", k), (b"data", _)] if &bytes[k.clone()] == b"\"redacted_thinking\"" => {
                 *thinking = true;
             }
             [
-                (b"type", kind),
+                (b"type", k),
                 (b"tool_use_id", _),
-                (b"content", value),
+                (b"content", v),
                 rest @ ..,
-            ] if &bytes[kind.clone()] == b"\"tool_result\""
+            ] if &bytes[k.clone()] == b"\"tool_result\""
                 && matches!(rest, [] | [(b"is_error", _)]) =>
             {
-                text(bytes, value.clone())?;
+                text(bytes, v.clone())?;
             }
             _ => return None,
         }
     }
     Some(speaker)
-}
-
-fn container_free(bytes: &[u8], fields: &Fields<'_>) -> bool {
-    !present(bytes, fields, "container")
 }
 
 struct Call {
@@ -453,29 +438,6 @@ struct Log<'a> {
     tool_result_tokens: u64,
 }
 
-fn prompted(bytes: &[u8]) -> Option<Option<Vec<u8>>> {
-    let prompt = fields(bytes, 0..bytes.len())?;
-    if keys(&prompt).any(|key| !matches!(key, b"instruction" | b"instruction_revision")) {
-        return None;
-    }
-    let range = field(&prompt, "instruction")?;
-    if bytes.get(range.start) != Some(&b'"') {
-        return Some(None);
-    }
-    let raw = &bytes[range];
-    let mut out = Vec::with_capacity(raw.len() + 24);
-    out.extend_from_slice(br#"{"type":"text","text":"#);
-    out.extend_from_slice(raw);
-    out.push(b'}');
-    Some(Some(out))
-}
-
-fn user_message<'a>(blocks: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_user_message(&mut out, blocks);
-    out
-}
-
 fn write_user_message<'a>(out: &mut Vec<u8>, blocks: impl Iterator<Item = &'a [u8]>) {
     out.extend_from_slice(br#"{"role":"user","content":["#);
     for (index, block) in blocks.enumerate() {
@@ -489,19 +451,16 @@ fn write_user_message<'a>(out: &mut Vec<u8>, blocks: impl Iterator<Item = &'a [u
 
 impl Log<'_> {
     fn push_known(&mut self, range: Range<usize>, speaker: Speaker, thinking: bool) {
-        if thinking {
-            self.thinking = true;
-        }
+        self.thinking |= thinking;
         self.messages.push(range);
         self.speakers.push(speaker);
     }
 
-    fn push(&mut self, message: &[u8]) -> Option<()> {
-        let speaker = self::message(message, 0..message.len(), &mut self.thinking)?;
+    fn push(&mut self, msg: &[u8]) -> Option<()> {
+        let speaker = message(msg, 0..msg.len(), &mut self.thinking)?;
         let start = self.arena.len();
-        self.arena.extend_from_slice(message);
-        self.messages.push(start..self.arena.len());
-        self.speakers.push(speaker);
+        self.arena.extend_from_slice(msg);
+        self.push_known(start..self.arena.len(), speaker, false);
         assert_eq!(
             self.messages.len(),
             self.speakers.len(),
@@ -511,16 +470,25 @@ impl Log<'_> {
     }
 
     fn prompt(&mut self, turn: String, value: &[u8]) -> Option<()> {
-        let block = prompted(value)?;
+        let prompt = fields(value, 0..value.len())?;
+        if prompt
+            .iter()
+            .any(|(k, _)| !matches!(*k, b"instruction" | b"instruction_revision"))
+        {
+            return None;
+        }
+        let range = field(&prompt, "instruction")?;
+        let block = (value.get(range.start) == Some(&b'"')).then(|| {
+            let raw = &value[range];
+            let mut out = Vec::with_capacity(raw.len() + 24);
+            out.extend_from_slice(br#"{"type":"text","text":"#);
+            out.extend_from_slice(raw);
+            out.push(b'}');
+            out
+        });
         self.open = Some(turn.clone());
         self.queued.push(Queued { block, turn });
         Some(())
-    }
-
-    fn close(&mut self) {
-        if let Some(turn) = self.open.take() {
-            self.queued.retain(|queued| queued.turn != turn);
-        }
     }
 
     fn harness(&mut self, value: &[u8]) -> Option<()> {
@@ -528,97 +496,81 @@ impl Log<'_> {
         let [(tag, inner)] = decision.as_slice() else {
             return None;
         };
+        let ready = matches!(self.phase, Phase::Ready);
         match *tag {
-            b"message" if matches!(self.phase, Phase::Ready) => {
-                self.push(&value[inner.clone()])?;
-            }
-            b"admitted" if matches!(self.phase, Phase::Ready) => {
+            b"message" if ready => self.push(&value[inner.clone()])?,
+            b"admitted" if ready => {
                 let admitted = fields(value, inner.clone())?;
                 let [(b"input", input)] = admitted.as_slice() else {
                     return None;
                 };
-                let input: usize = std::str::from_utf8(&value[input.clone()])
-                    .ok()?
-                    .parse()
-                    .ok()?;
-                if input >= self.queued.len() {
+                let idx: usize = parse_num(value, input.clone())?;
+                if idx >= self.queued.len() {
                     return None;
                 }
-                let block = self.queued.remove(input).block?;
+                let block = self.queued.remove(idx).block?;
                 let start = self.arena.len();
                 write_user_message(&mut self.arena, std::iter::once(block.as_slice()));
                 self.push_known(start..self.arena.len(), Speaker::User, false);
             }
-            b"admit" if matches!(self.phase, Phase::Ready) => self.admit(value, inner.clone())?,
-            b"splice" if matches!(self.phase, Phase::Ready) && self.queued.is_empty() => {
-                self.splice(value, inner.clone())?;
+            b"admit" if ready => {
+                let admit = fields(value, inner.clone())?;
+                let [(b"input", input), (b"before", before), (b"after", after)] = admit.as_slice()
+                else {
+                    return None;
+                };
+                let idx: usize = parse_num(value, input.clone())?;
+                if idx >= self.queued.len() {
+                    return None;
+                }
+                let before = elements(value, before.clone())?;
+                let after = elements(value, after.clone())?;
+                let block = self.queued.remove(idx).block?;
+                let mut msg = Vec::new();
+                write_user_message(
+                    &mut msg,
+                    before
+                        .into_iter()
+                        .map(|r| &value[r])
+                        .chain(std::iter::once(block.as_slice()))
+                        .chain(after.into_iter().map(|r| &value[r])),
+                );
+                self.push(&msg)?;
+            }
+            b"splice" if ready && self.queued.is_empty() => {
+                let splice = fields(value, inner.clone())?;
+                if splice
+                    .iter()
+                    .any(|(k, _)| !matches!(*k, b"from" | b"to" | b"messages"))
+                {
+                    return None;
+                }
+                let from: usize = parse_num(value, field(&splice, "from")?)?;
+                let to: usize = parse_num(value, field(&splice, "to")?)?;
+                if from > to || to > self.messages.len() {
+                    return None;
+                }
+                let msgs = elements(value, field(&splice, "messages")?)?;
+                let tail = self.messages.split_off(to);
+                let speakers = self.speakers.split_off(to);
+                self.messages.truncate(from);
+                self.speakers.truncate(from);
+                for range in msgs {
+                    self.push(&value[range])?;
+                }
+                self.messages.extend(tail);
+                self.speakers.extend(speakers);
             }
             b"carried" => {
-                let carried = fields(value, inner.clone())?;
-                if !container_free(value, &carried) {
+                if present(value, &fields(value, inner.clone())?, "container") {
                     return None;
                 }
             }
-            tag if IGNORED_DECISIONS
-                .iter()
-                .any(|known| known.as_bytes() == tag)
+            tag if IGNORED_DECISIONS.iter().any(|k| k.as_bytes() == tag)
                 && !crate::sim::mutated(crate::sim::Mutation::SplicedHarnessDeclined) => {}
             _ => return None,
         }
         Some(())
-    }
-
-    /// Replaces messages `from..to` with the decision's messages, as the
-    /// fold does, keeping each later message and its clearable results.
-    fn splice(&mut self, value: &[u8], inner: Range<usize>) -> Option<()> {
-        let splice = fields(value, inner)?;
-        if keys(&splice).any(|key| !matches!(key, b"from" | b"to" | b"messages")) {
-            return None;
-        }
-        let number = |name| -> Option<usize> {
-            std::str::from_utf8(&value[field(&splice, name)?])
-                .ok()?
-                .parse()
-                .ok()
-        };
-        let (from, to) = (number("from")?, number("to")?);
-        if from > to || to > self.messages.len() {
-            return None;
-        }
-        let messages = elements(value, field(&splice, "messages")?)?;
-        let tail = self.messages.split_off(to);
-        let speakers = self.speakers.split_off(to);
-        self.messages.truncate(from);
-        self.speakers.truncate(from);
-        for range in messages {
-            self.push(&value[range])?;
-        }
-        self.messages.extend(tail);
-        self.speakers.extend(speakers);
-        Some(())
-    }
-
-    fn admit(&mut self, value: &[u8], inner: Range<usize>) -> Option<()> {
-        let admit = fields(value, inner)?;
-        let [(b"input", input), (b"before", before), (b"after", after)] = admit.as_slice() else {
-            return None;
-        };
-        let input: usize = std::str::from_utf8(&value[input.clone()])
-            .ok()?
-            .parse()
-            .ok()?;
-        if input >= self.queued.len() {
-            return None;
-        }
-        let before = elements(value, before.clone())?;
-        let after = elements(value, after.clone())?;
-        let block = self.queued.remove(input).block?;
-        let blocks = before
-            .into_iter()
-            .map(|range| &value[range])
-            .chain(std::iter::once(block.as_slice()))
-            .chain(after.into_iter().map(|range| &value[range]));
-        self.push(&user_message(blocks))
     }
 
     fn summary(&mut self, bytes: &[u8]) -> Option<()> {
@@ -632,14 +584,15 @@ impl Log<'_> {
             return None;
         };
         let compacted = fields(bytes, compacted.clone())?;
-        if !container_free(bytes, &compacted) || !container_free(bytes, &response) {
+        if present(bytes, &compacted, "container") || present(bytes, &response, "container") {
             return None;
         }
-        let mut messages = Vec::new();
-        for range in elements(bytes, field(&compacted, "messages")?)? {
-            messages.push(bytes[range].to_vec());
-        }
-        self.summary = Some(messages);
+        self.summary = Some(
+            elements(bytes, field(&compacted, "messages")?)?
+                .into_iter()
+                .map(|r| bytes[r].to_vec())
+                .collect(),
+        );
         Some(())
     }
 
@@ -652,8 +605,8 @@ impl Log<'_> {
         }
         self.messages.clear();
         self.speakers.clear();
-        for message in messages {
-            self.push(&message)?;
+        for msg in messages {
+            self.push(&msg)?;
         }
         Some(())
     }
@@ -665,13 +618,11 @@ impl Log<'_> {
         let (Block::Native(envelope), content) = blocks.split_first()? else {
             return None;
         };
-        let envelope = fields(envelope, 0..envelope.len()).and_then(|fields| {
-            (field(&fields, "role").map(|role| &envelope[role]) == Some(&b"\"assistant\""[..])
-                && container_free(envelope, &fields))
-            .then_some(())
-        })?;
-        let () = envelope;
-        if content.is_empty() {
+        let env = fields(envelope, 0..envelope.len())?;
+        if field(&env, "role").map(|r| &envelope[r]) != Some(&b"\"assistant\""[..])
+            || present(envelope, &env, "container")
+            || content.is_empty()
+        {
             return None;
         }
         let start = self.arena.len();
@@ -736,14 +687,14 @@ impl Log<'_> {
         if *open != call {
             return None;
         }
-        let target = calls.iter_mut().find(|known| known.block == block)?;
+        let target = calls.iter_mut().find(|c| c.block == block)?;
         if target.result.is_some() {
             return None;
         }
         let wire = fields(bytes, 0..bytes.len())?;
-        if keys(&wire).any(|key| {
+        if wire.iter().any(|(k, _)| {
             !matches!(
-                key,
+                *k,
                 b"output" | b"success" | b"structured_result" | b"metadata" | b"process_trace"
             )
         }) {
@@ -764,9 +715,8 @@ impl Log<'_> {
             _ => Some(crate::agent::DIRECT_TOOL_RESULT_TOKEN_LIMIT),
         };
         let raw_output = &bytes[output_range.clone()];
-        let fits_raw = limit.is_none_or(|limit| {
-            (raw_output.len().saturating_sub(2) as u64) <= limit.saturating_mul(4)
-        });
+        let fits_raw = limit
+            .is_none_or(|l| (raw_output.len().saturating_sub(2) as u64) <= l.saturating_mul(4));
         let mut out = Vec::with_capacity(raw_output.len() + target.id.len() + 64);
         out.extend_from_slice(br#"{"type":"tool_result","tool_use_id":"#);
         quoted(&mut out, &target.id)?;
@@ -777,10 +727,9 @@ impl Log<'_> {
             let output = text(bytes, output_range)?;
             let content = match limit {
                 None => output,
-                Some(limit) => {
-                    match crate::agent::bound_tool_result(ToolResultContent::Text(output), limit).0
-                    {
-                        ToolResultContent::Text(text) => text,
+                Some(l) => {
+                    match crate::agent::bound_tool_result(ToolResultContent::Text(output), l).0 {
+                        ToolResultContent::Text(t) => t,
                         ToolResultContent::Blocks(_) => return None,
                     }
                 }
@@ -796,32 +745,24 @@ impl Log<'_> {
         }
         out.push(b'}');
         target.result = Some(out);
-        if calls.iter().any(|call| call.result.is_none()) {
+        if calls.iter().any(|c| c.result.is_none()) {
             return Some(());
         }
         let Phase::Tools { calls, .. } = std::mem::replace(&mut self.phase, Phase::Ready) else {
             return None;
         };
         let start = self.arena.len();
-        self.arena
-            .extend_from_slice(br#"{"role":"user","content":["#);
-        for (index, call) in calls.into_iter().enumerate() {
-            if index > 0 {
-                self.arena.push(b',');
-            }
-            self.arena.extend_from_slice(&call.result?);
-        }
-        self.arena.extend_from_slice(b"]}");
-        let range = start..self.arena.len();
-        self.push_known(range, Speaker::User, false);
+        write_user_message(
+            &mut self.arena,
+            calls.iter().map(|c| c.result.as_deref().unwrap_or(&[])),
+        );
+        self.push_known(start..self.arena.len(), Speaker::User, false);
         Some(())
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "one pass over the live entries")]
 async fn walk(gates: &GateSession, log: &mut Log<'_>) -> Result<Option<()>, String> {
-    let live = gates.live().map_err(|error| format!("{error:?}"))?;
-    for live in live.iter() {
+    for live in gates.live().map_err(dbg_err)?.iter() {
         let entry = &live.entry;
         if log.summary.is_some() {
             match entry {
@@ -851,10 +792,7 @@ async fn walk(gates: &GateSession, log: &mut Log<'_>) -> Result<Option<()>, Stri
                 if matches!(content, Content::Workspace { .. }) {
                     return Ok(None);
                 }
-                let bytes = gates
-                    .bytes(content)
-                    .await
-                    .map_err(|error| format!("{error:?}"))?;
+                let bytes = gates.bytes(content).await.map_err(dbg_err)?;
                 let (turn, value) = unframed_slices(*class, &bytes)?;
                 match class {
                     InputClass::Prompt => log.prompt(turn.to_owned(), value),
@@ -872,31 +810,24 @@ async fn walk(gates: &GateSession, log: &mut Log<'_>) -> Result<Option<()>, Stri
                 if matches!(content, Content::Workspace { .. }) {
                     return Ok(None);
                 }
-                let bytes = gates
-                    .bytes(content)
-                    .await
-                    .map_err(|error| format!("{error:?}"))?;
+                let bytes = gates.bytes(content).await.map_err(dbg_err)?;
                 log.result(*call, *block, &bytes)
             }
             Entry::Value { what, bytes } => match what {
-                ValueKind::Route => String::from_utf8(bytes.clone()).ok().map(|model| {
-                    log.route = Some(model);
-                }),
+                ValueKind::Route => String::from_utf8(bytes.clone())
+                    .ok()
+                    .map(|m| log.route = Some(m)),
                 ValueKind::Time
                 | ValueKind::Id
                 | ValueKind::ContextNotice
                 | ValueKind::TurnCost => Some(()),
             },
-            Entry::Summary(content) => {
-                let bytes = gates
-                    .bytes(content)
-                    .await
-                    .map_err(|error| format!("{error:?}"))?;
-                log.summary(&bytes)
-            }
+            Entry::Summary(content) => log.summary(&gates.bytes(content).await.map_err(dbg_err)?),
             Entry::Seen(_) | Entry::Tools(_) => Some(()),
             Entry::Close(outcome) => (!matches!(outcome, Outcome::Interrupted)).then(|| {
-                log.close();
+                if let Some(turn) = log.open.take() {
+                    log.queued.retain(|q| q.turn != turn);
+                }
                 log.settled = true;
             }),
         };
@@ -915,7 +846,7 @@ pub async fn spliced_session(
 ) -> Result<Resumed, String> {
     spliced_inner(gates, names, turn, prompt)
         .await
-        .map(|(resumed, _)| resumed)
+        .map(|(r, _)| r)
 }
 
 pub async fn spliced_resumable(
@@ -935,12 +866,10 @@ pub async fn spliced(
     turn: &str,
     prompt: &Prompt,
 ) -> Result<Resumed, String> {
-    let gates = GateSession::read(Arc::clone(&store), session, policy)
+    let gates = GateSession::read(store, session, policy)
         .await
-        .map_err(|error| format!("{error:?}"))?;
-    spliced_inner(gates, names, turn, prompt)
-        .await
-        .map(|(resumed, _)| resumed)
+        .map_err(dbg_err)?;
+    spliced_session(gates, names, turn, prompt).await
 }
 
 async fn spliced_inner(
@@ -951,7 +880,7 @@ async fn spliced_inner(
 ) -> Result<(Resumed, GateSession), String> {
     let session_id = gates.session().id().to_owned();
     let store = Arc::clone(gates.store());
-    let live = gates.live().map_err(|error| format!("{error:?}"))?;
+    let live = gates.live().map_err(dbg_err)?;
     if live.seen(&prompt_id(turn)) {
         return Ok((
             Resumed::Declined("the log already holds this prompt"),
@@ -964,11 +893,7 @@ async fn spliced_inner(
             gates,
         ));
     };
-    if !gates
-        .unresolved()
-        .map_err(|error| format!("{error:?}"))?
-        .is_empty()
-    {
+    if !gates.unresolved().map_err(dbg_err)?.is_empty() {
         return Ok((
             Resumed::Declined("the live context holds open effects"),
             gates,
@@ -983,7 +908,7 @@ async fn spliced_inner(
     let body = store
         .template(&digest)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|e| e.to_string())?
         .ok_or("the live template is missing")?;
     let Some(template) = template(&body) else {
         return Ok((Resumed::Declined(SHAPE), gates));
@@ -998,8 +923,8 @@ async fn spliced_inner(
     }
     gates
         .tool_table(&crate::durability::ClaudeExtract::new(names.clone()))
-        .map_err(|error| format!("{error:?}"))?;
-    let entries = gates.live().map_err(|error| format!("{error:?}"))?.len();
+        .map_err(dbg_err)?;
+    let entries = gates.live().map_err(dbg_err)?.len();
     let mut log = Log {
         arena: Vec::with_capacity(entries.saturating_mul(256)),
         messages: Vec::with_capacity(entries / 2 + 4),
@@ -1020,10 +945,8 @@ async fn spliced_inner(
         || !log.queued.is_empty()
         || !matches!(log.phase, Phase::Ready)
         || log.messages.is_empty()
+        || (log.thinking && !template.thinking_kept)
     {
-        return Ok((Resumed::Declined(SHAPE), gates));
-    }
-    if log.thinking && !template.thinking_kept {
         return Ok((Resumed::Declined(SHAPE), gates));
     }
     let resumed = finish_walked_spliced(&template, &mut log, instruction, &session_id)?;
@@ -1038,7 +961,7 @@ fn finalize_spliced_wire(
     mid_conversation_system: bool,
     session_id: &str,
 ) -> Result<Resumed, String> {
-    let body = String::from_utf8(out).map_err(|error| error.to_string())?;
+    let body = String::from_utf8(out).map_err(|e| e.to_string())?;
     let wire = PreparedWire::spliced(
         String::new(),
         SplicedWire {
@@ -1053,13 +976,10 @@ fn finalize_spliced_wire(
             thinking_updates: template.thinking_updates,
         },
     );
-    let mut headers = messages_headers(HeaderMap::new(), &wire, None, session_id, false)
-        .map_err(|error| error.to_string())?;
-    headers
-        .entry("anthropic-version")
-        .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
-    headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok(Resumed::Rendered { body, headers })
+    Ok(Resumed::Rendered {
+        body,
+        headers: wire_headers(&wire, session_id)?,
+    })
 }
 
 #[inline(never)]
@@ -1103,14 +1023,35 @@ fn write_spliced_tail(
 
 #[inline(never)]
 fn spliced_user_id(template: &Template<'_>) -> Result<String, String> {
-    let identity = SubscriptionIdentity {
+    SubscriptionIdentity {
         install_id: template.install.clone(),
         account_uuid: template.account.clone(),
         ..SubscriptionIdentity::default()
-    };
-    identity
-        .api_user_id(&template.profile_session)
-        .map_err(|error| error.to_string())
+    }
+    .api_user_id(&template.profile_session)
+    .map_err(|e| e.to_string())
+}
+
+fn total_tokens_enabled(template: &Template<'_>, route: Option<&str>) -> bool {
+    template.total_tokens_reminder
+        && route.is_none_or(|model| crate::environment::total_tokens_reminder(model, true))
+}
+
+fn write_user_prompt(out: &mut Vec<u8>, instruction: &str) -> Result<(), String> {
+    out.extend_from_slice(br#"{"role":"user","content":[{"type":"text","text":"#);
+    quoted(out, instruction).ok_or("the prompt does not encode")?;
+    out.extend_from_slice(b"}]}");
+    Ok(())
+}
+
+fn write_total_tokens_note(out: &mut Vec<u8>) {
+    out.extend_from_slice(
+        format!(
+            r#"{{"role":"system","content":[{{"type":"text","text":"<total_tokens>{} tokens left</total_tokens>"}}]}}"#,
+            crate::environment::TOKEN_BUDGET
+        )
+        .as_bytes(),
+    );
 }
 
 #[inline(never)]
@@ -1137,9 +1078,8 @@ fn try_fast_spliced(
         template.thinking_kept,
         &mut rendered,
     );
-    let fast_has_system = match direct {
-        Some(has_system) => Some(has_system),
-        None => nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
+    let Some(has_system) = direct.or_else(|| {
+        nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
             Some(snapshot),
             Vec::new(),
             |_| {
@@ -1155,16 +1095,14 @@ fn try_fast_spliced(
             folded
                 .state()
                 .render_spliced(template.thinking_kept, &mut rendered)
-        }),
-    };
-    let Some(has_system) = fast_has_system else {
+        })
+    }) else {
         return Ok(None);
     };
     let route = route_bytes
         .as_deref()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok());
-    let total_tokens = template.total_tokens_reminder
-        && route.is_none_or(|model| crate::environment::total_tokens_reminder(model, true));
+        .and_then(|b| std::str::from_utf8(b).ok());
+    let total_tokens = total_tokens_enabled(template, route);
     let user_id = spliced_user_id(template)?;
     let size = template.head.len()
         + template.system.map_or(0, <[u8]>::len)
@@ -1177,17 +1115,11 @@ fn try_fast_spliced(
     write_spliced_head(&mut out, template, route)?;
     out.extend_from_slice(b",\"messages\":[");
     out.extend_from_slice(&rendered);
-    out.extend_from_slice(br#",{"role":"user","content":[{"type":"text","text":"#);
-    quoted(&mut out, instruction).ok_or("the prompt does not encode")?;
-    out.extend_from_slice(b"}]}");
+    out.push(b',');
+    write_user_prompt(&mut out, instruction)?;
     if total_tokens {
-        out.extend_from_slice(
-            format!(
-                r#",{{"role":"system","content":[{{"type":"text","text":"<total_tokens>{} tokens left</total_tokens>"}}]}}"#,
-                crate::environment::TOKEN_BUDGET
-            )
-            .as_bytes(),
-        );
+        out.push(b',');
+        write_total_tokens_note(&mut out);
     }
     write_spliced_tail(&mut out, template.tools.as_deref(), &user_id)?;
     finalize_spliced_wire(
@@ -1217,37 +1149,20 @@ fn finish_walked_spliced(
     let size = template.head.len()
         + template.system.map_or(0, <[u8]>::len)
         + tools_bytes.map_or(0, <[u8]>::len)
-        + log
-            .messages
-            .iter()
-            .map(|message| message.len() + 1)
-            .sum::<usize>()
+        + log.messages.iter().map(|m| m.len() + 1).sum::<usize>()
         + instruction.len()
         + user_id.len()
         + 256;
     let mut out = Vec::with_capacity(size);
     write_spliced_head(&mut out, template, log.route.as_deref())?;
-    let total_tokens = template.total_tokens_reminder
-        && log
-            .route
-            .as_deref()
-            .is_none_or(|model| crate::environment::total_tokens_reminder(model, true));
+    let total_tokens = total_tokens_enabled(template, log.route.as_deref());
     if !crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped) {
         let start = log.arena.len();
-        log.arena
-            .extend_from_slice(br#"{"role":"user","content":[{"type":"text","text":"#);
-        quoted(&mut log.arena, instruction).ok_or("the prompt does not encode")?;
-        log.arena.extend_from_slice(b"}]}");
+        write_user_prompt(&mut log.arena, instruction)?;
         log.push_known(start..log.arena.len(), Speaker::User, false);
         if total_tokens {
             let start = log.arena.len();
-            log.arena.extend_from_slice(
-                format!(
-                    r#"{{"role":"system","content":[{{"type":"text","text":"<total_tokens>{} tokens left</total_tokens>"}}]}}"#,
-                    crate::environment::TOKEN_BUDGET
-                )
-                .as_bytes(),
-            );
+            write_total_tokens_note(&mut log.arena);
             log.push_known(start..log.arena.len(), Speaker::System, false);
         }
     }

@@ -6,7 +6,27 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-
+fn cap_exec_source(input: &Value, cap_source: impl FnOnce(&str) -> Cap<String>) -> Cap<Value> {
+    let (Some(object), Some(code)) = (input.as_object(), input.get("code").and_then(Value::as_str))
+    else {
+        return Cap::Unchanged;
+    };
+    match cap_source(code) {
+        Cap::Capped {
+            input: code,
+            notice,
+        } => {
+            let mut object = object.clone();
+            object.insert("code".into(), code.into());
+            Cap::Capped {
+                input: Value::Object(object),
+                notice,
+            }
+        }
+        Cap::Expired(text) => Cap::Expired(text),
+        Cap::Unchanged => Cap::Unchanged,
+    }
+}
 pub(crate) fn cap(deadline: Deadline, name: &str, input: &Value) -> Cap<Value> {
     match name {
         "Bash" => deadline.cap("timeout", input),
@@ -14,64 +34,20 @@ pub(crate) fn cap(deadline: Deadline, name: &str, input: &Value) -> Cap<Value> {
         "exec" if input.get("yield_time_ms").and_then(Value::as_f64).is_some() => {
             deadline.cap("yield_time_ms", input)
         }
-        "exec" => {
-            let (Some(object), Some(code)) =
-                (input.as_object(), input.get("code").and_then(Value::as_str))
-            else {
-                return Cap::Unchanged;
-            };
-            match deadline.cap_source(code) {
-                Cap::Capped {
-                    input: code,
-                    notice,
-                } => {
-                    let mut object = object.clone();
-                    object.insert("code".into(), code.into());
-                    Cap::Capped {
-                        input: Value::Object(object),
-                        notice,
-                    }
-                }
-                Cap::Expired(text) => Cap::Expired(text),
-                Cap::Unchanged => Cap::Unchanged,
-            }
-        }
+        "exec" => cap_exec_source(input, |code| deadline.cap_source(code)),
         _ => Cap::Unchanged,
     }
 }
-
 pub(crate) fn share(deadline: Deadline, percent: u8, name: &str, input: &Value) -> Cap<Value> {
     match name {
         "wait" => deadline.cap_share(percent, "yield_time_ms", input),
         "exec" if input.get("yield_time_ms").and_then(Value::as_f64).is_some() => {
             deadline.cap_share(percent, "yield_time_ms", input)
         }
-        "exec" => {
-            let (Some(object), Some(code)) =
-                (input.as_object(), input.get("code").and_then(Value::as_str))
-            else {
-                return Cap::Unchanged;
-            };
-            match deadline.cap_source_share(percent, code) {
-                Cap::Capped {
-                    input: code,
-                    notice,
-                } => {
-                    let mut object = object.clone();
-                    object.insert("code".into(), code.into());
-                    Cap::Capped {
-                        input: Value::Object(object),
-                        notice,
-                    }
-                }
-                Cap::Expired(text) => Cap::Expired(text),
-                Cap::Unchanged => Cap::Unchanged,
-            }
-        }
+        "exec" => cap_exec_source(input, |code| deadline.cap_source_share(percent, code)),
         _ => Cap::Unchanged,
     }
 }
-
 pub(crate) fn append(content: &mut ToolResultContent, notice: &str) {
     match content {
         ToolResultContent::Text(text) => {
@@ -79,11 +55,10 @@ pub(crate) fn append(content: &mut ToolResultContent, notice: &str) {
             text.push_str(notice);
         }
         ToolResultContent::Blocks(blocks) => {
-            blocks.push(serde_json::json!({"type": "text", "text": notice}));
+            blocks.push(serde_json::json!({"type": "text", "text": notice}))
         }
     }
 }
-
 pub(crate) fn floor(floor: Duration, name: &str, input: &Value) -> Option<Value> {
     let ms = u64::try_from(floor.as_millis()).unwrap_or(u64::MAX);
     let below = |value: Option<&Value>| {
@@ -93,34 +68,26 @@ pub(crate) fn floor(floor: Duration, name: &str, input: &Value) -> Option<Value>
     };
     let mut object = input.as_object()?.clone();
     match name {
-        "wait" => {
-            if object.get("terminate").and_then(Value::as_bool) == Some(true)
-                || !below(object.get("yield_time_ms"))
-            {
-                return None;
-            }
-            object.insert("yield_time_ms".into(), ms.into());
+        "wait" if object.get("terminate").and_then(Value::as_bool) != Some(true) => {
+            below(object.get("yield_time_ms"))
+                .then(|| object.insert("yield_time_ms".into(), ms.into()))?;
         }
         "exec"
             if object
                 .get("yield_time_ms")
                 .is_some_and(|value| !value.is_null()) =>
         {
-            if !below(object.get("yield_time_ms")) {
-                return None;
-            }
-            object.insert("yield_time_ms".into(), ms.into());
+            below(object.get("yield_time_ms"))
+                .then(|| object.insert("yield_time_ms".into(), ms.into()))?;
         }
         "exec" => {
-            let code = object.get("code").and_then(Value::as_str)?;
-            let code = floor_source(code, floor, ms)?;
+            let code = floor_source(object.get("code").and_then(Value::as_str)?, floor, ms)?;
             object.insert("code".into(), code.into());
         }
         _ => return None,
     }
     Some(Value::Object(object))
 }
-
 fn floor_source(code: &str, floor: Duration, ms: u64) -> Option<String> {
     let (first, rest) = code.split_once('\n').unwrap_or((code, ""));
     if let Some(pragma) = first.trim_start().strip_prefix(EXEC_PRAGMA_PREFIX)
@@ -141,12 +108,10 @@ fn floor_source(code: &str, floor: Duration, ms: u64) -> Option<String> {
         Cow::Borrowed(_) => None,
     }
 }
-
 pub(crate) struct Stall {
     every_ms: u64,
     waited_ms: AtomicU64,
 }
-
 impl Stall {
     pub(crate) fn new(every: Duration) -> Self {
         Self {
@@ -154,7 +119,6 @@ impl Stall {
             waited_ms: AtomicU64::new(0),
         }
     }
-
     pub(crate) fn add(&self, elapsed_ms: u64, deadline: Option<Deadline>) -> Option<String> {
         let before = self.waited_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
         let after = before.saturating_add(elapsed_ms);
@@ -162,7 +126,6 @@ impl Stall {
             .then(|| stall_notice(Duration::from_millis(after), deadline))
     }
 }
-
 pub(crate) fn stall_notice(waited: Duration, deadline: Option<Deadline>) -> String {
     let minutes = waited.as_secs() / 60;
     let time = deadline.map_or_else(String::new, |deadline| {

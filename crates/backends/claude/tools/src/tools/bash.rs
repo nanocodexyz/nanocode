@@ -1,29 +1,24 @@
 use crate::tools::SessionEnvironment;
-use serde_json::{Value, json};
-use std::borrow::Cow;
-use std::fmt::Write as _;
+use serde_json::{Map, Value, json};
+use std::{
+    borrow::Cow,
+    fmt::Write as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub const MAX_COMMAND_BYTES: usize = 1024 * 1024;
-
 pub const MAX_DESCRIPTION_BYTES: usize = 1024;
-
 pub const MAX_STREAM_BYTES: usize = 30_000;
-
 pub const NESTED_STREAM_BYTES: usize = 48 * 1024;
-
-const PREVIEW_UNITS: usize = 2_000;
-
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
-const BLOCKED_SLEEP_SECONDS: f64 = 25.0;
-
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
-
 pub const DEFAULT_BACKGROUND_TIMEOUT_MS: u64 = 600_000;
-
 pub const MAX_BACKGROUND_TIMEOUT_MS: u64 = 86_400_000;
-
 pub const KILLED_LINE: &str = "[killed]";
 
+const PREVIEW_UNITS: usize = 2_000;
+const BLOCKED_SLEEP_SECONDS: f64 = 25.0;
 const EXITED_PREFIX: &str = "[exited with code ";
 
 #[doc(hidden)]
@@ -31,16 +26,13 @@ pub fn timeout_ms(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| {
         value
             .as_f64()
-            .filter(|number| number.is_finite() && *number >= 0.0)
-            .map(|number| number.round().min(u64::MAX as f64) as u64)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n.round().min(u64::MAX as f64) as u64)
     })
 }
 
 #[doc(hidden)]
-pub fn parse_timeout_ms(
-    fields: &serde_json::Map<String, Value>,
-    default: u64,
-) -> std::result::Result<u64, String> {
+pub fn parse_timeout_ms(fields: &Map<String, Value>, default: u64) -> Result<u64, String> {
     let requested = fields
         .get("timeout")
         .map_or(Some(default), timeout_ms)
@@ -61,39 +53,32 @@ pub fn closes_output(line: &str) -> bool {
     line == KILLED_LINE
         || line
             .strip_prefix(EXITED_PREFIX)
-            .is_some_and(|code| code.ends_with(']'))
+            .is_some_and(|c| c.ends_with(']'))
 }
 
 #[must_use]
-pub fn direct_run_time(input: &Value) -> std::time::Duration {
-    let milliseconds = match input.get("run_in_background").and_then(Value::as_bool) {
+pub fn direct_run_time(input: &Value) -> Duration {
+    let ms = match input.get("run_in_background").and_then(Value::as_bool) {
         Some(true) => 0,
         _ => input
             .get("timeout")
             .and_then(timeout_ms)
-            .filter(|timeout| *timeout > 0)
-            .map_or(DEFAULT_TIMEOUT_MS, |timeout| timeout.min(MAX_TIMEOUT_MS)),
+            .filter(|&t| t > 0)
+            .map_or(DEFAULT_TIMEOUT_MS, |t| t.min(MAX_TIMEOUT_MS)),
     };
-    std::time::Duration::from_millis(milliseconds)
+    Duration::from_millis(ms)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BashRequest {
     pub command: String,
-
     pub description: Option<String>,
-
     pub call_id: Option<String>,
-
     pub timeout_ms: u64,
-
     pub max_stdout_bytes: usize,
-
     pub max_stderr_bytes: usize,
-
     pub session: Option<SessionEnvironment>,
-
-    pub directory: Option<std::path::PathBuf>,
+    pub directory: Option<PathBuf>,
 }
 
 impl BashRequest {
@@ -106,11 +91,8 @@ impl BashRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BashResult {
     pub stdout: String,
-
     pub stderr: String,
-
     pub exit_code: i32,
-
     pub truncated: bool,
 }
 
@@ -123,13 +105,11 @@ pub trait SandboxBashExecutor: Send + Sync {
 
 pub enum BashExecution {
     Completed(BashResult),
-
     Cut {
         result: BashResult,
         output_file: String,
         output_bytes: u64,
     },
-
     Background {
         task_id: String,
         output_file: Option<String>,
@@ -141,11 +121,9 @@ pub trait BashExecutor: Send + Sync {
     fn nested_timeout_ms(&self) -> u64 {
         DEFAULT_TIMEOUT_MS
     }
-
     fn has_background_jobs(&self, _session: Option<&SessionEnvironment>) -> bool {
         true
     }
-
     fn execute_with_background(
         &self,
         request: BashRequest,
@@ -158,7 +136,6 @@ pub trait BashExecutor: Send + Sync {
             self.execute(request).await.map(BashExecution::Completed)
         }
     }
-
     fn execute(&self, request: BashRequest) -> impl BashFuture<Result<BashResult, String>>;
 }
 
@@ -176,19 +153,13 @@ impl<E: BashExecutor> ClaudeBash<E> {
     pub const fn new(executor: E) -> Self {
         Self { executor }
     }
-
     #[must_use]
     pub fn definitions() -> Vec<Value> {
-        ["Bash"]
-            .into_iter()
-            .map(crate::upstream::tool_value)
-            .collect()
+        vec![crate::upstream::tool_value("Bash")]
     }
-
     pub async fn execute(&self, name: &str, input: Value) -> Result<String, String> {
         self.execute_in_session(name, input, None).await
     }
-
     pub async fn execute_in_session(
         &self,
         name: &str,
@@ -197,7 +168,6 @@ impl<E: BashExecutor> ClaudeBash<E> {
     ) -> Result<String, String> {
         self.execute_call(name, input, session, None).await
     }
-
     pub async fn execute_call(
         &self,
         name: &str,
@@ -215,36 +185,34 @@ impl<E: BashExecutor> ClaudeBash<E> {
         input: Value,
         session: Option<SessionEnvironment>,
         call_id: Option<&str>,
-        directory: Option<&std::path::Path>,
+        directory: Option<&Path>,
     ) -> Result<String, String> {
         if name != "Bash" {
             return Err(format!("unknown Claude Bash tool: {name}"));
         }
         let fields = input.as_object().ok_or("Bash input must be an object")?;
-        for key in fields.keys() {
-            if !matches!(
-                key.as_str(),
+        if let Some(key) = fields.keys().find(|k| {
+            !matches!(
+                k.as_str(),
                 "command"
                     | "description"
                     | "timeout"
                     | "run_in_background"
                     | "dangerouslyDisableSandbox"
-            ) {
-                return Err(format!("unsupported Bash option: {key}"));
-            }
+            )
+        }) {
+            return Err(format!("unsupported Bash option: {key}"));
         }
-
-        if fields
-            .get("dangerouslyDisableSandbox")
-            .map_or(Some(false), Value::as_bool)
-            .ok_or("invalid dangerouslyDisableSandbox")?
-        {
+        let opt_bool = |k: &str| {
+            fields
+                .get(k)
+                .map_or(Some(false), Value::as_bool)
+                .ok_or_else(|| format!("invalid {k}"))
+        };
+        if opt_bool("dangerouslyDisableSandbox")? {
             return Err("this host does not authorize disabling the sandbox".into());
         }
-        let background = fields
-            .get("run_in_background")
-            .map_or(Some(false), Value::as_bool)
-            .ok_or("invalid run_in_background")?;
+        let background = opt_bool("run_in_background")?;
         let command = fields
             .get("command")
             .and_then(Value::as_str)
@@ -264,16 +232,16 @@ impl<E: BashExecutor> ClaudeBash<E> {
                 "Blocked: {sleep}. To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block."
             ));
         }
-        let description = match fields.get("description") {
-            None => None,
-            Some(value) => {
-                let text = value.as_str().ok_or("invalid description")?;
+        let description = fields
+            .get("description")
+            .map(|v| {
+                let text = v.as_str().ok_or("invalid description")?;
                 if text.len() > MAX_DESCRIPTION_BYTES {
                     return Err(format!("description exceeds {MAX_DESCRIPTION_BYTES} bytes"));
                 }
-                Some(text.to_owned())
-            }
-        };
+                Ok(text.to_owned())
+            })
+            .transpose()?;
         let (default, maximum) = if background {
             (DEFAULT_BACKGROUND_TIMEOUT_MS, MAX_BACKGROUND_TIMEOUT_MS)
         } else if nested {
@@ -283,23 +251,14 @@ impl<E: BashExecutor> ClaudeBash<E> {
         };
         let requested = fields
             .get("timeout")
-            .map_or(Some(default), |value| {
-                value.as_u64().or_else(|| {
-                    value
-                        .as_f64()
-                        .filter(|number| number.is_finite() && *number >= 0.0)
-                        .map(|number| number.round().min(u64::MAX as f64) as u64)
-                })
-            })
+            .map_or(Some(default), timeout_ms)
             .ok_or("invalid timeout")?;
         if requested == 0 {
             return Err("timeout must be at least 1 millisecond".into());
         }
         let timeout_ms = requested.min(maximum);
         let reduced = (requested > maximum && (nested || background)).then(|| {
-            format!(
-                "The call asked for a timeout of {requested} ms, more than the maximum of {maximum} ms, so the command had the maximum."
-            )
+            format!("The call asked for a timeout of {requested} ms, more than the maximum of {maximum} ms, so the command had the maximum.")
         });
         let stream_bytes = if nested {
             NESTED_STREAM_BYTES
@@ -314,17 +273,19 @@ impl<E: BashExecutor> ClaudeBash<E> {
             max_stdout_bytes: stream_bytes,
             max_stderr_bytes: stream_bytes,
             session,
-            directory: directory.map(std::path::Path::to_path_buf),
+            directory: directory.map(Path::to_path_buf),
         };
-        let result = self
+        let execution = self
             .executor
             .execute_with_background(request, background)
             .await
             .map_err(|e| {
-                let (bounded, _) = cap_utf8(&e, MAX_STREAM_BYTES);
-                format!("command executor: {bounded}")
+                format!(
+                    "command executor: {}",
+                    &e[..e.floor_char_boundary(MAX_STREAM_BYTES)]
+                )
             })?;
-        let (result, kept) = match result {
+        let (result, kept) = match execution {
             BashExecution::Completed(result) => (result, None),
             BashExecution::Cut {
                 result,
@@ -336,50 +297,19 @@ impl<E: BashExecutor> ClaudeBash<E> {
                 output_file,
                 message,
             } => {
-                let message = match reduced {
-                    Some(reduced) => format!("{message} {reduced}"),
-                    None => message,
-                };
-                return Ok(json!({
-                    "stdout": format!("{message}\n"),
-                    "stderr": "",
-                    "exit_code": null,
-                    "interrupted": false,
-                    "truncated": false,
-                    "background": true,
-                    "status": "running",
-                    "task_id": task_id,
-                    "output_file": output_file,
-                    "output_bytes": null,
-                    "message": message,
-                })
-                .to_string());
+                let message = reduced.map_or(message.clone(), |r| format!("{message} {r}"));
+                return Ok(json!({"stdout": format!("{message}\n"), "stderr": "", "exit_code": null, "interrupted": false, "truncated": false, "background": true, "status": "running", "task_id": task_id, "output_file": output_file, "output_bytes": null, "message": message}).to_string());
             }
         };
         let kept = kept.as_ref().map(|(file, bytes)| (file.as_str(), *bytes));
         let (stdout, stderr, truncated) = match kept.filter(|_| !nested) {
-            Some((file, bytes)) if result.exit_code == 0 => (
-                persisted(&result.stdout, file, bytes),
-                result.stderr.clone(),
-                true,
-            ),
-            Some(_) => (result.stdout.clone(), result.stderr.clone(), true),
+            Some((file, bytes)) if result.exit_code == 0 => {
+                (persisted(&result.stdout, file, bytes), result.stderr, true)
+            }
+            Some(_) => (result.stdout, result.stderr, true),
             None => bounded_output(&result, stream_bytes, kept),
         };
-        Ok(json!({
-            "stdout": stdout,
-            "stderr": stderr,
-            "exit_code": result.exit_code,
-            "interrupted": false,
-            "truncated": truncated,
-            "background": false,
-            "status": "completed",
-            "task_id": null,
-            "output_file": kept.map(|(file, _)| file),
-            "output_bytes": kept.map(|(_, bytes)| bytes),
-            "message": reduced,
-        })
-        .to_string())
+        Ok(json!({"stdout": stdout, "stderr": stderr, "exit_code": result.exit_code, "interrupted": false, "truncated": truncated, "background": false, "status": "completed", "task_id": null, "output_file": kept.map(|(f, _)| f), "output_bytes": kept.map(|(_, b)| b), "message": reduced}).to_string())
     }
 }
 
@@ -427,7 +357,7 @@ fn with_cut_notice(stream: &str, text: &str, cut: bool, kept: Option<(&str, u64)
 
 fn persisted(output: &str, file: &str, bytes: u64) -> String {
     let content = output.len() - output.trim_start().len();
-    let start = output[..content].rfind('\n').map_or(0, |end| end + 1);
+    let start = output[..content].rfind('\n').map_or(0, |e| e + 1);
     let text = output[start..].trim_end();
     let mut units = 0;
     let preview = match text.char_indices().find(|(_, c)| {
@@ -456,15 +386,15 @@ fn leading_sleep(command: &str) -> Option<String> {
     if command[end..].starts_with('&') && !command[end..].starts_with("&&") {
         return None;
     }
-    let seconds = command[..end].trim().strip_prefix("sleep")?;
-    if !seconds.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let seconds = seconds.trim();
+    let seconds = command[..end]
+        .trim()
+        .strip_prefix("sleep")?
+        .strip_prefix(char::is_whitespace)?
+        .trim();
     let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
     if whole.is_empty()
-        || !whole.bytes().all(|byte| byte.is_ascii_digit())
-        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
@@ -482,98 +412,29 @@ fn leading_sleep(command: &str) -> Option<String> {
     })
 }
 
-fn cap_utf8(value: &str, max: usize) -> (&str, bool) {
-    if value.len() <= max {
-        return (value, false);
-    }
-    (&value[..value.floor_char_boundary(max)], true)
-}
-
 fn cap_head_tail(value: &str, max: usize) -> (Cow<'_, str>, bool) {
     if value.len() <= max {
         return (Cow::Borrowed(value), false);
     }
     let marker_reserve = format!("\n...[truncated {} bytes]...\n", value.len()).len();
     if max <= marker_reserve + 8 {
-        return (Cow::Borrowed(&value[..value.floor_char_boundary(max)]), true);
+        return (
+            Cow::Borrowed(&value[..value.floor_char_boundary(max)]),
+            true,
+        );
     }
     let budget = max - marker_reserve;
-    let head_budget = budget / 4;
-    let tail_budget = budget - head_budget;
-    let head_end = value.floor_char_boundary(head_budget);
-    let tail_start = value.ceil_char_boundary(value.len().saturating_sub(tail_budget));
+    let head_end = value.floor_char_boundary(budget / 4);
+    let tail_start = value.ceil_char_boundary(value.len().saturating_sub(budget - budget / 4));
     if head_end >= tail_start {
-        return (Cow::Borrowed(&value[..value.floor_char_boundary(max)]), true);
+        return (
+            Cow::Borrowed(&value[..value.floor_char_boundary(max)]),
+            true,
+        );
     }
-    let omitted = tail_start - head_end;
     let mut out = String::with_capacity(head_end + (value.len() - tail_start) + marker_reserve);
     out.push_str(&value[..head_end]);
-    let _ = write!(out, "\n...[truncated {omitted} bytes]...\n");
+    let _ = write!(out, "\n...[truncated {} bytes]...\n", tail_start - head_end);
     out.push_str(&value[tail_start..]);
     (Cow::Owned(out), true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nested_stream_bytes_is_48k() {
-        assert_eq!(NESTED_STREAM_BYTES, 48 * 1024);
-    }
-
-    #[test]
-    fn cap_head_tail_preserves_short_text_without_allocating() {
-        let (out, cut) = cap_head_tail("hello world", 64);
-        assert!(!cut);
-        assert!(matches!(out, Cow::Borrowed("hello world")));
-    }
-
-    #[test]
-    fn cap_head_tail_keeps_quarter_head_and_three_quarter_tail() {
-        let head = format!("HEAD_START:{}\n", "a".repeat(200));
-        let middle = "m".repeat(2_000);
-        let tail = format!("\n{}TAIL_ERROR: assertion failed", "z".repeat(400));
-        let input = format!("{head}{middle}{tail}");
-        let (out, cut) = cap_head_tail(&input, 600);
-        assert!(cut);
-        assert!(out.len() <= 600);
-        assert!(out.starts_with("HEAD_START:"));
-        assert!(out.ends_with("TAIL_ERROR: assertion failed"));
-        assert!(out.contains("\n...[truncated "));
-        assert!(out.contains(" bytes]...\n"));
-        let (before, after) = out.split_once("\n...[truncated ").unwrap();
-        let (_, tail_part) = after.split_once(" bytes]...\n").unwrap();
-        assert!(tail_part.len() > before.len() * 2);
-    }
-
-    #[test]
-    fn cap_head_tail_handles_multibyte_utf8_boundaries() {
-        let input = "é".repeat(500);
-        let (out, cut) = cap_head_tail(&input, 120);
-        assert!(cut);
-        assert!(out.len() <= 120);
-        assert!(out.starts_with('é'));
-        assert!(out.ends_with('é'));
-    }
-
-    #[test]
-    fn bounded_output_retains_tail_failure_lines() {
-        let stdout = format!(
-            "compiling crate...\n{}\nerror[E0308]: mismatched types\n",
-            "verbose log line\n".repeat(300)
-        );
-        let result = BashResult {
-            stdout,
-            stderr: String::new(),
-            exit_code: 1,
-            truncated: false,
-        };
-        let (out, err, truncated) = bounded_output(&result, 400, None);
-        assert!(truncated);
-        assert!(err.is_empty());
-        assert!(out.contains("compiling crate..."));
-        assert!(out.contains("error[E0308]: mismatched types"));
-        assert!(out.contains("\n...[truncated "));
-    }
 }

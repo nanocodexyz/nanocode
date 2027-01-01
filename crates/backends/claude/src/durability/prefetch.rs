@@ -24,7 +24,7 @@ impl Drop for Prefetch<'_> {
         self.prefetches.0.update(|prefetching| {
             if prefetching
                 .as_ref()
-                .is_some_and(|prefetching| Arc::ptr_eq(&prefetching.done, done))
+                .is_some_and(|p| Arc::ptr_eq(&p.done, done))
             {
                 *prefetching = None;
             }
@@ -48,11 +48,10 @@ impl Prefetches {
 
     pub async fn settled(&self, id: &str) {
         let any = crate::sim::mutated(crate::sim::Mutation::DemandWaitsAnyPrefetch);
-        let pending = self.0.read(|prefetching| {
-            prefetching
-                .as_ref()
-                .filter(|prefetching| any || prefetching.id == id)
-                .map(|prefetching| Arc::clone(&prefetching.done))
+        let pending = self.0.read(|p| {
+            p.as_ref()
+                .filter(|p| any || p.id == id)
+                .map(|p| Arc::clone(&p.done))
         });
         if let Some(done) = pending {
             done.wait().await;

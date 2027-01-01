@@ -1,22 +1,16 @@
 pub mod anthropic;
-mod api_error;
 pub(crate) mod chat;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod connector;
 #[cfg(not(target_family = "wasm"))]
 pub use connector::connect_async;
 #[cfg(not(target_family = "wasm"))]
-mod crypto;
-#[cfg(not(target_family = "wasm"))]
 pub(crate) mod deflate;
 pub(crate) mod endpoint;
 pub(crate) mod error;
 pub(crate) mod freeform;
 pub(crate) mod gateway;
-
 pub mod host;
-pub(crate) mod idle;
-mod retry_after;
 #[cfg(target_family = "wasm")]
 pub(crate) use host::socket;
 pub(crate) mod http;
@@ -25,10 +19,8 @@ pub(crate) mod platform;
 pub(crate) mod socket;
 pub(crate) mod telemetry;
 mod wire;
-pub(crate) use wire::{
-    BETA_FEATURES_HEADER, EXCLUDE_HEADER, EXCLUDE_STREAM_FIELDS_HEADER, EXCLUDED_FIELDS,
-    EXCLUDED_STREAM_FIELDS, OutgoingRequest, REMOTE_COMPACTION_V2_FEATURE,
-};
+
+pub(crate) use wire::OutgoingRequest;
 
 use std::{fmt, str::FromStr};
 
@@ -41,19 +33,54 @@ pub use chat::{
     ChatGateway, DEFAULT_STALL_TIMEOUT, OPENCODE_GO_API_BASE_URL, OPENCODE_SESSION,
     OPENROUTER_API_BASE_URL,
 };
-#[cfg(not(target_family = "wasm"))]
-pub use crypto::install_default_rustls_crypto_provider;
 pub use endpoint::{ApiFormat, EndpointError, models_endpoint};
-pub use error::{ResponsesError, RetryAdvice};
+pub(crate) use error::RetryReceipt;
+pub use error::{ResponsesError, RetryAdvice, RetryAfter};
 pub use gateway::{GatewayHeader, ResponsesGateway};
 pub use nanocode_http::layer;
-pub use retry_after::RetryAfter;
-pub(crate) use retry_after::RetryReceipt;
+#[cfg(not(target_family = "wasm"))]
+pub use nanocode_tls::install_default_rustls_crypto_provider;
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
 pub use socket::socket_headers_for_sim;
 pub use telemetry::TRANSPORT;
 pub use wire::EncodedRequest;
+
+pub(crate) mod idle {
+    use std::{future::Future, time::Duration};
+
+    pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+    pub(crate) const STALLED: &str = "the stream stalled";
+
+    #[derive(Default)]
+    pub(crate) struct IdleTimer(Option<nanocode_platform::Sleep>);
+
+    impl IdleTimer {
+        pub(crate) async fn within<T>(
+            &mut self,
+            timeout: Duration,
+            read: impl Future<Output = T>,
+        ) -> Option<T> {
+            let deadline = nanocode_platform::now() + timeout;
+            let sleep = self
+                .0
+                .get_or_insert_with(|| nanocode_platform::Sleep::until(deadline));
+            let mut read = std::pin::pin!(read);
+            loop {
+                nanocode_sync::select! {
+                    value = &mut read => return Some(value),
+                    () = &mut *sleep => {
+                        if nanocode_platform::now() >= deadline {
+                            self.0 = None;
+                            return None;
+                        }
+                        sleep.reset(deadline);
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub(crate) enum SendOutcome {
     Sent,
@@ -64,7 +91,6 @@ pub(crate) enum SendOutcome {
 pub enum ResponsesTransport {
     #[default]
     WebSocket,
-
     Https,
 }
 
@@ -80,10 +106,10 @@ impl ResponsesTransport {
 
 impl fmt::Display for ResponsesTransport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::WebSocket => formatter.write_str("websocket"),
-            Self::Https => formatter.write_str("https"),
-        }
+        formatter.write_str(match self {
+            Self::WebSocket => "websocket",
+            Self::Https => "https",
+        })
     }
 }
 
@@ -105,16 +131,15 @@ impl FromStr for ResponsesTransport {
 pub enum ResponsesHistory {
     #[default]
     Incremental,
-
     FullReplay,
 }
 
 impl fmt::Display for ResponsesHistory {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Incremental => formatter.write_str("incremental"),
-            Self::FullReplay => formatter.write_str("full-replay"),
-        }
+        formatter.write_str(match self {
+            Self::Incremental => "incremental",
+            Self::FullReplay => "full-replay",
+        })
     }
 }
 

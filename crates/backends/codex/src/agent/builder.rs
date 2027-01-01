@@ -11,20 +11,15 @@ pub struct CodexBuilder<F = StandardServiceFactory> {
     pub(super) codex: CodexCompatibility,
     pub(super) resume: Option<SessionSnapshot>,
     pub(super) lineage: Option<Lineage>,
-
     pub(super) service_tier_explicit: bool,
     pub(super) reasoning_mode_explicit: bool,
     pub(crate) prompt_cache_retention_explicit: bool,
     pub(crate) prompt_cache_ttl_explicit: bool,
-
     pub(super) session_id_explicit: bool,
     pub(super) factory: F,
 }
 
-impl<F> BuilderBackend for OpenAi<F>
-where
-    F: ResponsesServiceFactory,
-{
+impl<F: ResponsesServiceFactory> BuilderBackend for OpenAi<F> {
     type Builder = CodexBuilder<F>;
 
     fn into_builder(self) -> Self::Builder {
@@ -69,7 +64,7 @@ impl PromptCacheKey {
     pub(super) fn explicit(&self) -> Option<&str> {
         match self {
             Self::Explicit(key) => Some(key),
-            Self::Prefix | Self::PerSession | Self::Default(_) => None,
+            _ => None,
         }
     }
 }
@@ -114,10 +109,7 @@ impl Default for CodexCompatibility {
 impl<F> CodexBuilder<F> {
     #[must_use]
     pub const fn stateless_http(mut self) -> Self {
-        self.config.responses_transport = ResponsesTransport::Https;
-        self.config.responses_history = ResponsesHistory::FullReplay;
-        self.config.store_responses = false;
-        self.config.websocket_warmup = false;
+        apply_stateless_http(&mut self.config);
         self
     }
 
@@ -172,15 +164,11 @@ impl<F> CodexBuilder<F> {
         self.session_id = Some(snapshot.session_id.parse().map_err(|error| {
             NanocodeError::InvalidCheckpoint(format!("invalid child session: {error}"))
         })?);
-
         self.session_id_explicit = false;
         self.resume = snapshot.conversation;
         self.lineage = Some(snapshot.lineage);
         if snapshot.stateless_http {
-            self.config.responses_transport = ResponsesTransport::Https;
-            self.config.responses_history = ResponsesHistory::FullReplay;
-            self.config.store_responses = false;
-            self.config.websocket_warmup = false;
+            self = self.stateless_http();
         }
         Ok(self)
     }
@@ -230,9 +218,12 @@ impl<F> CodexBuilder<F> {
 
     #[must_use]
     pub fn model_instructions(mut self, model: Model, instructions: impl Into<Arc<str>>) -> Self {
-        let configured = &mut self.config.model_system_prompts;
-        configured.retain(|(existing, _)| *existing != model);
-        configured.push((model, instructions.into()));
+        self.config
+            .model_system_prompts
+            .retain(|(existing, _)| *existing != model);
+        self.config
+            .model_system_prompts
+            .push((model, instructions.into()));
         self
     }
 
@@ -633,7 +624,6 @@ where
     if builder.resume.is_none() {
         validate_model_thinking(builder.config.model, builder.config.thinking)?;
         validate_model_reasoning_mode(builder.config.model, builder.config.reasoning_mode)?;
-
         if builder.service_tier_explicit {
             crate::ModelSelection::Codex(builder.config.model)
                 .capabilities(crate::ModelTransport::Native)
@@ -642,12 +632,11 @@ where
     }
     validate(&builder.config, builder.prompt_cache.key.explicit())?;
     validate_execution_environment(builder.codex.context.execution_environment())?;
-    let config = Arc::new(builder.config);
     let factory = builder.factory;
     let service_factory: ServiceFactory =
         Arc::new(move |config| Box::new(ResponsesClient::new(factory.make(config))));
     build_agent(
-        config,
+        Arc::new(builder.config),
         builder.tools,
         builder.workspace,
         builder.session_id,
@@ -660,67 +649,61 @@ where
 }
 
 fn validate_execution_environment(environment: Option<&ExecutionEnvironment>) -> Result<()> {
-    let Some(environment) = environment else {
+    let Some(env) = environment else {
         return Ok(());
     };
-    let current_date = environment.current_date();
-    if current_date.trim().is_empty() {
-        return Err(NanocodeError::InvalidRequest(
-            "execution-environment current date must not be empty".to_owned(),
-        ));
-    }
-    if !is_iso_date(current_date.trim()) {
-        return Err(NanocodeError::InvalidRequest(
-            "execution-environment current date must use YYYY-MM-DD".to_owned(),
-        ));
-    }
-    if environment.timezone.trim().is_empty() {
-        return Err(NanocodeError::InvalidRequest(
-            "execution-environment timezone must not be empty".to_owned(),
-        ));
-    }
-    if environment
-        .project_instructions
-        .as_deref()
-        .is_some_and(|instructions| instructions.trim().is_empty())
-    {
-        return Err(NanocodeError::InvalidRequest(
-            "execution-environment project instructions must not be empty".to_owned(),
-        ));
-    }
-    if environment
-        .working_directory
-        .as_deref()
-        .is_some_and(|directory| directory.trim().is_empty())
-    {
-        return Err(NanocodeError::InvalidRequest(
-            "execution-environment working directory must not be empty".to_owned(),
-        ));
-    }
-    if environment
-        .shell
-        .as_deref()
-        .is_some_and(|shell| shell.trim().is_empty())
-    {
-        return Err(NanocodeError::InvalidRequest(
-            "execution-environment shell must not be empty".to_owned(),
-        ));
+    let current_date = env.current_date();
+    let trimmed_date = current_date.trim();
+    let checks = [
+        (
+            trimmed_date.is_empty(),
+            "execution-environment current date must not be empty",
+        ),
+        (
+            !is_iso_date(trimmed_date),
+            "execution-environment current date must use YYYY-MM-DD",
+        ),
+        (
+            env.timezone.trim().is_empty(),
+            "execution-environment timezone must not be empty",
+        ),
+        (
+            env.project_instructions
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty()),
+            "execution-environment project instructions must not be empty",
+        ),
+        (
+            env.working_directory
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty()),
+            "execution-environment working directory must not be empty",
+        ),
+        (
+            env.shell.as_deref().is_some_and(|s| s.trim().is_empty()),
+            "execution-environment shell must not be empty",
+        ),
+    ];
+    for (failed, message) in checks {
+        if failed {
+            return Err(NanocodeError::InvalidRequest(message.to_owned()));
+        }
     }
     Ok(())
 }
 
 fn is_iso_date(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    let b = value.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return false;
     }
-    let Some(year) = decimal(&bytes[..4]) else {
-        return false;
+    let parse = |slice: &[u8]| {
+        slice.iter().try_fold(0_u32, |acc, &c| {
+            c.is_ascii_digit().then(|| acc * 10 + u32::from(c - b'0'))
+        })
     };
-    let Some(month) = decimal(&bytes[5..7]) else {
-        return false;
-    };
-    let Some(day) = decimal(&bytes[8..]) else {
+    let (Some(year), Some(month), Some(day)) = (parse(&b[..4]), parse(&b[5..7]), parse(&b[8..]))
+    else {
         return false;
     };
     let days = match month {
@@ -731,11 +714,4 @@ fn is_iso_date(value: &str) -> bool {
         _ => return false,
     };
     (1..=days).contains(&day)
-}
-
-fn decimal(bytes: &[u8]) -> Option<u32> {
-    bytes.iter().try_fold(0_u32, |value, byte| {
-        byte.is_ascii_digit()
-            .then(|| value * 10 + u32::from(*byte - b'0'))
-    })
 }

@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, hash::Hash, sync::Arc};
 
 use crate::client::{
     ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, ResponseItem,
-    ResponseItemId, Usage, responses::ResponseHistory,
+    ResponseItemId, ToolDefinition, Usage, responses::ResponseHistory,
+    tools::valid_tool_image_data_url,
 };
 
 use super::compaction;
@@ -16,7 +17,6 @@ pub const fn with_serialization_allowance(tokens: usize) -> usize {
 
 const REQUEST_PREFIX_ID_NAMESPACE: nanocode_platform::Uuid =
     nanocode_platform::Uuid::from_u128(0x3e203f80_1cd8_4938_9588_0990bb023db5);
-
 const SYNTHETIC_OUTPUT_ID_NAMESPACE: nanocode_platform::Uuid =
     nanocode_platform::Uuid::from_u128(0x90d38d3e_6a5b_4d52_bfe2_2f1e634bfac4);
 
@@ -26,55 +26,129 @@ pub struct ContextManager {
     pub(super) last_token_usage: Option<Usage>,
     pub(super) token_usage_is_estimate: bool,
     pub(super) tool_output_token_limit: usize,
-    calls: CallIds,
+    calls: CallIds<Box<str>>,
 }
 
-#[derive(Clone, Default)]
-struct CallIds {
-    function_calls: HashSet<Box<str>>,
-    function_outputs: HashSet<Box<str>>,
-    custom_calls: HashSet<Box<str>>,
-    custom_outputs: HashSet<Box<str>>,
-    tool_search_calls: HashSet<Box<str>>,
-    tool_search_outputs: HashSet<Box<str>>,
-    non_server_tool_search_outputs: HashSet<Box<str>>,
+#[derive(Clone)]
+struct CallIds<S> {
+    function_calls: HashSet<S>,
+    function_outputs: HashSet<S>,
+    custom_calls: HashSet<S>,
+    custom_outputs: HashSet<S>,
+    tool_search_calls: HashSet<S>,
+    tool_search_outputs: HashSet<S>,
+    non_server_tool_search_outputs: HashSet<S>,
 }
 
-use crate::client::tools::valid_tool_image_data_url;
+impl<S> Default for CallIds<S> {
+    fn default() -> Self {
+        Self {
+            function_calls: HashSet::new(),
+            function_outputs: HashSet::new(),
+            custom_calls: HashSet::new(),
+            custom_outputs: HashSet::new(),
+            tool_search_calls: HashSet::new(),
+            tool_search_outputs: HashSet::new(),
+            non_server_tool_search_outputs: HashSet::new(),
+        }
+    }
+}
+
+impl<S: Eq + Hash> CallIds<S> {
+    fn is_balanced(&self) -> bool {
+        self.function_calls == self.function_outputs
+            && self.custom_calls == self.custom_outputs
+            && self.tool_search_calls.is_subset(&self.tool_search_outputs)
+            && self
+                .non_server_tool_search_outputs
+                .is_subset(&self.tool_search_calls)
+    }
+}
+
+impl CallIds<Box<str>> {
+    fn from_items<'a>(items: impl IntoIterator<Item = &'a ResponseItem>) -> Self {
+        let mut calls = Self::default();
+        for item in items {
+            calls.track(item);
+        }
+        calls
+    }
+
+    fn track(&mut self, item: &ResponseItem) {
+        match item {
+            ResponseItem::FunctionCall { call_id, .. }
+            | ResponseItem::LocalShellCall {
+                call_id: Some(call_id),
+                ..
+            } => {
+                self.function_calls.insert(call_id.clone());
+            }
+            ResponseItem::FunctionCallOutput { call_id, .. } => {
+                self.function_outputs.insert(call_id.clone());
+            }
+            ResponseItem::CustomToolCall { call_id, .. } => {
+                self.custom_calls.insert(call_id.clone());
+            }
+            ResponseItem::CustomToolCallOutput {
+                call_id,
+                name: None,
+                ..
+            } => {
+                self.custom_outputs.insert(call_id.clone());
+            }
+            ResponseItem::ToolSearchCall {
+                call_id: Some(call_id),
+                ..
+            } => {
+                self.tool_search_calls.insert(call_id.clone());
+            }
+            ResponseItem::ToolSearchOutput {
+                call_id: Some(call_id),
+                execution,
+                ..
+            } => {
+                self.tool_search_outputs.insert(call_id.clone());
+                if execution.as_ref() != "server" {
+                    self.non_server_tool_search_outputs.insert(call_id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 impl ContextManager {
     #[must_use]
     pub fn new(items: Vec<ResponseItem>) -> Self {
-        let mut context = Self {
+        let mut ctx = Self {
             items: ResponseHistory::default(),
             last_token_usage: None,
             token_usage_is_estimate: false,
             tool_output_token_limit: TOOL_OUTPUT_TOKEN_LIMIT,
             calls: CallIds::default(),
         };
-        context.record_items(items);
-        context
+        ctx.record_items(items);
+        ctx
     }
 
     pub(super) fn resume(items: Vec<ResponseItem>, loaded: Option<ResponseHistory>) -> Self {
-        let mut context = Self::new(Vec::new());
+        let mut ctx = Self::new(Vec::new());
         let len = items.len();
-        let truncated = context.record(items);
+        let truncated = ctx.record(items);
         if let Some(loaded) = loaded
             && !truncated
-            && context.items.len() == len
+            && ctx.items.len() == len
             && loaded.len() == len
         {
-            context.items = loaded;
+            ctx.items = loaded;
         }
-        context
+        ctx
     }
 
     pub(super) fn try_resume_history(loaded: &ResponseHistory) -> Option<Self> {
-        let token_limit = TOOL_OUTPUT_TOKEN_LIMIT;
         let mut calls = CallIds::default();
         for item in loaded {
-            if !is_api_item(item) || item_needs_truncation(item, token_limit) {
+            if !is_api_item(item) || item_needs_truncation(item, TOOL_OUTPUT_TOKEN_LIMIT) {
                 return None;
             }
             if let ResponseItem::CustomToolCallOutput {
@@ -92,7 +166,7 @@ impl ContextManager {
             items: loaded.clone(),
             last_token_usage: None,
             token_usage_is_estimate: false,
-            tool_output_token_limit: token_limit,
+            tool_output_token_limit: TOOL_OUTPUT_TOKEN_LIMIT,
             calls,
         })
     }
@@ -126,23 +200,13 @@ impl ContextManager {
     }
 
     fn record(&mut self, items: impl IntoIterator<Item = ResponseItem>) -> bool {
-        let token_limit = self.tool_output_token_limit;
+        let limit = self.tool_output_token_limit;
         let mut truncated = false;
         for mut item in items.into_iter().filter(is_api_item) {
-            truncated |= truncate_tool_output(&mut item, token_limit);
-            if let ResponseItem::CustomToolCallOutput {
-                call_id,
-                name: Some(_),
-                ..
-            } = &item
-                && !self.items.iter().any(|item| {
-                    matches!(
-                        item,
-                        ResponseItem::CustomToolCall {
-                            call_id: candidate,
-                            ..
-                        } if candidate == call_id
-                    )
+            truncated |= truncate_tool_output(&mut item, limit);
+            if let ResponseItem::CustomToolCallOutput { call_id, name: Some(_), .. } = &item
+                && !self.items.iter().any(|i| {
+                    matches!(i, ResponseItem::CustomToolCall { call_id: c, .. } if c == call_id)
                 })
             {
                 continue;
@@ -166,12 +230,12 @@ impl ContextManager {
     }
 
     pub fn retain_from(&mut self, start: usize, keep: impl Fn(&ResponseItem) -> bool) {
-        let kept = self
+        let kept: Vec<_> = self
             .items
             .iter_from(start)
-            .filter(|item| keep(item))
+            .filter(|i| keep(i))
             .cloned()
-            .collect::<Vec<_>>();
+            .collect();
         if kept.len() == self.items.len() - start {
             return;
         }
@@ -181,7 +245,7 @@ impl ContextManager {
             let removed = self
                 .items
                 .iter_from(start)
-                .filter(|item| !keep(item))
+                .filter(|i| !keep(i))
                 .map(compaction::estimate_item_tokens)
                 .fold(0, u64::saturating_add);
             usage.total_tokens = usage.total_tokens.saturating_sub(removed);
@@ -192,64 +256,25 @@ impl ContextManager {
     pub fn commit_tail(&mut self) {
         self.items.commit_tail();
         if self.calls.is_balanced() {
-            self.calls.clear();
+            self.calls = CallIds::default();
         }
     }
 
     pub(super) fn replace_invalid_tool_images(&mut self) -> usize {
-        let has_invalid = self.items.iter().any(|item| {
-            let (ResponseItem::FunctionCallOutput { output, .. }
-            | ResponseItem::CustomToolCallOutput { output, .. }) = item
-            else {
-                return false;
-            };
-            let FunctionOutputBody::Content(content) = output else {
-                return false;
-            };
-            content.iter().any(|part| match part {
-                FunctionOutputContent::InputImage { image_url, .. } => {
-                    !valid_tool_image_data_url(image_url)
-                        && !image_url.starts_with("nanocode-blob:")
-                }
-                FunctionOutputContent::InputImageFile { file_id, .. } => {
-                    !crate::client::responses::valid_image_file_id(file_id)
-                }
-                _ => false,
-            })
-        });
-        if !has_invalid {
+        if !self.items.iter().any(|i| {
+            output_content(i).is_some_and(|c| c.iter().any(|p| invalid_tool_image_msg(p).is_some()))
+        }) {
             return 0;
         }
         let mut replaced = 0;
         let mut items = self.flattened_items();
         for item in &mut items {
-            let (ResponseItem::FunctionCallOutput { output, .. }
-            | ResponseItem::CustomToolCallOutput { output, .. }) = item
-            else {
-                continue;
-            };
-            let FunctionOutputBody::Content(content) = output else {
-                continue;
-            };
-            for part in content {
-                let invalid = match part {
-                    FunctionOutputContent::InputImage { image_url, .. } => {
-                        !valid_tool_image_data_url(image_url)
-                            && !image_url.starts_with("nanocode-blob:")
+            if let Some(content) = output_content_mut(item) {
+                for part in content {
+                    if let Some(text) = invalid_tool_image_msg(part) {
+                        *part = FunctionOutputContent::InputText { text: text.into() };
+                        replaced += 1;
                     }
-                    FunctionOutputContent::InputImageFile { file_id, .. } => {
-                        !crate::client::responses::valid_image_file_id(file_id)
-                    }
-                    _ => false,
-                };
-                if invalid {
-                    let text = if matches!(part, FunctionOutputContent::InputImageFile { .. }) {
-                        "[image omitted: invalid file ID in restored tool output]"
-                    } else {
-                        "[image omitted: malformed base64 image data in restored tool output]"
-                    };
-                    *part = FunctionOutputContent::InputText { text: text.into() };
-                    replaced += 1;
                 }
             }
         }
@@ -260,68 +285,30 @@ impl ContextManager {
     }
 
     pub fn replace_rejected_images(&mut self) -> usize {
-        let has_images = self.items.iter().any(|item| match item {
-            ResponseItem::Message { content, .. } => content.iter().any(|part| {
-                matches!(
-                    part,
-                    ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. }
-                )
-            }),
-            ResponseItem::FunctionCallOutput {
-                output: FunctionOutputBody::Content(content),
-                ..
-            }
-            | ResponseItem::CustomToolCallOutput {
-                output: FunctionOutputBody::Content(content),
-                ..
-            } => content.iter().any(|part| {
-                matches!(
-                    part,
-                    FunctionOutputContent::InputImage { .. }
-                        | FunctionOutputContent::InputImageFile { .. }
-                )
-            }),
-            _ => false,
-        });
-        if !has_images {
+        const MSG: &str = "[image omitted after the provider rejected its data]";
+        if !self.items.iter().any(|item| match item {
+            ResponseItem::Message { content, .. } => content.iter().any(is_msg_image),
+            _ => output_content(item).is_some_and(|c| c.iter().any(is_out_image)),
+        }) {
             return 0;
         }
         let mut replaced = 0;
         let mut items = self.flattened_items();
         for item in &mut items {
-            match item {
-                ResponseItem::Message { content, .. } => {
-                    for content in content {
-                        if matches!(
-                            content,
-                            ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. }
-                        ) {
-                            *content = ContentItem::input_text(
-                                "[image omitted after the provider rejected its data]",
-                            );
-                            replaced += 1;
-                        }
+            if let ResponseItem::Message { content, .. } = item {
+                for part in content {
+                    if is_msg_image(part) {
+                        *part = ContentItem::input_text(MSG);
+                        replaced += 1;
                     }
                 }
-                ResponseItem::FunctionCallOutput { output, .. }
-                | ResponseItem::CustomToolCallOutput { output, .. } => {
-                    let FunctionOutputBody::Content(content) = output else {
-                        continue;
-                    };
-                    for content in content {
-                        if matches!(
-                            content,
-                            FunctionOutputContent::InputImage { .. }
-                                | FunctionOutputContent::InputImageFile { .. }
-                        ) {
-                            *content = FunctionOutputContent::InputText {
-                                text: "[image omitted after the provider rejected its data]".into(),
-                            };
-                            replaced += 1;
-                        }
+            } else if let Some(content) = output_content_mut(item) {
+                for part in content {
+                    if is_out_image(part) {
+                        *part = FunctionOutputContent::InputText { text: MSG.into() };
+                        replaced += 1;
                     }
                 }
-                _ => {}
             }
         }
         if replaced > 0 {
@@ -331,10 +318,11 @@ impl ContextManager {
     }
 
     pub fn remove_tool_definition(&mut self, definition: &serde_json::Value) -> usize {
-        let has_search_outputs = self.items.iter().any(|item| {
-            matches!(item, ResponseItem::ToolSearchOutput { tools, .. } if !tools.is_empty())
-        });
-        if !has_search_outputs {
+        if !self
+            .items
+            .iter()
+            .any(|i| matches!(i, ResponseItem::ToolSearchOutput { tools, .. } if !tools.is_empty()))
+        {
             return 0;
         }
         let mut removed = 0;
@@ -342,13 +330,13 @@ impl ContextManager {
         for item in &mut items {
             if let ResponseItem::ToolSearchOutput { tools, .. } = item {
                 tools.retain_mut(|tool| {
-                    let mut value = tool.as_value().clone();
+                    let mut v = tool.as_value().clone();
                     let before = removed;
-                    let retain = retain_tool_definition(&mut value, definition, &mut removed);
-                    if retain && removed != before {
-                        *tool = value.into();
+                    let keep = retain_tool_definition(&mut v, definition, &mut removed);
+                    if keep && removed != before {
+                        *tool = v.into();
                     }
-                    retain
+                    keep
                 });
             }
         }
@@ -383,20 +371,35 @@ impl ContextManager {
 
     #[must_use]
     pub fn active_context_tokens(&self, server_reasoning_included: bool) -> u64 {
-        let reported = self
-            .last_token_usage
-            .as_ref()
-            .map_or(0, |usage| usage.total_tokens);
-
+        let reported = self.last_token_usage.as_ref().map_or(0, |u| u.total_tokens);
         if self.token_usage_is_estimate {
             return reported;
         }
-        let local_tail = self.items_after_last_model_generated_tokens();
+        let mut local_tail = 0_u64;
+        let mut saw_model = false;
+        for item in self.items.iter_rev() {
+            if is_model_generated_item(item) {
+                saw_model = true;
+                break;
+            }
+            local_tail = local_tail.saturating_add(compaction::estimate_item_tokens(item));
+        }
+        if !saw_model {
+            local_tail = 0;
+        }
         if server_reasoning_included {
             reported.saturating_add(local_tail)
         } else {
+            let reasoning = self
+                .items
+                .iter_rev()
+                .position(is_user_turn_boundary)
+                .map_or(0, |after| {
+                    self.items
+                        .reasoning_tokens_before(self.items.len() - 1 - after)
+                });
             reported
-                .saturating_add(self.non_last_reasoning_tokens())
+                .saturating_add(reasoning)
                 .saturating_add(local_tail)
         }
     }
@@ -407,13 +410,11 @@ impl ContextManager {
     }
 
     pub(crate) fn prompt_items_with_repair(&self) -> (ResponseHistory, bool) {
-        let needs_repair = !self.calls.is_balanced();
-        if !needs_repair {
+        if self.calls.is_balanced() {
             return (self.items.clone(), false);
         }
-
         let calls = CallIds::from_items(self.items.iter());
-        let mut repaired = Vec::with_capacity(self.items.len() + 2);
+        let mut out = Vec::with_capacity(self.items.len() + 2);
         for item in &self.items {
             match item {
                 ResponseItem::FunctionCall { id, call_id, .. }
@@ -422,26 +423,26 @@ impl ContextManager {
                     call_id: Some(call_id),
                     ..
                 } => {
-                    repaired.push(item.clone());
+                    out.push(item.clone());
                     if !calls.function_outputs.contains(call_id.as_ref()) {
-                        let mut output = ResponseItem::function_call_output(
+                        let mut o = ResponseItem::function_call_output(
                             call_id.to_string(),
                             FunctionOutputBody::Text("aborted".into()),
                         );
-                        output.set_id(synthetic_output_id("fco", id.as_ref()));
-                        repaired.push(output);
+                        o.set_id(synthetic_output_id("fco", id.as_ref()));
+                        out.push(o);
                     }
                 }
                 ResponseItem::CustomToolCall { id, call_id, .. } => {
-                    repaired.push(item.clone());
+                    out.push(item.clone());
                     if !calls.custom_outputs.contains(call_id.as_ref()) {
-                        let mut output = ResponseItem::custom_tool_output(
+                        let mut o = ResponseItem::custom_tool_output(
                             call_id.to_string(),
                             None,
                             FunctionOutputBody::Text("aborted".into()),
                         );
-                        output.set_id(synthetic_output_id("ctco", id.as_ref()));
-                        repaired.push(output);
+                        o.set_id(synthetic_output_id("ctco", id.as_ref()));
+                        out.push(o);
                     }
                 }
                 ResponseItem::FunctionCallOutput { call_id, .. }
@@ -453,9 +454,9 @@ impl ContextManager {
                     call_id: Some(call_id),
                     ..
                 } => {
-                    repaired.push(item.clone());
+                    out.push(item.clone());
                     if !calls.tool_search_outputs.contains(call_id.as_ref()) {
-                        repaired.push(ResponseItem::ToolSearchOutput {
+                        out.push(ResponseItem::ToolSearchOutput {
                             id: synthetic_output_id("tso", id.as_ref()),
                             call_id: Some(call_id.clone()),
                             status: "completed".into(),
@@ -471,119 +472,87 @@ impl ContextManager {
                     ..
                 } if execution.as_ref() != "server"
                     && !calls.tool_search_calls.contains(call_id.as_ref()) => {}
-                _ => repaired.push(item.clone()),
+                _ => out.push(item.clone()),
             }
         }
-        (ResponseHistory::new(repaired), true)
+        (ResponseHistory::new(out), true)
     }
 
     pub(crate) fn adopt_prompt_items(&mut self, items: ResponseHistory) {
         if self.token_usage_is_estimate
             && let Some(usage) = &mut self.last_token_usage
         {
-            let before = self
-                .items
-                .iter()
-                .map(compaction::estimate_item_tokens)
-                .fold(0, u64::saturating_add);
-            let after = items
-                .iter()
-                .map(compaction::estimate_item_tokens)
-                .fold(0, u64::saturating_add);
-
+            let sum = |h: &ResponseHistory| {
+                h.iter()
+                    .map(compaction::estimate_item_tokens)
+                    .fold(0, u64::saturating_add)
+            };
             usage.total_tokens = usage
                 .total_tokens
-                .saturating_sub(before)
-                .saturating_add(after);
+                .saturating_sub(sum(&self.items))
+                .saturating_add(sum(&items));
         }
         self.items = items;
         self.calls = CallIds::from_items(self.items.iter());
     }
+}
 
-    fn items_after_last_model_generated_tokens(&self) -> u64 {
-        let mut tokens = 0_u64;
-        for item in self.items.iter_rev() {
-            if is_model_generated_item(item) {
-                return tokens;
-            }
-            tokens = tokens.saturating_add(compaction::estimate_item_tokens(item));
+fn output_content(item: &ResponseItem) -> Option<&[FunctionOutputContent]> {
+    match item {
+        ResponseItem::FunctionCallOutput {
+            output: FunctionOutputBody::Content(c),
+            ..
         }
-        0
-    }
-
-    fn non_last_reasoning_tokens(&self) -> u64 {
-        let Some(after) = self.items.iter_rev().position(is_user_turn_boundary) else {
-            return 0;
-        };
-        self.items
-            .reasoning_tokens_before(self.items.len() - 1 - after)
+        | ResponseItem::CustomToolCallOutput {
+            output: FunctionOutputBody::Content(c),
+            ..
+        } => Some(c),
+        _ => None,
     }
 }
 
-impl CallIds {
-    fn from_items<'a>(items: impl IntoIterator<Item = &'a ResponseItem>) -> Self {
-        let mut calls = Self::default();
-        for item in items {
-            calls.track(item);
+fn output_content_mut(item: &mut ResponseItem) -> Option<&mut Vec<FunctionOutputContent>> {
+    match item {
+        ResponseItem::FunctionCallOutput {
+            output: FunctionOutputBody::Content(c),
+            ..
         }
-        calls
+        | ResponseItem::CustomToolCallOutput {
+            output: FunctionOutputBody::Content(c),
+            ..
+        } => Some(c),
+        _ => None,
     }
+}
 
-    fn is_balanced(&self) -> bool {
-        self.function_calls == self.function_outputs
-            && self.custom_calls == self.custom_outputs
-            && self.tool_search_calls.is_subset(&self.tool_search_outputs)
-            && self
-                .non_server_tool_search_outputs
-                .is_subset(&self.tool_search_calls)
-    }
+fn is_msg_image(part: &ContentItem) -> bool {
+    matches!(
+        part,
+        ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. }
+    )
+}
 
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
+fn is_out_image(part: &FunctionOutputContent) -> bool {
+    matches!(
+        part,
+        FunctionOutputContent::InputImage { .. } | FunctionOutputContent::InputImageFile { .. }
+    )
+}
 
-    fn track(&mut self, item: &ResponseItem) {
-        match item {
-            ResponseItem::FunctionCall { call_id, .. }
-            | ResponseItem::LocalShellCall {
-                call_id: Some(call_id),
-                ..
-            } => {
-                self.function_calls.insert(call_id.clone());
-            }
-            ResponseItem::FunctionCallOutput { call_id, .. } => {
-                self.function_outputs.insert(call_id.clone());
-            }
-            ResponseItem::CustomToolCall { call_id, .. } => {
-                self.custom_calls.insert(call_id.clone());
-            }
-            ResponseItem::CustomToolCallOutput {
-                call_id,
-                name: None,
-                ..
-            } => {
-                self.custom_outputs.insert(call_id.clone());
-            }
-
-            ResponseItem::CustomToolCallOutput { .. } => {}
-            ResponseItem::ToolSearchCall {
-                call_id: Some(call_id),
-                ..
-            } => {
-                self.tool_search_calls.insert(call_id.clone());
-            }
-            ResponseItem::ToolSearchOutput {
-                call_id: Some(call_id),
-                execution,
-                ..
-            } => {
-                self.tool_search_outputs.insert(call_id.clone());
-                if execution.as_ref() != "server" {
-                    self.non_server_tool_search_outputs.insert(call_id.clone());
-                }
-            }
-            _ => {}
+fn invalid_tool_image_msg(part: &FunctionOutputContent) -> Option<&'static str> {
+    match part {
+        FunctionOutputContent::InputImage { image_url, .. }
+            if !valid_tool_image_data_url(image_url)
+                && !image_url.starts_with("nanocode-blob:") =>
+        {
+            Some("[image omitted: malformed base64 image data in restored tool output]")
         }
+        FunctionOutputContent::InputImageFile { file_id, .. }
+            if !crate::client::responses::valid_image_file_id(file_id) =>
+        {
+            Some("[image omitted: invalid file ID in restored tool output]")
+        }
+        _ => None,
     }
 }
 
@@ -597,30 +566,36 @@ pub fn assign_missing_response_item_id(item: &mut ResponseItem) {
     if item.id().is_some_and(|id| !id.is_empty()) {
         return;
     }
-    let Some(prefix) = item.id_prefix() else {
-        return;
-    };
-    item.set_id(Some(new_response_item_id(prefix)));
+    if let Some(prefix) = item.id_prefix() {
+        item.set_id(Some(ResponseItemId::with_suffix(
+            prefix,
+            nanocode_platform::uuid_v7(),
+        )));
+    }
 }
 
 struct RequestPrefix {
     cache_lineage: Box<str>,
-    items: std::sync::Arc<[ResponseItem]>,
+    items: Arc<[ResponseItem]>,
 }
 
 pub fn responses_lite_request_prefix(
     cache_lineage: &str,
-    tools: Vec<crate::client::ToolDefinition>,
+    tools: Vec<ToolDefinition>,
     instructions: &str,
 ) -> Result<[ResponseItem; 2], serde_json::Error> {
-    build_request_prefix(cache_lineage, tools, instructions)
+    build_request_prefix(
+        cache_lineage,
+        crate::client::responses::canonicalize_tool_definitions(tools),
+        instructions,
+    )
 }
 
 pub fn shared_request_prefix(
     cache_lineage: &str,
-    tools: Vec<crate::client::ToolDefinition>,
+    tools: Vec<ToolDefinition>,
     instructions: &str,
-) -> Result<std::sync::Arc<[ResponseItem]>, serde_json::Error> {
+) -> Result<Arc<[ResponseItem]>, serde_json::Error> {
     static LAST: nanocode_sync::SwapOption<RequestPrefix> =
         nanocode_sync::SwapOption::const_empty();
     let canonicalized = crate::client::responses::tool_schemas_canonicalized();
@@ -631,24 +606,21 @@ pub fn shared_request_prefix(
         && matches!(
             last.items.get(1),
             Some(ResponseItem::Message { content, .. })
-                if matches!(&content[..], [crate::client::ContentItem::InputText { text }] if **text == *instructions)
+                if matches!(&content[..], [ContentItem::InputText { text }] if **text == *instructions)
         )
         && matches!(
             last.items.first(),
-            Some(ResponseItem::AdditionalTools { tools: previous, .. }) if *previous == tools
+            Some(ResponseItem::AdditionalTools { tools: prev, .. }) if *prev == tools
         )
     {
-        return Ok(std::sync::Arc::clone(&last.items));
+        return Ok(Arc::clone(&last.items));
     }
-    let items = std::sync::Arc::<[ResponseItem]>::from(build_request_prefix(
-        cache_lineage,
-        tools,
-        instructions,
-    )?);
+    let items =
+        Arc::<[ResponseItem]>::from(build_request_prefix(cache_lineage, tools, instructions)?);
     if canonicalized {
-        LAST.store(Some(std::sync::Arc::new(RequestPrefix {
+        LAST.store(Some(Arc::new(RequestPrefix {
             cache_lineage: cache_lineage.into(),
-            items: std::sync::Arc::clone(&items),
+            items: Arc::clone(&items),
         })));
     }
     Ok(items)
@@ -656,30 +628,29 @@ pub fn shared_request_prefix(
 
 fn build_request_prefix(
     cache_lineage: &str,
-    tools: Vec<crate::client::ToolDefinition>,
+    tools: Vec<ToolDefinition>,
     instructions: &str,
 ) -> Result<[ResponseItem; 2], serde_json::Error> {
-    let tools = crate::client::responses::canonicalize_tool_definitions(tools);
-    let prefix_namespace =
+    let ns =
         nanocode_platform::Uuid::new_v5(&REQUEST_PREFIX_ID_NAMESPACE, cache_lineage.as_bytes());
-    let tools_id = crate::client::ResponseItemId::with_suffix(
+    let tools_id = ResponseItemId::with_suffix(
         "at",
-        nanocode_platform::Uuid::new_v5(&prefix_namespace, &serde_json::to_vec(&tools)?),
+        nanocode_platform::Uuid::new_v5(&ns, &serde_json::to_vec(&tools)?),
     );
-    let instructions_id = crate::client::ResponseItemId::with_suffix(
+    let instructions_id = ResponseItemId::with_suffix(
         "msg",
-        nanocode_platform::Uuid::new_v5(&prefix_namespace, instructions.as_bytes()),
+        nanocode_platform::Uuid::new_v5(&ns, instructions.as_bytes()),
     );
     let mut tools_item = ResponseItem::additional_tools(tools);
     tools_item.set_id(Some(tools_id));
-    let mut instructions_item = ResponseItem::message(
-        crate::client::MessageRole::Developer,
-        [crate::client::ContentItem::InputText {
+    let mut inst_item = ResponseItem::message(
+        MessageRole::Developer,
+        [ContentItem::InputText {
             text: instructions.into(),
         }],
     );
-    instructions_item.set_id(Some(instructions_id));
-    Ok([tools_item, instructions_item])
+    inst_item.set_id(Some(instructions_id));
+    Ok([tools_item, inst_item])
 }
 
 fn retain_tool_definition(
@@ -697,7 +668,7 @@ fn retain_tool_definition(
             .and_then(serde_json::Value::as_array_mut)
     {
         let before = *removed;
-        children.retain_mut(|child| retain_tool_definition(child, rejected, removed));
+        children.retain_mut(|c| retain_tool_definition(c, rejected, removed));
         if *removed != before && children.is_empty() {
             return false;
         }
@@ -705,17 +676,17 @@ fn retain_tool_definition(
     true
 }
 
-fn new_response_item_id(prefix: &str) -> ResponseItemId {
-    ResponseItemId::with_suffix(prefix, nanocode_platform::uuid_v7())
+fn synthetic_id(prefix: &str, name: &str) -> ResponseItemId {
+    let key = format!("{prefix}:{name}");
+    ResponseItemId::with_suffix(
+        prefix,
+        nanocode_platform::Uuid::new_v5(&SYNTHETIC_OUTPUT_ID_NAMESPACE, key.as_bytes()),
+    )
 }
 
 fn synthetic_output_id(prefix: &str, source_id: Option<&ResponseItemId>) -> Option<ResponseItemId> {
-    let source_id = source_id.filter(|id| !id.is_empty())?;
-    let name = format!("{prefix}:{}", source_id.as_str());
-    Some(ResponseItemId::with_suffix(
-        prefix,
-        nanocode_platform::Uuid::new_v5(&SYNTHETIC_OUTPUT_ID_NAMESPACE, name.as_bytes()),
-    ))
+    let id = source_id.filter(|id| !id.is_empty())?;
+    Some(synthetic_id(prefix, id.as_str()))
 }
 
 #[must_use]
@@ -727,11 +698,7 @@ pub fn folded_item(mut item: ResponseItem, token_limit: usize, name: &str) -> Op
     if !item.id().is_some_and(|id| !id.is_empty())
         && let Some(prefix) = item.id_prefix()
     {
-        let name = format!("{prefix}:{name}");
-        item.set_id(Some(ResponseItemId::with_suffix(
-            prefix,
-            nanocode_platform::Uuid::new_v5(&SYNTHETIC_OUTPUT_ID_NAMESPACE, name.as_bytes()),
-        )));
+        item.set_id(Some(synthetic_id(prefix, name)));
     }
     Some(item)
 }
@@ -744,52 +711,43 @@ pub fn has_well_formed_tool_calls(items: &[ResponseItem]) -> bool {
 pub(super) fn has_well_formed_tool_calls_iter<'a>(
     items: impl IntoIterator<Item = &'a ResponseItem>,
 ) -> bool {
-    let mut function_calls = HashSet::new();
-    let mut function_outputs = HashSet::new();
-    let mut custom_calls = HashSet::new();
-    let mut custom_outputs = HashSet::new();
-    let mut search_calls = HashSet::new();
-    let mut search_outputs = HashSet::new();
-    let mut non_server_search_outputs = HashSet::new();
+    let mut c: CallIds<&'a str> = CallIds::default();
     for item in items {
         let valid = match item {
             ResponseItem::FunctionCall { call_id, .. }
             | ResponseItem::LocalShellCall {
                 call_id: Some(call_id),
                 ..
-            } => function_calls.insert(call_id.as_ref()),
+            } => c.function_calls.insert(call_id.as_ref()),
             ResponseItem::FunctionCallOutput { call_id, .. } => {
-                function_calls.contains(call_id.as_ref())
-                    && function_outputs.insert(call_id.as_ref())
+                c.function_calls.contains(call_id.as_ref())
+                    && c.function_outputs.insert(call_id.as_ref())
             }
-            ResponseItem::CustomToolCall { call_id, .. } => custom_calls.insert(call_id.as_ref()),
+            ResponseItem::CustomToolCall { call_id, .. } => c.custom_calls.insert(call_id.as_ref()),
             ResponseItem::CustomToolCallOutput { call_id, name, .. } => {
-                custom_calls.contains(call_id.as_ref())
-                    && (name.is_some() || custom_outputs.insert(call_id.as_ref()))
+                c.custom_calls.contains(call_id.as_ref())
+                    && (name.is_some() || c.custom_outputs.insert(call_id.as_ref()))
             }
             ResponseItem::ToolSearchCall {
                 call_id: Some(call_id),
                 ..
-            } => search_calls.insert(call_id.as_ref()),
+            } => c.tool_search_calls.insert(call_id.as_ref()),
             ResponseItem::ToolSearchOutput {
                 call_id: Some(call_id),
                 execution,
                 ..
             } => {
-                search_outputs.insert(call_id.as_ref());
-                execution.as_ref() == "server" || non_server_search_outputs.insert(call_id.as_ref())
+                c.tool_search_outputs.insert(call_id.as_ref());
+                execution.as_ref() == "server"
+                    || c.non_server_tool_search_outputs.insert(call_id.as_ref())
             }
-            ResponseItem::ToolSearchCall { .. } | ResponseItem::ToolSearchOutput { .. } => true,
             _ => true,
         };
         if !valid {
             return false;
         }
     }
-    function_calls == function_outputs
-        && custom_calls == custom_outputs
-        && search_calls.is_subset(&search_outputs)
-        && non_server_search_outputs.is_subset(&search_calls)
+    c.is_balanced()
 }
 
 const fn is_model_generated_item(item: &ResponseItem) -> bool {
@@ -824,6 +782,13 @@ fn is_user_turn_boundary(item: &ResponseItem) -> bool {
 
 fn is_inter_agent_instruction_content(content: &[ContentItem]) -> bool {
     #[derive(serde::Deserialize)]
+    struct Meta {
+        #[serde(rename = "turn_id")]
+        _turn_id: Option<String>,
+        #[serde(rename = "create_time")]
+        _create_time: Option<serde_json::Number>,
+    }
+    #[derive(serde::Deserialize)]
     struct Instruction {
         author: String,
         recipient: String,
@@ -838,60 +803,49 @@ fn is_inter_agent_instruction_content(content: &[ContentItem]) -> bool {
         #[serde(rename = "encrypted_content")]
         _encrypted_content: Option<String>,
         #[serde(rename = "internal_chat_message_metadata_passthrough")]
-        _metadata: Option<InstructionMetadata>,
+        _metadata: Option<Meta>,
     }
-    #[derive(serde::Deserialize)]
-    struct InstructionMetadata {
-        #[serde(rename = "turn_id")]
-        _turn_id: Option<String>,
-        #[serde(rename = "create_time")]
-        _create_time: Option<serde_json::Number>,
-    }
-    fn valid_agent_path(path: &str) -> bool {
-        if matches!(path, "/root" | "/morpheus") {
-            return true;
-        }
-        path.strip_prefix("/root/").is_some_and(|suffix| {
-            suffix.split('/').all(|segment| {
-                !segment.is_empty()
-                    && segment != "root"
-                    && segment
-                        .chars()
-                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+    let valid = |path: &str| {
+        matches!(path, "/root" | "/morpheus")
+            || path.strip_prefix("/root/").is_some_and(|s| {
+                s.split('/').all(|seg| {
+                    !seg.is_empty()
+                        && seg != "root"
+                        && seg
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                })
             })
-        })
-    }
+    };
     let [ContentItem::InputText { text } | ContentItem::OutputText { text, .. }] = content else {
         return false;
     };
-    serde_json::from_str::<Instruction>(text).is_ok_and(|instruction| {
-        valid_agent_path(&instruction.author)
-            && valid_agent_path(&instruction.recipient)
-            && instruction
-                .other_recipients
-                .iter()
-                .all(|path| valid_agent_path(path))
+    serde_json::from_str::<Instruction>(text).is_ok_and(|i| {
+        valid(&i.author) && valid(&i.recipient) && i.other_recipients.iter().all(|p| valid(p))
+    })
+}
+
+fn has_marked_input_text(content: &[ContentItem], include_aborted: bool) -> bool {
+    content.iter().any(|part| {
+        let ContentItem::InputText { text } = part else {
+            return false;
+        };
+        let t = text.trim();
+        let marked = |start: &str, end: &str| {
+            t.get(..start.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(start))
+                && t.get(t.len().saturating_sub(end.len())..)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(end))
+        };
+        marked("# AGENTS.md instructions", "</INSTRUCTIONS>")
+            || marked("<environment_context>", "</environment_context>")
+            || (include_aborted && marked("<turn_aborted>", "</turn_aborted>"))
     })
 }
 
 #[must_use]
 pub fn is_contextual_user_message(item: &ResponseItem) -> bool {
-    let ResponseItem::Message { content, .. } = item else {
-        return false;
-    };
-    content
-        .iter()
-        .filter_map(|content| {
-            let ContentItem::InputText { text } = content else {
-                return None;
-            };
-            Some(text.as_ref())
-        })
-        .any(|text| {
-            matches_marked_text("# AGENTS.md instructions", "</INSTRUCTIONS>", text)
-                || matches_marked_text("<environment_context>", "</environment_context>", text)
-                || matches_marked_text("<turn_aborted>", "</turn_aborted>", text)
-        })
+    matches!(item, ResponseItem::Message { content, .. } if has_marked_input_text(content, true))
 }
 
 pub(crate) fn is_canonical_context_item(item: &ResponseItem) -> bool {
@@ -904,24 +858,9 @@ pub(crate) fn is_canonical_context_item(item: &ResponseItem) -> bool {
             role: MessageRole::User,
             content,
             ..
-        } => content.iter().any(|content| {
-            let ContentItem::InputText { text } = content else {
-                return false;
-            };
-            matches_marked_text("# AGENTS.md instructions", "</INSTRUCTIONS>", text)
-                || matches_marked_text("<environment_context>", "</environment_context>", text)
-        }),
+        } => has_marked_input_text(content, false),
         _ => false,
     }
-}
-
-fn matches_marked_text(start: &str, end: &str, text: &str) -> bool {
-    let text = text.trim();
-    text.get(..start.len())
-        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(start))
-        && text
-            .get(text.len().saturating_sub(end.len())..)
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(end))
 }
 
 const fn is_api_item(item: &ResponseItem) -> bool {
@@ -931,7 +870,7 @@ const fn is_api_item(item: &ResponseItem) -> bool {
     )
 }
 
-fn item_needs_truncation(item: &ResponseItem, token_limit: usize) -> bool {
+fn item_needs_truncation(item: &ResponseItem, limit: usize) -> bool {
     let (ResponseItem::FunctionCallOutput { output, .. }
     | ResponseItem::CustomToolCallOutput { output, .. }) = item
     else {
@@ -939,27 +878,21 @@ fn item_needs_truncation(item: &ResponseItem, token_limit: usize) -> bool {
     };
     match output {
         FunctionOutputBody::Text(text) => {
-            !text.is_empty() && (token_limit == 0 || text.len() > token_limit.saturating_mul(4))
+            !text.is_empty() && (limit == 0 || text.len() > limit.saturating_mul(4))
         }
         FunctionOutputBody::Content(content) => {
-            let mut remaining = token_limit;
+            let mut remaining = limit;
             for part in content {
                 match part {
                     FunctionOutputContent::InputText { text } => {
-                        if remaining == 0 {
-                            return true;
-                        }
                         let tokens = text.len().div_ceil(4);
-                        if tokens > remaining {
+                        if remaining == 0 || tokens > remaining {
                             return true;
                         }
                         remaining -= tokens;
                     }
                     FunctionOutputContent::InputAudio { .. } => return true,
-                    FunctionOutputContent::InputImage { .. }
-                    | FunctionOutputContent::InputImageFile { .. }
-                    | FunctionOutputContent::InputFile { .. }
-                    | FunctionOutputContent::EncryptedContent { .. } => {}
+                    _ => {}
                 }
             }
             false
@@ -967,7 +900,7 @@ fn item_needs_truncation(item: &ResponseItem, token_limit: usize) -> bool {
     }
 }
 
-fn truncate_tool_output(item: &mut ResponseItem, token_limit: usize) -> bool {
+fn truncate_tool_output(item: &mut ResponseItem, limit: usize) -> bool {
     let (ResponseItem::FunctionCallOutput { output, .. }
     | ResponseItem::CustomToolCallOutput { output, .. }) = item
     else {
@@ -975,38 +908,22 @@ fn truncate_tool_output(item: &mut ResponseItem, token_limit: usize) -> bool {
     };
     match output {
         FunctionOutputBody::Text(text) => {
-            if text.is_empty() || (token_limit > 0 && text.len() <= token_limit.saturating_mul(4)) {
+            if text.is_empty() || (limit > 0 && text.len() <= limit.saturating_mul(4)) {
                 return false;
             }
-            let truncated = compaction::truncate_middle_with_token_budget(text, token_limit);
+            let truncated = compaction::truncate_middle_with_token_budget(text, limit);
             let changed = *truncated != **text;
             if changed {
-                *text = std::sync::Arc::from(truncated);
+                *text = Arc::from(truncated);
             }
             changed
         }
-        FunctionOutputBody::Content(content) => truncate_output_content(content, token_limit),
+        FunctionOutputBody::Content(content) => truncate_output_content(content, limit),
     }
 }
 
 fn omitted_marker(omitted: usize) -> String {
     format!("[omitted {omitted} text items ...]")
-}
-
-fn omitted_before(items: &mut Vec<FunctionOutputContent>) -> usize {
-    let Some(FunctionOutputContent::InputText { text }) = items.last() else {
-        return 0;
-    };
-    let Some(omitted) = text
-        .strip_prefix("[omitted ")
-        .and_then(|rest| rest.strip_suffix(" text items ...]"))
-        .and_then(|count| count.parse::<usize>().ok())
-        .filter(|omitted| *omitted > 0 && **text == *omitted_marker(*omitted))
-    else {
-        return 0;
-    };
-    items.pop();
-    omitted
 }
 
 #[must_use]
@@ -1018,8 +935,7 @@ pub fn truncated_output(
     if !truncate_tool_output(&mut item, token_limit) {
         return None;
     }
-    let mut again = item.clone();
-    if truncate_tool_output(&mut again, token_limit) {
+    if truncate_tool_output(&mut item.clone(), token_limit) {
         return None;
     }
     match item {
@@ -1028,48 +944,56 @@ pub fn truncated_output(
     }
 }
 
-fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: usize) -> bool {
-    let earlier = omitted_before(items);
-    let mut remaining = token_limit;
-    let mut omitted_text_items = 0usize;
+fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, limit: usize) -> bool {
+    let earlier = match items.last() {
+        Some(FunctionOutputContent::InputText { text }) => text
+            .strip_prefix("[omitted ")
+            .and_then(|r| r.strip_suffix(" text items ...]"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&n| n > 0 && **text == *omitted_marker(n))
+            .inspect(|_| {
+                items.pop();
+            })
+            .unwrap_or(0),
+        _ => 0,
+    };
+    let mut remaining = limit;
+    let mut omitted_text = 0usize;
     let mut truncated = false;
-    let mut output = Vec::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
     for mut item in std::mem::take(items) {
         match &mut item {
             FunctionOutputContent::InputText { text } => {
                 if remaining == 0 {
-                    omitted_text_items += 1;
+                    omitted_text += 1;
                     continue;
                 }
                 let tokens = text.len().div_ceil(4);
                 if tokens <= remaining {
                     remaining -= tokens;
-                    output.push(item);
+                    out.push(item);
                 } else {
                     *text = compaction::truncate_middle_with_token_budget(text, remaining)
                         .into_boxed_str();
                     truncated = true;
                     if text.is_empty() || text.len().div_ceil(4) > remaining {
-                        omitted_text_items += 1;
+                        omitted_text += 1;
                     } else {
-                        output.push(item);
+                        out.push(item);
                     }
                     remaining = 0;
                 }
             }
-            FunctionOutputContent::InputImage { .. }
-            | FunctionOutputContent::InputImageFile { .. }
-            | FunctionOutputContent::InputFile { .. }
-            | FunctionOutputContent::EncryptedContent { .. } => output.push(item),
             FunctionOutputContent::InputAudio { .. } => truncated = true,
+            _ => out.push(item),
         }
     }
-    let omitted = earlier + omitted_text_items;
+    let omitted = earlier + omitted_text;
     if omitted > 0 {
-        output.push(FunctionOutputContent::InputText {
+        out.push(FunctionOutputContent::InputText {
             text: omitted_marker(omitted).into_boxed_str(),
         });
     }
-    *items = output;
-    truncated || omitted_text_items > 0
+    *items = out;
+    truncated || omitted_text > 0
 }

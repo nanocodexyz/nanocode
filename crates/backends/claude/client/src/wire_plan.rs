@@ -1,34 +1,45 @@
 use std::{
+    any::Any,
     collections::VecDeque,
+    fmt,
+    iter::once,
+    ops::Range,
+    pin::pin,
     sync::{Arc, OnceLock, Weak},
 };
 
 use nanocode_bytes::Bytes;
-use nanocode_sync::{SharedStr, Stream, stream};
+use nanocode_digest::Hash;
+use nanocode_sync::{SharedStr, Stream, StreamExt, stream};
 use serde_json::{Value, value::RawValue};
 
-use crate::{ClaudeError, ClaudeToolSpec, transport::layer::BoxFuture, wire_cache::Encoded};
+use crate::{
+    ClaudeError, ClaudeToolSpec,
+    transport::layer::{BodyChunks, BodySource, BoxFuture, Error as LayerError},
+    wire_cache::Encoded,
+};
+
+const OPEN: &str = ",\"messages\":[";
+const SEP: &str = ",";
 
 pub(crate) enum Raw {
     System(Arc<Encoded<Arc<Value>>>),
     Tools(Arc<Encoded<Vec<ClaudeToolSpec>>>),
     Owned(Box<RawValue>),
 }
-
 impl Raw {
-    pub(crate) fn digest(&self) -> Option<nanocode_digest::Hash> {
+    pub(crate) fn digest(&self) -> Option<Hash> {
         match self {
-            Self::System(encoded) => Some(encoded.digest),
-            Self::Tools(encoded) => Some(encoded.digest),
+            Self::System(e) => Some(e.digest),
+            Self::Tools(e) => Some(e.digest),
             Self::Owned(_) => None,
         }
     }
-
     fn get(&self) -> &str {
         match self {
-            Self::System(encoded) => encoded.raw.get(),
-            Self::Tools(encoded) => encoded.raw.get(),
-            Self::Owned(raw) => raw.get(),
+            Self::System(e) => e.raw.get(),
+            Self::Tools(e) => e.raw.get(),
+            Self::Owned(r) => r.get(),
         }
     }
 }
@@ -68,62 +79,39 @@ pub struct PlannedMessage {
 #[doc(hidden)]
 #[must_use]
 pub fn spliced(json: &str, splices: &[Splice]) -> String {
-    let removed = splices
-        .iter()
-        .map(|splice| (splice.end - splice.start) as usize)
-        .sum::<usize>();
-    let added = splices
-        .iter()
-        .map(|splice| splice.with.len())
-        .sum::<usize>();
-    let mut written = String::with_capacity(json.len() - removed + added);
-    let mut from = 0;
-    for splice in splices {
-        assert!(
-            from <= splice.start as usize,
-            "a message's splices are sorted"
-        );
-        written.push_str(&json[from..splice.start as usize]);
-        written.push_str(splice.with);
-        from = splice.end as usize;
+    let rm: usize = splices.iter().map(|s| (s.end - s.start) as usize).sum();
+    let add: usize = splices.iter().map(|s| s.with.len()).sum();
+    let (mut out, mut from) = (String::with_capacity(json.len() - rm + add), 0);
+    for s in splices {
+        assert!(from <= s.start as usize);
+        out.push_str(&json[from..s.start as usize]);
+        out.push_str(s.with);
+        from = s.end as usize;
     }
-    written.push_str(&json[from..]);
-    assert_eq!(
-        written.len(),
-        json.len() - removed + added,
-        "a spliced message has its length"
-    );
-    written
+    out.push_str(&json[from..]);
+    assert_eq!(out.len(), json.len() - rm + add);
+    out
 }
 
 impl PlannedMessage {
     #[must_use]
     pub fn held(key: Arc<str>, owner: Arc<str>, original: u32, splices: Arc<[Splice]>) -> Self {
-        assert_eq!(
-            owner.len(),
-            original as usize,
-            "a held message has its indexed length"
-        );
+        assert_eq!(owner.len(), original as usize);
         Self::new(key, Resident::Held(owner), original, splices)
     }
-
     #[must_use]
     pub fn cached(key: Arc<str>, owner: Weak<str>, original: u32, splices: Arc<[Splice]>) -> Self {
         Self::new(key, Resident::Cached(owner), original, splices)
     }
-
     fn new(key: Arc<str>, resident: Resident, original: u32, splices: Arc<[Splice]>) -> Self {
-        let mut from = 0;
-        let mut length = u64::from(original);
-        for splice in splices.iter() {
-            assert!(from <= splice.start, "a message's splices are sorted");
-            assert!(splice.start <= splice.end, "a splice is a range");
-            assert!(splice.end <= original, "a splice lies inside its message");
-            from = splice.end;
-            length = length - u64::from(splice.end - splice.start) + splice.with.len() as u64;
+        let (mut from, mut len) = (0, u64::from(original));
+        for s in splices.iter() {
+            assert!(from <= s.start && s.start <= s.end && s.end <= original);
+            from = s.end;
+            len = len - u64::from(s.end - s.start) + s.with.len() as u64;
         }
-        let length = u32::try_from(length).expect("a spliced message stays within u32 bytes");
-        assert!(length > 0, "a planned message has bytes");
+        let length = u32::try_from(len).expect("spliced message fits u32");
+        assert!(length > 0);
         Self {
             key,
             resident,
@@ -132,12 +120,10 @@ impl PlannedMessage {
             length,
         }
     }
-
     #[must_use]
     pub const fn length(&self) -> u32 {
         self.length
     }
-
     fn written(&self, json: Arc<str>, hold: Option<Arc<Hold>>) -> Result<Bytes, ClaudeError> {
         if json.len() != self.original as usize {
             return Err(ClaudeError::Protocol(format!(
@@ -150,52 +136,44 @@ impl PlannedMessage {
         if self.splices.is_empty() {
             return Ok(held(Held::Shared(json), hold));
         }
-        let mut written = String::with_capacity(self.length as usize);
-        let mut from = 0;
-        for splice in self.splices.iter() {
-            let kept = json.get(from..splice.start as usize);
-            let (Some(kept), true) = (kept, json.is_char_boundary(splice.end as usize)) else {
+        let (mut out, mut from) = (String::with_capacity(self.length as usize), 0);
+        for s in self.splices.iter() {
+            let (Some(kept), true) = (
+                json.get(from..s.start as usize),
+                json.is_char_boundary(s.end as usize),
+            ) else {
                 return Err(ClaudeError::Protocol(format!(
                     "message record {} does not split at its indexed tool results",
                     self.key
                 )));
             };
-            written.push_str(kept);
-            written.push_str(splice.with);
-            from = splice.end as usize;
+            out.push_str(kept);
+            out.push_str(s.with);
+            from = s.end as usize;
         }
-        written.push_str(json.get(from..).unwrap_or_default());
-        assert_eq!(
-            written.len(),
-            self.length as usize,
-            "a spliced message has its planned length"
-        );
-        Ok(held(Held::Owned(written), hold))
+        out.push_str(json.get(from..).unwrap_or_default());
+        assert_eq!(out.len(), self.length as usize);
+        Ok(held(Held::Owned(out), hold))
     }
-
     fn resident(&self) -> Option<Arc<str>> {
         match &self.resident {
-            Resident::Held(owner) => Some(Arc::clone(owner)),
-            Resident::Cached(owner) => owner.upgrade(),
+            Resident::Held(o) => Some(Arc::clone(o)),
+            Resident::Cached(o) => o.upgrade(),
         }
     }
 }
 
 #[doc(hidden)]
-pub type Hold = Box<dyn std::any::Any + Send + Sync>;
-
+pub type Hold = Box<dyn Any + Send + Sync>;
 #[doc(hidden)]
 pub struct RecordBatch {
     pub records: Vec<Arc<str>>,
     pub hold: Hold,
 }
-
 #[doc(hidden)]
 pub trait RecordSource: Send + Sync {
     fn batch_bytes(&self) -> u64;
-
     fn hold(&self, bytes: u64) -> BoxFuture<'_, Result<Hold, ClaudeError>>;
-
     fn read(
         &self,
         keys: Vec<Arc<str>>,
@@ -208,45 +186,15 @@ pub(crate) enum Item {
     Slice(SharedStr),
     Planned(PlannedMessage),
 }
-
 impl Item {
     fn length(&self) -> usize {
         match self {
-            Self::Bytes(json) => json.len(),
-            Self::Slice(json) => json.len(),
-            Self::Planned(planned) => planned.length as usize,
+            Self::Bytes(j) => j.len(),
+            Self::Slice(j) => j.len(),
+            Self::Planned(p) => p.length as usize,
         }
     }
 }
-
-pub(crate) struct Plan {
-    head: String,
-    system: Option<Raw>,
-    messages: Vec<Item>,
-    middle: String,
-    tools: Option<Raw>,
-    tail: String,
-    length: usize,
-    source: Option<Arc<dyn RecordSource>>,
-    whole: OnceLock<String>,
-}
-
-const OPEN: &str = ",\"messages\":[";
-
-type Literals<'a> = [(&'a str, Kind); 3];
-
-enum SlotBytes {
-    Shared(Arc<str>),
-    Slice(SharedStr),
-}
-
-struct Run {
-    end: usize,
-    slots: Vec<Option<SlotBytes>>,
-    keys: Vec<Arc<str>>,
-    bytes: u64,
-}
-const SEPARATOR: &str = ",";
 
 pub(crate) struct Parts {
     pub(crate) head: String,
@@ -257,469 +205,334 @@ pub(crate) struct Parts {
     pub(crate) tail: String,
     pub(crate) source: Option<Arc<dyn RecordSource>>,
 }
-
+pub(crate) struct Plan {
+    parts: Parts,
+    length: usize,
+    whole: OnceLock<String>,
+}
 enum Held {
     Shared(Arc<str>),
     Slice(SharedStr),
     Owned(String),
 }
-
-struct Holding {
-    bytes: Held,
-    _hold: Option<Arc<Hold>>,
-}
-
-impl AsRef<[u8]> for Holding {
+impl AsRef<[u8]> for Held {
     fn as_ref(&self) -> &[u8] {
-        match &self.bytes {
-            Held::Shared(json) => json.as_bytes(),
-            Held::Slice(json) => json.as_str().as_bytes(),
-            Held::Owned(json) => json.as_bytes(),
+        match self {
+            Self::Shared(j) => j.as_bytes(),
+            Self::Slice(j) => j.as_str().as_bytes(),
+            Self::Owned(j) => j.as_bytes(),
+        }
+    }
+}
+struct Guarded<B, G>(B, #[allow(dead_code)] G);
+impl<B: AsRef<[u8]>, G> AsRef<[u8]> for Guarded<B, G> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+fn held(bytes: Held, hold: Option<Arc<Hold>>) -> Bytes {
+    Bytes::from_owner(Guarded(bytes, hold))
+}
+fn push_lits(ready: &mut VecDeque<Bytes>, lits: [(&str, Kind); 3]) {
+    for (t, _) in lits {
+        if !t.is_empty() {
+            ready.push_back(Bytes::copy_from_slice(t.as_bytes()));
         }
     }
 }
 
-fn held(bytes: Held, hold: Option<Arc<Hold>>) -> Bytes {
-    Bytes::from_owner(Holding { bytes, _hold: hold })
-}
-
 impl Plan {
     pub(crate) fn new(parts: Parts) -> Self {
-        let Parts {
-            head,
-            system,
-            messages,
-            middle,
-            tools,
-            tail,
-            source,
-        } = parts;
-        let reads = messages.iter().any(|item| {
+        let reads = parts.messages.iter().any(|i| {
             matches!(
-                item,
+                i,
                 Item::Planned(PlannedMessage {
                     resident: Resident::Cached(_),
                     ..
                 })
             )
         });
-        assert!(
-            !reads || source.is_some(),
-            "a plan that reads records has their source"
-        );
+        assert!(!reads || parts.source.is_some());
         let mut plan = Self {
-            head,
-            system,
-            messages,
-            middle,
-            tools,
-            tail,
+            parts,
             length: 0,
-            source,
             whole: OnceLock::new(),
         };
-        plan.length =
-            plan.messages_end() + plan.middle.len() + plan.tools_length() + plan.tail.len();
-        assert!(
-            plan.length > plan.head.len(),
-            "a plan holds more than its head"
-        );
-        assert!(
-            plan.tail.ends_with('}'),
-            "a plan's tail closes the request object"
-        );
+        let tl = plan.parts.tools.as_ref().map_or(0, |r| r.get().len());
+        plan.length = plan.messages_end() + plan.parts.middle.len() + tl + plan.parts.tail.len();
+        assert!(plan.length > plan.parts.head.len() && plan.parts.tail.ends_with('}'));
         plan
     }
-
     pub(crate) const fn length(&self) -> usize {
         self.length
     }
-
-    fn tools_length(&self) -> usize {
-        self.tools.as_ref().map_or(0, |raw| raw.get().len())
-    }
-
     pub(crate) fn messages_start(&self) -> usize {
-        self.head.len() + self.system.as_ref().map_or(0, |raw| raw.get().len()) + OPEN.len()
+        self.parts.head.len() + self.parts.system.as_ref().map_or(0, |r| r.get().len()) + OPEN.len()
     }
-
     pub(crate) fn messages_end(&self) -> usize {
-        let joined = self.messages.iter().map(Item::length).sum::<usize>()
-            + self.messages.len().saturating_sub(1) * SEPARATOR.len();
-        self.messages_start() + joined
+        let joined: usize = self.parts.messages.iter().map(Item::length).sum();
+        self.messages_start() + joined + self.parts.messages.len().saturating_sub(1)
     }
-
-    pub(crate) fn system_range(&self) -> Option<std::ops::Range<usize>> {
-        let raw = self.system.as_ref()?;
-        Some(self.head.len()..self.head.len() + raw.get().len())
+    pub(crate) fn system_range(&self) -> Option<Range<usize>> {
+        let r = self.parts.system.as_ref()?;
+        Some(self.parts.head.len()..self.parts.head.len() + r.get().len())
     }
-
-    pub(crate) fn tools_range(&self) -> Option<std::ops::Range<usize>> {
-        let raw = self.tools.as_ref()?;
-        let start = self.messages_end() + self.middle.len();
-        Some(start..start + raw.get().len())
+    pub(crate) fn tools_range(&self) -> Option<Range<usize>> {
+        let r = self.parts.tools.as_ref()?;
+        let s = self.messages_end() + self.parts.middle.len();
+        Some(s..s + r.get().len())
     }
-
     pub(crate) fn resolved(&self) -> bool {
-        self.messages
+        self.parts
+            .messages
             .iter()
-            .all(|item| matches!(item, Item::Bytes(_) | Item::Slice(_)))
+            .all(|i| !matches!(i, Item::Planned(_)))
     }
-
-    fn literals(&self) -> (Literals<'_>, Literals<'_>) {
+    fn literals(&self) -> ([(&str, Kind); 3], [(&str, Kind); 3]) {
+        let sys = self.parts.system.as_ref().map_or("", Raw::get);
+        let tools = self.parts.tools.as_ref().map_or("", Raw::get);
         (
             [
-                (self.head.as_str(), Kind::Literal),
-                (self.system.as_ref().map_or("", Raw::get), Kind::System),
+                (&self.parts.head, Kind::Literal),
+                (sys, Kind::System),
                 (OPEN, Kind::Literal),
             ],
             [
-                (self.middle.as_str(), Kind::Literal),
-                (self.tools.as_ref().map_or("", Raw::get), Kind::Tools),
-                (self.tail.as_str(), Kind::Literal),
+                (&self.parts.middle, Kind::Literal),
+                (tools, Kind::Tools),
+                (&self.parts.tail, Kind::Literal),
             ],
         )
     }
-
     pub(crate) fn literal_pieces(&self) -> impl Iterator<Item = (&str, Kind)> {
-        let (opening, closing) = self.literals();
-        opening
-            .into_iter()
-            .chain(closing)
-            .filter(|(piece, _)| !piece.is_empty())
+        let (o, c) = self.literals();
+        o.into_iter().chain(c).filter(|(p, _)| !p.is_empty())
     }
-
     pub(crate) fn pieces(&self) -> impl Iterator<Item = (&str, Kind)> {
-        let (opening, closing) = self.literals();
-        let messages = self.messages.iter().enumerate().flat_map(|(at, item)| {
-            let separator = (at > 0).then_some((SEPARATOR, Kind::Message));
-            let json = match item {
-                Item::Bytes(json) => &**json,
-                Item::Slice(json) => json.as_str(),
-                Item::Planned(_) => "",
-            };
-            separator
-                .into_iter()
-                .chain(std::iter::once((json, Kind::Message)))
-        });
-        opening
-            .into_iter()
-            .chain(messages)
-            .chain(closing)
-            .filter(|(piece, kind)| !piece.is_empty() || *kind == Kind::Message)
+        let (o, c) = self.literals();
+        let msgs = self
+            .parts
+            .messages
+            .iter()
+            .enumerate()
+            .flat_map(|(at, item)| {
+                let json = match item {
+                    Item::Bytes(j) => &**j,
+                    Item::Slice(j) => j.as_str(),
+                    Item::Planned(_) => "",
+                };
+                (at > 0)
+                    .then_some((SEP, Kind::Message))
+                    .into_iter()
+                    .chain(once((json, Kind::Message)))
+            });
+        o.into_iter()
+            .chain(msgs)
+            .chain(c)
+            .filter(|(p, k)| !p.is_empty() || *k == Kind::Message)
     }
-
-    fn written(&self) -> String {
-        assert!(
-            self.resolved(),
-            "only a resolved plan writes its message bytes"
-        );
-        let mut body = String::with_capacity(self.length);
-        self.pieces().for_each(|(piece, _)| body.push_str(piece));
-        assert_eq!(body.len(), self.length, "a plan writes its planned length");
-        assert!(
-            body.ends_with('}'),
-            "a written plan closes the request object"
-        );
-        body
-    }
-
     pub(crate) fn whole(&self) -> &str {
-        self.whole.get_or_init(|| self.written())
+        self.whole.get_or_init(|| {
+            assert!(self.resolved());
+            let mut body = String::with_capacity(self.length);
+            self.pieces().for_each(|(p, _)| body.push_str(p));
+            assert_eq!(body.len(), self.length);
+            assert!(body.ends_with('}'));
+            body
+        })
     }
-
     pub(crate) fn open(self: &Arc<Self>) -> impl Stream<Item = Result<Bytes, ClaudeError>> + use<> {
-        let opening = Opening {
+        let chunk_bytes = self
+            .parts
+            .source
+            .as_ref()
+            .and_then(|s| usize::try_from(s.batch_bytes()).ok())
+            .unwrap_or(0);
+        let op = Opening {
             plan: Arc::clone(self),
             next: 0,
-            stage: Stage::Opening(0),
+            phase: 0,
             ready: VecDeque::new(),
             written: 0,
             pending: None,
-            chunk_bytes: self.chunk_bytes(),
+            chunk_bytes,
         };
-        stream::unfold(Some(opening), |opening| async move {
-            let mut opening = opening?;
-            match opening.coalesced().await {
-                Ok(Some(chunk)) => Some((Ok(chunk), Some(opening))),
+        stream::unfold(Some(op), |op| async move {
+            let mut op = op?;
+            match op.coalesced().await {
+                Ok(Some(c)) => Some((Ok(c), Some(op))),
                 Ok(None) => None,
-                Err(error) => Some((Err(error), None)),
+                Err(e) => Some((Err(e), None)),
             }
         })
     }
-
     pub(crate) async fn collected(self: &Arc<Self>) -> Result<String, ClaudeError> {
-        use nanocode_sync::StreamExt;
         let mut body = Vec::with_capacity(self.length);
-        let mut chunks = std::pin::pin!(self.open());
-        while let Some(chunk) = chunks.next().await {
-            body.extend_from_slice(&chunk?);
+        let mut chunks = pin!(self.open());
+        while let Some(c) = chunks.next().await {
+            body.extend_from_slice(&c?);
         }
-        assert_eq!(
-            body.len(),
-            self.length,
-            "a collected plan has its planned length"
-        );
-        String::from_utf8(body).map_err(|error| ClaudeError::Protocol(error.to_string()))
+        assert_eq!(body.len(), self.length);
+        String::from_utf8(body).map_err(|e| ClaudeError::Protocol(e.to_string()))
     }
-
-    fn chunk_bytes(&self) -> usize {
-        self.source
-            .as_ref()
-            .and_then(|source| usize::try_from(source.batch_bytes()).ok())
-            .unwrap_or(0)
-    }
-
-    async fn batch(&self, at: usize) -> Result<Batch, ClaudeError> {
-        let Run {
-            end,
-            mut slots,
-            keys,
-            bytes,
-        } = self.run(at);
-        if keys.is_empty() {
-            return Ok(Batch {
-                end,
-                slots,
-                hold: None,
-            });
-        }
-        let source = self
-            .source
-            .as_ref()
-            .expect("a plan that reads records has their source");
-        let wanted = keys.len();
-        let batch = source.read(keys, bytes).await?;
-        if batch.records.len() != wanted {
-            return Err(ClaudeError::Protocol(format!(
-                "reading {wanted} message records returned {}",
-                batch.records.len()
-            )));
-        }
-        let mut records = batch.records.into_iter();
-        for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
-            *slot = records.next().map(SlotBytes::Shared);
-        }
-        assert!(records.next().is_none(), "a batch fills every stored slot");
-        Ok(Batch {
-            end,
-            slots,
-            hold: Some(Arc::new(batch.hold)),
-        })
-    }
-
-    fn run(&self, at: usize) -> Run {
-        let limit = self
-            .source
-            .as_ref()
-            .map_or(0, |source| source.batch_bytes());
-        let mut slots = Vec::new();
-        let mut keys = Vec::new();
-        let mut bytes = 0_u64;
-        for item in &self.messages[at..] {
-            let resident = match item {
-                Item::Bytes(json) => Some(SlotBytes::Shared(Arc::clone(json))),
-                Item::Slice(json) => Some(SlotBytes::Slice(json.clone())),
-                Item::Planned(planned) => planned.resident().map(SlotBytes::Shared),
+    async fn push_batch(
+        &self,
+        at: usize,
+        ready: &mut VecDeque<Bytes>,
+    ) -> Result<usize, ClaudeError> {
+        let limit = self.parts.source.as_ref().map_or(0, |s| s.batch_bytes());
+        let (mut res, mut keys, mut bytes) = (Vec::new(), Vec::new(), 0_u64);
+        for item in &self.parts.messages[at..] {
+            let r = match item {
+                Item::Planned(p) => p.resident(),
+                _ => None,
             };
-            if let (None, Item::Planned(planned)) = (&resident, item) {
-                let original = u64::from(planned.original);
-                if !keys.is_empty() && bytes + original > limit {
+            if let (None, Item::Planned(p)) = (&r, item) {
+                let orig = u64::from(p.original);
+                if !keys.is_empty() && bytes + orig > limit {
                     break;
                 }
-                keys.push(Arc::clone(&planned.key));
-                bytes += original;
+                keys.push(Arc::clone(&p.key));
+                bytes += orig;
             }
-            slots.push(resident);
+            res.push(r);
         }
-        assert!(!slots.is_empty(), "a batch advances");
-        Run {
-            end: at + slots.len(),
-            slots,
-            keys,
-            bytes,
+        assert!(!res.is_empty());
+        let end = at + res.len();
+        let (mut recs, hold) = if keys.is_empty() {
+            (Vec::new().into_iter(), None)
+        } else {
+            let wanted = keys.len();
+            let b = self
+                .parts
+                .source
+                .as_ref()
+                .expect("source")
+                .read(keys, bytes)
+                .await?;
+            if b.records.len() != wanted {
+                return Err(ClaudeError::Protocol(format!(
+                    "reading {wanted} message records returned {}",
+                    b.records.len()
+                )));
+            }
+            (b.records.into_iter(), Some(Arc::new(b.hold)))
+        };
+        for (off, (item, r)) in self.parts.messages[at..end].iter().zip(res).enumerate() {
+            if at + off > 0 {
+                ready.push_back(Bytes::from_static(SEP.as_bytes()));
+            }
+            let chunk = match item {
+                Item::Bytes(j) => held(Held::Shared(Arc::clone(j)), None),
+                Item::Slice(j) => held(Held::Slice(j.clone()), None),
+                Item::Planned(p) => p.written(
+                    r.or_else(|| recs.next()).expect("slot filled"),
+                    hold.clone(),
+                )?,
+            };
+            ready.push_back(chunk);
         }
-    }
-}
-
-struct Batch {
-    end: usize,
-    slots: Vec<Option<SlotBytes>>,
-    hold: Option<Arc<Hold>>,
-}
-
-enum Stage {
-    Opening(usize),
-    Messages,
-    Closing(usize),
-    Done,
-}
-
-struct Joined {
-    bytes: Vec<u8>,
-    _hold: Hold,
-}
-
-impl AsRef<[u8]> for Joined {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
+        assert!(recs.next().is_none());
+        Ok(end)
     }
 }
 
 struct Opening {
     plan: Arc<Plan>,
     next: usize,
-    stage: Stage,
+    phase: u8,
     ready: VecDeque<Bytes>,
     written: usize,
     pending: Option<Bytes>,
     chunk_bytes: usize,
 }
-
 impl Opening {
     async fn coalesced(&mut self) -> Result<Option<Bytes>, ClaudeError> {
-        let first = match self.pending.take() {
-            Some(chunk) => chunk,
-            None => match self.advance().await? {
-                Some(chunk) => chunk,
-                None => return Ok(None),
-            },
+        let Some(first) = (match self.pending.take() {
+            Some(c) => Some(c),
+            None => self.advance().await?,
+        }) else {
+            return Ok(None);
         };
         if first.len() >= self.chunk_bytes {
             return Ok(Some(first));
         }
-        let capacity = self.chunk_bytes.min(self.plan.length);
-        let source = self
+        let cap = self.chunk_bytes.min(self.plan.length);
+        let hold = self
             .plan
+            .parts
             .source
-            .clone()
-            .expect("a plan joins chunks only under a record source");
-        let hold = source.hold(capacity as u64).await?;
-        let mut joined = Vec::with_capacity(capacity);
+            .as_ref()
+            .expect("source")
+            .hold(cap as u64)
+            .await?;
+        let (mut joined, mut len) = (Vec::with_capacity(cap), first.len());
         joined.extend_from_slice(&first);
-        let mut length = first.len();
         drop(first);
-        while let Some(chunk) = self.advance().await? {
-            if length + chunk.len() > self.chunk_bytes {
-                self.pending = Some(chunk);
+        while let Some(c) = self.advance().await? {
+            if len + c.len() > self.chunk_bytes {
+                self.pending = Some(c);
                 break;
             }
-            length += chunk.len();
-            joined.extend_from_slice(&chunk);
+            len += c.len();
+            joined.extend_from_slice(&c);
         }
-        assert!(
-            joined.len() <= capacity,
-            "a coalesced chunk stays within the bytes it holds"
-        );
-        let joined = Bytes::from_owner(Joined {
-            bytes: joined,
-            _hold: hold,
-        });
-        assert_eq!(joined.len(), length, "a coalesced chunk holds its pieces");
-        assert!(
-            joined.len() <= self.chunk_bytes,
-            "a coalesced chunk stays within its batch bytes"
-        );
-        Ok(Some(joined))
+        assert!(joined.len() <= cap && joined.len() == len && joined.len() <= self.chunk_bytes);
+        Ok(Some(Bytes::from_owner(Guarded(joined, hold))))
     }
-
     async fn advance(&mut self) -> Result<Option<Bytes>, ClaudeError> {
         loop {
-            if let Some(chunk) = self.ready.pop_front() {
-                self.written += chunk.len();
-                assert!(
-                    self.written <= self.plan.length,
-                    "a plan streams at most its length"
-                );
-                return Ok(Some(chunk));
+            if let Some(c) = self.ready.pop_front() {
+                self.written += c.len();
+                assert!(self.written <= self.plan.length);
+                return Ok(Some(c));
             }
             let plan = Arc::clone(&self.plan);
-            let (opening, closing) = plan.literals();
-            match self.stage {
-                Stage::Opening(at) => {
-                    self.stage = opening
-                        .get(at + 1)
-                        .map_or(Stage::Messages, |_| Stage::Opening(at + 1));
-                    self.literal(opening[at].0);
+            let (open, close) = plan.literals();
+            match self.phase {
+                0 => {
+                    self.phase = 1;
+                    push_lits(&mut self.ready, open);
                 }
-                Stage::Messages if self.next < self.plan.messages.len() => self.messages().await?,
-                Stage::Messages => self.stage = Stage::Closing(0),
-                Stage::Closing(at) => {
-                    self.stage = closing
-                        .get(at + 1)
-                        .map_or(Stage::Done, |_| Stage::Closing(at + 1));
-                    self.literal(closing[at].0);
+                1 if self.next < plan.parts.messages.len() => {
+                    self.next = plan.push_batch(self.next, &mut self.ready).await?;
                 }
-                Stage::Done => {
-                    assert_eq!(
-                        self.written, self.plan.length,
-                        "a plan streams its whole length"
-                    );
+                1 => {
+                    self.phase = 2;
+                    push_lits(&mut self.ready, close);
+                }
+                _ => {
+                    assert_eq!(self.written, self.plan.length);
                     return Ok(None);
                 }
             }
         }
     }
-
-    fn literal(&mut self, text: &str) {
-        if !text.is_empty() {
-            self.ready
-                .push_back(Bytes::copy_from_slice(text.as_bytes()));
-        }
-    }
-
-    async fn messages(&mut self) -> Result<(), ClaudeError> {
-        let at = self.next;
-        let Batch { end, slots, hold } = self.plan.batch(at).await?;
-        let plan = Arc::clone(&self.plan);
-        for (offset, (item, json)) in plan.messages[at..end].iter().zip(slots).enumerate() {
-            let json = json.expect("a batch fills every slot");
-            if at + offset > 0 {
-                self.ready
-                    .push_back(Bytes::from_static(SEPARATOR.as_bytes()));
-            }
-            let chunk = match (item, json) {
-                (Item::Bytes(_), SlotBytes::Shared(json)) => held(Held::Shared(json), None),
-                (Item::Slice(_), SlotBytes::Slice(json)) => held(Held::Slice(json), None),
-                (Item::Planned(planned), SlotBytes::Shared(json)) => {
-                    planned.written(json, hold.clone())?
-                }
-                _ => unreachable!("a batch slot matches its item variant"),
-            };
-            self.ready.push_back(chunk);
-        }
-        self.next = end;
-        Ok(())
-    }
 }
 
 pub(crate) struct Source(Arc<Plan>);
-
 impl From<Arc<Plan>> for Source {
     fn from(plan: Arc<Plan>) -> Self {
         Self(plan)
     }
 }
-
-impl crate::transport::layer::BodySource for Source {
+impl BodySource for Source {
     fn length(&self) -> u64 {
         self.0.length() as u64
     }
-
-    fn open(&self) -> crate::transport::layer::BodyChunks {
-        use nanocode_sync::StreamExt;
-        Box::pin(self.0.open().map(|chunk| {
-            chunk.map_err(|error| crate::transport::layer::Error::new(error.to_string()))
-        }))
+    fn open(&self) -> BodyChunks {
+        Box::pin(
+            self.0
+                .open()
+                .map(|c| c.map_err(|e| LayerError::new(e.to_string()))),
+        )
     }
 }
-
-impl std::fmt::Debug for Plan {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Plan")
+impl fmt::Debug for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Plan")
             .field("length", &self.length)
-            .field("messages", &self.messages.len())
+            .field("messages", &self.parts.messages.len())
             .finish_non_exhaustive()
     }
 }

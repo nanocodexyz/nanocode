@@ -8,9 +8,6 @@ use super::{
 
 const SYMBOL_INLINE_BYTES: usize = size_of::<Box<str>>() - 2;
 const BLANK: &str = " ";
-const HALFWIDTH_KATAKANA_VOICED_SOUND_MARK: char = '\u{FF9E}';
-const HALFWIDTH_KATAKANA_SEMI_VOICED_SOUND_MARK: char = '\u{FF9F}';
-const VARIATION_SELECTOR_EMOJI: char = '\u{FE0F}';
 const VISIBLE_ON_BLANK: Modifier = Modifier::REVERSED
     .union(Modifier::UNDERLINED)
     .union(Modifier::SLOW_BLINK)
@@ -35,7 +32,7 @@ impl Symbol {
             bytes[..length].copy_from_slice(text.as_bytes());
             Self::Inline {
                 bytes,
-                length: u8::try_from(length).expect("inline symbols fit in a byte length"),
+                length: length as u8,
             }
         } else {
             Self::Heap(Box::new(text.into()))
@@ -68,7 +65,7 @@ impl Symbol {
         match self {
             Self::Unset => BLANK,
             Self::Inline { bytes, length } => std::str::from_utf8(&bytes[..usize::from(*length)])
-                .expect("inline symbols hold the UTF-8 they were built from"),
+                .expect("inline symbols hold valid utf-8"),
             Self::Heap(text) => text,
         }
     }
@@ -163,12 +160,7 @@ pub fn symbol_width(symbol: &str) -> u16 {
     }
     let sound_marks = symbol
         .chars()
-        .filter(|character| {
-            matches!(
-                *character,
-                HALFWIDTH_KATAKANA_VOICED_SOUND_MARK | HALFWIDTH_KATAKANA_SEMI_VOICED_SOUND_MARK
-            )
-        })
+        .filter(|&ch| matches!(ch, '\u{FF9E}' | '\u{FF9F}'))
         .count();
     (crate::unicode::width(symbol) as u16).saturating_add(sound_marks as u16)
 }
@@ -200,8 +192,7 @@ impl Buffer {
 
     #[must_use]
     pub fn cell(&self, position: impl Into<Position>) -> Option<&Cell> {
-        let index = self.index(position.into())?;
-        self.content.get(index)
+        self.content.get(self.index(position.into())?)
     }
 
     pub fn cell_mut(&mut self, position: impl Into<Position>) -> Option<&mut Cell> {
@@ -214,8 +205,8 @@ impl Buffer {
             return None;
         }
         let row = (position.y - self.area.y) as usize;
-        let column = (position.x - self.area.x) as usize;
-        Some(row * self.area.width as usize + column)
+        let col = (position.x - self.area.x) as usize;
+        Some(row * self.area.width as usize + col)
     }
 
     #[must_use]
@@ -240,8 +231,7 @@ impl Buffer {
         width_max: usize,
         style: impl Into<Style>,
     ) -> (u16, u16) {
-        let width_max = u16::try_from(width_max.min(usize::from(u16::MAX)))
-            .expect("the width is at most u16::MAX");
+        let width_max = width_max.min(usize::from(u16::MAX)) as u16;
         let mut remaining = self.area.right().saturating_sub(x).min(width_max);
         let style = style.into();
         let text = text.as_ref();
@@ -261,12 +251,10 @@ impl Buffer {
             };
             remaining = left;
             self[(x, y)].set_symbol(symbol).set_style(style);
-            let next = x + width;
-            x += 1;
-            while x < next {
-                self[(x, y)].reset();
-                x += 1;
+            for hidden in (x + 1)..(x + width) {
+                self[(hidden, y)].reset();
             }
+            x += width;
         }
         (x, y)
     }
@@ -323,19 +311,12 @@ impl Buffer {
     }
 
     pub fn resize(&mut self, area: Rect) {
-        let length = area.area() as usize;
-        if self.content.len() > length {
-            self.content.truncate(length);
-        } else {
-            self.content.resize(length, Cell::EMPTY);
-        }
+        self.content.resize(area.area() as usize, Cell::EMPTY);
         self.area = area;
     }
 
     pub fn reset(&mut self) {
-        for cell in &mut self.content {
-            cell.reset();
-        }
+        self.content.fill(Cell::EMPTY);
     }
 
     #[must_use]
@@ -354,28 +335,29 @@ impl Buffer {
 
     #[must_use]
     pub fn blank_diff_iter(&self) -> BlankDiff<'_> {
-        BlankDiff {
+        BlankDiff(DiffCursor {
+            previous: None,
             next: &self.content,
             area: self.area,
             position: 0,
+            end: self.content.len(),
             trailing: None,
-        }
+        })
     }
 }
 
 impl<P: Into<Position>> Index<P> for Buffer {
     type Output = Cell;
-
     fn index(&self, position: P) -> &Cell {
-        let position = position.into();
-        &self.content[self.index_of(position.x, position.y)]
+        let p = position.into();
+        &self.content[self.index_of(p.x, p.y)]
     }
 }
 
 impl<P: Into<Position>> IndexMut<P> for Buffer {
     fn index_mut(&mut self, position: P) -> &mut Cell {
-        let position = position.into();
-        let index = self.index_of(position.x, position.y);
+        let p = position.into();
+        let index = self.index_of(p.x, p.y);
         &mut self.content[index]
     }
 }
@@ -395,21 +377,76 @@ pub(crate) fn render_symbol<'a>(
 }
 
 #[derive(Debug)]
-struct Trailing {
-    next: usize,
-    end: usize,
-    force: bool,
-}
-
-#[derive(Debug)]
-pub struct BufferDiff<'previous, 'next> {
-    previous: &'previous [Cell],
+struct DiffCursor<'previous, 'next> {
+    previous: Option<&'previous [Cell]>,
     next: &'next [Cell],
     area: Rect,
     position: usize,
     end: usize,
-    trailing: Option<Trailing>,
+    trailing: Option<(usize, usize, bool)>,
 }
+
+const fn position_of(area: Rect, index: usize) -> (u16, u16) {
+    let width = area.width as usize;
+    (
+        (index % width + area.x as usize) as u16,
+        (index / width + area.y as usize) as u16,
+    )
+}
+
+impl<'next> Iterator for DiffCursor<'_, 'next> {
+    type Item = (u16, u16, &'next Cell);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let length = self.end;
+        if let Some((next, end, force)) = &mut self.trailing {
+            while *next < *end {
+                let index = *next;
+                *next += usize::from(self.next[index].cell_width().max(1));
+                *end = (*end).max(*next).min(length);
+                let prev_bytes = self
+                    .previous
+                    .map_or(BLANK.as_bytes(), |p| p[index].symbol_bytes());
+                if *force || prev_bytes != self.next[index].symbol_bytes() {
+                    let (x, y) = position_of(self.area, index);
+                    return Some((x, y, &self.next[index]));
+                }
+            }
+            self.position = *end;
+            self.trailing = None;
+        }
+        while self.position < length {
+            let index = self.position;
+            self.position += 1;
+            let current = &self.next[index];
+            let previous = self.previous.map_or(&Cell::EMPTY, |p| &p[index]);
+            if current == previous {
+                if self.previous.is_some() && current.symbol_bytes().len() > 1 {
+                    self.position += usize::from(current.cell_width()).saturating_sub(1);
+                }
+                continue;
+            }
+            let width = usize::from(current.cell_width());
+            let prev_width = usize::from(previous.cell_width());
+            if width > 1 && current.symbol().contains('\u{FE0F}') {
+                self.trailing = Some((index + 1, (index + width).min(length), false));
+            } else if width > 1 {
+                self.position += width - 1;
+            } else if self.previous.is_some()
+                && prev_width > width
+                && (previous.bg != Color::Reset || previous.modifier.intersects(VISIBLE_ON_BLANK))
+            {
+                self.trailing = Some((index + 1, index + prev_width, true));
+            }
+            let (x, y) = position_of(self.area, index);
+            return Some((x, y, current));
+        }
+        None
+    }
+}
+
+#[derive(Debug)]
+pub struct BufferDiff<'previous, 'next>(DiffCursor<'previous, 'next>);
 
 impl<'previous, 'next> BufferDiff<'previous, 'next> {
     fn new(previous: &'previous Buffer, next: &'next Buffer, cells: Range<usize>) -> Self {
@@ -421,131 +458,30 @@ impl<'previous, 'next> BufferDiff<'previous, 'next> {
         );
         let mut area = previous.area;
         area.height = area.height.min(next.area.height);
-        Self {
-            previous: &previous.content,
+        Self(DiffCursor {
+            previous: Some(&previous.content),
             next: &next.content,
             area,
             position: cells.start,
             end: cells.end,
             trailing: None,
-        }
+        })
     }
-
-    const fn position_of(&self, index: usize) -> (u16, u16) {
-        position_of(self.area, index)
-    }
-}
-
-const fn position_of(area: Rect, index: usize) -> (u16, u16) {
-    let width = area.width as usize;
-    (
-        (index % width + area.x as usize) as u16,
-        (index / width + area.y as usize) as u16,
-    )
 }
 
 impl<'next> Iterator for BufferDiff<'_, 'next> {
     type Item = (u16, u16, &'next Cell);
-
     fn next(&mut self) -> Option<Self::Item> {
-        let length = self.end;
-        if let Some(Trailing { next, end, force }) = &mut self.trailing {
-            while *next < *end {
-                let index = *next;
-                *next += usize::from(self.next[index].cell_width().max(1));
-                *end = (*end).max(*next).min(length);
-                if *force || self.previous[index].symbol_bytes() != self.next[index].symbol_bytes()
-                {
-                    let (x, y) = self.position_of(index);
-                    return Some((x, y, &self.next[index]));
-                }
-            }
-            self.position = *end;
-            self.trailing = None;
-        }
-        while self.position < length {
-            let index = self.position;
-            self.position += 1;
-            let current = &self.next[index];
-            let previous = &self.previous[index];
-            if current == previous {
-                if current.symbol_bytes().len() > 1 {
-                    self.position += usize::from(current.cell_width()).saturating_sub(1);
-                }
-                continue;
-            }
-            let width = usize::from(current.cell_width());
-            let previous_width = usize::from(previous.cell_width());
-            if width > 1 && current.symbol().contains(VARIATION_SELECTOR_EMOJI) {
-                self.trailing = Some(Trailing {
-                    next: index + 1,
-                    end: (index + width).min(length),
-                    force: false,
-                });
-            } else if width > 1 {
-                self.position += width - 1;
-            } else if previous_width > width
-                && (previous.bg != Color::Reset || previous.modifier.intersects(VISIBLE_ON_BLANK))
-            {
-                self.trailing = Some(Trailing {
-                    next: index + 1,
-                    end: index + previous_width,
-                    force: true,
-                });
-            }
-            let (x, y) = self.position_of(index);
-            return Some((x, y, &self.next[index]));
-        }
-        None
+        self.0.next()
     }
 }
 
 #[derive(Debug)]
-pub struct BlankDiff<'next> {
-    next: &'next [Cell],
-    area: Rect,
-    position: usize,
-    trailing: Option<(usize, usize)>,
-}
+pub struct BlankDiff<'next>(DiffCursor<'static, 'next>);
 
 impl<'next> Iterator for BlankDiff<'next> {
     type Item = (u16, u16, &'next Cell);
-
     fn next(&mut self) -> Option<Self::Item> {
-        let length = self.next.len();
-        if let Some((next, end)) = &mut self.trailing {
-            while *next < *end {
-                let index = *next;
-                *next += usize::from(self.next[index].cell_width().max(1));
-                *end = (*end).max(*next).min(length);
-                if self.next[index].symbol_bytes() != BLANK.as_bytes() {
-                    let (x, y) = position_of(self.area, index);
-                    return Some((x, y, &self.next[index]));
-                }
-            }
-            self.position = *end;
-            self.trailing = None;
-        }
-        while self.position < length {
-            let index = self.position;
-            self.position += 1;
-            let cell = &self.next[index];
-            if cell.symbol_bytes() == BLANK.as_bytes()
-                && cell.fg == Color::Reset
-                && cell.bg == Color::Reset
-                && cell.modifier.is_empty()
-            {
-                continue;
-            }
-            let width = usize::from(cell.cell_width());
-            if width > 1 && cell.symbol().contains(VARIATION_SELECTOR_EMOJI) {
-                self.trailing = Some((index + 1, (index + width).min(length)));
-            } else if width > 1 {
-                self.position += width - 1;
-            }
-            let (x, y) = position_of(self.area, index);
-            return Some((x, y, &self.next[index]));
-        }
-        None
+        self.0.next()
     }
 }

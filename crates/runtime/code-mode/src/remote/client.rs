@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    future::{Future, poll_fn},
+    future::poll_fn,
     pin::pin,
     sync::{
         Arc, Weak,
@@ -11,31 +11,31 @@ use std::{
     time::Duration,
 };
 
-use nanocode_sync::{Atom, Signal, Slot};
-use nanocode_tool_contracts::{ToolOutput, ToolReceipt};
-
+use nanocode_platform::{Instant, now, sleep};
 use nanocode_sync::{
-    FutureExt, StreamExt,
+    Atom, FutureExt, Map, Signal, Slot, StreamExt,
     future::{AbortHandle, Abortable, Either, select},
+    mpsc, oneshot,
     stream::FuturesUnordered,
 };
-use nanocode_sync::{mpsc, oneshot};
+use nanocode_tool_contracts::{ToolOutput, ToolReceipt};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
 use super::{
     Answers, HAND_RESTARTED, LOCAL_TOOLS_UNKNOWN, NOT_RECEIVED, REQUEST_IN_USE, ReceivedCalls,
-    RemoteCodeModeHost, RemoteContext, RemoteFrame as Frame, RemoteOperation, RemoteTransport,
-    answer_key, asked_key, compact::output_from_raw, encode_output, hand::fit_images,
-    local_tools_key, output_from_wire, oversized,
+    RemoteCodeModeHost, RemoteContext, RemoteFrame as Frame, RemoteOperation as Op,
+    RemoteTransport, answer_key, asked_key, compact::output_from_raw, encode_output,
+    hand::fit_images, local_tools_key, output_from_wire, oversized,
 };
 use crate::{
     Tool, ToolDefinition, ToolInput,
     code_mode_spec::{DEFAULT_YIELD, source_yielding, wait_yielding},
     embedded::{
-        CodeModeExecution, CodeModeHostError, CodeModeObserver, HandCalls, HostFuture,
+        CodeModeExecution, CodeModeHostError as HostError, CodeModeObserver, HandCalls, HostFuture,
         nested_tool_input,
     },
+    sim::{Mutation, mutated},
 };
 
 pub const PEER_CLOSED: &str = "runner disconnected";
@@ -46,10 +46,8 @@ const ACK_DELAY: Duration = Duration::from_millis(10);
 const MAX_AWAIT_EXTEND_MS: u64 = 600_000;
 const FALLBACK_BASH_TIMEOUT_MS: u64 = MAX_AWAIT_EXTEND_MS;
 
-pub type ResumedReply = HostFuture<'static, Result<Option<Value>, CodeModeHostError>>;
-
-pub type CallReply = HostFuture<'static, Result<Value, CodeModeHostError>>;
-
+pub type ResumedReply = HostFuture<'static, Result<Option<Value>, HostError>>;
+pub type CallReply = HostFuture<'static, Result<Value, HostError>>;
 pub type RemoteReply = Result<Option<Value>, String>;
 
 pub struct RemoteRequest {
@@ -98,32 +96,26 @@ pub enum RemoteDelivery {
     Immediate,
 }
 
+use RemoteDelivery as Delivery;
+
 pub trait RemoteLink: Send + Sync + 'static {
     fn supports_tool_selection(&self) -> bool {
         false
     }
-
     fn caches_local_tools(&self) -> bool {
         false
     }
-
-    fn send(
-        &self,
-        frames: Vec<Frame>,
-        delivery: RemoteDelivery,
-    ) -> HostFuture<'_, Result<(), CodeModeHostError>>;
+    fn send(&self, frames: Vec<Frame>, delivery: Delivery)
+    -> HostFuture<'_, Result<(), HostError>>;
     fn send_encoded(
         &self,
         frames: Vec<(Frame, Option<String>)>,
-        delivery: RemoteDelivery,
-    ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
-        self.send(
-            frames.into_iter().map(|(frame, _)| frame).collect(),
-            delivery,
-        )
+        delivery: Delivery,
+    ) -> HostFuture<'_, Result<(), HostError>> {
+        self.send(frames.into_iter().map(|(f, _)| f).collect(), delivery)
     }
-    fn receive(&self) -> HostFuture<'_, Result<Vec<Frame>, CodeModeHostError>>;
-    fn receive_raw(&self) -> Option<HostFuture<'_, Result<Vec<String>, CodeModeHostError>>> {
+    fn receive(&self) -> HostFuture<'_, Result<Vec<Frame>, HostError>>;
+    fn receive_raw(&self) -> Option<HostFuture<'_, Result<Vec<String>, HostError>>> {
         None
     }
     fn close<'a>(&'a self, reason: &'a str) -> HostFuture<'a, ()>;
@@ -153,17 +145,17 @@ impl Observer {
         update: Value,
         answers: &Arc<Answers>,
         session_id: &str,
-    ) -> Result<(), CodeModeHostError> {
-        let Some(mut observer) = self.current.take() else {
+    ) -> Result<(), HostError> {
+        let Some(mut obs) = self.current.take() else {
             return Ok(());
         };
-        let delivered = ReceivedCalls::default()
+        let res = ReceivedCalls::default()
             .answered(Arc::clone(answers), session_id)
-            .deliver(Some(observer.as_mut()), update);
-        if let Some(newer) = self.current.put(observer) {
+            .deliver(Some(obs.as_mut()), update);
+        if let Some(newer) = self.current.put(obs) {
             self.current.put(newer);
         }
-        delivered
+        res
     }
 }
 
@@ -175,8 +167,6 @@ struct CallbackState {
     observer: Arc<Observer>,
 }
 
-type Callbacks = nanocode_sync::Map<(String, String), CallbackState>;
-
 #[derive(Clone)]
 enum Adoption {
     Awaited(Arc<Signal>),
@@ -186,39 +176,38 @@ enum Adoption {
     },
 }
 
-type Adoptions = nanocode_sync::Map<String, Adoption>;
-
 #[derive(Clone, Default)]
 struct CellReceipts {
     receipts: Vec<(String, Arc<dyn ToolReceipt>)>,
     truncated: bool,
 }
 
-type HeldReceipts = Arc<Atom<CellReceipts>>;
-type Receipts = nanocode_sync::Map<(String, String), HeldReceipts>;
-
-type Sending<'a> = (
-    HostFuture<'a, Result<(), CodeModeHostError>>,
-    Vec<u64>,
-    Vec<u64>,
-);
-
+type Sending<'a> = (HostFuture<'a, Result<(), HostError>>, Vec<u64>, Vec<u64>);
 type Encoded = (Frame, Option<String>);
+type Waiters = HashMap<u64, Waiter>;
+type RepliesRx = mpsc::UnboundedReceiver<(Inbound, bool)>;
 
 #[derive(Clone)]
 struct Answered {
     session_id: String,
     result: Result<Value, String>,
     text: Option<String>,
-    delivery: RemoteDelivery,
+    delivery: Delivery,
 }
 
 enum Inbound {
     Frame(Frame),
-    RawReply {
-        id: u64,
-        result: Result<Option<Box<RawValue>>, String>,
-    },
+    RawReply(u64, Result<Option<Box<RawValue>>, String>),
+}
+
+impl Inbound {
+    fn into_reply(self) -> Option<Result<RemoteReply, HostError>> {
+        match self {
+            Self::Frame(Frame::Reply { result, .. }) => Some(Ok(result)),
+            Self::RawReply(_, result) => Some(raw_to_remote_reply(result)),
+            Self::Frame(_) => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -227,30 +216,25 @@ struct RawReplyEnvelope {
     result: Result<Option<Box<RawValue>>, String>,
 }
 
-fn decode_inbound(text: &str, max_frame_bytes: usize) -> Result<Inbound, CodeModeHostError> {
+fn decode_inbound(text: &str, max_frame_bytes: usize) -> Result<Inbound, HostError> {
     if text.len() > max_frame_bytes {
         return Err(oversized(text.len(), max_frame_bytes));
     }
     if text.starts_with("{\"type\":\"reply\",")
-        && let Ok(envelope) = serde_json::from_str::<RawReplyEnvelope>(text)
+        && let Ok(env) = serde_json::from_str::<RawReplyEnvelope>(text)
     {
-        return Ok(Inbound::RawReply {
-            id: envelope.id,
-            result: envelope.result,
-        });
+        return Ok(Inbound::RawReply(env.id, env.result));
     }
     Ok(Inbound::Frame(Frame::decode(text, max_frame_bytes)?))
 }
 
 fn raw_to_remote_reply(
     result: Result<Option<Box<RawValue>>, String>,
-) -> Result<RemoteReply, CodeModeHostError> {
+) -> Result<RemoteReply, HostError> {
     match result {
-        Ok(Some(raw)) => Ok(Ok(Some(
-            serde_json::from_str::<Value>(raw.get()).map_err(error)?,
-        ))),
+        Ok(Some(raw)) => Ok(Ok(Some(serde_json::from_str(raw.get()).map_err(error)?))),
         Ok(None) => Ok(Ok(None)),
-        Err(message) => Ok(Err(message)),
+        Err(msg) => Ok(Err(msg)),
     }
 }
 
@@ -260,12 +244,10 @@ struct Waiter {
     written: Arc<AtomicBool>,
 }
 
-type Waiters = HashMap<u64, Waiter>;
-
 enum Outgoing {
     Send {
-        frames: Vec<(Frame, Option<String>)>,
-        delivery: RemoteDelivery,
+        frames: Vec<Encoded>,
+        delivery: Delivery,
         waiters: Vec<(u64, Waiter)>,
         idle: bool,
     },
@@ -275,9 +257,9 @@ enum Outgoing {
 }
 
 impl Outgoing {
-    fn frames(frames: Vec<Frame>, delivery: RemoteDelivery) -> Self {
+    fn frames(frames: Vec<Frame>, delivery: Delivery) -> Self {
         Self::Send {
-            frames: frames.into_iter().map(|frame| (frame, None)).collect(),
+            frames: frames.into_iter().map(|f| (f, None)).collect(),
             delivery,
             idle: false,
             waiters: Vec::new(),
@@ -285,52 +267,54 @@ impl Outgoing {
     }
 }
 
-fn waiter() -> (Waiter, mpsc::UnboundedReceiver<(Inbound, bool)>) {
-    let (replies, receiver) = mpsc::unbounded_channel();
+fn waiter(written: bool) -> (Waiter, RepliesRx) {
+    let (replies, rx) = mpsc::unbounded_channel();
     (
         Waiter {
             replies,
-            written: Arc::default(),
+            written: Arc::new(AtomicBool::new(written)),
         },
-        receiver,
+        rx,
     )
 }
 
-fn works(operation: &RemoteOperation) -> Option<&str> {
-    match operation {
-        RemoteOperation::Execute { context, .. }
-        | RemoteOperation::Wait { context, .. }
-        | RemoteOperation::Call { context, .. } => Some(&context.session_id),
+fn works(op: &Op) -> Option<&str> {
+    match op {
+        Op::Execute { context, .. } | Op::Wait { context, .. } | Op::Call { context, .. } => {
+            Some(&context.session_id)
+        }
         _ => None,
     }
 }
 
-fn scoped(operation: &RemoteOperation) -> Option<&str> {
-    match operation {
-        RemoteOperation::Execute { context, .. }
-        | RemoteOperation::Wait { context, .. }
-        | RemoteOperation::Call { context, .. } => Some(&context.session_id),
-        RemoteOperation::DetachTurn { session_id }
-        | RemoteOperation::CancelTurn { session_id, .. }
-        | RemoteOperation::Cancel { session_id }
-        | RemoteOperation::CancelCall { session_id, .. }
-        | RemoteOperation::BeginTurn { session_id }
-        | RemoteOperation::Preempt { session_id }
-        | RemoteOperation::SettlePreempt { session_id }
-        | RemoteOperation::EndTurn { session_id, .. }
-        | RemoteOperation::Notices { session_id, .. } => Some(session_id),
-        RemoteOperation::Capabilities
-        | RemoteOperation::RequestCapability { .. }
-        | RemoteOperation::HostInfo
-        | RemoteOperation::Peer { .. } => None,
-    }
+fn scoped(op: &Op) -> Option<&str> {
+    works(op).or(match op {
+        Op::DetachTurn { session_id }
+        | Op::CancelTurn { session_id, .. }
+        | Op::Cancel { session_id }
+        | Op::CancelCall { session_id, .. }
+        | Op::BeginTurn { session_id }
+        | Op::Preempt { session_id }
+        | Op::SettlePreempt { session_id }
+        | Op::EndTurn { session_id, .. }
+        | Op::Notices { session_id, .. } => Some(session_id),
+        _ => None,
+    })
 }
 
-const fn boundary(operation: &RemoteOperation) -> bool {
-    matches!(
-        operation,
-        RemoteOperation::BeginTurn { .. } | RemoteOperation::SettlePreempt { .. }
-    )
+const fn boundary(op: &Op) -> bool {
+    matches!(op, Op::BeginTurn { .. } | Op::SettlePreempt { .. })
+}
+
+fn stops(op: &Op) -> Option<&str> {
+    match op {
+        Op::Cancel { session_id }
+        | Op::CancelTurn {
+            session_id,
+            turn_id: None,
+        } => Some(session_id),
+        _ => None,
+    }
 }
 
 fn hold(boundaries: &mut HashMap<String, Vec<Frame>>, frame: Frame) {
@@ -342,38 +326,33 @@ fn hold(boundaries: &mut HashMap<String, Vec<Frame>>, frame: Frame) {
     };
     let kind = std::mem::discriminant(operation);
     let held = boundaries.entry(session.to_owned()).or_default();
-    held.retain(|kept| {
-        !matches!(kept, Frame::Request { operation, .. } if std::mem::discriminant(operation) == kind)
-    });
+    held.retain(|k| !matches!(k, Frame::Request { operation, .. } if std::mem::discriminant(operation) == kind));
     held.push(frame);
 }
 
 fn quiet(
     quiet: &mut HashSet<String>,
     cancelling: &mut HashMap<u64, String>,
-    frames: Vec<(Frame, Option<String>)>,
+    frames: Vec<Encoded>,
     skipped: &mut Vec<u64>,
-) -> Vec<(Frame, Option<String>)> {
+) -> Vec<Encoded> {
     frames
         .into_iter()
         .filter(|(frame, _)| {
             let Frame::Request { id, operation, .. } = frame else {
                 return true;
             };
-            let Some(session) = scoped(operation) else {
+            let Some(session) = scoped(operation).filter(|_| !boundary(operation)) else {
                 return true;
             };
-            if boundary(operation) {
-                return true;
-            }
-            let turn = matches!(operation, RemoteOperation::CancelTurn { turn_id: None, .. });
+            let turn = matches!(operation, Op::CancelTurn { turn_id: None, .. });
             if turn && quiet.contains(session) {
                 skipped.push(*id);
                 return false;
             }
             quiet.remove(session);
-            cancelling.retain(|_, cancelled| cancelled != session);
-            if turn || matches!(operation, RemoteOperation::Cancel { .. }) {
+            cancelling.retain(|_, c| c != session);
+            if turn || matches!(operation, Op::Cancel { .. }) {
                 cancelling.insert(*id, session.to_owned());
             }
             true
@@ -381,10 +360,7 @@ fn quiet(
         .collect()
 }
 
-fn release(
-    boundaries: &mut HashMap<String, Vec<Frame>>,
-    frames: Vec<(Frame, Option<String>)>,
-) -> Vec<(Frame, Option<String>)> {
+fn release(boundaries: &mut HashMap<String, Vec<Frame>>, frames: Vec<Encoded>) -> Vec<Encoded> {
     if boundaries.is_empty() {
         return frames;
     }
@@ -394,55 +370,42 @@ fn release(
             && let Some(session) = scoped(operation)
             && let Some(held) = boundaries.remove(session)
         {
-            released.extend(held.into_iter().map(|held| (held, None)));
+            released.extend(held.into_iter().map(|h| (h, None)));
         }
         released.push((frame, key));
     }
     released
 }
 
-fn stops(operation: &RemoteOperation) -> Option<&str> {
-    match operation {
-        RemoteOperation::Cancel { session_id }
-        | RemoteOperation::CancelTurn {
-            session_id,
-            turn_id: None,
-        } => Some(session_id),
-        _ => None,
-    }
-}
-
-fn answer(ids: &[u64], pending: &mut Waiters) {
-    for id in ids {
-        if let Some(waiter) = pending.remove(id) {
-            let _ = waiter.replies.send((
-                Inbound::RawReply {
-                    id: *id,
-                    result: Ok(None),
-                },
-                false,
-            ));
+fn send_raw_replies(ids: &[u64], pending: &mut Waiters, msg: Option<&str>) {
+    for &id in ids {
+        if let Some(w) = pending.remove(&id) {
+            let res = match msg {
+                Some(m) => Err(m.to_owned()),
+                None => Ok(None),
+            };
+            let _ = w.replies.send((Inbound::RawReply(id, res), false));
         }
     }
 }
 
 fn mark_written(pending: &Waiters, ids: &[u64]) {
     for id in ids {
-        if let Some(waiter) = pending.get(id) {
-            waiter.written.store(true, Ordering::SeqCst);
+        if let Some(w) = pending.get(id) {
+            w.written.store(true, Ordering::SeqCst);
         }
     }
 }
 
 struct Client {
     outgoing: mpsc::UnboundedSender<Outgoing>,
-    callbacks: Atom<Callbacks>,
-    adoptions: Atom<Adoptions>,
-    receipts: Atom<Receipts>,
+    callbacks: Atom<Map<(String, String), CallbackState>>,
+    adoptions: Atom<Map<String, Adoption>>,
+    receipts: Atom<Map<(String, String), Arc<Atom<CellReceipts>>>>,
     answers: Arc<Answers>,
-    running: Atom<nanocode_sync::Map<u64, (String, AbortHandle)>>,
+    running: Atom<Map<u64, (String, AbortHandle)>>,
     next: AtomicU64,
-    turns: Atom<nanocode_sync::Map<String, u64>>,
+    turns: Atom<Map<String, u64>>,
     operation_timeout: Option<Duration>,
     failure: Atom<Option<String>>,
     hands: Atom<Option<Arc<dyn HandCalls>>>,
@@ -453,8 +416,8 @@ struct Client {
     caches_local_tools: bool,
     local_tools_keyed: Atom<Option<(Vec<ToolDefinition>, String)>>,
     ledger: Option<Arc<dyn RemoteLedger>>,
-    unacked: Atom<nanocode_sync::Map<u64, ()>>,
-    served: Atom<nanocode_sync::Map<u64, Arc<Answered>>>,
+    unacked: Atom<Map<u64, ()>>,
+    served: Atom<Map<u64, Arc<Answered>>>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -466,112 +429,70 @@ pub struct RemoteClient {
 #[derive(Clone)]
 pub struct RemoteActivity(Weak<Client>);
 
-fn error(value: impl std::fmt::Display) -> CodeModeHostError {
-    CodeModeHostError::new(value.to_string())
+fn error(v: impl std::fmt::Display) -> HostError {
+    HostError::new(v.to_string())
 }
 
-fn replied(message: String) -> CodeModeHostError {
-    if matches!(
-        message.as_str(),
-        NOT_RECEIVED | REQUEST_IN_USE | RESTART_UNSENT
-    ) {
-        CodeModeHostError::unsent(message)
+fn replied(msg: String) -> HostError {
+    if matches!(msg.as_str(), NOT_RECEIVED | REQUEST_IN_USE | RESTART_UNSENT) {
+        HostError::unsent(msg)
     } else {
-        CodeModeHostError::new(message)
+        HostError::new(msg)
     }
 }
 
-struct Resumed {
-    client: Weak<Client>,
-    id: u64,
-}
+struct Resumed(Weak<Client>, u64);
 
 impl Drop for Resumed {
     fn drop(&mut self) {
-        if let Some(client) = self.client.upgrade() {
-            let _ = client.outgoing.send(Outgoing::Forget(self.id));
+        if let Some(c) = self.0.upgrade() {
+            let _ = c.outgoing.send(Outgoing::Forget(self.1));
         }
     }
 }
 
-fn executed(result: RemoteReply) -> Result<RemoteReply, CodeModeHostError> {
+fn executed(result: RemoteReply) -> Result<RemoteReply, HostError> {
     match result {
-        Ok(Some(mut value)) => {
-            ReceivedCalls::default().execution(&mut value)?;
-            Ok(Ok(Some(value)))
+        Ok(Some(mut v)) => {
+            ReceivedCalls::default().execution(&mut v)?;
+            Ok(Ok(Some(v)))
         }
         other => Ok(other),
     }
 }
 
-fn orphaned(
-    client: Weak<Client>,
-    id: u64,
-    mut replies: mpsc::UnboundedReceiver<(Inbound, bool)>,
-) -> HostFuture<'static, ()> {
+fn orphaned(client: Weak<Client>, id: u64, mut replies: RepliesRx) -> HostFuture<'static, ()> {
     Box::pin(async move {
         while let Some((inbound, from_hand)) = replies.recv().await {
-            let result = match inbound {
-                Inbound::Frame(Frame::Reply { result, .. }) => result,
-                Inbound::RawReply { result, .. } => match raw_to_remote_reply(result) {
-                    Ok(reply) => reply,
-                    Err(_) => return,
-                },
-                _ => continue,
+            let Some(result) = inbound.into_reply() else {
+                continue;
             };
             if from_hand
-                && let Ok(result) = executed(result)
-                && let Some(client) = client.upgrade()
+                && let Ok(res) = result.and_then(executed)
+                && let Some(c) = client.upgrade()
             {
-                client.settle_reply_behind(id, &result, None);
+                c.settle_reply_behind(id, &res, None);
             }
             return;
         }
     })
 }
 
-fn resumed(
-    client: Weak<Client>,
-    id: u64,
-    mut replies: mpsc::UnboundedReceiver<(Inbound, bool)>,
-) -> ResumedReply {
+fn resumed(client: Weak<Client>, id: u64, mut replies: RepliesRx) -> ResumedReply {
     Box::pin(async move {
-        let _resumed = Resumed {
-            client: Weak::clone(&client),
-            id,
-        };
+        let _resumed = Resumed(Weak::clone(&client), id);
         while let Some((inbound, from_hand)) = replies.recv().await {
-            match inbound {
-                Inbound::Frame(Frame::Reply { result, .. }) => {
-                    let result = match result {
-                        Ok(Some(mut value)) => {
-                            ReceivedCalls::default().execution(&mut value)?;
-                            Ok(Some(value))
-                        }
-                        other => other,
-                    };
-                    if from_hand && let Some(client) = client.upgrade() {
-                        client.settle_reply_behind(id, &result, None);
-                    }
-                    return result.map_err(replied);
-                }
-                Inbound::RawReply { result, .. } => {
-                    let result = raw_to_remote_reply(result)?;
-                    let result = match result {
-                        Ok(Some(mut value)) => {
-                            ReceivedCalls::default().execution(&mut value)?;
-                            Ok(Some(value))
-                        }
-                        other => other,
-                    };
-                    if from_hand && let Some(client) = client.upgrade() {
-                        client.settle_reply_behind(id, &result, None);
-                    }
-                    return result.map_err(replied);
-                }
-                Inbound::Frame(Frame::Update { .. }) => {}
-                _ => return Err(error("unexpected operation reply")),
+            if matches!(inbound, Inbound::Frame(Frame::Update { .. })) {
+                continue;
             }
+            let Some(result) = inbound.into_reply() else {
+                return Err(error("unexpected operation reply"));
+            };
+            let result = executed(result?)?;
+            if from_hand && let Some(c) = client.upgrade() {
+                c.settle_reply_behind(id, &result, None);
+            }
+            return result.map_err(replied);
         }
         Err(error(
             "remote reply channel closed; operation outcome unknown",
@@ -587,124 +508,115 @@ async fn adopted(
     let timeout = client.upgrade()?.operation_timeout;
     let held = async {
         loop {
-            let signal = match client.upgrade()?.adoption(session_id) {
+            match client.upgrade()?.adoption(session_id) {
                 Adoption::Held { tools, context } => {
-                    let tool = tools
-                        .into_iter()
-                        .find(|tool| tool.definition().name() == name);
-                    return Some((tool, context));
+                    return Some((
+                        tools.into_iter().find(|t| t.definition().name() == name),
+                        context,
+                    ));
                 }
-                Adoption::Awaited(signal) => signal,
-            };
-            signal.wait().await;
+                Adoption::Awaited(sig) => sig.wait().await,
+            }
         }
     };
-    let Some(timeout) = timeout else {
+    let Some(t) = timeout else {
         return held.await;
     };
-    match select(pin!(held), pin!(nanocode_platform::sleep(timeout))).await {
-        Either::Left((held, _)) => held,
+    match select(pin!(held), pin!(sleep(t))).await {
+        Either::Left((h, _)) => h,
         Either::Right(_) => None,
     }
 }
 
 fn origin(call_id: &str) -> &str {
-    call_id
-        .rsplit_once("/code-")
-        .map_or(call_id, |(origin, _)| origin)
+    call_id.rsplit_once("/code-").map_or(call_id, |(o, _)| o)
 }
 
-fn fits(
-    frame: &Frame,
-    max_frame_bytes: Option<usize>,
-) -> Result<Option<String>, CodeModeHostError> {
-    max_frame_bytes.map(|limit| frame.encode(limit)).transpose()
+fn fits(frame: &Frame, max_frame_bytes: Option<usize>) -> Result<Option<String>, HostError> {
+    max_frame_bytes.map(|l| frame.encode(l)).transpose()
 }
 
-const fn delivery(operation: &RemoteOperation) -> RemoteDelivery {
-    match operation {
-        RemoteOperation::Execute { .. } | RemoteOperation::Cancel { .. } => RemoteDelivery::Durable,
-        _ => RemoteDelivery::Immediate,
+const fn delivery(op: &Op) -> Delivery {
+    match op {
+        Op::Execute { .. } | Op::Cancel { .. } => Delivery::Durable,
+        _ => Delivery::Immediate,
     }
 }
 
-fn yield_value_ms(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| {
-        value
-            .as_f64()
-            .filter(|number| number.is_finite() && *number >= 0.0)
-            .map(|number| number.round().min(u64::MAX as f64) as u64)
+fn yield_value_ms(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n.round().min(u64::MAX as f64) as u64)
     })
 }
 
-fn requested_yield(operation: &RemoteOperation) -> (Duration, bool) {
-    if let RemoteOperation::Call {
-        run_time_ms: Some(run_time),
-        ..
-    } = operation
-    {
-        return (Duration::from_millis(*run_time), false);
+fn bash_timeout_ms(input: &Value) -> Option<u64> {
+    match input.get("timeout") {
+        None => Some(FALLBACK_BASH_TIMEOUT_MS),
+        Some(t) => Some(yield_value_ms(t).filter(|s| *s > 0)?.saturating_mul(1_000)),
     }
-    if let RemoteOperation::Notices { yield_time_ms, .. } = operation {
-        return (Duration::from_millis(*yield_time_ms), false);
+}
+
+fn requested_yield(op: &Op) -> (Duration, bool) {
+    match op {
+        Op::Call {
+            run_time_ms: Some(ms),
+            ..
+        }
+        | Op::Notices {
+            yield_time_ms: ms, ..
+        } => {
+            return (Duration::from_millis(*ms), false);
+        }
+        _ => {}
     }
-    let requested = match operation {
-        RemoteOperation::Execute { source, .. } => source
+    let requested = match op {
+        Op::Execute { source, .. } => source
             .lines()
             .next()
-            .and_then(|line| line.trim_start().strip_prefix("// @exec:"))
-            .and_then(|pragma| serde_json::from_str::<Value>(pragma).ok()),
-        RemoteOperation::Wait { input, .. } => serde_json::from_str::<Value>(input).ok(),
-        RemoteOperation::Call { input, .. } => Some(input.clone()),
+            .and_then(|l| l.trim_start().strip_prefix("// @exec:"))
+            .and_then(|p| serde_json::from_str::<Value>(p).ok()),
+        Op::Wait { input, .. } => serde_json::from_str::<Value>(input).ok(),
+        Op::Call { input, .. } => Some(input.clone()),
         _ => None,
     };
-    if matches!(operation, RemoteOperation::Wait { .. })
+    if matches!(op, Op::Wait { .. })
         && requested
             .as_ref()
-            .and_then(|value| value.get("terminate"))
-            .and_then(Value::as_bool)
+            .and_then(|v| v.get("terminate")?.as_bool())
             == Some(true)
     {
         return (Duration::ZERO, false);
     }
-    if let RemoteOperation::Call {
+    if let Op::Call {
         name,
         input,
         context,
         ..
-    } = operation
+    } = op
     {
-        let explicit = input.get("yield_time_ms").and_then(yield_value_ms);
         if name == "exec_command" || name == "write_stdin" {
-            let min_wait = context.tool_settings.min_wait_ms;
-            let ms = match (explicit, min_wait) {
+            let explicit = input.get("yield_time_ms").and_then(yield_value_ms);
+            if let Some(ms) = match (explicit, context.tool_settings.min_wait_ms) {
                 (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            if let Some(ms) = ms {
+                (a, b) => a.or(b),
+            } {
                 return (Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)), false);
             }
         } else if name == "bash" {
-            let ms = match input.get("timeout").and_then(yield_value_ms) {
-                Some(secs) if secs > 0 => secs.saturating_mul(1_000),
-                _ => FALLBACK_BASH_TIMEOUT_MS,
-            };
+            let ms = bash_timeout_ms(input).unwrap_or(FALLBACK_BASH_TIMEOUT_MS);
             return (Duration::from_millis(ms), false);
         }
     }
     if let Some(ms) = requested
         .as_ref()
-        .and_then(|value| value.get("yield_time_ms"))
+        .and_then(|v| v.get("yield_time_ms"))
         .and_then(yield_value_ms)
     {
         return (Duration::from_millis(ms), false);
     }
-    if matches!(
-        operation,
-        RemoteOperation::Execute { .. } | RemoteOperation::Wait { .. }
-    ) {
+    if matches!(op, Op::Execute { .. } | Op::Wait { .. }) {
         return (DEFAULT_YIELD, true);
     }
     (Duration::ZERO, false)
@@ -714,75 +626,49 @@ fn fallback_bash_extend_ms(update: &Value) -> Option<u64> {
     if update.get("completed").is_some() || update.get("notification").is_some() {
         return None;
     }
-    let name = update.get("name").and_then(Value::as_str)?;
-    let input = update.get("input")?;
+    let (name, input) = (update.get("name")?.as_str()?, update.get("input")?);
     match name {
-        "Bash" => {
-            if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
-                return None;
-            }
-            let ms = match input.get("timeout") {
+        "Bash" if input.get("run_in_background").and_then(Value::as_bool) != Some(true) => {
+            Some(match input.get("timeout") {
                 None => FALLBACK_BASH_TIMEOUT_MS,
-                Some(timeout) => yield_value_ms(timeout)
-                    .filter(|ms| *ms > 0)?
+                Some(t) => yield_value_ms(t)
+                    .filter(|m| *m > 0)?
                     .min(MAX_AWAIT_EXTEND_MS),
-            };
-            Some(ms)
+            })
         }
-        "bash" => {
-            let ms = match input.get("timeout") {
-                None => FALLBACK_BASH_TIMEOUT_MS,
-                Some(timeout) => yield_value_ms(timeout)
-                    .filter(|secs| *secs > 0)?
-                    .saturating_mul(1_000),
-            };
-            Some(ms)
-        }
-        "exec_command" | "write_stdin" => {
-            let ms = input
+        "bash" => bash_timeout_ms(input),
+        "exec_command" | "write_stdin" => Some(
+            input
                 .get("yield_time_ms")
                 .and_then(yield_value_ms)
-                .filter(|ms| *ms > 0)?
-                .min(MAX_AWAIT_EXTEND_MS);
-            Some(ms)
-        }
+                .filter(|m| *m > 0)?
+                .min(MAX_AWAIT_EXTEND_MS),
+        ),
         _ => None,
     }
 }
 
-fn extend_deadline(
-    deadline_at: &mut Option<nanocode_platform::Instant>,
-    timeout: Option<Duration>,
-    extra: Duration,
-) {
-    if let Some(timeout) = timeout
-        && let Some(candidate) = nanocode_platform::now().checked_add(timeout.saturating_add(extra))
+fn extend_deadline(deadline: &mut Option<Instant>, timeout: Option<Duration>, extra: Duration) {
+    if let Some(t) = timeout
+        && let Some(cand) = now().checked_add(t.saturating_add(extra))
     {
-        *deadline_at = Some(match *deadline_at {
-            Some(current) => current.max(candidate),
-            None => candidate,
-        });
+        *deadline = Some(deadline.map_or(cand, |cur| cur.max(cand)));
     }
 }
 
 async fn recv_within(
-    replies: &mut mpsc::UnboundedReceiver<(Inbound, bool)>,
-    deadline_at: Option<nanocode_platform::Instant>,
+    replies: &mut RepliesRx,
+    deadline: Option<Instant>,
     elapsed: &str,
-) -> Result<Option<(Inbound, bool)>, CodeModeHostError> {
-    let Some(until) = deadline_at else {
+) -> Result<Option<(Inbound, bool)>, HostError> {
+    let Some(until) = deadline else {
         return Ok(replies.recv().await);
     };
-    let Some(remaining) = until.checked_duration_since(nanocode_platform::now()) else {
+    let Some(rem) = until.checked_duration_since(now()) else {
         return Err(error(elapsed));
     };
-    match select(
-        pin!(replies.recv()),
-        pin!(nanocode_platform::sleep(remaining)),
-    )
-    .await
-    {
-        Either::Left((frame, _)) => Ok(frame),
+    match select(pin!(replies.recv()), pin!(sleep(rem))).await {
+        Either::Left((f, _)) => Ok(f),
         Either::Right(_) => Err(error(elapsed)),
     }
 }
@@ -795,12 +681,11 @@ impl RemoteActivity {
 
     #[must_use]
     pub fn busy(&self) -> bool {
-        self.0.upgrade().is_some_and(|client| {
-            !client.running.read(nanocode_sync::Map::is_empty)
-                || client.callbacks.read(|callbacks| {
-                    callbacks
-                        .values()
-                        .any(|state| state.observer.attached.load(Ordering::SeqCst))
+        self.0.upgrade().is_some_and(|c| {
+            !c.running.read(Map::is_empty)
+                || c.callbacks.read(|cb| {
+                    cb.values()
+                        .any(|s| s.observer.attached.load(Ordering::SeqCst))
                 })
         })
     }
@@ -841,43 +726,34 @@ impl RemoteClient {
     ) -> (Self, HostFuture<'static, String>, Vec<(u64, ResumedReply)>) {
         let (outgoing, frames) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel();
-        let max_frame_bytes = link.max_frame_bytes();
-        let resumes = link.resumes();
-        let tool_selection = link.supports_tool_selection();
-        let caches_local_tools = link.caches_local_tools();
-        let mut waiters = HashMap::new();
-        let mut receivers = Vec::new();
+        let (max_frame_bytes, resumes, tool_selection, caches_local_tools) = (
+            link.max_frame_bytes(),
+            link.resumes(),
+            link.supports_tool_selection(),
+            link.caches_local_tools(),
+        );
+        let (mut waiters, mut receivers) = (HashMap::new(), Vec::new());
         if resumes.is_some() {
-            for id in &pending {
-                let (replies, receiver) = mpsc::unbounded_channel();
-                waiters.insert(
-                    *id,
-                    Waiter {
-                        replies,
-                        written: Arc::new(AtomicBool::new(true)),
-                    },
-                );
-                receivers.push((*id, receiver));
+            for &id in &pending {
+                let (w, rx) = waiter(true);
+                waiters.insert(id, w);
+                receivers.push((id, rx));
             }
             let _ = outgoing.send(Outgoing::frames(
                 vec![Frame::Resume { pending }],
-                RemoteDelivery::Immediate,
+                Delivery::Immediate,
             ));
         } else {
             for id in pending {
-                let (replies, receiver) = mpsc::unbounded_channel();
-                let _ = replies.send((
-                    Inbound::RawReply {
-                        id,
-                        result: Err(HAND_RESTARTED.to_owned()),
-                    },
-                    false,
-                ));
-                receivers.push((id, receiver));
+                let (w, rx) = waiter(false);
+                let _ = w
+                    .replies
+                    .send((Inbound::RawReply(id, Err(HAND_RESTARTED.into())), false));
+                receivers.push((id, rx));
             }
             let _ = outgoing.send(Outgoing::frames(
                 vec![Frame::Ack { ids: Vec::new() }],
-                RemoteDelivery::Immediate,
+                Delivery::Immediate,
             ));
         }
         let client = Arc::new(Client {
@@ -905,7 +781,7 @@ impl RemoteClient {
         });
         let resumed = receivers
             .into_iter()
-            .map(|(id, receiver)| (id, resumed(Arc::downgrade(&client), id, receiver)))
+            .map(|(id, rx)| (id, resumed(Arc::downgrade(&client), id, rx)))
             .collect();
         let driver = Box::pin(drive(
             Arc::downgrade(&client),
@@ -918,19 +794,19 @@ impl RemoteClient {
         (Self { client }, driver, resumed)
     }
 
-    pub fn probe(&self, id: u64) -> Result<(), CodeModeHostError> {
+    pub fn probe(&self, id: u64) -> Result<(), HostError> {
         self.client
             .outgoing
             .send(Outgoing::Probe(id))
             .map_err(error)
     }
 
-    pub fn ack(&self, ids: Vec<u64>) -> Result<(), CodeModeHostError> {
+    pub fn ack(&self, ids: Vec<u64>) -> Result<(), HostError> {
         self.client
             .outgoing
             .send(Outgoing::frames(
                 vec![Frame::Ack { ids }],
-                RemoteDelivery::Immediate,
+                Delivery::Immediate,
             ))
             .map_err(error)
     }
@@ -950,30 +826,28 @@ impl RemoteClient {
         RemoteCodeModeHost::new(self, definitions)
     }
 
-    pub fn calls(&self, calls: Vec<(u64, RemoteOperation)>) -> Vec<CallReply> {
+    pub fn calls(&self, calls: Vec<(u64, Op)>) -> Vec<CallReply> {
         if self.client.ledger.is_some() {
             return calls
                 .into_iter()
                 .map(|_| -> CallReply {
                     Box::pin(async {
-                        Err(CodeModeHostError::unsent(
+                        Err(HostError::unsent(
                             "a durable client records each call before it dispatches it; the operation was not dispatched",
                         ))
                     })
                 })
                 .collect();
         }
-        let mut frames = Vec::new();
-        let mut waiters = Vec::new();
-        let mut replies = Vec::new();
-        for (id, operation) in calls {
-            match prepare_call(&self.client, id, operation, None) {
+        let (mut frames, mut waiters, mut replies) = (Vec::new(), Vec::new(), Vec::new());
+        for (id, op) in calls {
+            match prepare_call(&self.client, id, op, None) {
                 Ok((frame, waiter, reply)) => {
                     frames.push(frame);
                     waiters.push(waiter);
                     replies.push(reply);
                 }
-                Err(issue) => replies.push(Box::pin(async move { Err(issue) })),
+                Err(e) => replies.push(Box::pin(async move { Err(e) })),
             }
         }
         if !frames.is_empty()
@@ -982,7 +856,7 @@ impl RemoteClient {
                 .outgoing
                 .send(Outgoing::Send {
                     frames,
-                    delivery: RemoteDelivery::Immediate,
+                    delivery: Delivery::Immediate,
                     waiters,
                     idle: false,
                 })
@@ -990,10 +864,10 @@ impl RemoteClient {
         {
             return replies
                 .into_iter()
-                .map(|reply| -> CallReply {
-                    drop(reply);
+                .map(|r| -> CallReply {
+                    drop(r);
                     Box::pin(async {
-                        Err(CodeModeHostError::unsent(
+                        Err(HostError::unsent(
                             "remote connection closed; the operation was not dispatched",
                         ))
                     })
@@ -1004,20 +878,51 @@ impl RemoteClient {
     }
 }
 
-fn prepare_call(
+async fn recv_call_inbound(
+    client: &Client,
+    replies: &mut RepliesRx,
+    requested: Duration,
+) -> Result<(Inbound, bool), HostError> {
+    let mut deadline = client
+        .operation_timeout
+        .and_then(|t| now().checked_add(t.saturating_add(requested)));
+    loop {
+        let Some((inbound, from_hand)) = recv_within(
+            replies,
+            deadline,
+            "remote operation deadline elapsed; outcome unknown; no retry",
+        )
+        .await?
+        else {
+            return Err(error(
+                "remote reply channel closed; operation outcome unknown",
+            ));
+        };
+        if let Inbound::Frame(Frame::Update { update, .. }) = inbound {
+            if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
+                extend_deadline(
+                    &mut deadline,
+                    client.operation_timeout,
+                    Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
+                );
+            }
+            continue;
+        }
+        return Ok((inbound, from_hand));
+    }
+}
+
+fn prepare_call_frame(
     client: &Arc<Client>,
     id: u64,
-    operation: RemoteOperation,
-    barrier: Option<Arc<dyn RemoteBarrier>>,
-) -> Result<(Encoded, (u64, Waiter), CallReply), CodeModeHostError> {
+    op: Op,
+) -> Result<(Encoded, (u64, Waiter), RepliesRx, Pending, Duration), HostError> {
     client.not_dispatched()?;
-    let requested = requested_yield(&operation);
-    let frame = client.request_frame(id, operation);
-    let text = fits(&frame, client.max_frame_bytes).map_err(|issue| {
-        CodeModeHostError::unsent(format!("{issue}; the operation was not dispatched"))
-    })?;
-    let frame = (frame, text);
-    let (registered, mut replies) = waiter();
+    let requested = requested_yield(&op).0;
+    let frame = client.request_frame(id, op);
+    let text = fits(&frame, client.max_frame_bytes)
+        .map_err(|e| HostError::unsent(format!("{e}; the operation was not dispatched")))?;
+    let (reg, replies) = waiter(false);
     let guard = Pending {
         client: Arc::clone(client),
         id,
@@ -1025,69 +930,44 @@ fn prepare_call(
         origin: None,
         complete: false,
     };
-    let reply = Box::pin(async move {
-        let mut deadline_at = guard.client.operation_timeout.and_then(|timeout| {
-            nanocode_platform::now().checked_add(timeout.saturating_add(requested.0))
-        });
-        loop {
-            let Some((frame, from_hand)) = recv_within(
-                &mut replies,
-                deadline_at,
-                "remote operation deadline elapsed; outcome unknown; no retry",
-            )
-            .await?
-            else {
-                return Err(error(
-                    "remote reply channel closed; operation outcome unknown",
-                ));
-            };
-            match frame {
-                Inbound::Frame(Frame::Reply { result, .. }) => {
-                    if from_hand {
-                        guard
-                            .client
-                            .settle_reply_behind(id, &result, barrier.as_deref());
-                    }
-                    return result
-                        .map_err(replied)?
-                        .ok_or_else(|| error("hand omitted the tool result"));
-                }
-                Inbound::RawReply { result, .. } => {
-                    let result = raw_to_remote_reply(result)?;
-                    if from_hand {
-                        guard
-                            .client
-                            .settle_reply_behind(id, &result, barrier.as_deref());
-                    }
-                    return result
-                        .map_err(replied)?
-                        .ok_or_else(|| error("hand omitted the tool result"));
-                }
-                Inbound::Frame(Frame::Update { update, .. }) => {
-                    if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
-                        extend_deadline(
-                            &mut deadline_at,
-                            guard.client.operation_timeout,
-                            Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
-                        );
-                    }
-                }
-                _ => return Err(error("unexpected operation reply")),
-            }
-        }
-    });
-    Ok((frame, (id, registered), reply))
+    Ok(((frame, text), (id, reg), replies, guard, requested))
 }
 
-fn recorded(operation: &RemoteOperation) -> Option<(String, String, Option<String>)> {
-    match operation {
-        RemoteOperation::Execute { context, .. }
-        | RemoteOperation::Wait { context, .. }
-        | RemoteOperation::Call { context, .. } => Some((
-            context.session_id.clone(),
-            context.call_id.clone(),
-            context.turn_id.clone(),
-        )),
+fn prepare_call(
+    client: &Arc<Client>,
+    id: u64,
+    op: Op,
+    barrier: Option<Arc<dyn RemoteBarrier>>,
+) -> Result<(Encoded, (u64, Waiter), CallReply), HostError> {
+    let (frame, reg, mut replies, guard, requested) = prepare_call_frame(client, id, op)?;
+    let reply = Box::pin(async move {
+        let (inbound, from_hand) =
+            recv_call_inbound(&guard.client, &mut replies, requested).await?;
+        let Some(result) = inbound.into_reply() else {
+            return Err(error("unexpected operation reply"));
+        };
+        let result = result?;
+        if from_hand {
+            guard
+                .client
+                .settle_reply_behind(id, &result, barrier.as_deref());
+        }
+        result
+            .map_err(replied)?
+            .ok_or_else(|| error("hand omitted the tool result"))
+    });
+    Ok((frame, reg, reply))
+}
+
+fn recorded(op: &Op) -> Option<(String, String, Option<String>)> {
+    match op {
+        Op::Execute { context, .. } | Op::Wait { context, .. } | Op::Call { context, .. } => {
+            Some((
+                context.session_id.clone(),
+                context.call_id.clone(),
+                context.turn_id.clone(),
+            ))
+        }
         _ => None,
     }
 }
@@ -1098,30 +978,30 @@ impl Client {
         id: u64,
         recorded: Option<&(String, String, Option<String>)>,
         barrier: Option<&dyn RemoteBarrier>,
-    ) -> Result<(), CodeModeHostError> {
-        let (Some(ledger), Some((session_id, call_id, turn_id))) = (&self.ledger, recorded) else {
-            if let Some(barrier) = barrier {
-                barrier.settle().await.map_err(|issue| {
-                    CodeModeHostError::unsent(format!(
-                        "the turn log was not saved: {issue}; the operation was not dispatched"
+    ) -> Result<(), HostError> {
+        let (Some(ledger), Some((sid, cid, tid))) = (&self.ledger, recorded) else {
+            if let Some(b) = barrier {
+                b.settle().await.map_err(|e| {
+                    HostError::unsent(format!(
+                        "the turn log was not saved: {e}; the operation was not dispatched"
                     ))
                 })?;
             }
             return Ok(());
         };
-        let request = RemoteRequest {
+        let req = RemoteRequest {
             id,
-            session_id: session_id.clone(),
-            call_id: call_id.clone(),
-            turn_id: turn_id.clone(),
+            session_id: sid.clone(),
+            call_id: cid.clone(),
+            turn_id: tid.clone(),
         };
         let sent = match barrier {
-            Some(barrier) => ledger.sent_after(request, barrier).await,
-            None => ledger.sent(request).await,
+            Some(b) => ledger.sent_after(req, b).await,
+            None => ledger.sent(req).await,
         };
-        sent.map_err(|issue| {
-            CodeModeHostError::unsent(format!(
-                "the request was not recorded: {issue}; the operation was not dispatched"
+        sent.map_err(|e| {
+            HostError::unsent(format!(
+                "the request was not recorded: {e}; the operation was not dispatched"
             ))
         })
     }
@@ -1135,10 +1015,8 @@ impl Client {
         let Some(ledger) = &self.ledger else {
             return;
         };
-        let ride = barrier
-            .and_then(|barrier| ledger.rider(id, reply).map(|carried| barrier.ride(carried)));
-        let client = Arc::clone(self);
-        let reply = reply.clone();
+        let ride = barrier.and_then(|b| ledger.rider(id, reply).map(|c| b.ride(c)));
+        let (client, reply) = (Arc::clone(self), reply.clone());
         nanocode_platform::spawn(async move { client.settle_reply(id, &reply, ride).await });
     }
 
@@ -1152,21 +1030,21 @@ impl Client {
             return;
         };
         let rode = match ride {
-            Some(ride) => ride.await,
+            Some(r) => r.await,
             None => false,
         };
-        let recorded = if rode {
+        let rec = if rode {
             ledger.rode();
             Ok(())
         } else {
             ledger.replied(id, reply).await
         };
-        match recorded {
+        match rec {
             Ok(()) if self.resumable => {
-                self.unacked.update(|unacked| unacked.remove(&id));
+                self.unacked.update(|u| u.remove(&id));
                 let _ = self.outgoing.send(Outgoing::frames(
                     vec![Frame::Ack { ids: vec![id] }],
-                    RemoteDelivery::Immediate,
+                    Delivery::Immediate,
                 ));
             }
             Ok(()) => {}
@@ -1176,20 +1054,28 @@ impl Client {
         }
     }
 
-    fn orphan(
-        self: &Arc<Self>,
-        id: u64,
-        waiter: &Waiter,
-    ) -> Option<(Waiter, HostFuture<'static, ()>)> {
+    fn orphan(self: &Arc<Self>, id: u64, w: &Waiter) -> Option<(Waiter, HostFuture<'static, ()>)> {
         if self.ledger.is_none() || !self.resumable {
             return None;
         }
-        let (replies, receiver) = mpsc::unbounded_channel();
-        let kept = Waiter {
-            replies,
-            written: Arc::clone(&waiter.written),
-        };
-        Some((kept, orphaned(Arc::downgrade(self), id, receiver)))
+        let (replies, rx) = mpsc::unbounded_channel();
+        Some((
+            Waiter {
+                replies,
+                written: Arc::clone(&w.written),
+            },
+            orphaned(Arc::downgrade(self), id, rx),
+        ))
+    }
+
+    fn resumable_ids(&self, pending: &Waiters) -> Vec<u64> {
+        let mut ids: Vec<u64> = pending
+            .iter()
+            .filter(|(_, w)| w.written.load(Ordering::SeqCst))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.extend(self.unacked.read(|u| u.keys().copied().collect::<Vec<_>>()));
+        ids
     }
 
     fn probe(
@@ -1201,94 +1087,73 @@ impl Client {
         if self.ledger.is_none()
             || !self.resumable
             || pending.contains_key(&id)
-            || self.unacked.read(|unacked| unacked.contains_key(&id))
+            || self.unacked.read(|u| u.contains_key(&id))
         {
             return None;
         }
-        let mut ids: Vec<u64> = pending
-            .iter()
-            .filter(|(_, waiter)| waiter.written.load(Ordering::SeqCst))
-            .map(|(id, _)| *id)
-            .collect();
-        ids.extend(
-            self.unacked
-                .read(|unacked| unacked.keys().copied().collect::<Vec<_>>()),
-        );
+        let mut ids = self.resumable_ids(pending);
         ids.push(id);
         ids.sort_unstable();
         ids.dedup();
-        let (replies, receiver) = mpsc::unbounded_channel();
-        pending.insert(
-            id,
-            Waiter {
-                replies,
-                written: Arc::new(AtomicBool::new(true)),
-            },
-        );
-        callbacks.push(orphaned(Arc::downgrade(self), id, receiver));
+        let (w, rx) = waiter(true);
+        pending.insert(id, w);
+        callbacks.push(orphaned(Arc::downgrade(self), id, rx));
         Some(Frame::Resume { pending: ids })
     }
 
     fn adoption(&self, session_id: &str) -> Adoption {
-        self.adoptions.update(|adoptions| {
-            adoptions
-                .entry(session_id.to_owned())
+        self.adoptions.update(|a| {
+            a.entry(session_id.to_owned())
                 .or_insert_with(|| Adoption::Awaited(Arc::default()))
                 .clone()
         })
     }
 
+    fn clear_session(&self, session_id: &str) {
+        self.callbacks
+            .update(|cb| cb.retain(|(s, _), _| s != session_id));
+        self.adoptions.update(|a| a.remove(session_id));
+        self.receipts
+            .update(|r| r.retain(|(s, _), _| s != session_id));
+        self.served
+            .update(|sv| sv.retain(|_, a| a.session_id != session_id));
+        self.answers.forget(&answer_key(session_id, ""));
+        self.turns.update(|t| t.remove(session_id));
+        let cancelled = self.running.update(|r| {
+            let list: Vec<_> = r
+                .iter()
+                .filter(|(_, (s, _))| s == session_id)
+                .map(|(id, (_, a))| (*id, a.clone()))
+                .collect();
+            for (id, _) in &list {
+                r.remove(id);
+            }
+            list
+        });
+        for (_, abort) in cancelled {
+            abort.abort();
+        }
+    }
+
     fn dispatch(
         &self,
-        frame: (Frame, Option<String>),
-        delivery: RemoteDelivery,
+        frame: Encoded,
+        delivery: Delivery,
         waiter: Option<(u64, Waiter)>,
-    ) -> Result<(), CodeModeHostError> {
+    ) -> Result<(), HostError> {
         let idle = match &frame.0 {
-            Frame::Request { operation, .. } => stops(operation).is_some_and(|session_id| {
-                self.callbacks
-                    .read(|callbacks| !callbacks.keys().any(|(session, _)| session == session_id))
-                    && self
-                        .running
-                        .read(|running| !running.values().any(|(session, _)| session == session_id))
+            Frame::Request { operation, .. } => stops(operation).is_some_and(|sid| {
+                self.callbacks.read(|cb| !cb.keys().any(|(s, _)| s == sid))
+                    && self.running.read(|r| !r.values().any(|(s, _)| s == sid))
             }),
             _ => false,
         };
-        if let (
-            Frame::Request {
-                operation: RemoteOperation::Cancel { session_id },
-                ..
-            },
-            _,
-        ) = &frame
+        if let Frame::Request {
+            operation: Op::Cancel { session_id },
+            ..
+        } = &frame.0
         {
-            self.callbacks
-                .update(|callbacks| callbacks.retain(|(session, _), _| session != session_id));
-            self.adoptions.update(|adoptions| {
-                adoptions.remove(session_id);
-            });
-            self.receipts
-                .update(|receipts| receipts.retain(|(session, _), _| session != session_id));
-            self.served
-                .update(|served| served.retain(|_, answered| answered.session_id != *session_id));
-            self.answers.forget(&answer_key(session_id, ""));
-            self.turns.update(|turns| {
-                turns.remove(session_id);
-            });
-            let cancelled = self.running.update(|running| {
-                let cancelled = running
-                    .iter()
-                    .filter(|(_, (session, _))| session == session_id)
-                    .map(|(id, (_, abort))| (*id, abort.clone()))
-                    .collect::<Vec<_>>();
-                for (id, _) in &cancelled {
-                    running.remove(id);
-                }
-                cancelled
-            });
-            for (_, abort) in cancelled {
-                abort.abort();
-            }
+            self.clear_session(session_id);
         }
         self.outgoing
             .send(Outgoing::Send {
@@ -1304,9 +1169,9 @@ impl Client {
         self: &Arc<Self>,
         inbound: Inbound,
         pending: &mut Waiters,
-    ) -> Result<Option<HostFuture<'static, ()>>, CodeModeHostError> {
+    ) -> Result<Option<HostFuture<'static, ()>>, HostError> {
         match inbound {
-            reply @ (Inbound::RawReply { id, .. } | Inbound::Frame(Frame::Reply { id, .. })) => {
+            reply @ (Inbound::RawReply(id, _) | Inbound::Frame(Frame::Reply { id, .. })) => {
                 self.receive_reply(id, reply, pending);
                 Ok(None)
             }
@@ -1315,29 +1180,22 @@ impl Client {
     }
 
     fn receive_reply(self: &Arc<Self>, id: u64, reply: Inbound, pending: &mut Waiters) {
-        let reply = if let Some(waiter) = pending.remove(&id) {
+        let reply = if let Some(w) = pending.remove(&id) {
             if self.ledger.is_some() && self.resumable {
-                self.unacked.update(|unacked| unacked.insert(id, ()));
+                self.unacked.update(|u| u.insert(id, ()));
             }
-            match waiter.replies.send((reply, true)) {
+            match w.replies.send((reply, true)) {
                 Ok(()) => return,
-                Err(undelivered) => {
-                    let (reply, _) = undelivered.0;
-                    reply
-                }
+                Err(u) => u.0.0,
             }
         } else {
             reply
         };
-        if self.unacked.read(|unacked| unacked.contains_key(&id)) {
-            let result = match reply {
-                Inbound::RawReply { result, .. } => raw_to_remote_reply(result),
-                Inbound::Frame(Frame::Reply { result, .. }) => Ok(result),
-                Inbound::Frame(_) => return,
-            };
-            if let Ok(result) = result.and_then(executed) {
-                self.settle_reply_behind(id, &result, None);
-            }
+        if self.unacked.read(|u| u.contains_key(&id))
+            && let Some(Ok(res)) = reply.into_reply()
+            && let Ok(res) = executed(res)
+        {
+            self.settle_reply_behind(id, &res, None);
         }
     }
 
@@ -1345,15 +1203,15 @@ impl Client {
         self: &Arc<Self>,
         frame: Frame,
         pending: &mut Waiters,
-    ) -> Result<Option<HostFuture<'static, ()>>, CodeModeHostError> {
+    ) -> Result<Option<HostFuture<'static, ()>>, HostError> {
         match frame {
             Frame::Update { id, .. } => {
-                if let Some(waiter) = pending.get(&id) {
-                    let _ = waiter.replies.send((Inbound::Frame(frame), true));
+                if let Some(w) = pending.get(&id) {
+                    let _ = w.replies.send((Inbound::Frame(frame), true));
                 }
             }
             Frame::CallbackCancel { id } => {
-                if let Some((_, abort)) = self.running.update(|running| running.remove(&id)) {
+                if let Some((_, abort)) = self.running.update(|r| r.remove(&id)) {
                     abort.abort();
                 }
             }
@@ -1363,20 +1221,17 @@ impl Client {
                 update,
             } => {
                 let key = (session_id, origin_call_id);
-                if let Some(observer) = self
+                if let Some(obs) = self
                     .callbacks
-                    .read(|callbacks| callbacks.get(&key).map(|state| Arc::clone(&state.observer)))
+                    .read(|cb| cb.get(&key).map(|s| Arc::clone(&s.observer)))
                 {
-                    observer.deliver(update, &self.answers, &key.0)?;
+                    obs.deliver(update, &self.answers, &key.0)?;
                 }
             }
             Frame::DetachedComplete {
                 session_id,
                 origin_call_id,
-            } => {
-                let key = (session_id, origin_call_id);
-                self.settle(key.0, key.1, None, None);
-            }
+            } => self.settle(session_id, origin_call_id, None, None),
             Frame::Callback {
                 id,
                 name,
@@ -1389,8 +1244,8 @@ impl Client {
                     return Ok(None);
                 }
                 let mut kept = input.clone();
-                if let (Some(hand), Value::Object(fields)) = (&hand, &mut kept) {
-                    fields.insert("hand".into(), Value::String(hand.clone()));
+                if let (Some(h), Value::Object(fields)) = (&hand, &mut kept) {
+                    fields.insert("hand".into(), Value::String(h.clone()));
                 }
                 self.answers.keep(
                     answer_key(&context.session_id, &asked_key(&context.call_id)),
@@ -1421,192 +1276,157 @@ impl Client {
             context.session_id.clone(),
             origin(&context.call_id).to_owned(),
         );
-        let local = self.callbacks.read(|callbacks| {
-            callbacks.get(&key).map(|state| {
+        let local = self.callbacks.read(|cb| {
+            cb.get(&key).map(|s| {
                 (
-                    state
-                        .tools
+                    s.tools
                         .iter()
-                        .find(|tool| tool.definition().name() == name)
+                        .find(|t| t.definition().name() == name)
                         .cloned(),
-                    state.context.clone(),
+                    s.context.clone(),
                 )
             })
         });
-        let adopter = Arc::downgrade(self);
+        let (adopter, client) = (Arc::downgrade(self), Arc::downgrade(self));
         let hands = Option::clone(&self.hands.get());
         let durable = self.ledger.is_some();
         let session_id = context.session_id.clone();
         let delivery = if hand.is_some() {
-            RemoteDelivery::Immediate
+            Delivery::Immediate
         } else {
-            RemoteDelivery::Durable
+            Delivery::Durable
         };
-        let (abort, registration) = AbortHandle::new_pair();
-        self.running.update(|running| {
-            running.insert(id, (context.session_id.clone(), abort.clone()));
+        let (abort, reg) = AbortHandle::new_pair();
+        self.running.update(|r| {
+            r.insert(id, (context.session_id.clone(), abort.clone()));
         });
         let outgoing = self.outgoing.clone();
-        let client = Arc::downgrade(self);
         let held = self
             .receipts
-            .update(|receipts| Arc::downgrade(receipts.entry(key.clone()).or_default()));
+            .update(|r| Arc::downgrade(r.entry(key.clone()).or_default()));
         let max_frame_bytes = self.max_frame_bytes;
         let nested_call_id = context.call_id.clone();
         Box::pin(async move {
-            let hold = |output: &mut ToolOutput| {
-                let receipts = output.take_receipts();
-                if !receipts.is_empty()
-                    && let Some(held) = held.upgrade()
-                {
-                    for receipt in &receipts {
-                        receipt.carried_by(None);
-                    }
-                    held.update(|held| {
-                        held.receipts.extend(
-                            receipts
-                                .iter()
-                                .cloned()
-                                .map(|r| (nested_call_id.clone(), r)),
-                        );
-                    });
-                }
-                answers.record(recorded.clone(), output);
-            };
             let execution = Abortable::new(
                 async move {
                     let local = match local {
-                        Some(local) => Some(local),
+                        Some(l) => Some(l),
                         None => adopted(&adopter, &context.session_id, &name).await,
                     };
-                    if hand.is_none() && name == crate::embedded::COPY_HOST_TOOL {
-                        let (_, mut authoritative) = local.ok_or_else(|| {
-                            error("brain callback origin for cross-hand copy unavailable")
-                        })?;
-                        let hands = hands
+                    let get_hands = |msg: &str| {
+                        hands
                             .or_else(|| {
                                 adopter
                                     .upgrade()
-                                    .and_then(|client| Option::clone(&client.hands.get()))
+                                    .and_then(|c| Option::clone(&c.hands.get()))
                             })
-                            .ok_or_else(|| error("this brain does not route cross-hand copy"))?;
+                            .ok_or_else(|| error(msg))
+                    };
+                    let (tool, mut auth) = local.ok_or_else(|| {
+                        if hand.is_none() && name == crate::embedded::COPY_HOST_TOOL {
+                            error("brain callback origin for cross-hand copy unavailable")
+                        } else if let Some(h) = &hand {
+                            error(format!(
+                                "brain callback origin for `{name}` on hand `{h}` unavailable"
+                            ))
+                        } else {
+                            error(format!("brain callback tool `{name}` unavailable"))
+                        }
+                    })?;
+                    auth.call_id = context.call_id;
+                    let owned = auth.owned();
+                    let ctx = owned.as_context().with_deferred_output();
+                    let mut output = if hand.is_none() && name == crate::embedded::COPY_HOST_TOOL {
+                        let hands = get_hands("this brain does not route cross-hand copy")?;
                         let req = super::parse_copy_request(input)?;
-                        authoritative.call_id = context.call_id;
-                        let owned = authoritative.owned();
-                        let mut output = hands
+                        hands
                             .copy(
                                 req.from_hand.as_deref(),
                                 &req.from_path,
                                 req.to_hand.as_deref(),
                                 &req.to_path,
-                                owned.as_context().with_deferred_output(),
+                                ctx,
                             )
-                            .await;
-                        hold(&mut output);
-                        return encode_output(output);
-                    }
-                    if let Some(hand) = hand {
-                        let (_, mut authoritative) = local.ok_or_else(|| {
-                            error(format!(
-                                "brain callback origin for `{name}` on hand `{hand}` unavailable"
-                            ))
-                        })?;
-                        let hands = hands
-                            .or_else(|| {
-                                adopter
-                                    .upgrade()
-                                    .and_then(|client| Option::clone(&client.hands.get()))
-                            })
-                            .ok_or_else(|| {
-                                error("this brain does not route calls between hands")
-                            })?;
-                        authoritative.call_id = context.call_id;
-                        let owned = authoritative.owned();
-                        let mut output = if durable {
-                            hands
-                                .call_once(
-                                    &hand,
-                                    &name,
-                                    input,
-                                    owned.as_context().with_deferred_output(),
-                                )
-                                .await
-                        } else {
-                            hands
-                                .call(
-                                    &hand,
-                                    &name,
-                                    input,
-                                    owned.as_context().with_deferred_output(),
-                                )
-                                .await
-                        };
-                        hold(&mut output);
-                        return encode_output(output);
-                    }
-                    let Some((Some(tool), mut authoritative)) = local else {
-                        return Err(error(format!("brain callback tool `{name}` unavailable")));
-                    };
-                    authoritative.call_id = context.call_id;
-                    let owned = authoritative.owned();
-                    let input = if freeform {
-                        Ok(ToolInput::Freeform(
-                            input
-                                .as_str()
-                                .ok_or_else(|| error("freeform callback must be a string"))?
-                                .into(),
-                        ))
-                    } else {
-                        nested_tool_input(&tool.definition(), &name, input)
-                    };
-                    let mut output = match input {
-                        Ok(input) => tool
-                            .execute(input, owned.as_context().with_deferred_output())
                             .await
-                            .map_err(error)?,
-                        Err(refused) => refused,
+                    } else if let Some(hand) = hand {
+                        let hands = get_hands("this brain does not route calls between hands")?;
+                        if durable {
+                            hands.call_once(&hand, &name, input, ctx).await
+                        } else {
+                            hands.call(&hand, &name, input, ctx).await
+                        }
+                    } else {
+                        let Some(tool) = tool else {
+                            return Err(error(format!("brain callback tool `{name}` unavailable")));
+                        };
+                        let input = if freeform {
+                            Ok(ToolInput::Freeform(
+                                input
+                                    .as_str()
+                                    .ok_or_else(|| error("freeform callback must be a string"))?
+                                    .into(),
+                            ))
+                        } else {
+                            nested_tool_input(&tool.definition(), &name, input)
+                        };
+                        match input {
+                            Ok(i) => tool.execute(i, ctx).await.map_err(error)?,
+                            Err(refused) => refused,
+                        }
                     };
-                    hold(&mut output);
+                    let receipts = output.take_receipts();
+                    if !receipts.is_empty()
+                        && let Some(held) = held.upgrade()
+                    {
+                        for r in &receipts {
+                            r.carried_by(None);
+                        }
+                        held.update(|h| {
+                            h.receipts.extend(
+                                receipts
+                                    .iter()
+                                    .cloned()
+                                    .map(|r| (nested_call_id.clone(), r)),
+                            );
+                        });
+                    }
+                    answers.record(recorded, &output);
                     encode_output(output)
                 },
-                registration,
+                reg,
             );
             if let Ok(result) = execution.await {
                 let mut frame = Frame::CallbackResult {
                     id,
-                    result: result.map_err(|issue: CodeModeHostError| issue.to_string()),
+                    result: result.map_err(|e: HostError| e.to_string()),
                 };
                 let text = match fits(&frame, max_frame_bytes) {
-                    Ok(text) => text,
-                    Err(issue) => match max_frame_bytes.and_then(|limit| fit_images(&frame, limit))
-                    {
-                        Some((fitted, text)) => {
+                    Ok(t) => t,
+                    Err(e) => match max_frame_bytes.and_then(|l| fit_images(&frame, l)) {
+                        Some((fitted, t)) => {
                             frame = fitted;
-                            Some(text)
+                            Some(t)
                         }
                         None => {
                             frame = Frame::CallbackResult {
                                 id,
                                 result: Err(format!(
-                                    "{issue}; the brain callback's result was not sent"
+                                    "{e}; the brain callback's result was not sent"
                                 )),
                             };
                             None
                         }
                     },
                 };
-                if let (Some(client), Frame::CallbackResult { result, .. }) =
-                    (client.upgrade(), &frame)
+                if let (Some(c), Frame::CallbackResult { result, .. }) = (client.upgrade(), &frame)
                 {
-                    let answered = Arc::new(Answered {
-                        session_id: session_id.clone(),
+                    let ans = Arc::new(Answered {
+                        session_id,
                         result: result.clone(),
                         text: text.clone(),
                         delivery,
                     });
-                    client
-                        .served
-                        .update(|served| served.insert(id, Arc::clone(&answered)));
+                    c.served.update(|sv| sv.insert(id, Arc::clone(&ans)));
                 }
                 let _ = outgoing.send(Outgoing::Send {
                     frames: vec![(frame, text)],
@@ -1615,52 +1435,41 @@ impl Client {
                     idle: false,
                 });
             }
-            if let Some(client) = client.upgrade() {
-                client.running.update(|running| {
-                    running.remove(&id);
-                });
+            if let Some(c) = client.upgrade() {
+                c.running.update(|r| r.remove(&id));
             }
         })
     }
 
     fn served_again(&self, id: u64) -> bool {
-        if self.running.read(|running| running.contains_key(&id)) {
+        if self.running.read(|r| r.contains_key(&id)) {
             return true;
         }
-        let again = self.served.read(|served| served.get(&id).cloned());
-        let Some(answered) = again else {
+        let Some(ans) = self.served.read(|sv| sv.get(&id).cloned()) else {
             return false;
         };
         let _ = self.outgoing.send(Outgoing::Send {
             frames: vec![(
                 Frame::CallbackResult {
                     id,
-                    result: answered.result.clone(),
+                    result: ans.result.clone(),
                 },
-                answered.text.clone(),
+                ans.text.clone(),
             )],
-            delivery: answered.delivery,
+            delivery: ans.delivery,
             waiters: Vec::new(),
             idle: false,
         });
         true
     }
 
-    fn resume_pending(&self, pending: &Waiters) -> Result<(), CodeModeHostError> {
-        let mut ids: Vec<u64> = pending
-            .iter()
-            .filter(|(_, waiter)| waiter.written.load(Ordering::SeqCst))
-            .map(|(id, _)| *id)
-            .collect();
-        ids.extend(
-            self.unacked
-                .read(|unacked| unacked.keys().copied().collect::<Vec<_>>()),
-        );
+    fn resume_pending(&self, pending: &Waiters) -> Result<(), HostError> {
+        let mut ids = self.resumable_ids(pending);
         ids.sort_unstable();
         self.outgoing
             .send(Outgoing::frames(
                 vec![Frame::Resume { pending: ids }],
-                RemoteDelivery::Immediate,
+                Delivery::Immediate,
             ))
             .map_err(error)
     }
@@ -1669,47 +1478,29 @@ impl Client {
         for (_, (_, abort)) in self.running.update(std::mem::take) {
             abort.abort();
         }
-        self.callbacks.set(nanocode_sync::Map::new());
-        self.receipts.set(nanocode_sync::Map::new());
-        self.served.set(nanocode_sync::Map::new());
+        self.callbacks.set(Map::new());
+        self.receipts.set(Map::new());
+        self.served.set(Map::new());
         self.answers.forget("");
     }
 
-    fn terminate(&self, message: &str, pending: &mut Waiters) {
-        self.failure.set(Some(message.to_owned()));
+    fn terminate(&self, msg: &str, pending: &mut Waiters) {
+        self.failure.set(Some(msg.to_owned()));
         self.clear_callbacks();
-        self.adoptions.set(nanocode_sync::Map::new());
+        self.adoptions.set(Map::new());
         fail_pending(
             pending,
-            &format!(
-                "{message}; the dispatched operation has an unknown outcome and was not retried"
-            ),
-            &format!("{message}; the operation was not dispatched"),
+            &format!("{msg}; the dispatched operation has an unknown outcome and was not retried"),
+            &format!("{msg}; the operation was not dispatched"),
         );
-    }
-
-    fn refuse(ids: &[u64], message: &str, pending: &mut Waiters) {
-        let refused = format!("{message}; the operation was not dispatched");
-        for (id, waiter) in ids
-            .iter()
-            .filter_map(|id| pending.remove(id).map(|waiter| (*id, waiter)))
-        {
-            let _ = waiter.replies.send((
-                Inbound::RawReply {
-                    id,
-                    result: Err(refused.clone()),
-                },
-                false,
-            ));
-        }
     }
 
     fn mark_truncated(&self, session_id: &str, origin: &str) {
         let key = (session_id.to_owned(), origin.to_owned());
         let held = self
             .receipts
-            .update(|receipts| Arc::clone(receipts.entry(key.clone()).or_default()));
-        held.update(|held| held.truncated = true);
+            .update(|r| Arc::clone(r.entry(key.clone()).or_default()));
+        held.update(|h| h.truncated = true);
     }
 
     fn settle(
@@ -1722,21 +1513,18 @@ impl Client {
         self.answers
             .forget(&answer_key(&session_id, &format!("{origin}/")));
         let key = (session_id, origin);
-        self.callbacks.update(|callbacks| {
-            callbacks.remove(&key);
-        });
-        let held = self.receipts.update(|receipts| receipts.remove(&key));
-        if let (Some(held), Some((call_id, turn_id)), Some(execution)) = (held, carrier, execution)
-        {
+        self.callbacks.update(|cb| cb.remove(&key));
+        let held = self.receipts.update(|r| r.remove(&key));
+        if let (Some(held), Some((call_id, turn_id)), Some(exec)) = (held, carrier, execution) {
             let state = held.update(std::mem::take);
-            if execution.success && !execution.truncated && !state.truncated {
-                let binds_post_cell = crate::sim::mutated(crate::sim::Mutation::BindsPostCell);
+            if exec.success && !exec.truncated && !state.truncated {
+                let binds_post = mutated(Mutation::BindsPostCell);
                 for (nested_id, receipt) in state.receipts {
-                    let post_cell = execution
+                    let post_cell = exec
                         .nested_calls
                         .iter()
-                        .any(|call| call.call_id == nested_id && call.settled_after_script);
-                    if !post_cell || binds_post_cell {
+                        .any(|c| c.call_id == nested_id && c.settled_after_script);
+                    if !post_cell || binds_post {
                         receipt.carried_by_in_turn(call_id, turn_id);
                     }
                 }
@@ -1745,14 +1533,12 @@ impl Client {
     }
 
     fn local_tools_key(&self, definitions: &[ToolDefinition]) -> Option<String> {
-        let known = self.local_tools_keyed.read(|keyed| {
-            keyed
-                .as_ref()
+        if let Some(key) = self.local_tools_keyed.read(|k| {
+            k.as_ref()
                 .filter(|(known, _)| known.as_slice() == definitions)
                 .map(|(_, key)| key.clone())
-        });
-        if known.is_some() {
-            return known;
+        }) {
+            return Some(key);
         }
         let key = local_tools_key(definitions)?;
         self.local_tools_keyed
@@ -1760,60 +1546,34 @@ impl Client {
         Some(key)
     }
 
-    fn elide_local_tools(
-        &self,
-        operation: RemoteOperation,
-    ) -> (RemoteOperation, Option<RemoteOperation>) {
-        let RemoteOperation::Execute {
+    fn elide_local_tools(&self, mut op: Op) -> (Op, Option<Op>) {
+        if let Op::Execute {
             source,
             context,
             local_tools,
-            local_tools_key: None,
+            local_tools_key: slot @ None,
             hand,
             selected_tools,
-        } = operation
-        else {
-            return (operation, None);
-        };
-        let key = if self.caches_local_tools && !local_tools.is_empty() {
-            self.local_tools_key(&local_tools)
-        } else {
-            None
-        };
-        let Some(key) = key else {
-            return (
-                RemoteOperation::Execute {
-                    source,
-                    context,
-                    local_tools,
-                    local_tools_key: None,
-                    hand,
-                    selected_tools,
-                },
-                None,
-            );
-        };
-        (
-            RemoteOperation::Execute {
+        } = &mut op
+            && self.caches_local_tools
+            && !local_tools.is_empty()
+            && let Some(key) = self.local_tools_key(local_tools)
+        {
+            let full = Op::Execute {
                 source: source.clone(),
                 context: context.clone(),
-                local_tools: Vec::new(),
+                local_tools: std::mem::take(local_tools),
                 local_tools_key: Some(key.clone()),
                 hand: hand.clone(),
                 selected_tools: selected_tools.clone(),
-            },
-            Some(RemoteOperation::Execute {
-                source,
-                context,
-                local_tools,
-                local_tools_key: Some(key),
-                hand,
-                selected_tools,
-            }),
-        )
+            };
+            *slot = Some(key);
+            return (op, Some(full));
+        }
+        (op, None)
     }
 
-    const fn request_frame(&self, id: u64, operation: RemoteOperation) -> Frame {
+    const fn request_frame(&self, id: u64, operation: Op) -> Frame {
         Frame::Request {
             id,
             operation,
@@ -1823,32 +1583,26 @@ impl Client {
         }
     }
 
-    fn not_dispatched(&self) -> Result<(), CodeModeHostError> {
+    fn not_dispatched(&self) -> Result<(), HostError> {
         match Option::clone(&self.failure.get()) {
-            Some(failure) => Err(error(format!(
-                "{failure}; the operation was not dispatched"
-            ))),
+            Some(f) => Err(error(format!("{f}; the operation was not dispatched"))),
             None => Ok(()),
         }
     }
 }
 
 fn fail_pending(pending: &mut Waiters, uncertain: &str, unsent: &str) {
-    let mut ended: Vec<(u64, Waiter)> = pending.drain().collect();
+    let mut ended: Vec<_> = pending.drain().collect();
     ended.sort_unstable_by_key(|(id, _)| *id);
-    for (id, waiter) in ended {
-        let result = if waiter.written.load(Ordering::SeqCst) {
+    for (id, w) in ended {
+        let msg = if w.written.load(Ordering::SeqCst) {
             uncertain
         } else {
             unsent
         };
-        let _ = waiter.replies.send((
-            Inbound::RawReply {
-                id,
-                result: Err(result.to_owned()),
-            },
-            false,
-        ));
+        let _ = w
+            .replies
+            .send((Inbound::RawReply(id, Err(msg.to_owned())), false));
     }
 }
 
@@ -1864,6 +1618,60 @@ fn drain_outgoing(frames: &mut mpsc::UnboundedReceiver<Outgoing>, pending: &mut 
     }
 }
 
+enum Receiving<'a> {
+    Raw(HostFuture<'a, Result<Vec<String>, HostError>>),
+    Frames(HostFuture<'a, Result<Vec<Frame>, HostError>>),
+}
+
+impl<'a> Receiving<'a> {
+    fn next(link: &'a impl RemoteLink) -> Self {
+        match link.receive_raw() {
+            Some(fut) => Self::Raw(fut),
+            None => Self::Frames(link.receive()),
+        }
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        limit: usize,
+    ) -> Poll<Result<Vec<Inbound>, HostError>> {
+        match self {
+            Self::Raw(fut) => fut.as_mut().poll(cx).map(|res| {
+                res.and_then(|texts| texts.iter().map(|t| decode_inbound(t, limit)).collect())
+            }),
+            Self::Frames(fut) => fut
+                .as_mut()
+                .poll(cx)
+                .map(|res| res.map(|fs| fs.into_iter().map(Inbound::Frame).collect())),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DriverState {
+    acks: Vec<u64>,
+    ack_due: Option<HostFuture<'static, ()>>,
+    dispatched: HashMap<u64, String>,
+    controls: HashSet<u64>,
+    boundaries: HashMap<String, Vec<Frame>>,
+    quieted: HashSet<String>,
+    cancelling: HashMap<u64, String>,
+}
+
+impl DriverState {
+    fn clear(&mut self) {
+        self.acks.clear();
+        self.ack_due = None;
+        self.dispatched.clear();
+        self.controls.clear();
+        self.boundaries.clear();
+        self.quieted.clear();
+        self.cancelling.clear();
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn drive(
     client: Weak<Client>,
     link: impl RemoteLink,
@@ -1873,23 +1681,10 @@ async fn drive(
     mut pending: Waiters,
 ) -> String {
     let mut callbacks = FuturesUnordered::new();
-    let mut acks = Vec::new();
-    let mut ack_due = None;
-    let mut dispatched: HashMap<u64, String> = HashMap::new();
-    let mut controls: HashSet<u64> = HashSet::new();
-    let mut boundaries: HashMap<String, Vec<Frame>> = HashMap::new();
-    let mut quieted: HashSet<String> = HashSet::new();
-    let mut cancelling: HashMap<u64, String> = HashMap::new();
+    let mut ds = DriverState::default();
     let result = {
         let limit = link.max_frame_bytes().unwrap_or(usize::MAX);
-        enum Receiving<'a> {
-            Raw(HostFuture<'a, Result<Vec<String>, CodeModeHostError>>),
-            Frames(HostFuture<'a, Result<Vec<Frame>, CodeModeHostError>>),
-        }
-        let mut receiving = match link.receive_raw() {
-            Some(fut) => Receiving::Raw(fut),
-            None => Receiving::Frames(link.receive()),
-        };
+        let mut receiving = Receiving::next(&link);
         let mut sending: Option<Sending<'_>> = None;
         let result = poll_fn(|cx| {
             loop {
@@ -1901,7 +1696,7 @@ async fn drive(
                     match send.as_mut().poll(cx) {
                         Poll::Ready(Ok(())) => {
                             mark_written(&pending, ids);
-                            answer(settled, &mut pending);
+                            send_raw_replies(settled, &mut pending, None);
                             sending = None;
                             progressed = true;
                         }
@@ -1916,12 +1711,14 @@ async fn drive(
                                 .filter(|id| !refused.contains(id))
                                 .collect();
                             mark_written(&pending, &sent);
-                            Client::refuse(refused, issue.message(), &mut pending);
+                            let msg =
+                                format!("{}; the operation was not dispatched", issue.message());
+                            send_raw_replies(refused, &mut pending, Some(&msg));
                             for id in refused {
-                                dispatched.remove(id);
+                                ds.dispatched.remove(id);
                             }
                             settled.retain(|id| !refused.contains(id));
-                            answer(settled, &mut pending);
+                            send_raw_replies(settled, &mut pending, None);
                             sending = None;
                             progressed = true;
                         }
@@ -1935,32 +1732,9 @@ async fn drive(
                         Poll::Pending => {}
                     }
                 }
-                let polled = match &mut receiving {
-                    Receiving::Raw(fut) => match fut.as_mut().poll(cx) {
-                        Poll::Ready(Ok(texts)) => {
-                            let mut items = Vec::with_capacity(texts.len());
-                            for text in texts {
-                                match decode_inbound(&text, limit) {
-                                    Ok(item) => items.push(item),
-                                    Err(issue) => return Poll::Ready(Err(issue)),
-                                }
-                            }
-                            Poll::Ready(Ok(items))
-                        }
-                        Poll::Ready(Err(issue)) => Poll::Ready(Err(issue)),
-                        Poll::Pending => Poll::Pending,
-                    },
-                    Receiving::Frames(fut) => match fut.as_mut().poll(cx) {
-                        Poll::Ready(Ok(frames)) => {
-                            Poll::Ready(Ok(frames.into_iter().map(Inbound::Frame).collect()))
-                        }
-                        Poll::Ready(Err(issue)) => Poll::Ready(Err(issue)),
-                        Poll::Pending => Poll::Pending,
-                    },
-                };
-                match polled {
+                match receiving.poll(cx, limit) {
                     Poll::Ready(Ok(received)) => {
-                        let Some(client) = client.upgrade() else {
+                        let Some(c) = client.upgrade() else {
                             return Poll::Ready(Ok(()));
                         };
                         for inbound in received {
@@ -1970,75 +1744,64 @@ async fn drive(
                                 ..
                             }) = inbound
                             {
-                                let Some(runtime_id) =
-                                    runtime_id.filter(|_| resumable && client.resumable)
+                                let Some(rid) = runtime_id.filter(|_| resumable && c.resumable)
                                 else {
                                     return Poll::Ready(Err(error(HAND_RESTARTED)));
                                 };
-                                if runtime.as_ref() != Some(&runtime_id) {
+                                if runtime.as_ref() != Some(&rid) {
                                     if let Some((_, ids, _)) = sending.take() {
                                         mark_written(&pending, &ids);
                                     }
                                     callbacks = FuturesUnordered::new();
-                                    acks.clear();
-                                    ack_due = None;
-                                    dispatched.clear();
-                                    controls.clear();
-                                    boundaries.clear();
-                                    quieted.clear();
-                                    cancelling.clear();
-                                    client.clear_callbacks();
-                                    client.unacked.set(nanocode_sync::Map::new());
+                                    ds.clear();
+                                    c.clear_callbacks();
+                                    c.unacked.set(Map::new());
                                     drain_outgoing(&mut frames, &mut pending);
                                     fail_pending(&mut pending, HAND_RESTARTED, RESTART_UNSENT);
-                                    runtime = Some(runtime_id);
+                                    runtime = Some(rid);
                                 }
-                                if let Err(issue) = client.resume_pending(&pending) {
-                                    return Poll::Ready(Err(issue));
+                                if let Err(e) = c.resume_pending(&pending) {
+                                    return Poll::Ready(Err(e));
                                 }
                                 continue;
                             }
-                            let reply_meta = match &inbound {
+                            let meta = match &inbound {
                                 Inbound::Frame(Frame::Reply { id, result }) => {
                                     Some((*id, result.is_ok()))
                                 }
-                                Inbound::RawReply { id, result } => Some((*id, result.is_ok())),
+                                Inbound::RawReply(id, result) => Some((*id, result.is_ok())),
                                 _ => None,
                             };
-                            if let Some((id, ok)) = reply_meta {
-                                if let Some(session) = cancelling.remove(&id)
+                            if let Some((id, ok)) = meta {
+                                if let Some(s) = ds.cancelling.remove(&id)
                                     && ok
                                 {
-                                    quieted.insert(session);
+                                    ds.quieted.insert(s);
                                 }
-                                dispatched.remove(&id);
-                                let control = controls.remove(&id);
-                                let unawaited = control || !pending.contains_key(&id);
-                                let recorded = client.ledger.is_some() && !control;
-                                if client.resumable && !recorded && (!client.settles || unawaited) {
-                                    acks.push(id);
+                                ds.dispatched.remove(&id);
+                                let ctrl = ds.controls.remove(&id);
+                                let unawaited = ctrl || !pending.contains_key(&id);
+                                let rec = c.ledger.is_some() && !ctrl;
+                                if c.resumable && !rec && (!c.settles || unawaited) {
+                                    ds.acks.push(id);
                                 }
                             }
-                            match client.receive_inbound(inbound, &mut pending) {
-                                Ok(Some(callback)) => callbacks.push(callback),
+                            match c.receive_inbound(inbound, &mut pending) {
+                                Ok(Some(cb)) => callbacks.push(cb),
                                 Ok(None) => {}
-                                Err(issue) => return Poll::Ready(Err(issue)),
+                                Err(e) => return Poll::Ready(Err(e)),
                             }
                         }
                         link.changed();
-                        receiving = match link.receive_raw() {
-                            Some(fut) => Receiving::Raw(fut),
-                            None => Receiving::Frames(link.receive()),
-                        };
+                        receiving = Receiving::next(&link);
                         progressed = true;
                     }
-                    Poll::Ready(Err(issue)) => return Poll::Ready(Err(issue)),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => {}
                 }
                 if sending.is_none() {
-                    let mut batch = Vec::new();
-                    let mut settled = Vec::new();
-                    let mut delivery = RemoteDelivery::Immediate;
+                    let (mut batch, mut settled) = (Vec::new(), Vec::new());
+                    let mut delivery = Delivery::Immediate;
                     while let Poll::Ready(next) = frames.poll_recv(cx) {
                         match next {
                             None => return Poll::Ready(Ok(())),
@@ -2049,64 +1812,66 @@ async fn drive(
                                 idle,
                             }) => {
                                 let mut skipped = Vec::new();
-                                let frames =
-                                    quiet(&mut quieted, &mut cancelling, frames, &mut skipped);
-                                let frames = release(&mut boundaries, frames);
+                                let frames = quiet(
+                                    &mut ds.quieted,
+                                    &mut ds.cancelling,
+                                    frames,
+                                    &mut skipped,
+                                );
+                                let frames = release(&mut ds.boundaries, frames);
                                 for (frame, _) in &frames {
                                     let Frame::Request { id, operation, .. } = frame else {
                                         continue;
                                     };
-                                    if works(operation).is_none() {
-                                        controls.insert(*id);
-                                    }
-                                    if let Some(session) = works(operation) {
-                                        dispatched.insert(*id, session.to_owned());
-                                    } else if let Some(session) = stops(operation)
-                                        && idle
-                                        && waiters.iter().any(|(waiting, _)| waiting == id)
-                                        && !dispatched.values().any(|working| working == session)
-                                    {
-                                        needs = RemoteDelivery::Immediate;
-                                        settled.push(*id);
+                                    if let Some(s) = works(operation) {
+                                        ds.dispatched.insert(*id, s.to_owned());
+                                    } else {
+                                        ds.controls.insert(*id);
+                                        if let Some(s) = stops(operation)
+                                            && idle
+                                            && waiters.iter().any(|(w, _)| w == id)
+                                            && !ds.dispatched.values().any(|w| w == s)
+                                        {
+                                            needs = Delivery::Immediate;
+                                            settled.push(*id);
+                                        }
                                     }
                                 }
                                 pending.extend(waiters);
-                                answer(&skipped, &mut pending);
-                                if needs == RemoteDelivery::Durable {
+                                send_raw_replies(&skipped, &mut pending, None);
+                                if needs == Delivery::Durable {
                                     delivery = needs;
                                 }
                                 batch.extend(frames);
                             }
                             Some(Outgoing::Forget(id)) => {
-                                if let Some(waiter) = pending.remove(&id)
-                                    && let Some(client) = client.upgrade()
-                                    && let Some((kept, recorder)) = client.orphan(id, &waiter)
+                                if let Some(w) = pending.remove(&id)
+                                    && let Some(c) = client.upgrade()
+                                    && let Some((kept, rec)) = c.orphan(id, &w)
                                 {
                                     pending.insert(id, kept);
-                                    callbacks.push(recorder);
+                                    callbacks.push(rec);
                                 }
                             }
                             Some(Outgoing::Probe(id)) => {
-                                if let Some(client) = client.upgrade()
-                                    && let Some(resume) =
-                                        client.probe(id, &mut pending, &mut callbacks)
+                                if let Some(c) = client.upgrade()
+                                    && let Some(r) = c.probe(id, &mut pending, &mut callbacks)
                                 {
-                                    batch.push((resume, None));
+                                    batch.push((r, None));
                                 }
                             }
-                            Some(Outgoing::Boundary(frame)) => hold(&mut boundaries, frame),
+                            Some(Outgoing::Boundary(frame)) => hold(&mut ds.boundaries, frame),
                         }
                     }
-                    if !acks.is_empty() {
-                        let due = ack_due
-                            .get_or_insert_with(|| Box::pin(nanocode_platform::sleep(ACK_DELAY)));
+                    if !ds.acks.is_empty() {
+                        let due = ds.ack_due.get_or_insert_with(|| Box::pin(sleep(ACK_DELAY)));
                         if !batch.is_empty() || due.as_mut().poll(cx).is_ready() {
-                            ack_due = None;
+                            ds.ack_due = None;
                             batch.insert(
                                 0,
                                 (
                                     Frame::Ack {
-                                        ids: std::mem::take(&mut acks),
+                                        ids: std::mem::take(&mut ds.acks),
                                     },
                                     None,
                                 ),
@@ -2116,7 +1881,7 @@ async fn drive(
                     if !batch.is_empty() {
                         let ids = batch
                             .iter()
-                            .filter_map(|(frame, _)| match frame {
+                            .filter_map(|(f, _)| match f {
                                 Frame::Request { id, .. } => Some(*id),
                                 _ => None,
                             })
@@ -2143,9 +1908,9 @@ async fn drive(
     drop(callbacks);
     frames.close();
     drain_outgoing(&mut frames, &mut pending);
-    let message = result.map_or_else(|issue| issue.to_string(), |()| LOCAL_CLOSED.to_owned());
-    if let Some(client) = client.upgrade() {
-        client.terminate(&message, &mut pending);
+    let message = result.map_or_else(|e| e.to_string(), |()| LOCAL_CLOSED.to_owned());
+    if let Some(c) = client.upgrade() {
+        c.terminate(&message, &mut pending);
     }
     link.close(&message).await;
     message
@@ -2163,20 +1928,20 @@ impl Drop for Pending {
     fn drop(&mut self) {
         let _ = self.client.outgoing.send(Outgoing::Forget(self.id));
         if !self.complete {
-            if let Some(origin) = self.origin.take() {
-                self.client.settle(origin.0, origin.1, None, None);
+            if let Some((sid, origin)) = self.origin.take() {
+                self.client.settle(sid, origin, None, None);
             }
             if let Some(session_id) = self.session_id.take() {
                 let id = self.client.next.fetch_add(1, Ordering::Relaxed);
                 let _ = self.client.outgoing.send(Outgoing::frames(
                     vec![self.client.request_frame(
                         id,
-                        RemoteOperation::CancelTurn {
+                        Op::CancelTurn {
                             session_id,
                             turn_id: None,
                         },
                     )],
-                    RemoteDelivery::Immediate,
+                    Delivery::Immediate,
                 ));
             }
         }
@@ -2186,23 +1951,21 @@ impl Drop for Pending {
 impl RemoteClient {
     async fn requested(
         &self,
-        mut operation: RemoteOperation,
+        mut op: Op,
         tools: Vec<Arc<dyn Tool>>,
         mut observer: Option<&mut dyn CodeModeObserver>,
         barrier: Option<&dyn RemoteBarrier>,
-    ) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
+    ) -> Result<Option<CodeModeExecution>, HostError> {
         let client = &self.client;
         client.not_dispatched()?;
-        if client.operation_timeout.is_some()
-            && crate::sim::mutated(crate::sim::Mutation::ForceRemote10sYield)
-        {
-            match &mut operation {
-                RemoteOperation::Execute { source, .. } => {
+        if client.operation_timeout.is_some() && mutated(Mutation::ForceRemote10sYield) {
+            match &mut op {
+                Op::Execute { source, .. } => {
                     if let Cow::Owned(named) = source_yielding(source, DEFAULT_YIELD) {
                         *source = named;
                     }
                 }
-                RemoteOperation::Wait { input, .. } => {
+                Op::Wait { input, .. } => {
                     if let Cow::Owned(named) = wait_yielding(input, DEFAULT_YIELD) {
                         *input = named;
                     }
@@ -2210,36 +1973,31 @@ impl RemoteClient {
                 _ => {}
             }
         }
-        let executed = match &operation {
-            RemoteOperation::Execute { context, .. } => Some(context.clone()),
+        let executed = match &op {
+            Op::Execute { context, .. } => Some(context.clone()),
             _ => None,
         };
-        let origin_call_id = executed.as_ref().map(|context| context.call_id.clone());
-        let carrier = match &operation {
-            RemoteOperation::Execute { context, .. } | RemoteOperation::Wait { context, .. } => {
-                Some((context.call_id.clone(), context.turn_id.clone()))
-            }
-            _ => None,
+        let origin_call_id = executed.as_ref().map(|c| c.call_id.clone());
+        let (carrier, session_id) = match &op {
+            Op::Execute { context, .. } | Op::Wait { context, .. } => (
+                Some((context.call_id.clone(), context.turn_id.clone())),
+                Some(context.session_id.clone()),
+            ),
+            _ => (None, None),
         };
-        let session_id = match &operation {
-            RemoteOperation::Execute { context, .. } | RemoteOperation::Wait { context, .. } => {
-                Some(context.session_id.clone())
-            }
-            _ => None,
-        };
-        let (requested, default_yield) = requested_yield(&operation);
-        let delivery = delivery(&operation);
-        let recorded = recorded(&operation);
-        let (operation, mut full) = client.elide_local_tools(operation);
+        let (requested, default_yield) = requested_yield(&op);
+        let delivery = delivery(&op);
+        let recorded = recorded(&op);
+        let (op, mut full) = client.elide_local_tools(op);
         let id = client.next.fetch_add(1, Ordering::Relaxed);
-        let frame = client.request_frame(id, operation);
+        let frame = client.request_frame(id, op);
         let text = fits(&frame, client.max_frame_bytes)
-            .map_err(|issue| error(format!("{issue}; the operation was not dispatched")))?;
+            .map_err(|e| error(format!("{e}; the operation was not dispatched")))?;
         client.record(id, recorded.as_ref(), barrier).await?;
         if let Some(context) = executed {
             let generation = client
                 .turns
-                .read(|turns| turns.get(&context.session_id).copied())
+                .read(|t| t.get(&context.session_id).copied())
                 .unwrap_or(0);
             let key = (context.session_id.clone(), context.call_id.clone());
             let state = CallbackState {
@@ -2248,15 +2006,15 @@ impl RemoteClient {
                 generation,
                 observer: Arc::default(),
             };
-            client.callbacks.modify(|callbacks| {
-                if callbacks.contains_key(&key) {
+            client.callbacks.modify(|cb| {
+                if cb.contains_key(&key) {
                     return Err(error("callback origin is already active"));
                 }
-                callbacks.insert(key.clone(), state.clone());
+                cb.insert(key.clone(), state.clone());
                 Ok(())
             })?;
         }
-        let (registered, mut replies) = waiter();
+        let (reg, mut replies) = waiter(false);
         let mut guard = Pending {
             client: Arc::clone(client),
             id,
@@ -2265,37 +2023,34 @@ impl RemoteClient {
             complete: false,
         };
         client
-            .dispatch((frame, text), delivery, Some((id, registered)))
+            .dispatch((frame, text), delivery, Some((id, reg)))
             .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
         let elapsed =
             "remote operation deadline elapsed; outcome unknown; cancellation requested; no retry";
-        let mut deadline_at = client.operation_timeout.and_then(|timeout| {
-            nanocode_platform::now().checked_add(timeout.saturating_add(requested))
-        });
-        let result: Result<Option<CodeModeExecution>, CodeModeHostError> = async {
+        let mut deadline = client
+            .operation_timeout
+            .and_then(|t| now().checked_add(t.saturating_add(requested)));
+        let result: Result<Option<CodeModeExecution>, HostError> = async {
             let mut received = match &session_id {
-                Some(session_id) => {
-                    ReceivedCalls::default().answered(Arc::clone(&client.answers), session_id)
-                }
+                Some(sid) => ReceivedCalls::default().answered(Arc::clone(&client.answers), sid),
                 None => ReceivedCalls::default(),
             };
             let mut undelivered = None;
             while let Some((inbound, from_hand)) =
-                recv_within(&mut replies, deadline_at, elapsed).await?
+                recv_within(&mut replies, deadline, elapsed).await?
             {
                 let frame = match inbound {
-                    Inbound::Frame(frame) => frame,
-                    Inbound::RawReply { id, result } => Frame::Reply {
+                    Inbound::Frame(f) => f,
+                    Inbound::RawReply(id, res) => Frame::Reply {
                         id,
-                        result: raw_to_remote_reply(result)?,
+                        result: raw_to_remote_reply(res)?,
                     },
                 };
                 match frame {
                     Frame::Reply {
-                        result: Err(message),
-                        ..
-                    } if message == LOCAL_TOOLS_UNKNOWN && full.is_some() => {
-                        let Some(operation) = full.take() else {
+                        result: Err(msg), ..
+                    } if msg == LOCAL_TOOLS_UNKNOWN && full.is_some() => {
+                        let Some(op) = full.take() else {
                             continue;
                         };
                         if from_hand && client.ledger.is_some() {
@@ -2303,29 +2058,28 @@ impl RemoteClient {
                                 vec![Frame::Ack {
                                     ids: vec![guard.id],
                                 }],
-                                RemoteDelivery::Immediate,
+                                Delivery::Immediate,
                             ));
                         }
                         let id = client.next.fetch_add(1, Ordering::Relaxed);
-                        let frame = client.request_frame(id, operation);
-                        let text = fits(&frame, client.max_frame_bytes).map_err(|issue| {
-                            error(format!("{issue}; the operation was not dispatched"))
-                        })?;
+                        let frame = client.request_frame(id, op);
+                        let text = fits(&frame, client.max_frame_bytes)
+                            .map_err(|e| error(format!("{e}; the operation was not dispatched")))?;
                         client.record(id, recorded.as_ref(), barrier).await?;
-                        let registered;
-                        (registered, replies) = waiter();
+                        let reg;
+                        (reg, replies) = waiter(false);
                         guard.id = id;
                         client
-                            .dispatch((frame, text), delivery, Some((id, registered)))
+                            .dispatch((frame, text), delivery, Some((id, reg)))
                             .map_err(|_| {
                                 error("remote connection closed; the operation was not dispatched")
                             })?;
                     }
                     Frame::Reply { result, .. } => {
                         let result = match result {
-                            Ok(Some(mut value)) => {
-                                received.execution(&mut value)?;
-                                Ok(Some(value))
+                            Ok(Some(mut v)) => {
+                                received.execution(&mut v)?;
+                                Ok(Some(v))
                             }
                             other => other,
                         };
@@ -2337,15 +2091,13 @@ impl RemoteClient {
                             return Err(issue);
                         }
                         return result
-                            .map(|value| {
-                                serde_json::from_value::<CodeModeExecution>(value).map_err(error)
-                            })
+                            .map(|v| serde_json::from_value(v).map_err(error))
                             .transpose();
                     }
                     Frame::Update { update, .. } => {
                         if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
                             extend_deadline(
-                                &mut deadline_at,
+                                &mut deadline,
                                 client.operation_timeout,
                                 Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
                             );
@@ -2353,7 +2105,7 @@ impl RemoteClient {
                         }
                         if default_yield && let Some(ms) = fallback_bash_extend_ms(&update) {
                             extend_deadline(
-                                &mut deadline_at,
+                                &mut deadline,
                                 client.operation_timeout,
                                 Duration::from_millis(ms),
                             );
@@ -2372,45 +2124,41 @@ impl RemoteClient {
             ))
         }
         .await;
-        if let (Some(session), Ok(Some(execution))) = (&session_id, &result)
-            && let Some(cell) = execution.cell.as_ref().filter(|cell| cell.running)
-        {
-            let generation = client
-                .turns
-                .read(|turns| turns.get(session).copied())
-                .unwrap_or(0);
-            let key = (session.clone(), cell.origin_call_id.clone());
-            client.callbacks.update(|callbacks| {
-                if let Some(state) = callbacks.get_mut(&key) {
-                    state.generation = generation;
-                }
-            });
-        }
         if let Some(session_id) = session_id {
-            if let Ok(Some(execution)) = &result
-                && execution.truncated
-                && let Some(cell) = &execution.cell
-                && cell.running
+            if let Ok(Some(exec)) = &result
+                && let Some(cell) = exec.cell.as_ref().filter(|c| c.running)
             {
-                client.mark_truncated(&session_id, &cell.origin_call_id);
+                let generation = client
+                    .turns
+                    .read(|t| t.get(&session_id).copied())
+                    .unwrap_or(0);
+                let key = (session_id.clone(), cell.origin_call_id.clone());
+                client.callbacks.update(|cb| {
+                    if let Some(s) = cb.get_mut(&key) {
+                        s.generation = generation;
+                    }
+                });
+                if exec.truncated {
+                    client.mark_truncated(&session_id, &cell.origin_call_id);
+                }
             }
             let completed = match &result {
-                Ok(Some(execution)) => match &execution.cell {
-                    Some(cell) if cell.running => None,
-                    Some(cell) => Some(cell.origin_call_id.clone()),
+                Ok(Some(exec)) => match &exec.cell {
+                    Some(c) if c.running => None,
+                    Some(c) => Some(c.origin_call_id.clone()),
                     None => origin_call_id,
                 },
                 Err(_) => origin_call_id,
                 Ok(None) => None,
             };
             if let Some(origin) = completed {
-                let (carrier, execution) = match (&result, &carrier) {
-                    (Ok(Some(execution)), Some((call, turn))) => {
-                        (Some((call.as_str(), turn.as_deref())), Some(execution))
+                let (carrier, exec) = match (&result, &carrier) {
+                    (Ok(Some(e)), Some((call, turn))) => {
+                        (Some((call.as_str(), turn.as_deref())), Some(e))
                     }
                     _ => (None, None),
                 };
-                client.settle(session_id, origin, carrier, execution);
+                client.settle(session_id, origin, carrier, exec);
             }
         }
         guard.complete = true;
@@ -2419,18 +2167,16 @@ impl RemoteClient {
 
     async fn called(
         &self,
-        operation: RemoteOperation,
+        op: Op,
         barrier: Option<Arc<dyn RemoteBarrier>>,
-    ) -> Result<Value, CodeModeHostError> {
+    ) -> Result<Value, HostError> {
         let client = &self.client;
         let id = client.next.fetch_add(1, Ordering::Relaxed);
-        let recorded = recorded(&operation);
-        let (frame, registered, reply) = prepare_call(client, id, operation, barrier.clone())?;
+        let rec = recorded(&op);
+        let (frame, reg, reply) = prepare_call(client, id, op, barrier.clone())?;
+        client.record(id, rec.as_ref(), barrier.as_deref()).await?;
         client
-            .record(id, recorded.as_ref(), barrier.as_deref())
-            .await?;
-        client
-            .dispatch(frame, RemoteDelivery::Immediate, Some(registered))
+            .dispatch(frame, Delivery::Immediate, Some(reg))
             .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
         reply.await
     }
@@ -2448,18 +2194,18 @@ impl RemoteTransport for RemoteClient {
                 ..context.clone()
             },
         };
-        let previous = self
+        if let Some(Adoption::Awaited(sig)) = self
             .client
             .adoptions
-            .update(|adoptions| adoptions.insert(context.session_id.clone(), held.clone()));
-        if let Some(Adoption::Awaited(signal)) = previous {
-            signal.fire();
+            .update(|a| a.insert(context.session_id.clone(), held.clone()))
+        {
+            sig.fire();
         }
     }
     fn delivered(&self, context: &RemoteContext, execution: &CodeModeExecution) {
         let origin = match &execution.cell {
-            Some(cell) if cell.running => return,
-            Some(cell) => cell.origin_call_id.clone(),
+            Some(c) if c.running => return,
+            Some(c) => c.origin_call_id.clone(),
             None => context.call_id.clone(),
         };
         self.client.settle(
@@ -2471,152 +2217,94 @@ impl RemoteTransport for RemoteClient {
     }
     fn request<'a>(
         &'a self,
-        operation: RemoteOperation,
+        op: Op,
         tools: Vec<Arc<dyn Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
-        Box::pin(self.requested(operation, tools, observer, None))
+    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, HostError>> {
+        Box::pin(self.requested(op, tools, observer, None))
     }
-
     fn request_after<'a>(
         &'a self,
-        operation: RemoteOperation,
+        op: Op,
         tools: Vec<Arc<dyn Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
         barrier: Arc<dyn RemoteBarrier>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
-        Box::pin(async move {
-            self.requested(operation, tools, observer, Some(&*barrier))
-                .await
-        })
+    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, HostError>> {
+        Box::pin(async move { self.requested(op, tools, observer, Some(&*barrier)).await })
     }
-
-    fn call(&self, operation: RemoteOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
-        Box::pin(self.called(operation, None))
+    fn call(&self, op: Op) -> HostFuture<'_, Result<Value, HostError>> {
+        Box::pin(self.called(op, None))
     }
-
     fn call_after(
         &self,
-        operation: RemoteOperation,
+        op: Op,
         barrier: Arc<dyn RemoteBarrier>,
-    ) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
-        Box::pin(async move { self.called(operation, Some(barrier)).await })
+    ) -> HostFuture<'_, Result<Value, HostError>> {
+        Box::pin(async move { self.called(op, Some(barrier)).await })
     }
-
     fn call_output(
         &self,
-        operation: RemoteOperation,
+        op: Op,
         barrier: Option<Arc<dyn RemoteBarrier>>,
-    ) -> HostFuture<'_, Result<ToolOutput, CodeModeHostError>> {
+    ) -> HostFuture<'_, Result<ToolOutput, HostError>> {
         Box::pin(async move {
             let client = &self.client;
-            client.not_dispatched()?;
             let id = client.next.fetch_add(1, Ordering::Relaxed);
-            let requested = requested_yield(&operation);
-            let recorded = recorded(&operation);
-            let frame = client.request_frame(id, operation);
-            let text = fits(&frame, client.max_frame_bytes).map_err(|issue| {
-                CodeModeHostError::unsent(format!("{issue}; the operation was not dispatched"))
-            })?;
-            let (registered, mut replies) = waiter();
-            let guard = Pending {
-                client: Arc::clone(client),
-                id,
-                session_id: None,
-                origin: None,
-                complete: false,
-            };
+            let rec = recorded(&op);
+            let (frame, reg, mut replies, guard, requested) = prepare_call_frame(client, id, op)?;
+            client.record(id, rec.as_ref(), barrier.as_deref()).await?;
             client
-                .record(id, recorded.as_ref(), barrier.as_deref())
-                .await?;
-            client
-                .dispatch(
-                    (frame, text),
-                    RemoteDelivery::Immediate,
-                    Some((id, registered)),
-                )
+                .dispatch(frame, Delivery::Immediate, Some(reg))
                 .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
-            let mut deadline_at = guard.client.operation_timeout.and_then(|timeout| {
-                nanocode_platform::now().checked_add(timeout.saturating_add(requested.0))
-            });
-            loop {
-                let Some((inbound, from_hand)) = recv_within(
-                    &mut replies,
-                    deadline_at,
-                    "remote operation deadline elapsed; outcome unknown; no retry",
-                )
-                .await?
-                else {
-                    return Err(error(
-                        "remote reply channel closed; operation outcome unknown",
-                    ));
-                };
-                match inbound {
-                    Inbound::RawReply { result, .. } => {
-                        if from_hand && guard.client.ledger.is_some() {
-                            let val_result = raw_to_remote_reply(result)?;
-                            guard
-                                .client
-                                .settle_reply_behind(id, &val_result, barrier.as_deref());
-                            let value = val_result
-                                .map_err(replied)?
-                                .ok_or_else(|| error("hand omitted the tool result"))?;
-                            return output_from_wire(value);
-                        }
-                        if from_hand {
-                            guard
-                                .client
-                                .settle_reply_behind(id, &Ok(None), barrier.as_deref());
-                        }
-                        let raw = result
+            let (inbound, from_hand) =
+                recv_call_inbound(&guard.client, &mut replies, requested).await?;
+            match inbound {
+                Inbound::RawReply(_, result) if !(from_hand && guard.client.ledger.is_some()) => {
+                    if from_hand {
+                        guard
+                            .client
+                            .settle_reply_behind(id, &Ok(None), barrier.as_deref());
+                    }
+                    let raw = result
+                        .map_err(replied)?
+                        .ok_or_else(|| error("hand omitted the tool result"))?;
+                    output_from_raw(raw.get())
+                }
+                other => {
+                    let Some(result) = other.into_reply() else {
+                        return Err(error("unexpected operation reply"));
+                    };
+                    let result = result?;
+                    if from_hand {
+                        guard
+                            .client
+                            .settle_reply_behind(id, &result, barrier.as_deref());
+                    }
+                    output_from_wire(
+                        result
                             .map_err(replied)?
-                            .ok_or_else(|| error("hand omitted the tool result"))?;
-                        return output_from_raw(raw.get());
-                    }
-                    Inbound::Frame(Frame::Reply { result, .. }) => {
-                        if from_hand {
-                            guard
-                                .client
-                                .settle_reply_behind(id, &result, barrier.as_deref());
-                        }
-                        let value = result
-                            .map_err(replied)?
-                            .ok_or_else(|| error("hand omitted the tool result"))?;
-                        return output_from_wire(value);
-                    }
-                    Inbound::Frame(Frame::Update { update, .. }) => {
-                        if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
-                            extend_deadline(
-                                &mut deadline_at,
-                                guard.client.operation_timeout,
-                                Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
-                            );
-                        }
-                    }
-                    _ => return Err(error("unexpected operation reply")),
+                            .ok_or_else(|| error("hand omitted the tool result"))?,
+                    )
                 }
             }
         })
     }
-
     fn route_hands(&self, hands: Arc<dyn HandCalls>) {
         self.client.hands.set(Some(hands));
     }
-
-    fn notify(&self, operation: RemoteOperation) -> Result<(), CodeModeHostError> {
-        if let RemoteOperation::BeginTurn { session_id } = &operation {
-            self.client.turns.update(|turns| {
-                *turns.entry(session_id.clone()).or_default() += 1;
+    fn notify(&self, op: Op) -> Result<(), HostError> {
+        if let Op::BeginTurn { session_id } = &op {
+            self.client.turns.update(|t| {
+                *t.entry(session_id.clone()).or_default() += 1;
             });
         }
-        if let Some(failure) = Option::clone(&self.client.failure.get()) {
-            return Err(error(failure));
+        if let Some(f) = Option::clone(&self.client.failure.get()) {
+            return Err(error(f));
         }
-        let delivery = delivery(&operation);
-        let lazy = boundary(&operation);
+        let (delivery, lazy) = (delivery(&op), boundary(&op));
         let frame = self
             .client
-            .request_frame(self.client.next.fetch_add(1, Ordering::Relaxed), operation);
+            .request_frame(self.client.next.fetch_add(1, Ordering::Relaxed), op);
         if lazy {
             return self
                 .client
@@ -2626,24 +2314,22 @@ impl RemoteTransport for RemoteClient {
         }
         self.client.dispatch((frame, None), delivery, None)
     }
-
     fn detach_turn(
         &self,
         session_id: &str,
         factory: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
-    ) -> Result<(), CodeModeHostError> {
+    ) -> Result<(), HostError> {
         let generation = self
             .client
             .turns
-            .read(|turns| turns.get(session_id).copied())
+            .read(|t| t.get(session_id).copied())
             .unwrap_or(0);
-        let callbacks = self.client.callbacks.get();
-        for ((session, origin), state) in callbacks.iter() {
-            if session == session_id && state.generation == generation {
+        for ((sid, origin), state) in self.client.callbacks.get().iter() {
+            if sid == session_id && state.generation == generation {
                 state.observer.attach(factory(origin));
             }
         }
-        self.notify(RemoteOperation::DetachTurn {
+        self.notify(Op::DetachTurn {
             session_id: session_id.into(),
         })
     }
