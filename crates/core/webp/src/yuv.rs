@@ -1,224 +1,122 @@
 use crate::error::WebpError;
 use crate::lossy::Frame;
 
-const LUMA_SCALE: u32 = 19077;
-const RED_FROM_V: u32 = 26149;
-const GREEN_FROM_U: u32 = 6419;
-const GREEN_FROM_V: u32 = 13320;
-const BLUE_FROM_U: u32 = 33050;
-const RED_OFFSET: i32 = 14234;
-const GREEN_OFFSET: i32 = 8708;
-const BLUE_OFFSET: i32 = 17685;
-const FIXED_POINT_BITS: i32 = 6;
-const MULTIPLY_HIGH_BITS: u32 = 8;
-const RGB_BYTES: usize = 3;
-
 #[inline(always)]
-const fn multiply_high(value: u8, coefficient: u32) -> i32 {
-    ((value as u32 * coefficient) >> MULTIPLY_HIGH_BITS) as i32
+const fn mul_hi(v: u8, c: u32) -> i32 {
+    ((v as u32 * c) >> 8) as i32
 }
 
 #[inline(always)]
-const fn clip(value: i32) -> u8 {
-    let shifted = value >> FIXED_POINT_BITS;
-    if shifted < 0 {
+const fn clip(v: i32) -> u8 {
+    let s = v >> 6;
+    if s < 0 {
         0
-    } else if shifted > 255 {
+    } else if s > 255 {
         255
     } else {
-        shifted as u8
+        s as u8
     }
 }
 
 #[inline(always)]
-const fn set_pixel(rgb: &mut [u8], y: u8, u: u8, v: u8) {
-    let luma = multiply_high(y, LUMA_SCALE);
-    rgb[0] = clip(luma + multiply_high(v, RED_FROM_V) - RED_OFFSET);
-    rgb[1] =
-        clip(luma - multiply_high(u, GREEN_FROM_U) - multiply_high(v, GREEN_FROM_V) + GREEN_OFFSET);
-    rgb[2] = clip(luma + multiply_high(u, BLUE_FROM_U) - BLUE_OFFSET);
+const fn set_px(rgb: &mut [u8], y: u8, u: u8, v: u8) {
+    let l = mul_hi(y, 19077);
+    rgb[0] = clip(l + mul_hi(v, 26149) - 14234);
+    rgb[1] = clip(l - mul_hi(u, 6419) - mul_hi(v, 13320) + 8708);
+    rgb[2] = clip(l + mul_hi(u, 33050) - 17685);
 }
 
 #[inline(always)]
-const fn fancy(main: u8, secondary1: u8, secondary2: u8, tertiary: u8) -> u8 {
-    ((9 * main as u16 + 3 * secondary1 as u16 + 3 * secondary2 as u16 + tertiary as u16 + 8) / 16)
-        as u8
+const fn fancy(m: u8, s1: u8, s2: u8, t: u8) -> u8 {
+    ((9 * m as u16 + 3 * s1 as u16 + 3 * s2 as u16 + t as u16 + 8) >> 4) as u8
 }
 
-pub(crate) fn fill_fancy<const BYTES_PER_PIXEL: usize>(
-    output: &mut [u8],
-    frame: &Frame,
-) -> Result<(), WebpError> {
-    let width = usize::from(frame.width);
-    let height = usize::from(frame.height);
-    let buffer_width = frame.buffer_width();
-    let chroma_buffer_width = buffer_width / 2;
-    let chroma_width = width.div_ceil(2);
-    let row_bytes = width * BYTES_PER_PIXEL;
+pub(crate) fn fill_fancy<const BPP: usize>(out: &mut [u8], frame: &Frame) -> Result<(), WebpError> {
+    let (w, h) = (usize::from(frame.width), usize::from(frame.height));
+    let (bw, cw, rb) = (frame.buffer_width(), w.div_ceil(2), w * BPP);
+    let cbw = bw / 2;
     let (luma, blue, red) = (&frame.luma, &frame.chroma_blue, &frame.chroma_red);
-    if width == 0 || height == 0 || width > luma.len() || row_bytes > output.len() {
+    if w == 0 || h == 0 || w > luma.len() || rb > out.len() {
         return Err(WebpError::FramePixels);
     }
-    fill_row_single::<BYTES_PER_PIXEL>(
-        &mut output[..row_bytes],
-        &luma[..width],
-        &blue[..chroma_width],
-        &red[..chroma_width],
+    fill_row::<BPP>(
+        &mut out[..rb],
+        &luma[..w],
+        [&blue[..cw]; 2],
+        [&red[..cw]; 2],
     )?;
-    let pair_bytes = 2 * row_bytes;
-    let rest_bytes = output.len() - row_bytes;
-    let chunk_count = rest_bytes / pair_bytes;
-    let remainder_bytes = rest_bytes % pair_bytes;
-    let luma_pairs = (height - 1) / 2;
-    let chroma_rows = blue.len() / chroma_buffer_width;
-    let pairs = chunk_count
-        .min(luma_pairs)
-        .min(chroma_rows.saturating_sub(1));
-    for pair in 0..pairs {
-        let luma_top = &luma[buffer_width * (1 + 2 * pair)..][..width];
-        let luma_bottom = &luma[buffer_width * (2 + 2 * pair)..][..width];
-        let blue_top = &blue[pair * chroma_buffer_width..][..chroma_width];
-        let blue_bottom = &blue[(pair + 1) * chroma_buffer_width..][..chroma_width];
-        let red_top = &red[pair * chroma_buffer_width..][..chroma_width];
-        let red_bottom = &red[(pair + 1) * chroma_buffer_width..][..chroma_width];
-        let start = row_bytes + pair * pair_bytes;
-        let (first, second) = output[start..start + pair_bytes].split_at_mut(row_bytes);
-        fill_row_double::<BYTES_PER_PIXEL>(
-            first,
-            luma_top,
-            [blue_top, blue_bottom],
-            [red_top, red_bottom],
-        );
-        fill_row_double::<BYTES_PER_PIXEL>(
-            second,
-            luma_bottom,
-            [blue_bottom, blue_top],
-            [red_bottom, red_top],
-        );
+    let pb = 2 * rb;
+    let rest = out.len() - rb;
+    let chunks = rest / pb;
+    let rem = rest % pb;
+    let pairs = chunks
+        .min((h - 1) / 2)
+        .min((blue.len() / cbw).saturating_sub(1));
+    for p in 0..pairs {
+        let (bt, bb) = (&blue[p * cbw..][..cw], &blue[(p + 1) * cbw..][..cw]);
+        let (rt, rb_c) = (&red[p * cbw..][..cw], &red[(p + 1) * cbw..][..cw]);
+        let (r0, r1) = out[rb + p * pb..][..pb].split_at_mut(rb);
+        fill_row::<BPP>(r0, &luma[bw * (1 + 2 * p)..][..w], [bt, bb], [rt, rb_c])?;
+        fill_row::<BPP>(r1, &luma[bw * (2 + 2 * p)..][..w], [bb, bt], [rb_c, rt])?;
     }
-    if remainder_bytes == 0 {
+    if rem == 0 {
         return Ok(());
     }
-    if (height - 1) % 2 == 0 {
+    if (h - 1).is_multiple_of(2) {
         return Err(WebpError::FramePixels);
     }
-    let chroma_start = (height.div_ceil(2) - 1) * chroma_buffer_width;
-    let start = row_bytes + chunk_count * pair_bytes;
-    fill_row_single::<BYTES_PER_PIXEL>(
-        &mut output[start..start + remainder_bytes],
-        &luma[buffer_width * (height - 1)..][..width],
-        &blue[chroma_start..][..chroma_width],
-        &red[chroma_start..][..chroma_width],
+    let cs = (h.div_ceil(2) - 1) * cbw;
+    fill_row::<BPP>(
+        &mut out[rb + chunks * pb..][..rem],
+        &luma[bw * (h - 1)..][..w],
+        [&blue[cs..][..cw]; 2],
+        [&red[cs..][..cw]; 2],
     )
 }
 
-fn fill_row_single<const BYTES_PER_PIXEL: usize>(
+fn fill_row<const BPP: usize>(
     row: &mut [u8],
     luma: &[u8],
-    blue: &[u8],
-    red: &[u8],
+    [bn, bf]: [&[u8]; 2],
+    [rn, rf]: [&[u8]; 2],
 ) -> Result<(), WebpError> {
-    if row.len() < BYTES_PER_PIXEL {
+    if row.len() < BPP {
         return Err(WebpError::FramePixels);
     }
-    set_pixel(&mut row[..RGB_BYTES], luma[0], blue[0], red[0]);
-    let rest_bytes = row.len() - BYTES_PER_PIXEL;
-    let chunk_count = rest_bytes / (2 * BYTES_PER_PIXEL);
-    let remainder_bytes = rest_bytes % (2 * BYTES_PER_PIXEL);
-    let pairs = chunk_count.min((luma.len() - 1) / 2).min(blue.len() - 1);
-    for pair in 0..pairs {
-        let start = BYTES_PER_PIXEL + pair * 2 * BYTES_PER_PIXEL;
-        let (blue0, blue1) = (blue[pair], blue[pair + 1]);
-        let (red0, red1) = (red[pair], red[pair + 1]);
-        set_pixel(
-            &mut row[start..start + RGB_BYTES],
-            luma[1 + 2 * pair],
-            fancy(blue0, blue1, blue0, blue1),
-            fancy(red0, red1, red0, red1),
+    set_px(
+        &mut row[..3],
+        luma[0],
+        fancy(bn[0], bn[0], bf[0], bf[0]),
+        fancy(rn[0], rn[0], rf[0], rf[0]),
+    );
+    let rest = row.len() - BPP;
+    let chunks = rest / (2 * BPP);
+    let pairs = chunks.min((luma.len() - 1) / 2).min(bn.len() - 1);
+    for (p, dst) in row[BPP..].chunks_exact_mut(2 * BPP).take(pairs).enumerate() {
+        set_px(
+            &mut dst[..3],
+            luma[1 + 2 * p],
+            fancy(bn[p], bn[p + 1], bf[p], bf[p + 1]),
+            fancy(rn[p], rn[p + 1], rf[p], rf[p + 1]),
         );
-        let start = start + BYTES_PER_PIXEL;
-        set_pixel(
-            &mut row[start..start + RGB_BYTES],
-            luma[2 + 2 * pair],
-            fancy(blue1, blue0, blue1, blue0),
-            fancy(red1, red0, red1, red0),
+        set_px(
+            &mut dst[BPP..BPP + 3],
+            luma[2 + 2 * p],
+            fancy(bn[p + 1], bn[p], bf[p + 1], bf[p]),
+            fancy(rn[p + 1], rn[p], rf[p + 1], rf[p]),
         );
     }
     if (luma.len() - 1) % 2 == 1 {
-        if remainder_bytes < RGB_BYTES {
+        if rest % (2 * BPP) < 3 {
             return Err(WebpError::FramePixels);
         }
-        let start = BYTES_PER_PIXEL + chunk_count * 2 * BYTES_PER_PIXEL;
-        set_pixel(
-            &mut row[start..start + RGB_BYTES],
+        let (s, last) = (BPP + chunks * 2 * BPP, bn.len() - 1);
+        set_px(
+            &mut row[s..s + 3],
             luma[luma.len() - 1],
-            blue[blue.len() - 1],
-            red[red.len() - 1],
+            fancy(bn[last], bn[last], bf[last], bf[last]),
+            fancy(rn[last], rn[last], rf[last], rf[last]),
         );
     }
     Ok(())
-}
-
-fn fill_row_double<const BYTES_PER_PIXEL: usize>(
-    row: &mut [u8],
-    luma: &[u8],
-    blue: [&[u8]; 2],
-    red: [&[u8]; 2],
-) {
-    let width = luma.len();
-    assert_eq!(row.len(), width * BYTES_PER_PIXEL);
-    let [blue_near, blue_far] = blue;
-    let [red_near, red_far] = red;
-    set_pixel(
-        &mut row[..RGB_BYTES],
-        luma[0],
-        fancy(blue_near[0], blue_near[0], blue_far[0], blue_far[0]),
-        fancy(red_near[0], red_near[0], red_far[0], red_far[0]),
-    );
-    let pairs = (width - 1) / 2;
-    for (pair, pixels) in row[BYTES_PER_PIXEL..]
-        .chunks_exact_mut(2 * BYTES_PER_PIXEL)
-        .take(pairs)
-        .enumerate()
-    {
-        let (b0, b1, b2, b3) = (
-            blue_near[pair],
-            blue_near[pair + 1],
-            blue_far[pair],
-            blue_far[pair + 1],
-        );
-        let (r0, r1, r2, r3) = (
-            red_near[pair],
-            red_near[pair + 1],
-            red_far[pair],
-            red_far[pair + 1],
-        );
-        set_pixel(
-            &mut pixels[..RGB_BYTES],
-            luma[1 + 2 * pair],
-            fancy(b0, b1, b2, b3),
-            fancy(r0, r1, r2, r3),
-        );
-        set_pixel(
-            &mut pixels[BYTES_PER_PIXEL..BYTES_PER_PIXEL + RGB_BYTES],
-            luma[2 + 2 * pair],
-            fancy(b1, b0, b3, b2),
-            fancy(r1, r0, r3, r2),
-        );
-    }
-    if width.is_multiple_of(2) {
-        let start = (width - 1) * BYTES_PER_PIXEL;
-        let last = blue_near.len() - 1;
-        set_pixel(
-            &mut row[start..start + RGB_BYTES],
-            luma[width - 1],
-            fancy(
-                blue_near[last],
-                blue_near[last],
-                blue_far[last],
-                blue_far[last],
-            ),
-            fancy(red_near[last], red_near[last], red_far[last], red_far[last]),
-        );
-    }
 }

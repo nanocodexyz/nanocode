@@ -1,9 +1,4 @@
-//! Line-by-line Rust port of PyPy cjkcodecs `_codecs_kr.c`.
-
-use super::mappings_kr::{
-    CP949_ENCMAP, CP949EXT_DECMAP, CP949EXT_DECMAP_DATA, KSX1001_DECMAP, KSX1001_DECMAP_DATA,
-    MapIndex, NOCHAR, UNIINV,
-};
+use super::mappings_kr::{CP949_ENCMAP, CP949EXT_DECMAP, KSX1001_DECMAP};
 use super::{DecodeOne, EncodeOne};
 
 const EUCKR_JAMO_FIRSTBYTE: u8 = 0xa4;
@@ -79,28 +74,6 @@ const JOHABJAMO_JONGSEONG: [u8; 32] = [
     0x40, 0x41, NONE, 0x42, 0x44, 0x45, 0x46, 0x47, 0x48, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, NONE, NONE,
 ];
 
-fn try_map_decode(index: &[MapIndex; 256], data: &[u16], c1: u8, c2: u8) -> Option<u32> {
-    let page = index[c1 as usize];
-    if !page.present || c2 < page.bottom || c2 > page.top {
-        return None;
-    }
-    let value = data[page.offset + usize::from(c2 - page.bottom)];
-    (value != UNIINV).then_some(u32::from(value))
-}
-
-fn try_map_encode(c: u32) -> Option<u16> {
-    if c > 0xffff {
-        return None;
-    }
-    let page = CP949_ENCMAP[(c >> 8) as usize];
-    let low = c as u8;
-    if !page.present || low < page.bottom || low > page.top {
-        return None;
-    }
-    let value = super::mappings_kr::CP949_ENCMAP_DATA[page.offset + usize::from(low - page.bottom)];
-    (value != NOCHAR).then_some(value)
-}
-
 fn bytes2(c1: u8, c2: u8) -> EncodeOne {
     let mut output = [0; 8];
     output[0] = c1;
@@ -114,15 +87,13 @@ pub(super) fn encode_euc_kr(c: u32) -> EncodeOne {
         output[0] = c as u8;
         return EncodeOne::Bytes(output, 1, 1);
     }
-    let Some(code) = try_map_encode(c) else {
+    let Some(code) = CP949_ENCMAP.encode(c) else {
         return EncodeOne::Illegal(1);
     };
     if code & 0x8000 == 0 {
         return bytes2((code >> 8) as u8 | 0x80, code as u8 | 0x80);
     }
 
-    // `_codecs_kr.c::ENCODER(euc_kr)`: KS X 1001:1998 Annex 3 make-up
-    // sequence, retaining PyPy's syllable-composition order.
     debug_assert!((0xac00..=0xd7a3).contains(&c));
     let syllable = c - 0xac00;
     let output = [
@@ -181,13 +152,9 @@ pub(super) fn decode_euc_kr(input: &[u8]) -> DecodeOne {
             8,
         );
     }
-    try_map_decode(
-        &KSX1001_DECMAP,
-        &KSX1001_DECMAP_DATA,
-        c ^ 0x80,
-        input[1] ^ 0x80,
-    )
-    .map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
+    KSX1001_DECMAP
+        .decode(c ^ 0x80, input[1] ^ 0x80)
+        .map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
 }
 
 pub(super) fn encode_cp949(c: u32) -> EncodeOne {
@@ -196,7 +163,7 @@ pub(super) fn encode_cp949(c: u32) -> EncodeOne {
         output[0] = c as u8;
         return EncodeOne::Bytes(output, 1, 1);
     }
-    let Some(code) = try_map_encode(c) else {
+    let Some(code) = CP949_ENCMAP.encode(c) else {
         return EncodeOne::Illegal(1);
     };
     bytes2(
@@ -217,14 +184,10 @@ pub(super) fn decode_cp949(input: &[u8]) -> DecodeOne {
     if input.len() < 2 {
         return DecodeOne::Incomplete;
     }
-    let value = try_map_decode(
-        &KSX1001_DECMAP,
-        &KSX1001_DECMAP_DATA,
-        c ^ 0x80,
-        input[1] ^ 0x80,
-    )
-    .or_else(|| try_map_decode(&CP949EXT_DECMAP, &CP949EXT_DECMAP_DATA, c, input[1]));
-    value.map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
+    KSX1001_DECMAP
+        .decode(c ^ 0x80, input[1] ^ 0x80)
+        .or_else(|| CP949EXT_DECMAP.decode(c, input[1]))
+        .map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
 }
 
 pub(super) fn encode_johab(mut c: u32) -> EncodeOne {
@@ -242,7 +205,7 @@ pub(super) fn encode_johab(mut c: u32) -> EncodeOne {
     } else if (0x3131..=0x3163).contains(&c) {
         U2JOHABJAMO[(c - 0x3131) as usize]
     } else {
-        let Some(code) = try_map_encode(c) else {
+        let Some(code) = CP949_ENCMAP.encode(c) else {
             return EncodeOne::Illegal(1);
         };
         debug_assert_eq!(code & 0x8000, 0);
@@ -322,9 +285,6 @@ pub(super) fn decode_johab(input: &[u8]) -> DecodeOne {
     {
         return DecodeOne::Illegal(1);
     }
-    // `_codecs_kr.c::DECODER(johab)` performs this in promoted signed `int`
-    // and assigns it to an `unsigned char`; c == 0xd8 therefore wraps -2 to
-    // 254 before the page lookup.
     let mut t1 = if c < 0xe0 {
         (2 * (i16::from(c) - 0xd9)) as u8
     } else {
@@ -335,6 +295,7 @@ pub(super) fn decode_johab(input: &[u8]) -> DecodeOne {
         .wrapping_add(if t2 < 0x5e { 0 } else { 1 })
         .wrapping_add(0x21);
     t2 = (if t2 < 0x5e { t2 } else { t2 - 0x5e }) + 0x21;
-    try_map_decode(&KSX1001_DECMAP, &KSX1001_DECMAP_DATA, t1, t2)
+    KSX1001_DECMAP
+        .decode(t1, t2)
         .map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
 }

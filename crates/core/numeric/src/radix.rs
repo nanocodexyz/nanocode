@@ -25,8 +25,7 @@ impl Chunking {
             "base out of range"
         );
         let radix = Limb::from(radix);
-        let mut digits_per_limb = 1;
-        let mut limb_base = radix;
+        let (mut digits_per_limb, mut limb_base) = (1, radix);
         while let Some(next) = limb_base.checked_mul(radix) {
             limb_base = next;
             digits_per_limb += 1;
@@ -39,19 +38,19 @@ impl Chunking {
     }
 }
 
-pub(crate) fn digit_value(byte: u8) -> Option<u32> {
-    char::from(byte).to_digit(RADIX_MAX)
+fn build_powers(base: Limb, mut keep_going: impl FnMut(&[Vec<Limb>]) -> bool) -> Vec<Vec<Limb>> {
+    let mut powers = alloc::vec![alloc::vec![base]];
+    while keep_going(&powers) {
+        powers.push(limbs::square(&powers[powers.len() - 1]));
+    }
+    powers
 }
 
 pub(crate) fn to_string(value: &[Limb], radix: u32) -> String {
-    let digits = to_digits(value, radix);
-    let mut text = String::with_capacity(digits.len());
-    text.extend(
-        digits
-            .iter()
-            .map(|&digit| char::from(DIGITS[usize::from(digit)])),
-    );
-    text
+    to_digits(value, radix)
+        .into_iter()
+        .map(|digit| char::from(DIGITS[usize::from(digit)]))
+        .collect()
 }
 
 pub(crate) fn to_digits(value: &[Limb], radix: u32) -> Vec<u8> {
@@ -71,12 +70,9 @@ pub(crate) fn to_digits(value: &[Limb], radix: u32) -> Vec<u8> {
         write_digits_simple(value, chunking, &mut digits, None);
         return digits;
     }
-    let mut powers = alloc::vec![alloc::vec![chunking.limb_base]];
-    while 2 * powers[powers.len() - 1].len() <= value.len() {
-        let last = &powers[powers.len() - 1];
-        let next = limbs::square(last);
-        powers.push(next);
-    }
+    let powers = build_powers(chunking.limb_base, |p| {
+        2 * p[p.len() - 1].len() <= value.len()
+    });
     write_digits_recursive(value, chunking, &powers, &mut digits, None);
     digits
 }
@@ -101,6 +97,16 @@ fn to_digits_power_of_two(value: &[Limb], bits_per_digit: u32) -> Vec<u8> {
     digits
 }
 
+#[inline(always)]
+fn push_chunk_digits(digits: &mut Vec<u8>, mut chunk: Limb, count: usize, radix: Limb) {
+    let mut written = 0;
+    while chunk != 0 || written < count {
+        digits.push((chunk % radix) as u8);
+        chunk /= radix;
+        written += 1;
+    }
+}
+
 fn write_digits_simple(
     value: &[Limb],
     chunking: Chunking,
@@ -118,9 +124,9 @@ fn write_digits_simple(
             chunking.digits_per_limb
         };
         if chunking.radix == DECIMAL_RADIX {
-            push_chunk_digits::<DECIMAL_RADIX>(digits, chunk, count);
+            push_chunk_digits(digits, chunk, count, DECIMAL_RADIX);
         } else {
-            push_chunk_digits_radix(digits, chunk, count, chunking.radix);
+            push_chunk_digits(digits, chunk, count, chunking.radix);
         }
     }
     if let Some(width) = width {
@@ -128,24 +134,6 @@ fn write_digits_simple(
         digits.resize(start + width, 0);
     }
     digits[start..].reverse();
-}
-
-fn push_chunk_digits<const RADIX: Limb>(digits: &mut Vec<u8>, mut chunk: Limb, count: usize) {
-    let mut written = 0;
-    while chunk != 0 || written < count {
-        digits.push((chunk % RADIX) as u8);
-        chunk /= RADIX;
-        written += 1;
-    }
-}
-
-fn push_chunk_digits_radix(digits: &mut Vec<u8>, mut chunk: Limb, count: usize, radix: Limb) {
-    let mut written = 0;
-    while chunk != 0 || written < count {
-        digits.push((chunk % radix) as u8);
-        chunk /= radix;
-        written += 1;
-    }
 }
 
 fn write_digits_recursive(
@@ -171,58 +159,40 @@ fn write_digits_recursive(
     }
     let low_width = chunking.digits_per_limb << level;
     let (high, low) = limbs::div_rem(value, &powers[level]);
-    let high_width = width.map(|width| {
-        assert!(width >= low_width);
-        width - low_width
-    });
+    let high_width = width.map(|w| w.checked_sub(low_width).expect("width fits"));
     write_digits_recursive(&high, chunking, powers, digits, high_width);
     write_digits_recursive(&low, chunking, powers, digits, Some(low_width));
 }
 
 pub(crate) fn parse_natural(text: &str, radix: u32) -> Result<Vec<Limb>, ParseBigIntError> {
-    let mut text = text;
-    if let Some(tail) = text.strip_prefix('+')
-        && !tail.starts_with('+')
-    {
-        text = tail;
-    }
-    if let Some(value) = parse_digits_text(text.as_bytes(), radix) {
-        return Ok(value);
-    }
+    assert!(
+        (RADIX_MIN..=RADIX_MAX).contains(&radix),
+        "base out of range"
+    );
+    let text = match text.strip_prefix('+') {
+        Some(tail) if !tail.starts_with('+') => tail,
+        _ => text,
+    };
     if text.is_empty() {
         return Err(ParseBigIntError::empty());
     }
     if text.starts_with('_') {
         return Err(ParseBigIntError::invalid());
     }
-    let filtered: Vec<u8> = text.bytes().filter(|&byte| byte != b'_').collect();
-    parse_digits_text(&filtered, radix).ok_or_else(ParseBigIntError::invalid)
-}
-
-fn parse_digits_text(text: &[u8], radix: u32) -> Option<Vec<Limb>> {
-    assert!(
-        (RADIX_MIN..=RADIX_MAX).contains(&radix),
-        "base out of range"
-    );
-    let mut text = text;
-    if let Some((&b'+', rest)) = text.split_first() {
-        if matches!(rest.first(), Some(b'+' | b'-')) {
-            return None;
-        }
-        text = rest;
-    }
-    if text.is_empty() {
-        return None;
-    }
     let mut digits = Vec::with_capacity(text.len());
-    for &byte in text {
-        let digit = digit_value(byte)?;
-        if digit >= radix {
-            return None;
+    for byte in text.bytes() {
+        if byte == b'_' {
+            continue;
         }
+        let digit = char::from(byte)
+            .to_digit(radix)
+            .ok_or_else(ParseBigIntError::invalid)?;
         digits.push(digit as u8);
     }
-    Some(from_digits(&digits, radix))
+    if digits.is_empty() {
+        return Err(ParseBigIntError::invalid());
+    }
+    Ok(from_digits(&digits, radix))
 }
 
 pub(crate) fn from_digits(digits: &[u8], radix: u32) -> Vec<Limb> {
@@ -230,34 +200,30 @@ pub(crate) fn from_digits(digits: &[u8], radix: u32) -> Vec<Limb> {
         return from_digits_power_of_two(digits, radix.trailing_zeros());
     }
     let chunking = Chunking::new(radix);
-    let chunks = digits.len().div_ceil(chunking.digits_per_limb);
-    if chunks < PARSE_DIVIDE_AND_CONQUER_CHUNKS_MIN {
+    if digits.len().div_ceil(chunking.digits_per_limb) < PARSE_DIVIDE_AND_CONQUER_CHUNKS_MIN {
         return from_digits_simple(digits, chunking);
     }
-    let mut powers = alloc::vec![alloc::vec![chunking.limb_base]];
-    while (chunking.digits_per_limb << powers.len()) < digits.len() {
-        let last = &powers[powers.len() - 1];
-        let next = limbs::square(last);
-        powers.push(next);
-    }
+    let powers = build_powers(chunking.limb_base, |p| {
+        (chunking.digits_per_limb << p.len()) < digits.len()
+    });
     from_digits_recursive(digits, chunking, &powers)
 }
 
 fn from_digits_power_of_two(digits: &[u8], bits_per_digit: u32) -> Vec<Limb> {
-    let mut limbs_out =
+    let mut out =
         alloc::vec![0; (digits.len() * bits_per_digit as usize).div_ceil(LIMB_BITS as usize)];
     for (index, &digit) in digits.iter().rev().enumerate() {
         let start = index as u64 * u64::from(bits_per_digit);
         let limb_index = (start / LIMB_BITS_U64) as usize;
         let offset = start % LIMB_BITS_U64;
         let digit = Limb::from(digit);
-        limbs_out[limb_index] |= digit << offset;
+        out[limb_index] |= digit << offset;
         if offset + u64::from(bits_per_digit) > LIMB_BITS_U64 {
-            limbs_out[limb_index + 1] |= digit >> (LIMB_BITS_U64 - offset);
+            out[limb_index + 1] |= digit >> (LIMB_BITS_U64 - offset);
         }
     }
-    limbs::normalize(&mut limbs_out);
-    limbs_out
+    limbs::normalize(&mut out);
+    out
 }
 
 fn chunk_value(digits: &[u8], radix: Limb) -> Limb {
@@ -283,9 +249,9 @@ fn from_digits_simple(digits: &[u8], chunking: Chunking) -> Vec<Limb> {
             if addend != 0 {
                 value.push(addend);
             }
-            continue;
+        } else {
+            limbs::mul_limb_add_assign(&mut value, chunking.limb_base, addend);
         }
-        limbs::mul_limb_add_assign(&mut value, chunking.limb_base, addend);
     }
     value
 }
@@ -298,8 +264,8 @@ fn from_digits_recursive(digits: &[u8], chunking: Chunking, powers: &[Vec<Limb>]
     while (chunking.digits_per_limb << level) >= digits.len() {
         level -= 1;
     }
-    let low_length = chunking.digits_per_limb << level;
-    let (high_digits, low_digits) = digits.split_at(digits.len() - low_length);
+    let (high_digits, low_digits) =
+        digits.split_at(digits.len() - (chunking.digits_per_limb << level));
     let high = from_digits_recursive(high_digits, chunking, powers);
     let low = from_digits_recursive(low_digits, chunking, powers);
     let mut value = limbs::mul(&high, &powers[level]);

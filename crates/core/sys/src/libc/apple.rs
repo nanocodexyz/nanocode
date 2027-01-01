@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::*;
 pub use core::ffi::c_double;
 pub type CCCryptorStatus = i32;
@@ -29,51 +28,19 @@ pub type suseconds_t = i32;
 pub type tcflag_t = c_ulong;
 pub type time_t = c_long;
 pub type wchar_t = i32;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct cmsghdr {
     pub cmsg_len: socklen_t,
     pub cmsg_level: c_int,
     pub cmsg_type: c_int,
 }
-impl ::core::default::Default for cmsghdr {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            cmsg_len: ::core::default::Default::default(),
-            cmsg_level: ::core::default::Default::default(),
-            cmsg_type: ::core::default::Default::default(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[allow(clippy::manual_non_exhaustive)]
 #[repr(C)]
 pub struct fd_set {
     pub(super) fds_bits: [i32; FD_SETSIZE as usize / 32],
     pub(super) __non_exhaustive: (),
-}
-impl ::core::default::Default for fd_set {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            fds_bits: ::core::default::Default::default(),
-            __non_exhaustive: (),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct in_addr {
-    pub s_addr: in_addr_t,
-}
-impl ::core::default::Default for in_addr {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            s_addr: ::core::default::Default::default(),
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -86,15 +53,14 @@ pub struct kevent {
     pub data: intptr_t,
     pub udata: *mut c_void,
 }
-impl ::core::default::Default for kevent {
-    #[allow(unused_doc_comments)]
+impl Default for kevent {
     fn default() -> Self {
         Self {
-            ident: ::core::default::Default::default(),
-            filter: ::core::default::Default::default(),
-            flags: ::core::default::Default::default(),
-            fflags: ::core::default::Default::default(),
-            data: ::core::default::Default::default(),
+            ident: Default::default(),
+            filter: Default::default(),
+            flags: Default::default(),
+            fflags: Default::default(),
+            data: Default::default(),
             udata: ptr::null_mut(),
         }
     }
@@ -127,8 +93,7 @@ pub struct lconv {
     pub int_p_sign_posn: c_char,
     pub int_n_sign_posn: c_char,
 }
-impl ::core::default::Default for lconv {
-    #[allow(unused_doc_comments)]
+impl Default for lconv {
     fn default() -> Self {
         Self {
             decimal_point: ptr::null_mut(),
@@ -141,20 +106,20 @@ impl ::core::default::Default for lconv {
             mon_grouping: ptr::null_mut(),
             positive_sign: ptr::null_mut(),
             negative_sign: ptr::null_mut(),
-            int_frac_digits: ::core::default::Default::default(),
-            frac_digits: ::core::default::Default::default(),
-            p_cs_precedes: ::core::default::Default::default(),
-            p_sep_by_space: ::core::default::Default::default(),
-            n_cs_precedes: ::core::default::Default::default(),
-            n_sep_by_space: ::core::default::Default::default(),
-            p_sign_posn: ::core::default::Default::default(),
-            n_sign_posn: ::core::default::Default::default(),
-            int_p_cs_precedes: ::core::default::Default::default(),
-            int_n_cs_precedes: ::core::default::Default::default(),
-            int_p_sep_by_space: ::core::default::Default::default(),
-            int_n_sep_by_space: ::core::default::Default::default(),
-            int_p_sign_posn: ::core::default::Default::default(),
-            int_n_sign_posn: ::core::default::Default::default(),
+            int_frac_digits: Default::default(),
+            frac_digits: Default::default(),
+            p_cs_precedes: Default::default(),
+            p_sep_by_space: Default::default(),
+            n_cs_precedes: Default::default(),
+            n_sep_by_space: Default::default(),
+            p_sign_posn: Default::default(),
+            n_sign_posn: Default::default(),
+            int_p_cs_precedes: Default::default(),
+            int_n_cs_precedes: Default::default(),
+            int_p_sep_by_space: Default::default(),
+            int_n_sep_by_space: Default::default(),
+            int_p_sign_posn: Default::default(),
+            int_n_sign_posn: Default::default(),
         }
     }
 }
@@ -169,17 +134,16 @@ pub struct msghdr {
     pub msg_controllen: socklen_t,
     pub msg_flags: c_int,
 }
-impl ::core::default::Default for msghdr {
-    #[allow(unused_doc_comments)]
+impl Default for msghdr {
     fn default() -> Self {
         Self {
             msg_name: ptr::null_mut(),
-            msg_namelen: ::core::default::Default::default(),
+            msg_namelen: Default::default(),
             msg_iov: ptr::null_mut(),
-            msg_iovlen: ::core::default::Default::default(),
+            msg_iovlen: Default::default(),
             msg_control: ptr::null_mut(),
-            msg_controllen: ::core::default::Default::default(),
-            msg_flags: ::core::default::Default::default(),
+            msg_controllen: Default::default(),
+            msg_flags: Default::default(),
         }
     }
 }
@@ -197,20 +161,19 @@ pub struct passwd {
     pub pw_shell: *mut c_char,
     pub pw_expire: time_t,
 }
-impl ::core::default::Default for passwd {
-    #[allow(unused_doc_comments)]
+impl Default for passwd {
     fn default() -> Self {
         Self {
             pw_name: ptr::null_mut(),
             pw_passwd: ptr::null_mut(),
-            pw_uid: ::core::default::Default::default(),
-            pw_gid: ::core::default::Default::default(),
-            pw_change: ::core::default::Default::default(),
+            pw_uid: Default::default(),
+            pw_gid: Default::default(),
+            pw_change: Default::default(),
             pw_class: ptr::null_mut(),
             pw_gecos: ptr::null_mut(),
             pw_dir: ptr::null_mut(),
             pw_shell: ptr::null_mut(),
-            pw_expire: ::core::default::Default::default(),
+            pw_expire: Default::default(),
         }
     }
 }
@@ -220,7 +183,7 @@ pub struct pthread_attr_t {
     pub(super) __sig: c_long,
     pub(super) __opaque: [c_char; __PTHREAD_ATTR_SIZE__],
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct rusage {
     pub ru_utime: timeval,
@@ -240,51 +203,18 @@ pub struct rusage {
     pub ru_nvcsw: c_long,
     pub ru_nivcsw: c_long,
 }
-impl ::core::default::Default for rusage {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            ru_utime: ::core::default::Default::default(),
-            ru_stime: ::core::default::Default::default(),
-            ru_maxrss: ::core::default::Default::default(),
-            ru_ixrss: ::core::default::Default::default(),
-            ru_idrss: ::core::default::Default::default(),
-            ru_isrss: ::core::default::Default::default(),
-            ru_minflt: ::core::default::Default::default(),
-            ru_majflt: ::core::default::Default::default(),
-            ru_nswap: ::core::default::Default::default(),
-            ru_inblock: ::core::default::Default::default(),
-            ru_oublock: ::core::default::Default::default(),
-            ru_msgsnd: ::core::default::Default::default(),
-            ru_msgrcv: ::core::default::Default::default(),
-            ru_nsignals: ::core::default::Default::default(),
-            ru_nvcsw: ::core::default::Default::default(),
-            ru_nivcsw: ::core::default::Default::default(),
-        }
-    }
-}
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct sched_param {
     pub sched_priority: c_int,
     pub(super) __opaque: [c_char; 4],
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct sigaction {
     pub sa_sigaction: sighandler_t,
     pub sa_mask: sigset_t,
     pub sa_flags: c_int,
-}
-impl ::core::default::Default for sigaction {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            sa_sigaction: ::core::default::Default::default(),
-            sa_mask: ::core::default::Default::default(),
-            sa_flags: ::core::default::Default::default(),
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[allow(clippy::manual_non_exhaustive)]
@@ -300,18 +230,17 @@ pub struct siginfo_t {
     pub(super) _pad: Padding<[usize; 9]>,
     pub(super) __non_exhaustive: (),
 }
-impl ::core::default::Default for siginfo_t {
-    #[allow(unused_doc_comments)]
+impl Default for siginfo_t {
     fn default() -> Self {
         Self {
-            si_signo: ::core::default::Default::default(),
-            si_errno: ::core::default::Default::default(),
-            si_code: ::core::default::Default::default(),
-            si_pid: ::core::default::Default::default(),
-            si_uid: ::core::default::Default::default(),
-            si_status: ::core::default::Default::default(),
+            si_signo: Default::default(),
+            si_errno: Default::default(),
+            si_code: Default::default(),
+            si_pid: Default::default(),
+            si_uid: Default::default(),
+            si_status: Default::default(),
             si_addr: ptr::null_mut(),
-            _pad: ::core::default::Default::default(),
+            _pad: Default::default(),
             __non_exhaustive: (),
         }
     }
@@ -346,24 +275,14 @@ impl siginfo_t {
         unsafe { self.si_status }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct sockaddr {
     pub sa_len: u8,
     pub sa_family: sa_family_t,
     pub sa_data: [c_char; 14],
 }
-impl ::core::default::Default for sockaddr {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            sa_len: ::core::default::Default::default(),
-            sa_family: ::core::default::Default::default(),
-            sa_data: ::core::default::Default::default(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct sockaddr_in {
     pub sin_len: u8,
@@ -372,19 +291,7 @@ pub struct sockaddr_in {
     pub sin_addr: in_addr,
     pub sin_zero: [c_char; 8],
 }
-impl ::core::default::Default for sockaddr_in {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            sin_len: ::core::default::Default::default(),
-            sin_family: ::core::default::Default::default(),
-            sin_port: ::core::default::Default::default(),
-            sin_addr: ::core::default::Default::default(),
-            sin_zero: ::core::default::Default::default(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct sockaddr_in6 {
     pub sin6_len: u8,
@@ -393,19 +300,6 @@ pub struct sockaddr_in6 {
     pub sin6_flowinfo: u32,
     pub sin6_addr: in6_addr,
     pub sin6_scope_id: u32,
-}
-impl ::core::default::Default for sockaddr_in6 {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            sin6_len: ::core::default::Default::default(),
-            sin6_family: ::core::default::Default::default(),
-            sin6_port: ::core::default::Default::default(),
-            sin6_flowinfo: ::core::default::Default::default(),
-            sin6_addr: ::core::default::Default::default(),
-            sin6_scope_id: ::core::default::Default::default(),
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[allow(clippy::manual_non_exhaustive)]
@@ -418,20 +312,19 @@ pub struct sockaddr_storage {
     pub(super) __ss_pad2: Padding<[u8; 112]>,
     pub(super) __non_exhaustive: (),
 }
-impl ::core::default::Default for sockaddr_storage {
-    #[allow(unused_doc_comments)]
+impl Default for sockaddr_storage {
     fn default() -> Self {
         Self {
-            ss_len: ::core::default::Default::default(),
-            ss_family: ::core::default::Default::default(),
-            __ss_pad1: ::core::default::Default::default(),
-            __ss_align: ::core::default::Default::default(),
+            ss_len: Default::default(),
+            ss_family: Default::default(),
+            __ss_pad1: Default::default(),
+            __ss_align: Default::default(),
             __ss_pad2: Padding::new([0; 112]),
             __non_exhaustive: (),
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct stat {
     pub st_dev: dev_t,
@@ -457,36 +350,7 @@ pub struct stat {
     pub st_lspare: i32,
     pub st_qspare: [i64; 2],
 }
-impl ::core::default::Default for stat {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            st_dev: ::core::default::Default::default(),
-            st_mode: ::core::default::Default::default(),
-            st_nlink: ::core::default::Default::default(),
-            st_ino: ::core::default::Default::default(),
-            st_uid: ::core::default::Default::default(),
-            st_gid: ::core::default::Default::default(),
-            st_rdev: ::core::default::Default::default(),
-            st_atime: ::core::default::Default::default(),
-            st_atime_nsec: ::core::default::Default::default(),
-            st_mtime: ::core::default::Default::default(),
-            st_mtime_nsec: ::core::default::Default::default(),
-            st_ctime: ::core::default::Default::default(),
-            st_ctime_nsec: ::core::default::Default::default(),
-            st_birthtime: ::core::default::Default::default(),
-            st_birthtime_nsec: ::core::default::Default::default(),
-            st_size: ::core::default::Default::default(),
-            st_blocks: ::core::default::Default::default(),
-            st_blksize: ::core::default::Default::default(),
-            st_flags: ::core::default::Default::default(),
-            st_gen: ::core::default::Default::default(),
-            st_lspare: ::core::default::Default::default(),
-            st_qspare: ::core::default::Default::default(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct statvfs {
     pub f_bsize: c_ulong,
@@ -501,25 +365,7 @@ pub struct statvfs {
     pub f_flag: c_ulong,
     pub f_namemax: c_ulong,
 }
-impl ::core::default::Default for statvfs {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            f_bsize: ::core::default::Default::default(),
-            f_frsize: ::core::default::Default::default(),
-            f_blocks: ::core::default::Default::default(),
-            f_bfree: ::core::default::Default::default(),
-            f_bavail: ::core::default::Default::default(),
-            f_files: ::core::default::Default::default(),
-            f_ffree: ::core::default::Default::default(),
-            f_favail: ::core::default::Default::default(),
-            f_fsid: ::core::default::Default::default(),
-            f_flag: ::core::default::Default::default(),
-            f_namemax: ::core::default::Default::default(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct termios {
     pub c_iflag: tcflag_t,
@@ -529,35 +375,6 @@ pub struct termios {
     pub c_cc: [cc_t; NCCS],
     pub c_ispeed: speed_t,
     pub c_ospeed: speed_t,
-}
-impl ::core::default::Default for termios {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            c_iflag: ::core::default::Default::default(),
-            c_oflag: ::core::default::Default::default(),
-            c_cflag: ::core::default::Default::default(),
-            c_lflag: ::core::default::Default::default(),
-            c_cc: ::core::default::Default::default(),
-            c_ispeed: ::core::default::Default::default(),
-            c_ospeed: ::core::default::Default::default(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct timespec {
-    pub tv_sec: time_t,
-    pub tv_nsec: c_long,
-}
-impl ::core::default::Default for timespec {
-    #[allow(unused_doc_comments)]
-    fn default() -> Self {
-        Self {
-            tv_sec: ::core::default::Default::default(),
-            tv_nsec: ::core::default::Default::default(),
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -574,20 +391,19 @@ pub struct tm {
     pub tm_gmtoff: c_long,
     pub tm_zone: *mut c_char,
 }
-impl ::core::default::Default for tm {
-    #[allow(unused_doc_comments)]
+impl Default for tm {
     fn default() -> Self {
         Self {
-            tm_sec: ::core::default::Default::default(),
-            tm_min: ::core::default::Default::default(),
-            tm_hour: ::core::default::Default::default(),
-            tm_mday: ::core::default::Default::default(),
-            tm_mon: ::core::default::Default::default(),
-            tm_year: ::core::default::Default::default(),
-            tm_wday: ::core::default::Default::default(),
-            tm_yday: ::core::default::Default::default(),
-            tm_isdst: ::core::default::Default::default(),
-            tm_gmtoff: ::core::default::Default::default(),
+            tm_sec: Default::default(),
+            tm_min: Default::default(),
+            tm_hour: Default::default(),
+            tm_mday: Default::default(),
+            tm_mon: Default::default(),
+            tm_year: Default::default(),
+            tm_wday: Default::default(),
+            tm_yday: Default::default(),
+            tm_isdst: Default::default(),
+            tm_gmtoff: Default::default(),
             tm_zone: ptr::null_mut(),
         }
     }
@@ -601,8 +417,7 @@ pub struct utsname {
     pub version: [c_char; 256],
     pub machine: [c_char; 256],
 }
-impl ::core::default::Default for utsname {
-    #[allow(unused_doc_comments)]
+impl Default for utsname {
     fn default() -> Self {
         Self {
             sysname: [0; 256],

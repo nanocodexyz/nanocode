@@ -1,7 +1,11 @@
-use std::mem::ManuallyDrop;
-use std::ptr::NonNull;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    mem::ManuallyDrop,
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 struct Spine<T> {
     items: NonNull<T>,
@@ -93,11 +97,9 @@ impl<T> TipVec<T> {
     }
 
     fn append_in_place(&mut self, item: T, same: impl Fn(&T, &T) -> bool) -> Result<(), T> {
-        let spine = &*self.spine;
-        let len = self.len;
+        let (spine, len) = (&*self.spine, self.len);
         if len < spine.filled.load(Ordering::Acquire) {
-            let held = unsafe { &*spine.items.as_ptr().add(len) };
-            if same(held, &item) {
+            if same(unsafe { &*spine.items.as_ptr().add(len) }, &item) {
                 self.len += 1;
                 return Ok(());
             }
@@ -125,9 +127,8 @@ impl<T: Clone> TipVec<T> {
         match Arc::try_unwrap(self.spine) {
             Ok(mut spine) => spine.take(len),
             Err(spine) => {
-                let shared = Self { spine, len };
                 let mut items = Vec::with_capacity(grown(len, 0));
-                items.extend_from_slice(shared.as_slice());
+                items.extend_from_slice(Self { spine, len }.as_slice());
                 items
             }
         }
@@ -163,9 +164,8 @@ impl<T: Clone> TipVec<T> {
         if Arc::get_mut(&mut self.spine).is_none() {
             self.rebuild(0, |_| {});
         }
-        let len = self.len;
         let spine = Arc::get_mut(&mut self.spine).expect("a rebuilt tip vector is unique");
-        unsafe { std::slice::from_raw_parts_mut(spine.items.as_ptr(), len) }
+        unsafe { std::slice::from_raw_parts_mut(spine.items.as_ptr(), self.len) }
     }
 }
 
@@ -175,13 +175,8 @@ const fn grown(len: usize, more: usize) -> usize {
         4
     } else if wanted <= 4096 {
         wanted.next_power_of_two()
-    } else if wanted <= 16384 {
-        let step = wanted >> 3;
-        let step = if step < 1024 { 1024 } else { step };
-        (wanted + step + 1023) & !1023
     } else {
-        let step = wanted >> 4;
-        let step = if step < 1024 { 1024 } else { step };
-        (wanted + step + 1023) & !1023
+        let step = wanted >> if wanted <= 16384 { 3 } else { 4 };
+        (wanted + if step < 1024 { 1024 } else { step } + 1023) & !1023
     }
 }

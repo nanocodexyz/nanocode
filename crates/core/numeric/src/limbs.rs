@@ -8,8 +8,6 @@ pub(crate) const LIMB_BITS: u32 = Limb::BITS;
 pub(crate) const LIMB_BITS_U64: u64 = LIMB_BITS as u64;
 
 const KARATSUBA_LIMBS_MIN: usize = 32;
-const KARATSUBA_SQUARE_LIMBS_MIN: usize = 48;
-const TOOM3_LIMBS_MIN: usize = 1200;
 
 pub(crate) fn trim(limbs: &[Limb]) -> &[Limb] {
     let mut length = limbs.len();
@@ -35,44 +33,30 @@ pub(crate) fn compare(left: &[Limb], right: &[Limb]) -> Ordering {
 
 pub(crate) fn add_assign(target: &mut [Limb], addend: &[Limb]) -> bool {
     assert!(target.len() >= addend.len());
-    let (low, high) = target.split_at_mut(addend.len());
     let mut carry = false;
-    for (slot, &value) in low.iter_mut().zip(addend) {
-        let (sum, carry_value) = slot.overflowing_add(value);
-        let (sum, carry_in) = sum.overflowing_add(Limb::from(carry));
-        *slot = sum;
-        carry = carry_value | carry_in;
-    }
-    if carry {
-        for slot in high {
-            let (sum, overflow) = slot.overflowing_add(1);
-            *slot = sum;
-            if !overflow {
-                return false;
-            }
+    for (index, slot) in target.iter_mut().enumerate() {
+        if index >= addend.len() && !carry {
+            return false;
         }
+        let (sum, c1) = slot.overflowing_add(addend.get(index).copied().unwrap_or(0));
+        let (sum, c2) = sum.overflowing_add(Limb::from(carry));
+        *slot = sum;
+        carry = c1 | c2;
     }
     carry
 }
 
 pub(crate) fn sub_assign(target: &mut [Limb], subtrahend: &[Limb]) -> bool {
     assert!(target.len() >= subtrahend.len());
-    let (low, high) = target.split_at_mut(subtrahend.len());
     let mut borrow = false;
-    for (slot, &value) in low.iter_mut().zip(subtrahend) {
-        let (difference, borrow_value) = slot.overflowing_sub(value);
-        let (difference, borrow_in) = difference.overflowing_sub(Limb::from(borrow));
-        *slot = difference;
-        borrow = borrow_value | borrow_in;
-    }
-    if borrow {
-        for slot in high {
-            let (difference, underflow) = slot.overflowing_sub(1);
-            *slot = difference;
-            if !underflow {
-                return false;
-            }
+    for (index, slot) in target.iter_mut().enumerate() {
+        if index >= subtrahend.len() && !borrow {
+            return false;
         }
+        let (diff, b1) = slot.overflowing_sub(subtrahend.get(index).copied().unwrap_or(0));
+        let (diff, b2) = diff.overflowing_sub(Limb::from(borrow));
+        *slot = diff;
+        borrow = b1 | b2;
     }
     borrow
 }
@@ -83,57 +67,18 @@ pub(crate) fn add(left: &[Limb], right: &[Limb]) -> Vec<Limb> {
     } else {
         (right, left)
     };
-    let mut sum = Vec::with_capacity(long.len() + 1);
-    let mut carry: Limb = 0;
-    sum.extend(long.iter().zip(short).map(|(&a, &b)| {
-        let wide = DoubleLimb::from(a) + DoubleLimb::from(b) + DoubleLimb::from(carry);
-        carry = (wide >> LIMB_BITS) as Limb;
-        wide as Limb
-    }));
-    sum.extend(long[short.len()..].iter().map(|&a| {
-        let wide = DoubleLimb::from(a) + DoubleLimb::from(carry);
-        carry = (wide >> LIMB_BITS) as Limb;
-        wide as Limb
-    }));
-    if carry != 0 {
-        sum.push(carry);
+    let mut sum = long.to_vec();
+    if add_assign(&mut sum, short) {
+        sum.push(1);
     }
     sum
 }
 
 pub(crate) fn sub(minuend: &[Limb], subtrahend: &[Limb]) -> Vec<Limb> {
-    assert!(minuend.len() >= subtrahend.len());
-    let mut difference = Vec::with_capacity(minuend.len());
-    let mut borrow: Limb = 0;
-    difference.extend(minuend.iter().zip(subtrahend).map(|(&a, &b)| {
-        let wide = DoubleLimb::from(a)
-            .wrapping_sub(DoubleLimb::from(b))
-            .wrapping_sub(DoubleLimb::from(borrow));
-        borrow = (wide >> (DoubleLimb::BITS - 1)) as Limb;
-        wide as Limb
-    }));
-    difference.extend(minuend[subtrahend.len()..].iter().map(|&a| {
-        let wide = DoubleLimb::from(a).wrapping_sub(DoubleLimb::from(borrow));
-        borrow = (wide >> (DoubleLimb::BITS - 1)) as Limb;
-        wide as Limb
-    }));
-    assert_eq!(borrow, 0);
+    let mut difference = minuend.to_vec();
+    assert!(!sub_assign(&mut difference, subtrahend));
     normalize(&mut difference);
     difference
-}
-
-pub(crate) fn mul_limb(value: &[Limb], factor: Limb) -> Vec<Limb> {
-    let mut product = Vec::with_capacity(value.len() + 1);
-    let mut carry: Limb = 0;
-    product.extend(value.iter().map(|&limb| {
-        let wide = DoubleLimb::from(limb) * DoubleLimb::from(factor) + DoubleLimb::from(carry);
-        carry = (wide >> LIMB_BITS) as Limb;
-        wide as Limb
-    }));
-    if carry != 0 {
-        product.push(carry);
-    }
-    product
 }
 
 pub(crate) fn mul_limb_add_assign(target: &mut Vec<Limb>, factor: Limb, addend: Limb) {
@@ -166,8 +111,7 @@ fn sub_mul_limb(target: &mut [Limb], source: &[Limb], factor: Limb) -> Limb {
     let mut borrow: Limb = 0;
     for (slot, &value) in target.iter_mut().zip(source) {
         let product = DoubleLimb::from(value) * DoubleLimb::from(factor) + DoubleLimb::from(borrow);
-        let low = product as Limb;
-        let (difference, underflow) = slot.overflowing_sub(low);
+        let (difference, underflow) = slot.overflowing_sub(product as Limb);
         *slot = difference;
         borrow = (product >> LIMB_BITS) as Limb + Limb::from(underflow);
     }
@@ -178,37 +122,25 @@ pub(crate) fn mul(left: &[Limb], right: &[Limb]) -> Vec<Limb> {
     if left.is_empty() || right.is_empty() {
         return Vec::new();
     }
-    if right.len() == 1 && !core::ptr::eq(left, right) {
-        let mut product = mul_limb(left, right[0]);
-        normalize(&mut product);
-        return product;
-    }
-    if left.len() == 1 && !core::ptr::eq(left, right) {
-        let mut product = mul_limb(right, left[0]);
-        normalize(&mut product);
-        return product;
-    }
-    let mut product = vec![0; left.len() + right.len()];
-    if core::ptr::eq(left, right) {
-        square_into(&mut product, left);
-    } else if left.len() >= right.len() {
-        mul_into(&mut product, left, right);
+    let (long, short) = if left.len() >= right.len() {
+        (left, right)
     } else {
-        mul_into(&mut product, right, left);
+        (right, left)
+    };
+    if short.len() == 1 {
+        let mut product = long.to_vec();
+        mul_limb_add_assign(&mut product, short[0], 0);
+        normalize(&mut product);
+        return product;
     }
+    let mut product = vec![0; long.len() + short.len()];
+    mul_into(&mut product, long, short);
     normalize(&mut product);
     product
 }
 
 pub(crate) fn square(value: &[Limb]) -> Vec<Limb> {
     mul(value, value)
-}
-
-fn mul_schoolbook(product: &mut [Limb], long: &[Limb], short: &[Limb]) {
-    for (index, &factor) in short.iter().enumerate() {
-        let carry = add_mul_limb(&mut product[index..index + long.len()], long, factor);
-        product[index + long.len()] = carry;
-    }
 }
 
 fn mul_into(product: &mut [Limb], long: &[Limb], short: &[Limb]) {
@@ -220,33 +152,23 @@ fn mul_into(product: &mut [Limb], long: &[Limb], short: &[Limb]) {
     }
     let product = &mut product[..long.len() + short.len()];
     if short.len() < KARATSUBA_LIMBS_MIN {
-        mul_schoolbook(product, long, short);
-        return;
-    }
-    if long.len() >= 2 * short.len() {
-        mul_unbalanced(product, long, short);
-        return;
-    }
-    if short.len() >= TOOM3_LIMBS_MIN && 3 * short.len() > 2 * long.len() + 4 {
-        mul_toom3(product, long, short);
-        return;
-    }
-    mul_karatsuba(product, long, short);
-}
-
-fn mul_unbalanced(product: &mut [Limb], long: &[Limb], short: &[Limb]) {
-    let mut partial = vec![0; 2 * short.len()];
-    for (chunk_index, chunk) in long.chunks(short.len()).enumerate() {
-        let offset = chunk_index * short.len();
-        let partial = &mut partial[..chunk.len() + short.len()];
-        partial.fill(0);
-        if chunk.len() >= short.len() {
-            mul_into(partial, chunk, short);
-        } else {
-            mul_into(partial, short, chunk);
+        for (index, &factor) in short.iter().enumerate() {
+            product[index + long.len()] =
+                add_mul_limb(&mut product[index..index + long.len()], long, factor);
         }
-        let carry = add_assign(&mut product[offset..], trim(partial));
-        assert!(!carry);
+    } else if long.len() >= 2 * short.len() {
+        let mut partial = vec![0; 2 * short.len()];
+        for (chunk_index, chunk) in long.chunks(short.len()).enumerate() {
+            let partial = &mut partial[..chunk.len() + short.len()];
+            partial.fill(0);
+            mul_any_into(partial, chunk, short);
+            assert!(!add_assign(
+                &mut product[chunk_index * short.len()..],
+                trim(partial)
+            ));
+        }
+    } else {
+        mul_karatsuba(product, long, short);
     }
 }
 
@@ -255,8 +177,7 @@ fn mul_karatsuba(product: &mut [Limb], long: &[Limb], short: &[Limb]) {
     assert!(short.len() > split);
     let (long_low, long_high) = long.split_at(split);
     let (short_low, short_high) = short.split_at(split);
-    let long_low = trim(long_low);
-    let short_low = trim(short_low);
+    let (long_low, short_low) = (trim(long_low), trim(short_low));
     {
         let (low_product, high_product) = product.split_at_mut(2 * split);
         mul_any_into(
@@ -266,15 +187,11 @@ fn mul_karatsuba(product: &mut [Limb], long: &[Limb], short: &[Limb]) {
         );
         mul_any_into(high_product, long_high, short_high);
     }
-    let long_sum = add(long_low, long_high);
-    let short_sum = add(short_low, short_high);
+    let (long_sum, short_sum) = (add(long_low, long_high), add(short_low, short_high));
     let mut middle = mul(trim(&long_sum), trim(&short_sum));
-    let borrow = sub_assign(&mut middle, trim(&product[..2 * split]));
-    assert!(!borrow);
-    let borrow = sub_assign(&mut middle, trim(&product[2 * split..]));
-    assert!(!borrow);
-    let carry = add_assign(&mut product[split..], trim(&middle));
-    assert!(!carry);
+    assert!(!sub_assign(&mut middle, trim(&product[..2 * split])));
+    assert!(!sub_assign(&mut middle, trim(&product[2 * split..])));
+    assert!(!add_assign(&mut product[split..], trim(&middle)));
 }
 
 fn mul_any_into(product: &mut [Limb], left: &[Limb], right: &[Limb]) {
@@ -286,203 +203,6 @@ fn mul_any_into(product: &mut [Limb], left: &[Limb], right: &[Limb]) {
     } else {
         mul_into(product, right, left);
     }
-}
-
-#[derive(Clone)]
-struct Signed {
-    negative: bool,
-    magnitude: Vec<Limb>,
-}
-
-impl Signed {
-    const fn from_magnitude(magnitude: Vec<Limb>) -> Self {
-        Self {
-            negative: false,
-            magnitude,
-        }
-    }
-
-    fn add(&self, other: &Self) -> Self {
-        if self.negative == other.negative {
-            return Self {
-                negative: self.negative,
-                magnitude: trimmed(add(&self.magnitude, &other.magnitude)),
-            };
-        }
-        match compare(&self.magnitude, &other.magnitude) {
-            Ordering::Equal => Self::from_magnitude(Vec::new()),
-            Ordering::Greater => Self {
-                negative: self.negative,
-                magnitude: sub(&self.magnitude, &other.magnitude),
-            },
-            Ordering::Less => Self {
-                negative: other.negative,
-                magnitude: sub(&other.magnitude, &self.magnitude),
-            },
-        }
-    }
-
-    const fn negated(mut self) -> Self {
-        if !self.magnitude.is_empty() {
-            self.negative = !self.negative;
-        }
-        self
-    }
-
-    fn sub(&self, other: &Self) -> Self {
-        self.add(&other.clone().negated())
-    }
-
-    fn mul(&self, other: &Self) -> Self {
-        let magnitude = mul(&self.magnitude, &other.magnitude);
-        Self {
-            negative: !magnitude.is_empty() && self.negative != other.negative,
-            magnitude,
-        }
-    }
-
-    fn shl(&self, bits: u64) -> Self {
-        Self {
-            negative: self.negative,
-            magnitude: trimmed(shl(&self.magnitude, bits)),
-        }
-    }
-
-    fn div_limb_exact(&self, divisor: Limb) -> Self {
-        let (quotient, remainder) = div_rem_limb(&self.magnitude, divisor);
-        assert_eq!(remainder, 0);
-        Self {
-            negative: self.negative && !quotient.is_empty(),
-            magnitude: quotient,
-        }
-    }
-
-    fn shr_exact(&self, bits: u64) -> Self {
-        let magnitude = shr(&self.magnitude, bits);
-        Self {
-            negative: self.negative && !magnitude.is_empty(),
-            magnitude,
-        }
-    }
-}
-
-fn trimmed(mut limbs: Vec<Limb>) -> Vec<Limb> {
-    normalize(&mut limbs);
-    limbs
-}
-
-fn mul_toom3(product: &mut [Limb], long: &[Limb], short: &[Limb]) {
-    let part = long.len().div_ceil(3);
-    assert!(short.len() > 2 * part);
-    let pieces = |value: &[Limb]| -> [Signed; 3] {
-        let low = trim(&value[..part]).to_vec();
-        let middle = trim(&value[part..2 * part]).to_vec();
-        let high = trim(&value[2 * part..]).to_vec();
-        [
-            Signed::from_magnitude(low),
-            Signed::from_magnitude(middle),
-            Signed::from_magnitude(high),
-        ]
-    };
-    let [a0, a1, a2] = pieces(long);
-    let [b0, b1, b2] = pieces(short);
-    let a02 = a0.add(&a2);
-    let b02 = b0.add(&b2);
-    let a_one = a02.add(&a1);
-    let b_one = b02.add(&b1);
-    let a_minus_one = a02.sub(&a1);
-    let b_minus_one = b02.sub(&b1);
-    let a_minus_two = a_minus_one.add(&a2).shl(1).sub(&a0);
-    let b_minus_two = b_minus_one.add(&b2).shl(1).sub(&b0);
-    let value_zero = a0.mul(&b0);
-    let value_one = a_one.mul(&b_one);
-    let value_minus_one = a_minus_one.mul(&b_minus_one);
-    let value_minus_two = a_minus_two.mul(&b_minus_two);
-    let value_infinity = a2.mul(&b2);
-    let mut r3 = value_minus_two.sub(&value_one).div_limb_exact(3);
-    let mut r1 = value_one.sub(&value_minus_one).shr_exact(1);
-    let mut r2 = value_minus_one.sub(&value_zero);
-    r3 = r2.sub(&r3).shr_exact(1).add(&value_infinity.shl(1));
-    r2 = r2.add(&r1).sub(&value_infinity);
-    r1 = r1.sub(&r3);
-    let coefficients = [value_zero, r1, r2, r3, value_infinity];
-    for (index, coefficient) in coefficients.iter().enumerate() {
-        assert!(!coefficient.negative);
-        let offset = index * part;
-        if coefficient.magnitude.is_empty() {
-            continue;
-        }
-        let carry = add_assign(&mut product[offset..], &coefficient.magnitude);
-        assert!(!carry);
-    }
-}
-
-fn square_schoolbook(product: &mut [Limb], value: &[Limb]) {
-    let length = value.len();
-    for index in 0..length {
-        let factor = value[index];
-        let rest = &value[index + 1..];
-        let carry = add_mul_limb(
-            &mut product[2 * index + 1..2 * index + 1 + rest.len()],
-            rest,
-            factor,
-        );
-        product[index + length] = carry;
-    }
-    let mut carry: Limb = 0;
-    for slot in product.iter_mut() {
-        let next = *slot >> (LIMB_BITS - 1);
-        *slot = (*slot << 1) | carry;
-        carry = next;
-    }
-    assert_eq!(carry, 0);
-    let mut carry = false;
-    for index in 0..length {
-        let diagonal = DoubleLimb::from(value[index]) * DoubleLimb::from(value[index]);
-        let low = diagonal as Limb;
-        let high = (diagonal >> LIMB_BITS) as Limb;
-        let (sum, overflow_low) = product[2 * index].overflowing_add(low);
-        let (sum, overflow_carry) = sum.overflowing_add(Limb::from(carry));
-        product[2 * index] = sum;
-        let carry_low = overflow_low | overflow_carry;
-        let (sum, overflow_high) = product[2 * index + 1].overflowing_add(high);
-        let (sum, overflow_carry) = sum.overflowing_add(Limb::from(carry_low));
-        product[2 * index + 1] = sum;
-        carry = overflow_high | overflow_carry;
-    }
-    assert!(!carry);
-}
-
-fn square_into(product: &mut [Limb], value: &[Limb]) {
-    assert_eq!(product.len(), 2 * value.len());
-    let value = trim(value);
-    if value.is_empty() {
-        return;
-    }
-    if value.len() < KARATSUBA_SQUARE_LIMBS_MIN {
-        square_schoolbook(&mut product[..2 * value.len()], value);
-        return;
-    }
-    if value.len() >= TOOM3_LIMBS_MIN {
-        mul_toom3(&mut product[..2 * value.len()], value, value);
-        return;
-    }
-    let split = value.len() / 2;
-    let (low, high) = value.split_at(split);
-    let low = trim(low);
-    {
-        let (low_product, high_product) = product.split_at_mut(2 * split);
-        square_into(&mut low_product[..2 * low.len()], low);
-        square_into(high_product, high);
-    }
-    let sum = add(low, high);
-    let mut middle = square(trim(&sum));
-    let borrow = sub_assign(&mut middle, trim(&product[..2 * split]));
-    assert!(!borrow);
-    let borrow = sub_assign(&mut middle, trim(&product[2 * split..]));
-    assert!(!borrow);
-    let carry = add_assign(&mut product[split..], trim(&middle));
-    assert!(!carry);
 }
 
 pub(crate) fn shl(value: &[Limb], bits: u64) -> Vec<Limb> {
@@ -513,19 +233,8 @@ pub(crate) fn shr(value: &[Limb], bits: u64) -> Vec<Limb> {
     if limb_shift >= value.len() as u64 {
         return Vec::new();
     }
-    let limb_shift = limb_shift as usize;
-    let bit_shift = (bits % LIMB_BITS_U64) as u32;
-    let source = &value[limb_shift..];
-    if bit_shift == 0 {
-        return source.to_vec();
-    }
-    let mut shifted = Vec::with_capacity(source.len());
-    for index in 0..source.len() {
-        let high = source
-            .get(index + 1)
-            .map_or(0, |&next| next << (LIMB_BITS - bit_shift));
-        shifted.push((source[index] >> bit_shift) | high);
-    }
+    let mut shifted = value[limb_shift as usize..].to_vec();
+    shr_in_place(&mut shifted, (bits % LIMB_BITS_U64) as u32);
     normalize(&mut shifted);
     shifted
 }
@@ -535,6 +244,11 @@ pub(crate) fn bits(value: &[Limb]) -> u64 {
         None => 0,
         Some(&top) => (value.len() as u64) * LIMB_BITS_U64 - u64::from(top.leading_zeros()),
     }
+}
+
+pub(crate) fn bit(value: &[Limb], index: u64) -> bool {
+    let limb = index / LIMB_BITS_U64;
+    limb < value.len() as u64 && (value[limb as usize] >> (index % LIMB_BITS_U64)) & 1 == 1
 }
 
 pub(crate) fn trailing_zeros(value: &[Limb]) -> Option<u64> {
@@ -555,11 +269,10 @@ impl LimbDivisor {
         let shift = divisor.leading_zeros();
         let normalized = divisor << shift;
         let numerator = (DoubleLimb::from(!normalized) << LIMB_BITS) | DoubleLimb::from(Limb::MAX);
-        let reciprocal = (numerator / DoubleLimb::from(normalized)) as Limb;
         Self {
             normalized,
             shift,
-            reciprocal,
+            reciprocal: (numerator / DoubleLimb::from(normalized)) as Limb,
         }
     }
 
@@ -591,12 +304,6 @@ impl LimbDivisor {
     }
 }
 
-pub(crate) fn div_rem_limb(dividend: &[Limb], divisor: Limb) -> (Vec<Limb>, Limb) {
-    let mut quotient = dividend.to_vec();
-    let remainder = div_rem_limb_in_place_with(&mut quotient, &LimbDivisor::new(divisor));
-    (quotient, remainder)
-}
-
 pub(crate) fn div_rem_limb_in_place_with(value: &mut Vec<Limb>, divisor: &LimbDivisor) -> Limb {
     let mut remainder: Limb = 0;
     for slot in value.iter_mut().rev() {
@@ -610,11 +317,10 @@ pub(crate) fn div_rem_limb_in_place_with(value: &mut Vec<Limb>, divisor: &LimbDi
 
 pub(crate) fn rem_limb(dividend: &[Limb], divisor: Limb) -> Limb {
     let divisor = LimbDivisor::new(divisor);
-    let mut remainder: Limb = 0;
-    for &limb in dividend.iter().rev() {
-        remainder = divisor.step(remainder, limb).1;
-    }
-    remainder
+    dividend
+        .iter()
+        .rev()
+        .fold(0, |remainder, &limb| divisor.step(remainder, limb).1)
 }
 
 pub(crate) fn div_rem(dividend: &[Limb], divisor: &[Limb]) -> (Vec<Limb>, Vec<Limb>) {
@@ -623,82 +329,11 @@ pub(crate) fn div_rem(dividend: &[Limb], divisor: &[Limb]) -> (Vec<Limb>, Vec<Li
         return (Vec::new(), dividend.to_vec());
     }
     if divisor.len() == 1 {
-        let (quotient, remainder) = div_rem_limb(dividend, divisor[0]);
-        let remainder = if remainder == 0 {
-            Vec::new()
-        } else {
-            vec![remainder]
-        };
-        return (quotient, remainder);
-    }
-    if dividend.len() == divisor.len()
-        || (dividend.len() == divisor.len() + 1
-            && compare(&dividend[1..], divisor) == Ordering::Less)
-    {
-        return div_rem_one_limb_quotient(dividend, divisor);
+        let mut quotient = dividend.to_vec();
+        let rem = div_rem_limb_in_place_with(&mut quotient, &LimbDivisor::new(divisor[0]));
+        return (quotient, if rem == 0 { Vec::new() } else { vec![rem] });
     }
     div_rem_knuth(dividend, divisor)
-}
-
-fn shifted_limb(value: &[Limb], index: usize, shift: u32) -> Limb {
-    let limb = value.get(index).copied().unwrap_or(0);
-    if shift == 0 {
-        return limb;
-    }
-    let below = if index == 0 { 0 } else { value[index - 1] };
-    (limb << shift) | (below >> (LIMB_BITS - shift))
-}
-
-fn div_rem_one_limb_quotient(dividend: &[Limb], divisor: &[Limb]) -> (Vec<Limb>, Vec<Limb>) {
-    let length = divisor.len();
-    assert!(length >= 2);
-    assert!(dividend.len() == length || dividend.len() == length + 1);
-    let shift = divisor[length - 1].leading_zeros();
-    let divisor_top = shifted_limb(divisor, length - 1, shift);
-    let divisor_next = DoubleLimb::from(shifted_limb(divisor, length - 2, shift));
-    let window_top = shifted_limb(dividend, length, shift);
-    let window_middle = shifted_limb(dividend, length - 1, shift);
-    let window_low = shifted_limb(dividend, length - 2, shift);
-    let top_divisor = LimbDivisor::new(divisor_top);
-    let base = DoubleLimb::from(Limb::MAX) + 1;
-    let divisor_top_wide = DoubleLimb::from(divisor_top);
-    let (mut estimate, mut estimate_remainder) = if window_top >= divisor_top {
-        let numerator =
-            (DoubleLimb::from(window_top) << LIMB_BITS) | DoubleLimb::from(window_middle);
-        let estimate = DoubleLimb::from(Limb::MAX);
-        (estimate, numerator - estimate * divisor_top_wide)
-    } else {
-        let (estimate, remainder) = top_divisor.divide_normalized(window_top, window_middle);
-        (DoubleLimb::from(estimate), DoubleLimb::from(remainder))
-    };
-    while estimate_remainder < base
-        && estimate * divisor_next
-            > ((estimate_remainder << LIMB_BITS) | DoubleLimb::from(window_low))
-    {
-        estimate -= 1;
-        estimate_remainder += divisor_top_wide;
-    }
-    let mut estimate = estimate as Limb;
-    let mut remainder = dividend.to_vec();
-    let (low, high) = remainder.split_at_mut(length);
-    let borrow = sub_mul_limb(low, divisor, estimate);
-    let mut top = i128::from(high.first().copied().unwrap_or(0)) - i128::from(borrow);
-    while top < 0 {
-        estimate -= 1;
-        top += i128::from(add_assign(low, divisor));
-    }
-    if let Some(slot) = high.first_mut() {
-        *slot = Limb::try_from(top).expect("the remainder's top limb fits");
-    } else {
-        assert_eq!(top, 0);
-    }
-    normalize(&mut remainder);
-    let quotient = if estimate == 0 {
-        Vec::new()
-    } else {
-        vec![estimate]
-    };
-    (quotient, remainder)
 }
 
 fn div_rem_knuth(dividend: &[Limb], divisor: &[Limb]) -> (Vec<Limb>, Vec<Limb>) {
@@ -710,7 +345,6 @@ fn div_rem_knuth(dividend: &[Limb], divisor: &[Limb]) -> (Vec<Limb>, Vec<Limb>) 
         shifted_divisor = shl(divisor, u64::from(shift));
         &shifted_divisor
     };
-    assert_eq!(normalized_divisor.len(), divisor.len());
     let mut remainder = shl(dividend, u64::from(shift));
     if remainder.len() == dividend.len() {
         remainder.push(0);
@@ -718,42 +352,39 @@ fn div_rem_knuth(dividend: &[Limb], divisor: &[Limb]) -> (Vec<Limb>, Vec<Limb>) 
     let divisor_length = normalized_divisor.len();
     let quotient_length = dividend.len() - divisor_length + 1;
     let mut quotient = vec![0; quotient_length];
-    let top_divisor = LimbDivisor::new(normalized_divisor[divisor_length - 1]);
-    let divisor_top = DoubleLimb::from(normalized_divisor[divisor_length - 1]);
+    let divisor_top = normalized_divisor[divisor_length - 1];
+    let divisor_top_wide = DoubleLimb::from(divisor_top);
+    let top_divisor = LimbDivisor::new(divisor_top);
     let divisor_next = DoubleLimb::from(normalized_divisor[divisor_length - 2]);
     let base = DoubleLimb::from(Limb::MAX) + 1;
     for position in (0..quotient_length).rev() {
         let top = remainder[position + divisor_length];
         let next = remainder[position + divisor_length - 1];
-        let (mut estimate, mut estimate_remainder) = if DoubleLimb::from(top) >= divisor_top {
-            let numerator = (DoubleLimb::from(top) << LIMB_BITS) | DoubleLimb::from(next);
-            let estimate = DoubleLimb::from(Limb::MAX);
-            (estimate, numerator - estimate * divisor_top)
+        let low = remainder[position + divisor_length - 2];
+        let (mut est, mut est_rem) = if top >= divisor_top {
+            let num = (DoubleLimb::from(top) << LIMB_BITS) | DoubleLimb::from(next);
+            let max = DoubleLimb::from(Limb::MAX);
+            (max, num - max * divisor_top_wide)
         } else {
-            let (estimate, estimate_remainder) = top_divisor.divide_normalized(top, next);
-            (
-                DoubleLimb::from(estimate),
-                DoubleLimb::from(estimate_remainder),
-            )
+            let (q, r) = top_divisor.divide_normalized(top, next);
+            (DoubleLimb::from(q), DoubleLimb::from(r))
         };
-        while estimate_remainder < base
-            && estimate * divisor_next
-                > ((estimate_remainder << LIMB_BITS)
-                    | DoubleLimb::from(remainder[position + divisor_length - 2]))
+        while est_rem < base
+            && est * divisor_next > ((est_rem << LIMB_BITS) | DoubleLimb::from(low))
         {
-            estimate -= 1;
-            estimate_remainder += divisor_top;
+            est -= 1;
+            est_rem += divisor_top_wide;
         }
-        let window = &mut remainder[position..position + divisor_length + 1];
-        let (low, high) = window.split_at_mut(divisor_length);
-        let borrow = sub_mul_limb(low, normalized_divisor, estimate as Limb);
-        let (difference, underflow) = high[0].overflowing_sub(borrow);
-        high[0] = difference;
-        let mut estimate = estimate as Limb;
+        let mut estimate = est as Limb;
+        let (low_win, high_win) =
+            remainder[position..position + divisor_length + 1].split_at_mut(divisor_length);
+        let borrow = sub_mul_limb(low_win, normalized_divisor, estimate);
+        let (difference, underflow) = high_win[0].overflowing_sub(borrow);
+        high_win[0] = difference;
         if underflow {
             estimate -= 1;
-            let carry = add_assign(low, normalized_divisor);
-            high[0] = high[0].wrapping_add(Limb::from(carry));
+            let carry = add_assign(low_win, normalized_divisor);
+            high_win[0] = high_win[0].wrapping_add(Limb::from(carry));
         }
         quotient[position] = estimate;
     }

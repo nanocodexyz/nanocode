@@ -1,99 +1,27 @@
-use nanocode_compression::checksum::crc32;
+use nanocode_compression::checksum::{adler32, crc32};
 use nanocode_compression::inflate::{Inflate, InflateFlush, InflateStatus};
 
-use crate::filter::{Filter, pairs_paeth, unfilter, unfilter_paeth_pair};
+use crate::filter::{Filter, unfilter};
 use crate::{Color, FormatError, PngError};
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
-const CHUNK_BUFFER_BYTES: usize = 32 * 1024;
-const ROWS_BUFFER_BYTES: usize = 256 * 1024;
-const HEADER: [u8; 4] = *b"IHDR";
-const PALETTE: [u8; 4] = *b"PLTE";
-const TRANSPARENCY: [u8; 4] = *b"tRNS";
-const END: [u8; 4] = *b"IEND";
-const DATA: [u8; 4] = *b"IDAT";
-const FRAME_DATA: [u8; 4] = *b"fdAT";
-const FRAME_CONTROL: [u8; 4] = *b"fcTL";
-const ANIMATION_CONTROL: [u8; 4] = *b"acTL";
-const SIGNIFICANT_BITS: [u8; 4] = *b"sBIT";
-const PHYSICAL_DIMENSIONS: [u8; 4] = *b"pHYs";
-const GAMMA: [u8; 4] = *b"gAMA";
-const CHROMATICITIES: [u8; 4] = *b"cHRM";
-const STANDARD_RGB: [u8; 4] = *b"sRGB";
-const ICC_PROFILE: [u8; 4] = *b"iCCP";
-const ANCILLARY_BIT: u8 = 0x20;
-const RAW_DEFLATE_WINDOW_BITS: i32 = -15;
-const ZLIB_HEADER_BYTES: usize = 2;
-const ZLIB_TRAILER_BYTES: usize = 4;
-const ZLIB_METHOD_MASK: u8 = 0x0f;
-const ZLIB_METHOD_DEFLATE: u8 = 8;
-const ZLIB_WINDOW_MASK: u8 = 0xf0;
-const ZLIB_WINDOW_MAX: u8 = 0x70;
-const ZLIB_DICTIONARY_FLAG: u8 = 0x20;
-const ZLIB_CHECK_DIVISOR: u16 = 31;
-const ICC_KEYWORD_BYTES_MAX: usize = 80;
-const PALETTE_ENTRIES: usize = 256;
-const RGB_BYTES: usize = 3;
-const RGBA_BYTES: usize = 4;
-const OPAQUE: u8 = 0xff;
-const TRANSPARENT: u8 = 0;
-const SEQUENCE_NUMBER_BYTES: u32 = 4;
-const UNIT_MAX: u8 = 1;
-const RENDERING_INTENT_MAX: u8 = 3;
-const DISPOSE_MAX: u8 = 2;
-const BLEND_MAX: u8 = 1;
-const ADAM7_PASSES: [Pass; 7] = [
-    Pass {
-        line_step: 8,
-        line_offset: 0,
-        sample_step: 8,
-        sample_offset: 0,
-    },
-    Pass {
-        line_step: 8,
-        line_offset: 0,
-        sample_step: 8,
-        sample_offset: 4,
-    },
-    Pass {
-        line_step: 8,
-        line_offset: 4,
-        sample_step: 4,
-        sample_offset: 0,
-    },
-    Pass {
-        line_step: 4,
-        line_offset: 0,
-        sample_step: 4,
-        sample_offset: 2,
-    },
-    Pass {
-        line_step: 4,
-        line_offset: 2,
-        sample_step: 2,
-        sample_offset: 0,
-    },
-    Pass {
-        line_step: 2,
-        line_offset: 0,
-        sample_step: 2,
-        sample_offset: 1,
-    },
-    Pass {
-        line_step: 2,
-        line_offset: 1,
-        sample_step: 1,
-        sample_offset: 0,
-    },
+const CHUNK_BUF: usize = 32 * 1024;
+const ROWS_BUF: usize = 256 * 1024;
+const SEEN_SBIT: u8 = 1 << 0;
+const SEEN_PHYS: u8 = 1 << 1;
+const SEEN_CHRM: u8 = 1 << 2;
+const SEEN_GAMA: u8 = 1 << 3;
+const SEEN_SRGB: u8 = 1 << 4;
+const SEEN_ICCP: u8 = 1 << 5;
+const ADAM7: [(u32, u32, u32, u32); 7] = [
+    (8, 0, 8, 0),
+    (8, 0, 8, 4),
+    (8, 4, 4, 0),
+    (4, 0, 4, 2),
+    (4, 2, 2, 0),
+    (2, 0, 2, 1),
+    (2, 1, 1, 0),
 ];
-
-#[derive(Clone, Copy)]
-struct Pass {
-    line_step: u32,
-    line_offset: u32,
-    sample_step: u32,
-    sample_offset: u32,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RawColor {
@@ -135,12 +63,6 @@ impl RawColor {
 }
 
 #[derive(Clone, Copy)]
-struct Frame {
-    width: u32,
-    height: u32,
-}
-
-#[derive(Clone, Copy)]
 struct Layout {
     width: u32,
     height: u32,
@@ -150,18 +72,14 @@ struct Layout {
 }
 
 impl Layout {
-    fn raw_row_bytes(self, width: u32) -> usize {
-        let samples = width as usize * self.color.samples();
-        1 + match self.bit_depth {
-            16 => samples * 2,
-            8 => samples,
-            bits => samples.div_ceil(8 / usize::from(bits)),
-        }
+    fn checked_raw_row_bytes(samples: usize, bit_depth: u8, width: u32) -> Option<usize> {
+        let bits = u64::from(width) * samples as u64 * u64::from(bit_depth);
+        usize::try_from(1 + bits.div_ceil(8)).ok()
     }
 
-    fn checked_raw_row_bytes(color_samples: usize, bit_depth: u8, width: u32) -> Option<usize> {
-        let bits = u64::from(width) * color_samples as u64 * u64::from(bit_depth);
-        usize::try_from(1 + bits.div_ceil(8)).ok()
+    fn raw_row_bytes(self, width: u32) -> usize {
+        Self::checked_raw_row_bytes(self.color.samples(), self.bit_depth, width)
+            .expect("validated row size fits in usize")
     }
 
     const fn filter_stride(self) -> usize {
@@ -174,20 +92,34 @@ struct Info {
     palette: Option<Vec<u8>>,
     transparency: Option<Vec<u8>>,
     icc_profile: Option<Vec<u8>>,
-    frame: Option<Frame>,
-    significant_bits: bool,
-    physical_dimensions: bool,
-    chromaticities: bool,
-    gamma: bool,
-    standard_rgb: bool,
-    icc_seen: bool,
+    frame: Option<(u32, u32)>,
+    seen: u8,
 }
 
 impl Info {
+    fn new(layout: Layout) -> Self {
+        Self {
+            layout,
+            palette: None,
+            transparency: None,
+            icc_profile: None,
+            frame: None,
+            seen: 0,
+        }
+    }
+
+    fn mark_once(&mut self, bit: u8, chunk: [u8; 4]) -> Result<(), FormatError> {
+        if self.seen & bit != 0 {
+            return Err(FormatError::DuplicateChunk { chunk });
+        }
+        self.seen |= bit;
+        Ok(())
+    }
+
     const fn output_color(&self) -> Color {
-        let transparency = self.transparency.is_some();
-        let sixteen = self.layout.bit_depth == 16;
-        match (self.layout.color, transparency, sixteen) {
+        let trns = self.transparency.is_some();
+        let deep = self.layout.bit_depth == 16;
+        match (self.layout.color, trns, deep) {
             (RawColor::Grayscale, false, false) => Color::L8,
             (RawColor::Grayscale, false, true) => Color::L16,
             (RawColor::Grayscale, true, false) | (RawColor::GrayscaleAlpha, _, false) => Color::La8,
@@ -207,9 +139,7 @@ impl Info {
 
     fn frame_size(&self) -> (u32, u32) {
         self.frame
-            .map_or((self.layout.width, self.layout.height), |frame| {
-                (frame.width, frame.height)
-            })
+            .unwrap_or((self.layout.width, self.layout.height))
     }
 }
 
@@ -245,28 +175,27 @@ impl Budget {
     }
 }
 
-#[derive(Clone)]
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    position: usize,
+fn take_arr<const N: usize, E>(bytes: &mut &[u8], err: E) -> Result<[u8; N], E> {
+    let (head, rest) = bytes.split_first_chunk::<N>().ok_or(err)?;
+    *bytes = rest;
+    Ok(*head)
 }
+
+#[derive(Clone)]
+struct Cursor<'a>(&'a [u8]);
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, count: usize) -> Result<&'a [u8], PngError> {
-        let end = self
-            .position
-            .checked_add(count)
+        let (head, rest) = self
+            .0
+            .split_at_checked(count)
             .ok_or(PngError::UnexpectedEnd)?;
-        let taken = self
-            .bytes
-            .get(self.position..end)
-            .ok_or(PngError::UnexpectedEnd)?;
-        self.position = end;
-        Ok(taken)
+        self.0 = rest;
+        Ok(head)
     }
 
     fn word(&mut self) -> Result<[u8; 4], PngError> {
-        Ok(self.take(4)?.try_into().expect("four bytes were taken"))
+        take_arr(&mut self.0, PngError::UnexpectedEnd)
     }
 
     fn u32(&mut self) -> Result<u32, PngError> {
@@ -274,44 +203,25 @@ impl<'a> Cursor<'a> {
     }
 }
 
-struct Fields<'a> {
-    bytes: &'a [u8],
-    chunk: [u8; 4],
-}
+struct Fields<'a>(&'a [u8], [u8; 4]);
 
 impl<'a> Fields<'a> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N], FormatError> {
-        let (head, rest) = self
-            .bytes
-            .split_first_chunk::<N>()
-            .ok_or(FormatError::ChunkTooShort { chunk: self.chunk })?;
-        self.bytes = rest;
-        Ok(*head)
+        take_arr(&mut self.0, FormatError::ChunkTooShort { chunk: self.1 })
     }
 
     fn u8(&mut self) -> Result<u8, FormatError> {
-        self.take::<1>().map(|[byte]| byte)
+        self.take::<1>().map(|[b]| b)
     }
 
     fn u32(&mut self) -> Result<u32, FormatError> {
         self.take::<4>().map(u32::from_be_bytes)
     }
-
-    fn u16(&mut self) -> Result<u16, FormatError> {
-        self.take::<2>().map(u16::from_be_bytes)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ImageChunk {
-    kind: [u8; 4],
-    length: u32,
-    start: usize,
 }
 
 pub struct Png<'a> {
     cursor: Cursor<'a>,
-    first: ImageChunk,
+    first: ([u8; 4], u32),
     info: Info,
     sequence: Option<u32>,
 }
@@ -321,31 +231,39 @@ pub enum Samples {
     Sixteen(Vec<u16>),
 }
 
-const fn is_critical(kind: [u8; 4]) -> bool {
-    kind[0] & ANCILLARY_BIT == 0
-}
-
 fn check_crc(kind: [u8; 4], data_crc: u32, stored: u32) -> Result<(), PngError> {
-    if data_crc == stored || !is_critical(kind) {
+    if data_crc == stored || kind[0] & 0x20 != 0 {
         Ok(())
     } else {
         Err(FormatError::CrcMismatch { chunk: kind }.into())
     }
 }
 
-fn chunk_crc(kind: [u8; 4], data: &[u8]) -> u32 {
-    crc32(crc32(0, &kind), data)
+fn next_seq(seq: &mut Option<u32>, number: u32, allow_first: bool) -> Result<(), FormatError> {
+    let expected = match *seq {
+        Some(prev) => prev.wrapping_add(1),
+        None if allow_first => 0,
+        None => return Err(FormatError::MissingFrameControl),
+    };
+    if number != expected {
+        return Err(FormatError::SequenceOrder {
+            expected,
+            present: number,
+        });
+    }
+    *seq = Some(number);
+    Ok(())
 }
 
 impl<'a> Png<'a> {
     pub fn new(bytes: &'a [u8], memory_bytes_max: usize) -> Result<Self, PngError> {
-        let mut cursor = Cursor { bytes, position: 0 };
+        let mut cursor = Cursor(bytes);
         if cursor.take(4)? != &SIGNATURE[..4] || cursor.take(4)? != &SIGNATURE[4..] {
             return Err(FormatError::InvalidSignature.into());
         }
         let mut budget = Budget {
             bytes: memory_bytes_max,
-            chunk_capacity: CHUNK_BUFFER_BYTES,
+            chunk_capacity: CHUNK_BUF,
         };
         let mut info: Option<Info> = None;
         let mut sequence = None;
@@ -353,50 +271,42 @@ impl<'a> Png<'a> {
         loop {
             let length = cursor.u32()?;
             let kind = cursor.word()?;
-            if info.is_none() && kind != HEADER {
+            if info.is_none() && kind != *b"IHDR" {
                 return Err(FormatError::ChunkBeforeHeader { chunk: kind }.into());
             }
-            if kind == FRAME_DATA {
+            if kind == *b"fdAT" {
                 if !frame_data_ready {
                     return Err(
                         FormatError::UnexpectedRestartOfDataChunkSequence { chunk: kind }.into(),
                     );
                 }
-                if length < SEQUENCE_NUMBER_BYTES {
+                if length < 4 {
                     return Err(FormatError::FrameDataShorterThanFourBytes.into());
                 }
             }
-            if kind == DATA || kind == FRAME_DATA {
-                let info = info.expect("a header precedes every other chunk");
-                let first = ImageChunk {
-                    kind,
-                    length,
-                    start: cursor.position,
-                };
+            if kind == *b"IDAT" || kind == *b"fdAT" {
                 let png = Self {
                     cursor,
-                    first,
-                    info,
+                    first: (kind, length),
+                    info: info.expect("a header precedes every other chunk"),
                     sequence,
                 };
                 png.check_rows(&mut budget)?;
                 return Ok(png);
             }
-            let length = length as usize;
-            let data = cursor.take(length)?;
-            budget.read_chunk(length)?;
-            if length > 0 {
+            let data = cursor.take(length as usize)?;
+            budget.read_chunk(data.len())?;
+            if !data.is_empty() {
                 match &mut info {
                     None => info = Some(parse_header(data)?),
                     Some(known) => {
-                        let parsed = parse_chunk(kind, data, known, &mut budget, &mut sequence)?;
-                        frame_data_ready |= parsed;
+                        frame_data_ready |=
+                            parse_chunk(kind, data, known, &mut budget, &mut sequence)?;
                     }
                 }
             }
-            let stored = cursor.u32()?;
-            check_crc(kind, chunk_crc(kind, data), stored)?;
-            if kind == END {
+            check_crc(kind, crc32(crc32(0, &kind), data), cursor.u32()?)?;
+            if kind == *b"IEND" {
                 return Err(FormatError::MissingImageData.into());
             }
         }
@@ -444,56 +354,40 @@ impl<'a> Png<'a> {
         } = self;
         let mut stream = Stream::new(cursor, first, sequence)?;
         let color = info.output_color();
-        let mut output =
-            vec![0u8; info.output_row_bytes(info.layout.width) * info.layout.height as usize];
+        let image_stride = info.output_row_bytes(info.layout.width);
+        let mut output = vec![0u8; image_stride * info.layout.height as usize];
         let expand = Expand::new(&info)?;
         let (width, height) = info.frame_size();
         let stride = info.layout.filter_stride().max(1);
         let mut rows = Rows::default();
         if info.layout.interlaced {
-            let image_stride = info.output_row_bytes(info.layout.width);
-            let pixel_bytes = color.bytes_per_pixel();
+            let bpp = color.bytes_per_pixel();
             let mut scratch = Vec::new();
-            for pass in ADAM7_PASSES {
-                let pass_width = width
-                    .saturating_sub(pass.sample_offset)
-                    .div_ceil(pass.sample_step);
-                let pass_height = height
-                    .saturating_sub(pass.line_offset)
-                    .div_ceil(pass.line_step);
-                if pass_width == 0 {
+            for (y_step, y_off, x_step, x_off) in ADAM7 {
+                let pass_w = width.saturating_sub(x_off).div_ceil(x_step);
+                let pass_h = height.saturating_sub(y_off).div_ceil(y_step);
+                if pass_w == 0 {
                     continue;
                 }
-                rows.reset();
-                scratch.resize(info.output_row_bytes(pass_width), 0);
-                for line in 0..pass_height {
-                    let raw = rows.next(
-                        &mut stream,
-                        info.layout.raw_row_bytes(pass_width),
-                        stride,
-                        line + 1 < pass_height,
-                    )?;
+                rows.previous.clear();
+                scratch.resize(info.output_row_bytes(pass_w), 0);
+                for line in 0..pass_h {
+                    let raw = rows.next(&mut stream, info.layout.raw_row_bytes(pass_w), stride)?;
                     expand.row(raw, &mut scratch);
-                    let image_line = (pass.line_step * line + pass.line_offset) as usize;
-                    for (index, pixel) in scratch.chunks_exact(pixel_bytes).enumerate() {
-                        let column =
-                            index * pass.sample_step as usize + pass.sample_offset as usize;
-                        let at = image_line * image_stride + column * pixel_bytes;
-                        output[at..at + pixel_bytes].copy_from_slice(pixel);
+                    let row_base = (y_step * line + y_off) as usize * image_stride;
+                    for (i, pixel) in scratch.chunks_exact(bpp).enumerate() {
+                        let at = row_base + (i * x_step as usize + x_off as usize) * bpp;
+                        output[at..at + bpp].copy_from_slice(pixel);
                     }
                 }
             }
         } else {
-            let row_bytes = info.output_row_bytes(width);
-            let raw_bytes = info.layout.raw_row_bytes(width);
-            let rows_total = height as usize;
-            for (line, target) in output
-                .chunks_exact_mut(row_bytes)
-                .take(rows_total)
-                .enumerate()
-            {
-                let raw = rows.next(&mut stream, raw_bytes, stride, line + 1 < rows_total)?;
-                expand.row(raw, target);
+            let (row_bytes, raw_bytes) = (
+                info.output_row_bytes(width),
+                info.layout.raw_row_bytes(width),
+            );
+            for target in output.chunks_exact_mut(row_bytes).take(height as usize) {
+                expand.row(rows.next(&mut stream, raw_bytes, stride)?, target);
             }
         }
         stream.finish()?;
@@ -504,7 +398,7 @@ impl<'a> Png<'a> {
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|pair| u16::from_be_bytes(*pair))
+                    .map(|&p| u16::from_be_bytes(p))
                     .collect(),
             ),
         })
@@ -512,20 +406,16 @@ impl<'a> Png<'a> {
 }
 
 fn parse_header(data: &[u8]) -> Result<Info, FormatError> {
-    let mut fields = Fields {
-        bytes: data,
-        chunk: HEADER,
-    };
-    let width = fields.u32()?;
-    let height = fields.u32()?;
+    let mut f = Fields(data, *b"IHDR");
+    let (width, height) = (f.u32()?, f.u32()?);
     if width == 0 || height == 0 {
         return Err(FormatError::InvalidDimensions);
     }
-    let bit_depth = fields.u8()?;
+    let bit_depth = f.u8()?;
     if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
         return Err(FormatError::InvalidBitDepth(bit_depth));
     }
-    let color_type = fields.u8()?;
+    let color_type = f.u8()?;
     let color = RawColor::from_byte(color_type).ok_or(FormatError::InvalidColorType(color_type))?;
     if !color.allows(bit_depth) {
         return Err(FormatError::InvalidColorBitDepth {
@@ -533,38 +423,26 @@ fn parse_header(data: &[u8]) -> Result<Info, FormatError> {
             bit_depth,
         });
     }
-    let compression = fields.u8()?;
-    if compression != 0 {
-        return Err(FormatError::UnknownCompressionMethod(compression));
+    match f.u8()? {
+        0 => {}
+        v => return Err(FormatError::UnknownCompressionMethod(v)),
     }
-    let filter = fields.u8()?;
-    if filter != 0 {
-        return Err(FormatError::UnknownFilterMethod(filter));
+    match f.u8()? {
+        0 => {}
+        v => return Err(FormatError::UnknownFilterMethod(v)),
     }
-    let interlaced = match fields.u8()? {
+    let interlaced = match f.u8()? {
         0 => false,
         1 => true,
-        method => return Err(FormatError::UnknownInterlaceMethod(method)),
+        v => return Err(FormatError::UnknownInterlaceMethod(v)),
     };
-    Ok(Info {
-        layout: Layout {
-            width,
-            height,
-            bit_depth,
-            color,
-            interlaced,
-        },
-        palette: None,
-        transparency: None,
-        icc_profile: None,
-        frame: None,
-        significant_bits: false,
-        physical_dimensions: false,
-        chromaticities: false,
-        gamma: false,
-        standard_rgb: false,
-        icc_seen: false,
-    })
+    Ok(Info::new(Layout {
+        width,
+        height,
+        bit_depth,
+        color,
+        interlaced,
+    }))
 }
 
 fn parse_chunk(
@@ -574,69 +452,50 @@ fn parse_chunk(
     budget: &mut Budget,
     sequence: &mut Option<u32>,
 ) -> Result<bool, PngError> {
-    let mut fields = Fields {
-        bytes: data,
-        chunk: kind,
-    };
-    match kind {
-        HEADER => return Err(FormatError::DuplicateChunk { chunk: HEADER }.into()),
-        SIGNIFICANT_BITS => significant_bits(data, info, budget),
-        PALETTE => {
+    let mut f = Fields(data, kind);
+    match &kind {
+        b"IHDR" => return Err(FormatError::DuplicateChunk { chunk: kind }.into()),
+        b"sBIT" => significant_bits(data, info, budget),
+        b"PLTE" => {
             if info.palette.is_some() {
-                return Err(FormatError::DuplicateChunk { chunk: PALETTE }.into());
+                return Err(FormatError::DuplicateChunk { chunk: kind }.into());
             }
             budget.reserve(data.len())?;
             info.palette = Some(data.to_vec());
         }
-        TRANSPARENCY => transparency(data, info, budget)?,
-        PHYSICAL_DIMENSIONS => {
-            if info.physical_dimensions {
-                return Err(FormatError::DuplicateChunk { chunk: kind }.into());
-            }
-            fields.u32()?;
-            fields.u32()?;
-            let unit = fields.u8()?;
-            if unit > UNIT_MAX {
+        b"tRNS" => transparency(data, info, budget)?,
+        b"pHYs" => {
+            info.mark_once(SEEN_PHYS, kind)?;
+            f.take::<8>()?;
+            let unit = f.u8()?;
+            if unit > 1 {
                 return Err(FormatError::InvalidUnit(unit).into());
             }
-            info.physical_dimensions = true;
         }
-        GAMMA => {
-            if info.gamma {
-                return Err(FormatError::DuplicateChunk { chunk: kind }.into());
-            }
-            fields.u32()?;
-            info.gamma = true;
+        b"gAMA" => {
+            info.mark_once(SEEN_GAMA, kind)?;
+            f.take::<4>()?;
         }
-        CHROMATICITIES => {
-            if info.chromaticities {
-                return Err(FormatError::DuplicateChunk { chunk: kind }.into());
-            }
-            for _ in 0..8 {
-                fields.u32()?;
-            }
-            info.chromaticities = true;
+        b"cHRM" => {
+            info.mark_once(SEEN_CHRM, kind)?;
+            f.take::<32>()?;
         }
-        STANDARD_RGB => {
-            if info.standard_rgb {
-                return Err(FormatError::DuplicateChunk { chunk: kind }.into());
-            }
-            let intent = fields.u8()?;
-            if intent > RENDERING_INTENT_MAX {
+        b"sRGB" => {
+            info.mark_once(SEEN_SRGB, kind)?;
+            let intent = f.u8()?;
+            if intent > 3 {
                 return Err(FormatError::InvalidRenderingIntent(intent).into());
             }
-            info.standard_rgb = true;
         }
-        ANIMATION_CONTROL => {
-            fields.u32()?;
-            fields.u32()?;
+        b"acTL" => {
+            f.take::<8>()?;
         }
-        FRAME_CONTROL => {
-            frame_control(&mut fields, info, sequence)?;
+        b"fcTL" => {
+            frame_control(&mut f, info, sequence)?;
             return Ok(true);
         }
-        ICC_PROFILE if !info.icc_seen => {
-            info.icc_seen = true;
+        b"iCCP" if info.seen & SEEN_ICCP == 0 => {
+            info.seen |= SEEN_ICCP;
             if let Some(profile) = icc_profile(data, budget.bytes)
                 && budget.reserve(profile.len()).is_ok()
             {
@@ -649,66 +508,45 @@ fn parse_chunk(
 }
 
 fn significant_bits(data: &[u8], info: &mut Info, budget: &mut Budget) {
-    if info.palette.is_some() || info.significant_bits || budget.reserve(data.len()).is_err() {
+    if info.palette.is_some() || info.seen & SEEN_SBIT != 0 || budget.reserve(data.len()).is_err() {
         return;
     }
     let layout = info.layout;
-    let depth = if layout.color == RawColor::Indexed {
-        8
+    let (depth, expected) = if layout.color == RawColor::Indexed {
+        (8, 3)
     } else {
-        layout.bit_depth
+        (layout.bit_depth, layout.color.samples())
     };
-    let expected = match layout.color {
-        RawColor::Grayscale => 1,
-        RawColor::GrayscaleAlpha => 2,
-        RawColor::Rgb | RawColor::Indexed => 3,
-        RawColor::Rgba => 4,
-    };
-    info.significant_bits =
-        data.len() == expected && data.iter().all(|&bits| (1..=depth).contains(&bits));
+    if data.len() == expected && data.iter().all(|&bits| (1..=depth).contains(&bits)) {
+        info.seen |= SEEN_SBIT;
+    }
 }
 
 fn transparency(data: &[u8], info: &mut Info, budget: &mut Budget) -> Result<(), PngError> {
     if info.transparency.is_some() {
-        return Err(FormatError::DuplicateChunk { chunk: PALETTE }.into());
+        return Err(FormatError::DuplicateChunk { chunk: *b"PLTE" }.into());
     }
     budget.reserve(data.len())?;
-    let low_depth = info.layout.bit_depth < 16;
     let value = match info.layout.color {
-        RawColor::Grayscale => {
-            if data.len() < 2 {
+        RawColor::Grayscale | RawColor::Rgb => {
+            let channels = info.layout.color.samples();
+            let expected = channels * 2;
+            if data.len() < expected {
                 return Err(FormatError::ShortPalette {
-                    expected: 2,
+                    expected,
                     length: data.len(),
                 }
                 .into());
             }
-            if low_depth {
-                vec![data[1]]
-            } else {
-                data.to_vec()
-            }
-        }
-        RawColor::Rgb => {
-            if data.len() < 6 {
-                return Err(FormatError::ShortPalette {
-                    expected: 6,
-                    length: data.len(),
-                }
-                .into());
-            }
-            if low_depth {
-                vec![data[1], data[3], data[5]]
+            if info.layout.bit_depth < 16 {
+                (0..channels).map(|i| data[i * 2 + 1]).collect()
             } else {
                 data.to_vec()
             }
         }
         RawColor::Indexed => {
             if info.palette.is_none() {
-                return Err(FormatError::BeforePalette {
-                    chunk: TRANSPARENCY,
-                }
-                .into());
+                return Err(FormatError::BeforePalette { chunk: *b"tRNS" }.into());
             }
             data.to_vec()
         }
@@ -724,125 +562,95 @@ fn transparency(data: &[u8], info: &mut Info, budget: &mut Budget) -> Result<(),
 }
 
 fn frame_control(
-    fields: &mut Fields<'_>,
+    f: &mut Fields<'_>,
     info: &mut Info,
     sequence: &mut Option<u32>,
 ) -> Result<(), PngError> {
-    let number = fields.u32()?;
-    let expected = sequence.map_or(0, |previous| previous.wrapping_add(1));
-    if number != expected {
-        return Err(FormatError::SequenceOrder {
-            expected,
-            present: number,
-        }
-        .into());
-    }
-    *sequence = Some(number);
-    let width = fields.u32()?;
-    let height = fields.u32()?;
-    let x_offset = fields.u32()?;
-    let y_offset = fields.u32()?;
-    fields.u16()?;
-    fields.u16()?;
-    let dispose = fields.u8()?;
-    if dispose > DISPOSE_MAX {
+    next_seq(sequence, f.u32()?, true)?;
+    let (w, h, x, y) = (f.u32()?, f.u32()?, f.u32()?, f.u32()?);
+    f.take::<4>()?;
+    let (dispose, blend) = (f.u8()?, f.u8()?);
+    if dispose > 2 {
         return Err(FormatError::InvalidDisposeOp(dispose).into());
     }
-    let blend = fields.u8()?;
-    if blend > BLEND_MAX {
+    if blend > 1 {
         return Err(FormatError::InvalidBlendOp(blend).into());
     }
-    if width == 0 || height == 0 {
+    if w == 0 || h == 0 {
         return Err(FormatError::InvalidDimensions.into());
     }
-    let fits_across = info
-        .layout
-        .width
-        .checked_sub(x_offset)
-        .is_some_and(|room| width <= room);
-    let fits_down = info
-        .layout
-        .height
-        .checked_sub(y_offset)
-        .is_some_and(|room| height <= room);
-    if !fits_across || !fits_down {
+    if info.layout.width.checked_sub(x).is_none_or(|r| w > r)
+        || info.layout.height.checked_sub(y).is_none_or(|r| h > r)
+    {
         return Err(FormatError::BadSubFrameBounds.into());
     }
-    info.frame = Some(Frame { width, height });
+    info.frame = Some((w, h));
     Ok(())
 }
 
 fn icc_profile(data: &[u8], bytes_max: usize) -> Option<Vec<u8>> {
-    let keyword = data
-        .iter()
-        .take(ICC_KEYWORD_BYTES_MAX + 1)
-        .position(|&byte| byte == 0)?;
+    let keyword = data.iter().take(81).position(|&b| b == 0)?;
     if keyword == 0 {
         return None;
     }
-    let rest = data.get(keyword + 1..)?;
-    let (&method, compressed) = rest.split_first()?;
-    if method != 0 {
-        return None;
-    }
-    inflate_checked(compressed, bytes_max)
+    let (&method, compressed) = data.get(keyword + 1..)?.split_first()?;
+    (method == 0)
+        .then(|| inflate_checked(compressed, bytes_max))
+        .flatten()
 }
 
 fn zlib_header_valid(first: u8, second: u8) -> bool {
-    first & ZLIB_METHOD_MASK == ZLIB_METHOD_DEFLATE
-        && first & ZLIB_WINDOW_MASK <= ZLIB_WINDOW_MAX
-        && second & ZLIB_DICTIONARY_FLAG == 0
-        && (u16::from(first) << 8 | u16::from(second)) % ZLIB_CHECK_DIVISOR == 0
+    first & 0x0f == 8
+        && first & 0xf0 <= 0x70
+        && second & 0x20 == 0
+        && (u16::from(first) << 8 | u16::from(second)).is_multiple_of(31)
+}
+
+fn inflate_step(
+    inflate: &mut Inflate,
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<(usize, usize, bool), FormatError> {
+    let (in0, out0) = (inflate.total_in(), inflate.total_out());
+    let status = inflate
+        .inflate(input, output, InflateFlush::NoFlush)
+        .map_err(FormatError::inflate)?;
+    let read = usize::try_from(inflate.total_in() - in0).expect("read fits in memory");
+    let written = usize::try_from(inflate.total_out() - out0).expect("written fits in memory");
+    Ok((read, written, status == InflateStatus::StreamEnd))
 }
 
 fn inflate_checked(input: &[u8], bytes_max: usize) -> Option<Vec<u8>> {
-    let (&[first, second], body) = input.split_first_chunk::<ZLIB_HEADER_BYTES>()?;
+    let (&[first, second], mut body) = input.split_first_chunk::<2>()?;
     if !zlib_header_valid(first, second) {
         return None;
     }
-    let mut inflate = Inflate::new(RAW_DEFLATE_WINDOW_BITS).expect("raw window bits are valid");
+    let mut inflate = Inflate::new(-15).expect("raw window bits are valid");
     let mut output = Vec::new();
-    let mut consumed = 0usize;
     loop {
         let start = output.len();
         if start == bytes_max {
             return None;
         }
-        output.resize(start + (bytes_max - start).min(CHUNK_BUFFER_BYTES), 0);
-        let before = inflate.total_in();
-        let status = inflate
-            .inflate(
-                &body[consumed..],
-                &mut output[start..],
-                InflateFlush::NoFlush,
-            )
-            .ok()?;
-        let read =
-            usize::try_from(inflate.total_in() - before).expect("consumed input fits in memory");
-        consumed += read;
-        let produced = usize::try_from(inflate.total_out()).expect("output fits in memory");
-        output.truncate(produced);
-        if status == InflateStatus::StreamEnd {
+        output.resize(start + (bytes_max - start).min(CHUNK_BUF), 0);
+        let (read, written, done) = inflate_step(&mut inflate, body, &mut output[start..]).ok()?;
+        body = &body[read..];
+        output.truncate(start + written);
+        if done {
             break;
         }
-        if read == 0 && produced == start {
+        if read == 0 && written == 0 {
             return None;
         }
     }
-    let trailer = body.get(consumed..consumed + ZLIB_TRAILER_BYTES)?;
-    let expected = u32::from_be_bytes(trailer.try_into().expect("four trailer bytes"));
-    (nanocode_compression::checksum::adler32(1, &output) == expected).then_some(output)
+    let (&trailer, _) = body.split_first_chunk::<4>()?;
+    (adler32(1, &output) == u32::from_be_bytes(trailer)).then_some(output)
 }
 
 enum Phase {
-    Header {
-        bytes: [u8; ZLIB_HEADER_BYTES],
-        seen: usize,
-    },
+    Header([u8; 2], usize),
     Body,
-    Trailer {
-        seen: usize,
-    },
+    Trailer(usize),
 }
 
 struct Stream<'a> {
@@ -850,7 +658,6 @@ struct Stream<'a> {
     kind: [u8; 4],
     chunk: &'a [u8],
     chunk_crc: u32,
-    chunk_used: usize,
     sequence: Option<u32>,
     flushed: bool,
     phase: Phase,
@@ -858,63 +665,48 @@ struct Stream<'a> {
 }
 
 impl<'a> Stream<'a> {
-    fn new(cursor: Cursor<'a>, first: ImageChunk, sequence: Option<u32>) -> Result<Self, PngError> {
+    fn new(
+        cursor: Cursor<'a>,
+        (kind, length): ([u8; 4], u32),
+        sequence: Option<u32>,
+    ) -> Result<Self, PngError> {
         let mut stream = Self {
             cursor,
-            kind: first.kind,
+            kind,
             chunk: &[],
             chunk_crc: 0,
-            chunk_used: 0,
             sequence,
             flushed: false,
-            phase: Phase::Header {
-                bytes: [0; ZLIB_HEADER_BYTES],
-                seen: 0,
-            },
-            inflate: Inflate::new(RAW_DEFLATE_WINDOW_BITS).expect("raw window bits are valid"),
+            phase: Phase::Header([0; 2], 0),
+            inflate: Inflate::new(-15).expect("raw window bits are valid"),
         };
-        assert_eq!(stream.cursor.position, first.start);
-        stream.open(first.length)?;
+        stream.open(length)?;
         Ok(stream)
     }
 
     fn open(&mut self, length: u32) -> Result<(), PngError> {
         let mut crc = crc32(0, &self.kind);
         let mut length = length as usize;
-        if self.kind == FRAME_DATA {
-            let number = self.cursor.word()?;
-            crc = crc32(crc, &number);
-            let number = u32::from_be_bytes(number);
-            let Some(previous) = self.sequence else {
-                return Err(FormatError::MissingFrameControl.into());
-            };
-            let expected = previous.wrapping_add(1);
-            if number != expected {
-                return Err(FormatError::SequenceOrder {
-                    expected,
-                    present: number,
-                }
-                .into());
-            }
-            self.sequence = Some(number);
-            length -= SEQUENCE_NUMBER_BYTES as usize;
+        if self.kind == *b"fdAT" {
+            let word = self.cursor.word()?;
+            crc = crc32(crc, &word);
+            next_seq(&mut self.sequence, u32::from_be_bytes(word), false)?;
+            length -= 4;
         }
         self.chunk = self.cursor.take(length)?;
         self.chunk_crc = crc32(crc, self.chunk);
-        self.chunk_used = 0;
         Ok(())
     }
 
     fn advance(&mut self) -> Result<(), PngError> {
-        let stored = self.cursor.u32()?;
-        check_crc(self.kind, self.chunk_crc, stored)?;
+        check_crc(self.kind, self.chunk_crc, self.cursor.u32()?)?;
         let length = self.cursor.u32()?;
         let kind = self.cursor.word()?;
         if kind != self.kind {
             self.flushed = true;
             return Ok(());
         }
-        if kind == FRAME_DATA && length < SEQUENCE_NUMBER_BYTES {
+        if kind == *b"fdAT" && length < 4 {
             return Err(FormatError::FrameDataShorterThanFourBytes.into());
         }
         self.open(length)
@@ -923,17 +715,16 @@ impl<'a> Stream<'a> {
     fn pull(&mut self, output: &mut [u8]) -> Result<usize, PngError> {
         let mut filled = 0;
         while filled < output.len() && !self.flushed {
-            if self.chunk_used == self.chunk.len() {
+            if self.chunk.is_empty() {
                 self.advance()?;
                 continue;
             }
-            let input = &self.chunk[self.chunk_used..];
             match &mut self.phase {
-                Phase::Header { bytes, seen } => {
-                    bytes[*seen] = input[0];
+                Phase::Header(bytes, seen) => {
+                    bytes[*seen] = self.chunk[0];
+                    self.chunk = &self.chunk[1..];
                     *seen += 1;
-                    self.chunk_used += 1;
-                    if *seen == ZLIB_HEADER_BYTES {
+                    if *seen == 2 {
                         if !zlib_header_valid(bytes[0], bytes[1]) {
                             return Err(FormatError::CorruptFlateStream("BadZlibHeader").into());
                         }
@@ -941,28 +732,21 @@ impl<'a> Stream<'a> {
                     }
                 }
                 Phase::Body => {
-                    let (read, written) = (self.inflate.total_in(), self.inflate.total_out());
-                    let status = self
-                        .inflate
-                        .inflate(input, &mut output[filled..], InflateFlush::NoFlush)
-                        .map_err(FormatError::inflate)?;
-                    let read = usize::try_from(self.inflate.total_in() - read)
-                        .expect("read fits in memory");
-                    let written = usize::try_from(self.inflate.total_out() - written)
-                        .expect("written fits in memory");
+                    let (read, written, done) =
+                        inflate_step(&mut self.inflate, self.chunk, &mut output[filled..])?;
                     assert!(
                         read > 0 || written > 0,
                         "inflate makes progress with input and room"
                     );
                     filled += written;
-                    self.chunk_used += read;
-                    if status == InflateStatus::StreamEnd {
-                        self.phase = Phase::Trailer { seen: 0 };
+                    self.chunk = &self.chunk[read..];
+                    if done {
+                        self.phase = Phase::Trailer(0);
                     }
                 }
-                Phase::Trailer { seen } => {
-                    *seen += input.len();
-                    self.chunk_used = self.chunk.len();
+                Phase::Trailer(seen) => {
+                    *seen += self.chunk.len();
+                    self.chunk = &[];
                 }
             }
         }
@@ -970,12 +754,12 @@ impl<'a> Stream<'a> {
     }
 
     fn finish(&mut self) -> Result<(), PngError> {
-        let mut discard = vec![0u8; CHUNK_BUFFER_BYTES];
+        let mut discard = [0u8; 1024];
         while !self.flushed {
             self.pull(&mut discard)?;
         }
         match self.phase {
-            Phase::Trailer { seen } if seen >= ZLIB_TRAILER_BYTES => Ok(()),
+            Phase::Trailer(seen) if seen >= 4 => Ok(()),
             _ => Err(FormatError::CorruptFlateStream("InsufficientInput").into()),
         }
     }
@@ -987,37 +771,21 @@ struct Rows {
     start: usize,
     end: usize,
     previous: Vec<u8>,
-    unfiltered: bool,
 }
 
 impl Rows {
-    fn reset(&mut self) {
-        assert!(!self.unfiltered);
-        self.previous.clear();
-    }
-
     fn next(
         &mut self,
         stream: &mut Stream<'_>,
         raw_bytes: usize,
         stride: usize,
-        followed: bool,
     ) -> Result<&[u8], PngError> {
-        if self.unfiltered {
-            assert!(self.end - self.start >= raw_bytes);
-            assert_eq!(self.previous.len() + 1, raw_bytes);
-            self.unfiltered = false;
-            let row = &self.data[self.start..self.start + raw_bytes];
-            self.start += raw_bytes;
-            self.previous.copy_from_slice(&row[1..]);
-            return Ok(&self.previous);
-        }
         if self.end - self.start < raw_bytes {
             self.data.copy_within(self.start..self.end, 0);
             self.end -= self.start;
             self.start = 0;
             if self.data.len() < raw_bytes {
-                self.data.resize(raw_bytes.max(ROWS_BUFFER_BYTES), 0);
+                self.data.resize(raw_bytes.max(ROWS_BUF), 0);
             }
             while self.end < raw_bytes {
                 let filled = stream.pull(&mut self.data[self.end..])?;
@@ -1027,78 +795,50 @@ impl Rows {
                 self.end += filled;
             }
         }
-        let row_start = self.start;
+        let row = &mut self.data[self.start..self.start + raw_bytes];
         self.start += raw_bytes;
-        let filter_byte = self.data[row_start];
-        let filter =
-            Filter::from_byte(filter_byte).ok_or(FormatError::UnknownFilterMethod(filter_byte))?;
+        let filter = Filter::from_byte(row[0]).ok_or(FormatError::UnknownFilterMethod(row[0]))?;
         let pixel_bytes = raw_bytes - 1;
         if self.previous.len() != pixel_bytes {
             self.previous.clear();
             self.previous.resize(pixel_bytes, 0);
         }
-        let paired = followed
-            && filter == Filter::Paeth
-            && pairs_paeth(stride)
-            && self.end - self.start >= raw_bytes
-            && self.data[self.start] == Filter::Paeth as u8;
-        let rows = &mut self.data[row_start..self.start + if paired { raw_bytes } else { 0 }];
-        let (row, rest) = rows.split_at_mut(raw_bytes);
-        let pixels = &mut row[1..];
-        if paired {
-            unfilter_paeth_pair(stride, &self.previous, pixels, &mut rest[1..]);
-            self.unfiltered = true;
-        } else {
-            unfilter(filter, stride, &self.previous, pixels);
-        }
-        self.previous.copy_from_slice(pixels);
+        unfilter(filter, stride, &self.previous, &mut row[1..]);
+        self.previous.copy_from_slice(&row[1..]);
         Ok(&self.previous)
     }
 }
 
 enum Expand {
     Copy,
-    Palette {
-        entries: Box<[[u8; RGBA_BYTES]; PALETTE_ENTRIES]>,
-        alpha: bool,
-        bit_depth: u8,
-    },
-    Gray {
-        bit_depth: u8,
-        transparent: Option<u8>,
-    },
-    Transparent {
-        sample_bytes: usize,
-        channels: usize,
-        key: Vec<u8>,
-    },
+    Palette(Box<[[u8; 4]; 256]>, bool, u8),
+    Gray(u8, Option<u8>),
+    Transparent(usize, Vec<u8>),
 }
 
 impl Expand {
     fn new(info: &Info) -> Result<Self, PngError> {
         let layout = info.layout;
-        let transparency = info.transparency.as_deref();
+        let trns = info.transparency.as_deref();
         Ok(match layout.color {
             RawColor::Indexed => {
                 let palette = info
                     .palette
                     .as_deref()
                     .ok_or(FormatError::PaletteRequired)?;
-                Self::Palette {
-                    entries: palette_entries(palette, transparency.unwrap_or(&[]))?,
-                    alpha: transparency.is_some(),
-                    bit_depth: layout.bit_depth,
-                }
+                Self::Palette(
+                    palette_entries(palette, trns.unwrap_or(&[]))?,
+                    trns.is_some(),
+                    layout.bit_depth,
+                )
             }
-            RawColor::Grayscale if layout.bit_depth < 8 => Self::Gray {
-                bit_depth: layout.bit_depth,
-                transparent: transparency.map(|key| key[0]),
-            },
-            RawColor::Grayscale | RawColor::Rgb if transparency.is_some() => Self::Transparent {
-                sample_bytes: usize::from(layout.bit_depth / 8),
-                channels: layout.color.samples(),
-                key: transparency.expect("checked above").to_vec(),
-            },
+            RawColor::Grayscale if layout.bit_depth < 8 => {
+                Self::Gray(layout.bit_depth, trns.map(|key| key[0]))
+            }
+            RawColor::Grayscale | RawColor::Rgb if trns.is_some() => Self::Transparent(
+                usize::from(layout.bit_depth / 8) * layout.color.samples(),
+                trns.expect("checked above").to_vec(),
+            ),
             _ => Self::Copy,
         })
     }
@@ -1106,49 +846,30 @@ impl Expand {
     fn row(&self, raw: &[u8], output: &mut [u8]) {
         match self {
             Self::Copy => output.copy_from_slice(raw),
-            Self::Palette {
-                entries,
-                alpha,
-                bit_depth,
-            } => {
-                if *alpha {
-                    unpack::<RGBA_BYTES>(raw, output, *bit_depth, |index, pixel| {
-                        *pixel = entries[usize::from(index)];
-                    });
-                } else {
-                    unpack::<RGB_BYTES>(raw, output, *bit_depth, |index, pixel| {
-                        let [red, green, blue, _] = entries[usize::from(index)];
-                        *pixel = [red, green, blue];
-                    });
-                }
+            Self::Palette(entries, true, depth) => {
+                unpack::<4>(raw, output, *depth, |i, p| *p = entries[usize::from(i)]);
             }
-            Self::Gray {
-                bit_depth,
-                transparent,
-            } => {
-                let scale = u8::MAX / (((1u16 << bit_depth) - 1) as u8);
+            Self::Palette(entries, false, depth) => {
+                unpack::<3>(raw, output, *depth, |i, p| {
+                    let [r, g, b, _] = entries[usize::from(i)];
+                    *p = [r, g, b];
+                });
+            }
+            Self::Gray(depth, transparent) => {
+                let scale = u8::MAX / (((1u16 << depth) - 1) as u8);
                 match transparent {
-                    None => unpack::<1>(raw, output, *bit_depth, |value, pixel| {
-                        pixel[0] = value * scale
-                    }),
-                    Some(key) => unpack::<2>(raw, output, *bit_depth, |value, pixel| {
-                        pixel[1] = if value == *key { TRANSPARENT } else { OPAQUE };
-                        pixel[0] = value * scale;
+                    None => unpack::<1>(raw, output, *depth, |v, p| p[0] = v * scale),
+                    Some(key) => unpack::<2>(raw, output, *depth, |v, p| {
+                        *p = [v * scale, if v == *key { 0 } else { 0xff }];
                     }),
                 }
             }
-            Self::Transparent {
-                sample_bytes,
-                channels,
-                key,
-            } => match (sample_bytes, channels) {
-                (1, 1) => keyed::<1, 2>(raw, output, key),
-                (2, 1) => keyed::<2, 4>(raw, output, key),
-                (1, 3) => keyed::<3, 4>(raw, output, key),
-                (2, 3) => keyed::<6, 8>(raw, output, key),
-                (sample_bytes, channels) => unreachable!(
-                    "a tRNS key is on 8 or 16-bit gray or RGB, not {channels} channels of {sample_bytes} bytes"
-                ),
+            Self::Transparent(pixel_bytes, key) => match pixel_bytes {
+                1 => keyed::<1, 2>(raw, output, key),
+                2 => keyed::<2, 4>(raw, output, key),
+                3 => keyed::<3, 4>(raw, output, key),
+                6 => keyed::<6, 8>(raw, output, key),
+                other => unreachable!("unexpected tRNS pixel size {other}"),
             },
         }
     }
@@ -1167,70 +888,47 @@ fn unpack<const CHANNELS: usize>(
         }
         return;
     }
-    assert!(bit_depth.is_power_of_two());
-    assert!(bit_depth < 8);
     let mask = ((1u16 << bit_depth) - 1) as u8;
     let depth_bits = bit_depth.trailing_zeros();
-    let index_bits = u8::BITS.trailing_zeros() - depth_bits;
+    let index_bits = 3 - depth_bits;
     let lane_mask = (1usize << index_bits) - 1;
     for (index, pixel) in pixels.iter_mut().enumerate() {
-        let byte = input[index >> index_bits];
         let shift = 8 - (((index & lane_mask) + 1) << depth_bits);
-        store((byte >> shift) & mask, pixel);
+        store((input[index >> index_bits] >> shift) & mask, pixel);
     }
 }
 
 fn keyed<const PIXEL: usize, const OUTPUT: usize>(raw: &[u8], output: &mut [u8], key: &[u8]) {
-    assert!(OUTPUT > PIXEL);
     let key = <[u8; PIXEL]>::try_from(key).ok();
-    for (source, target) in raw
+    for (src, dst) in raw
         .as_chunks::<PIXEL>()
         .0
         .iter()
         .zip(output.as_chunks_mut::<OUTPUT>().0)
     {
-        target[..PIXEL].copy_from_slice(source);
-        let alpha = if Some(*source) == key {
-            TRANSPARENT
-        } else {
-            OPAQUE
-        };
-        target[PIXEL..].fill(alpha);
+        dst[..PIXEL].copy_from_slice(src);
+        dst[PIXEL..].fill(if Some(*src) == key { 0 } else { 0xff });
     }
 }
 
 fn palette_entries(
     palette: &[u8],
     transparency: &[u8],
-) -> Result<Box<[[u8; RGBA_BYTES]; PALETTE_ENTRIES]>, FormatError> {
-    let mut entries = Box::new([[0, 0, 0, OPAQUE]; PALETTE_ENTRIES]);
-    let mut source = palette;
-    let mut index = 0;
-    let too_long = FormatError::PaletteTooLong {
-        length: palette.len(),
-    };
-    while source.len() >= RGBA_BYTES {
-        let entry = entries.get_mut(index).ok_or_else(|| too_long.clone())?;
-        entry.copy_from_slice(&source[..RGBA_BYTES]);
-        source = &source[RGB_BYTES..];
-        index += 1;
+) -> Result<Box<[[u8; 4]; 256]>, FormatError> {
+    let (chunks, rem) = palette.as_chunks::<3>();
+    if !rem.is_empty() || chunks.len() > 256 {
+        return Err(FormatError::PaletteTooLong {
+            length: palette.len(),
+        });
     }
-    if !source.is_empty() {
-        let entry = entries.get_mut(index).ok_or_else(|| too_long.clone())?;
-        let rgb = source.get(..RGB_BYTES).ok_or(too_long)?;
-        entry[..RGB_BYTES].copy_from_slice(rgb);
+    let mut entries = Box::new([[0, 0, 0, 0xff]; 256]);
+    for (dst, &[r, g, b]) in entries.iter_mut().zip(chunks) {
+        *dst = [r, g, b, 0xff];
     }
-    let whole = palette.len() / RGB_BYTES;
-    let alphas = if transparency.len() <= whole {
-        transparency
-    } else {
-        &[]
-    };
-    for (entry, &alpha) in entries.iter_mut().zip(alphas) {
-        entry[RGB_BYTES] = alpha;
-    }
-    for entry in &mut entries[alphas.len()..whole] {
-        entry[RGB_BYTES] = OPAQUE;
+    if transparency.len() <= chunks.len() {
+        for (dst, &a) in entries.iter_mut().zip(transparency) {
+            dst[3] = a;
+        }
     }
     Ok(entries)
 }

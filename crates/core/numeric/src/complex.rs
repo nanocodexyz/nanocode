@@ -100,14 +100,13 @@ impl Complex<f64> {
         }
     }
 
-    pub fn powu(&self, exponent: u32) -> Self {
-        let mut exponent = exponent;
+    pub fn powu(&self, mut exponent: u32) -> Self {
         if exponent == 0 {
             return Self::new(1.0, 0.0);
         }
         let mut base = *self;
         while exponent & 1 == 0 {
-            base = base * base;
+            base *= base;
             exponent >>= 1;
         }
         if exponent == 1 {
@@ -116,7 +115,7 @@ impl Complex<f64> {
         let mut accumulator = base;
         while exponent > 1 {
             exponent >>= 1;
-            base = base * base;
+            base *= base;
             if exponent & 1 == 1 {
                 accumulator *= base;
             }
@@ -143,43 +142,6 @@ impl From<f64> for Complex<f64> {
     }
 }
 
-impl Add for Complex<f64> {
-    type Output = Self;
-
-    fn add(self, other: Self) -> Self {
-        Self::new(self.re + other.re, self.im + other.im)
-    }
-}
-
-impl Sub for Complex<f64> {
-    type Output = Self;
-
-    fn sub(self, other: Self) -> Self {
-        Self::new(self.re - other.re, self.im - other.im)
-    }
-}
-
-impl Mul for Complex<f64> {
-    type Output = Self;
-
-    fn mul(self, other: Self) -> Self {
-        let re = self.re * other.re - self.im * other.im;
-        let im = self.re * other.im + self.im * other.re;
-        Self::new(re, im)
-    }
-}
-
-impl Div for Complex<f64> {
-    type Output = Self;
-
-    fn div(self, other: Self) -> Self {
-        let norm_sqr = other.norm_sqr();
-        let re = self.re * other.re + self.im * other.im;
-        let im = self.im * other.re - self.re * other.im;
-        Self::new(re / norm_sqr, im / norm_sqr)
-    }
-}
-
 impl Neg for Complex<f64> {
     type Output = Self;
 
@@ -192,100 +154,84 @@ impl Neg for &Complex<f64> {
     type Output = Complex<f64>;
 
     fn neg(self) -> Complex<f64> {
-        Complex::new(-self.re, -self.im)
+        -*self
     }
 }
 
-impl Add<f64> for Complex<f64> {
-    type Output = Self;
+macro_rules! complex_op {
+    ($trait:ident, $method:ident, $lhs:ty, $rhs:ty, |$a:ident, $b:ident| $body:expr) => {
+        impl $trait<$rhs> for $lhs {
+            type Output = Complex<f64>;
 
-    fn add(self, other: f64) -> Self {
-        Self::new(self.re + other, self.im)
-    }
+            fn $method(self, $b: $rhs) -> Complex<f64> {
+                let $a = self;
+                $body
+            }
+        }
+    };
 }
 
-impl Sub<f64> for Complex<f64> {
-    type Output = Self;
+complex_op!(Add, add, Complex<f64>, Complex<f64>, |a, b| Complex::new(
+    a.re + b.re,
+    a.im + b.im
+));
+complex_op!(Sub, sub, Complex<f64>, Complex<f64>, |a, b| Complex::new(
+    a.re - b.re,
+    a.im - b.im
+));
+complex_op!(Mul, mul, Complex<f64>, Complex<f64>, |a, b| Complex::new(
+    a.re * b.re - a.im * b.im,
+    a.re * b.im + a.im * b.re
+));
+complex_op!(Div, div, Complex<f64>, Complex<f64>, |a, b| {
+    let n = b.norm_sqr();
+    Complex::new(
+        (a.re * b.re + a.im * b.im) / n,
+        (a.im * b.re - a.re * b.im) / n,
+    )
+});
 
-    fn sub(self, other: f64) -> Self {
-        Self::new(self.re - other, self.im)
-    }
+complex_op!(Add, add, Complex<f64>, f64, |a, b| Complex::new(
+    a.re + b,
+    a.im
+));
+complex_op!(Sub, sub, Complex<f64>, f64, |a, b| Complex::new(
+    a.re - b,
+    a.im
+));
+complex_op!(Mul, mul, Complex<f64>, f64, |a, b| a.scale(b));
+complex_op!(Div, div, Complex<f64>, f64, |a, b| a.unscale(b));
+
+complex_op!(Add, add, f64, Complex<f64>, |a, b| Complex::new(
+    a + b.re,
+    b.im
+));
+complex_op!(Sub, sub, f64, Complex<f64>, |a, b| Complex::new(
+    a - b.re,
+    0.0 - b.im
+));
+complex_op!(Mul, mul, f64, Complex<f64>, |a, b| b.scale(a));
+complex_op!(Div, div, f64, Complex<f64>, |a, b| {
+    let n = b.norm_sqr();
+    Complex::new(a * b.re / n, 0.0 - a * b.im / n)
+});
+
+macro_rules! complex_assign {
+    ($(($trait:ident, $method:ident, $op:tt)),*) => {$(
+        impl $trait for Complex<f64> {
+            fn $method(&mut self, other: Self) {
+                *self = *self $op other;
+            }
+        }
+    )*};
 }
 
-impl Mul<f64> for Complex<f64> {
-    type Output = Self;
-
-    fn mul(self, other: f64) -> Self {
-        Self::new(self.re * other, self.im * other)
-    }
-}
-
-impl Div<f64> for Complex<f64> {
-    type Output = Self;
-
-    fn div(self, other: f64) -> Self {
-        Self::new(self.re / other, self.im / other)
-    }
-}
-
-impl Add<Complex<Self>> for f64 {
-    type Output = Complex<Self>;
-
-    fn add(self, other: Complex<Self>) -> Complex<Self> {
-        Complex::new(self + other.re, other.im)
-    }
-}
-
-impl Sub<Complex<Self>> for f64 {
-    type Output = Complex<Self>;
-
-    fn sub(self, other: Complex<Self>) -> Complex<Self> {
-        Complex::new(self - other.re, 0.0 - other.im)
-    }
-}
-
-impl Mul<Complex<Self>> for f64 {
-    type Output = Complex<Self>;
-
-    fn mul(self, other: Complex<Self>) -> Complex<Self> {
-        Complex::new(self * other.re, self * other.im)
-    }
-}
-
-impl Div<Complex<Self>> for f64 {
-    type Output = Complex<Self>;
-
-    fn div(self, other: Complex<Self>) -> Complex<Self> {
-        let norm_sqr = other.norm_sqr();
-        Complex::new(self * other.re / norm_sqr, 0.0 - self * other.im / norm_sqr)
-    }
-}
-
-impl AddAssign for Complex<f64> {
-    fn add_assign(&mut self, other: Self) {
-        self.re += other.re;
-        self.im += other.im;
-    }
-}
-
-impl SubAssign for Complex<f64> {
-    fn sub_assign(&mut self, other: Self) {
-        self.re -= other.re;
-        self.im -= other.im;
-    }
-}
-
-impl MulAssign for Complex<f64> {
-    fn mul_assign(&mut self, other: Self) {
-        *self = *self * other;
-    }
-}
-
-impl DivAssign for Complex<f64> {
-    fn div_assign(&mut self, other: Self) {
-        *self = *self / other;
-    }
-}
+complex_assign!(
+    (AddAssign, add_assign, +),
+    (SubAssign, sub_assign, -),
+    (MulAssign, mul_assign, *),
+    (DivAssign, div_assign, /)
+);
 
 impl crate::Zero for Complex<f64> {
     fn zero() -> Self {
@@ -308,36 +254,25 @@ impl crate::One for Complex<f64> {
 }
 
 impl fmt::Display for Complex<f64> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let real_negative = self.re < 0.0;
-        let imaginary_negative = self.im < 0.0;
-        let real = if real_negative {
-            0.0 - self.re
-        } else {
-            self.re
-        };
-        let imaginary = if imaginary_negative {
-            0.0 - self.im
-        } else {
-            self.im
-        };
-        let sign = if real_negative {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (real_neg, im_neg) = (self.re < 0.0, self.im < 0.0);
+        let real = if real_neg { 0.0 - self.re } else { self.re };
+        let imag = if im_neg { 0.0 - self.im } else { self.im };
+        let sign = if real_neg {
             "-"
-        } else if formatter.sign_plus() {
+        } else if f.sign_plus() {
             "+"
         } else {
             ""
         };
-        let between = if imaginary_negative { "-" } else { "+" };
-        let text = match formatter.precision() {
-            Some(precision) => {
-                alloc::format!("{sign}{real:.precision$}{between}{imaginary:.precision$}i")
-            }
-            None => alloc::format!("{sign}{real}{between}{imaginary}i"),
+        let between = if im_neg { "-" } else { "+" };
+        let text = match f.precision() {
+            Some(p) => alloc::format!("{sign}{real:.p$}{between}{imag:.p$}i"),
+            None => alloc::format!("{sign}{real}{between}{imag}i"),
         };
-        match formatter.width() {
-            Some(width) => write!(formatter, "{text: >width$}"),
-            None => formatter.write_str(&text),
+        match f.width() {
+            Some(w) => write!(f, "{text: >w$}"),
+            None => f.write_str(&text),
         }
     }
 }

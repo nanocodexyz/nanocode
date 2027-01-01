@@ -1,12 +1,5 @@
 use crate::error::WebpError;
 
-const RANGE_INITIAL: u32 = 255;
-const BIT_COUNT_INITIAL: i32 = -8;
-const WORD_BYTES: usize = 4;
-const WORD_BITS: i32 = 32;
-const BYTE_BITS: i32 = 8;
-const FLAG_PROBABILITY: u8 = 128;
-const RANGE_NORMALIZED_LEADING_ZEROS: u32 = 24;
 pub(crate) const LEAF: u8 = 0x80;
 
 pub(crate) struct BooleanDecoder<'a> {
@@ -25,8 +18,8 @@ impl<'a> BooleanDecoder<'a> {
             data,
             position: 0,
             value: 0,
-            range: RANGE_INITIAL,
-            bit_count: BIT_COUNT_INITIAL,
+            range: 255,
+            bit_count: -8,
             trailing_zero_read: false,
             exhausted: false,
         }
@@ -35,15 +28,15 @@ impl<'a> BooleanDecoder<'a> {
     #[cold]
     fn load_tail(&mut self) -> bool {
         if self.position < self.data.len() {
-            self.value = (self.value << BYTE_BITS) | u64::from(self.data[self.position]);
+            self.value = (self.value << 8) | u64::from(self.data[self.position]);
             self.position += 1;
-            self.bit_count += BYTE_BITS;
+            self.bit_count += 8;
             return true;
         }
         if !self.trailing_zero_read {
             self.trailing_zero_read = true;
-            self.value <<= BYTE_BITS;
-            self.bit_count += BYTE_BITS;
+            self.value <<= 8;
+            self.bit_count += 8;
             return true;
         }
         self.exhausted = true;
@@ -52,11 +45,11 @@ impl<'a> BooleanDecoder<'a> {
 
     #[inline(always)]
     fn load(&mut self) -> bool {
-        if let Some(word) = self.data.get(self.position..self.position + WORD_BYTES) {
-            let word = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-            self.value = (self.value << WORD_BITS) | u64::from(word);
-            self.position += WORD_BYTES;
-            self.bit_count += WORD_BITS;
+        if let Some(word) = self.data.get(self.position..self.position + 4) {
+            self.value =
+                (self.value << 32) | u64::from(u32::from_be_bytes(word.try_into().unwrap()));
+            self.position += 4;
+            self.bit_count += 32;
             return true;
         }
         self.load_tail()
@@ -77,50 +70,38 @@ impl<'a> BooleanDecoder<'a> {
             self.range = split;
             false
         };
-        let shift = self
-            .range
-            .leading_zeros()
-            .saturating_sub(RANGE_NORMALIZED_LEADING_ZEROS);
+        let shift = self.range.leading_zeros().saturating_sub(24);
         self.range <<= shift;
         self.bit_count -= shift as i32;
         bit
     }
 
     pub(crate) fn read_flag(&mut self) -> bool {
-        self.read_bit(FLAG_PROBABILITY)
+        self.read_bit(128)
     }
 
     pub(crate) fn read_literal(&mut self, bits: u8) -> u8 {
-        let mut value = 0u8;
-        for _ in 0..bits {
-            value = (value << 1) + u8::from(self.read_flag());
-        }
-        value
+        (0..bits).fold(0u8, |v, _| (v << 1) + u8::from(self.read_flag()))
     }
 
     pub(crate) fn read_signed(&mut self, bits: u8) -> i32 {
         if !self.read_flag() {
             return 0;
         }
-        let magnitude = i32::from(self.read_literal(bits));
-        if self.read_flag() {
-            -magnitude
-        } else {
-            magnitude
-        }
+        let mag = i32::from(self.read_literal(bits));
+        if self.read_flag() { -mag } else { mag }
     }
 
     #[inline(always)]
-    pub(crate) fn read_tree(&mut self, tree: &[[u8; 2]], probabilities: &[u8], start: usize) -> u8 {
-        let mut index = start;
+    pub(crate) fn read_tree(&mut self, tree: &[[u8; 2]], probs: &[u8], mut index: usize) -> u8 {
         for _ in 0..tree.len() {
-            let next = tree[index][usize::from(self.read_bit(probabilities[index]))];
+            let next = tree[index][usize::from(self.read_bit(probs[index]))];
             if next & LEAF != 0 {
                 return next & !LEAF;
             }
             index = usize::from(next);
         }
-        unreachable!("trees are acyclic and end in leaves")
+        unreachable!()
     }
 
     pub(crate) const fn ensure(&self) -> Result<(), WebpError> {
@@ -132,20 +113,17 @@ impl<'a> BooleanDecoder<'a> {
     }
 }
 
-pub(crate) const fn tree<const NODES: usize, const BRANCHES: usize>(
-    branches: [i8; BRANCHES],
-) -> [[u8; 2]; NODES] {
-    assert!(BRANCHES == 2 * NODES);
-    let mut nodes = [[0u8; 2]; NODES];
-    let mut index = 0;
-    while index < BRANCHES {
-        let branch = branches[index];
-        nodes[index / 2][index % 2] = if branch > 0 {
-            (branch as u8) / 2
+pub(crate) const fn tree<const N: usize, const B: usize>(branches: [i8; B]) -> [[u8; 2]; N] {
+    let mut nodes = [[0u8; 2]; N];
+    let mut i = 0;
+    while i < B {
+        let b = branches[i];
+        nodes[i / 2][i % 2] = if b > 0 {
+            (b as u8) / 2
         } else {
-            LEAF | ((-branch) as u8)
+            LEAF | ((-b) as u8)
         };
-        index += 1;
+        i += 1;
     }
     nodes
 }

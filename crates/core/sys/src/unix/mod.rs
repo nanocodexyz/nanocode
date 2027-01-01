@@ -17,18 +17,16 @@ use std::{
     process::Command,
 };
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const PSEUDOTERMINAL_MULTIPLEXER: &std::ffi::CStr = c"/dev/ptmx";
-#[cfg(target_vendor = "apple")]
-const PSEUDOTERMINAL_NAME_BYTES: usize = 128;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const PSEUDOTERMINAL_DIRECTORY: &str = "/dev/pts/";
-
 fn checked(result: libc::c_int) -> io::Result<libc::c_int> {
     if result == -1 {
-        return Err(io::Error::last_os_error());
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
     }
-    Ok(result)
+}
+
+fn checked_unit(result: libc::c_int) -> io::Result<()> {
+    checked(result).map(drop)
 }
 
 fn raw(fd: &impl AsFd) -> RawFd {
@@ -49,8 +47,13 @@ pub fn read(fd: impl AsFd, buffer: &mut [u8]) -> io::Result<usize> {
 }
 
 pub fn set_close_on_exec(fd: impl AsFd, close: bool) -> io::Result<()> {
-    let flags = if close { libc::FD_CLOEXEC } else { 0 };
-    checked(unsafe { libc::fcntl(raw(&fd), libc::F_SETFD, flags) }).map(drop)
+    checked_unit(unsafe {
+        libc::fcntl(
+            raw(&fd),
+            libc::F_SETFD,
+            if close { libc::FD_CLOEXEC } else { 0 },
+        )
+    })
 }
 
 pub fn status_flags(fd: impl AsFd) -> io::Result<libc::c_int> {
@@ -58,12 +61,12 @@ pub fn status_flags(fd: impl AsFd) -> io::Result<libc::c_int> {
 }
 
 pub fn set_status_flags(fd: impl AsFd, flags: libc::c_int) -> io::Result<()> {
-    checked(unsafe { libc::fcntl(raw(&fd), libc::F_SETFL, flags) }).map(drop)
+    checked_unit(unsafe { libc::fcntl(raw(&fd), libc::F_SETFL, flags) })
 }
 
 pub fn set_nonblocking(fd: impl AsFd, nonblocking: bool) -> io::Result<()> {
     let mut value = libc::c_int::from(nonblocking);
-    checked(unsafe { libc::ioctl(raw(&fd), libc::FIONBIO, &raw mut value) }).map(drop)
+    checked_unit(unsafe { libc::ioctl(raw(&fd), libc::FIONBIO, &raw mut value) })
 }
 
 pub fn set_tcp_user_timeout(socket: impl AsFd, timeout: std::time::Duration) -> io::Result<()> {
@@ -79,7 +82,7 @@ pub fn set_tcp_user_timeout(socket: impl AsFd, timeout: std::time::Duration) -> 
     );
     assert!(!timeout.is_zero());
     let length = libc::socklen_t::try_from(size_of_val(&value)).expect("an int is short");
-    checked(unsafe {
+    checked_unit(unsafe {
         libc::setsockopt(
             raw(&socket),
             libc::IPPROTO_TCP,
@@ -88,16 +91,15 @@ pub fn set_tcp_user_timeout(socket: impl AsFd, timeout: std::time::Duration) -> 
             length,
         )
     })
-    .map(drop)
 }
 
 pub fn duplicate_close_on_exec(fd: impl AsFd, lowest: RawFd) -> io::Result<OwnedFd> {
-    let duplicate = checked(unsafe { libc::fcntl(raw(&fd), libc::F_DUPFD_CLOEXEC, lowest) })?;
-    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+    let dup = checked(unsafe { libc::fcntl(raw(&fd), libc::F_DUPFD_CLOEXEC, lowest) })?;
+    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
 }
 
 pub fn redirect_input(fd: impl AsFd) -> io::Result<()> {
-    checked(unsafe { libc::dup2(raw(&fd), libc::STDIN_FILENO) }).map(drop)
+    checked_unit(unsafe { libc::dup2(raw(&fd), libc::STDIN_FILENO) })
 }
 
 pub fn inherited_descriptor(descriptor: RawFd) -> io::Result<OwnedFd> {
@@ -106,12 +108,9 @@ pub fn inherited_descriptor(descriptor: RawFd) -> io::Result<OwnedFd> {
 }
 
 pub fn reap_children() {
-    loop {
-        let reaped = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
-        if reaped == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-            return;
-        }
-    }
+    while !(unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
+    {}
 }
 
 pub fn readable_now(fd: BorrowedFd<'_>) -> io::Result<bool> {
@@ -120,8 +119,7 @@ pub fn readable_now(fd: BorrowedFd<'_>) -> io::Result<bool> {
         events: libc::POLLIN,
         revents: 0,
     };
-    let ready = checked(unsafe { libc::poll(&raw mut descriptor, 1, 0) })?;
-    Ok(ready > 0)
+    Ok(checked(unsafe { libc::poll(&raw mut descriptor, 1, 0) })? > 0)
 }
 
 #[derive(Clone)]
@@ -139,8 +137,7 @@ impl Termios {
             | libc::IXON);
         self.0.c_oflag &= !libc::OPOST;
         self.0.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN);
-        self.0.c_cflag &= !(libc::CSIZE | libc::PARENB);
-        self.0.c_cflag |= libc::CS8;
+        self.0.c_cflag = (self.0.c_cflag & !(libc::CSIZE | libc::PARENB)) | libc::CS8;
         self.0.c_cc[libc::VMIN] = 1;
         self.0.c_cc[libc::VTIME] = 0;
     }
@@ -152,13 +149,13 @@ impl Termios {
 }
 
 pub fn terminal_attributes(fd: impl AsFd) -> io::Result<Termios> {
-    let mut attributes = MaybeUninit::<libc::termios>::uninit();
-    checked(unsafe { libc::tcgetattr(raw(&fd), attributes.as_mut_ptr()) })?;
-    Ok(Termios(unsafe { attributes.assume_init() }))
+    let mut attr = MaybeUninit::<libc::termios>::uninit();
+    checked(unsafe { libc::tcgetattr(raw(&fd), attr.as_mut_ptr()) })?;
+    Ok(Termios(unsafe { attr.assume_init() }))
 }
 
 pub fn set_terminal_attributes(fd: impl AsFd, attributes: &Termios) -> io::Result<()> {
-    checked(unsafe { libc::tcsetattr(raw(&fd), libc::TCSANOW, &raw const attributes.0) }).map(drop)
+    checked_unit(unsafe { libc::tcsetattr(raw(&fd), libc::TCSANOW, &raw const attributes.0) })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,31 +179,29 @@ pub fn window_size(fd: impl AsFd) -> io::Result<WindowSize> {
 }
 
 pub fn set_window_size(fd: impl AsFd, size: WindowSize) -> io::Result<()> {
-    let size = libc::winsize {
+    let raw_size = libc::winsize {
         ws_row: size.rows,
         ws_col: size.columns,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    checked(unsafe { libc::ioctl(raw(&fd), libc::TIOCSWINSZ, &raw const size) }).map(drop)
+    checked_unit(unsafe { libc::ioctl(raw(&fd), libc::TIOCSWINSZ, &raw const raw_size) })
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn open_pseudoterminal() -> io::Result<(OwnedFd, OwnedFd)> {
     let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
-    let controller =
-        match checked(unsafe { libc::open(PSEUDOTERMINAL_MULTIPLEXER.as_ptr(), flags) }) {
-            Ok(controller) => unsafe { OwnedFd::from_raw_fd(controller) },
-            Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => {
-                return Err(io::Error::from_raw_os_error(libc::EAGAIN));
-            }
-            Err(error) => return Err(error),
-        };
-    let mut unlock: libc::c_int = 0;
+    let controller = match checked(unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) }) {
+        Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
+        Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
+            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        }
+        Err(e) => return Err(e),
+    };
+    let (mut unlock, mut number): (libc::c_int, libc::c_uint) = (0, 0);
     checked(unsafe { libc::ioctl(raw(&controller), libc::TIOCSPTLCK, &raw mut unlock) })?;
-    let mut number: libc::c_uint = 0;
     checked(unsafe { libc::ioctl(raw(&controller), libc::TIOCGPTN, &raw mut number) })?;
-    let path = std::ffi::CString::new(format!("{PSEUDOTERMINAL_DIRECTORY}{number}"))
+    let path = std::ffi::CString::new(format!("/dev/pts/{number}"))
         .expect("a terminal path has no zero byte");
     let terminal = checked(unsafe { libc::open(path.as_ptr(), flags) })?;
     Ok((controller, unsafe { OwnedFd::from_raw_fd(terminal) }))
@@ -214,12 +209,13 @@ pub fn open_pseudoterminal() -> io::Result<(OwnedFd, OwnedFd)> {
 
 #[cfg(target_vendor = "apple")]
 pub fn open_pseudoterminal() -> io::Result<(OwnedFd, OwnedFd)> {
-    let controller = checked(unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) })?;
-    let controller = unsafe { OwnedFd::from_raw_fd(controller) };
+    let controller = unsafe {
+        OwnedFd::from_raw_fd(checked(libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY))?)
+    };
     set_close_on_exec(&controller, true)?;
     checked(unsafe { libc::grantpt(raw(&controller)) })?;
     checked(unsafe { libc::unlockpt(raw(&controller)) })?;
-    let mut name = [0_u8; PSEUDOTERMINAL_NAME_BYTES];
+    let mut name = [0_u8; 128];
     checked(unsafe {
         libc::ioctl(
             raw(&controller),
@@ -238,17 +234,17 @@ pub fn open_pseudoterminal() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 pub fn lead_session(command: &mut Command, default_signals: &'static [libc::c_int]) {
-    let lead = move || -> io::Result<()> {
-        for &signal in default_signals {
-            if unsafe { libc::signal(signal, libc::SIG_DFL) } == libc::SIG_ERR {
-                return Err(io::Error::last_os_error());
+    unsafe {
+        command.pre_exec(move || {
+            for &signal in default_signals {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
             }
-        }
-        checked(unsafe { libc::setsid() })?;
-        checked(unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) })?;
-        Ok(())
+            checked(libc::setsid())?;
+            checked_unit(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0))
+        })
     };
-    unsafe { command.pre_exec(lead) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,30 +253,30 @@ pub struct Limit {
     pub maximum: Option<u64>,
 }
 
-fn limit_value(value: libc::rlim_t) -> Option<u64> {
-    (value != libc::RLIM_INFINITY).then_some(value)
-}
-
 #[must_use]
 pub fn open_file_limit() -> Limit {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    let result = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
-    assert_eq!(result, 0, "getrlimit of RLIMIT_NOFILE does not fail");
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) },
+        0,
+        "getrlimit of RLIMIT_NOFILE does not fail"
+    );
+    let opt = |v: libc::rlim_t| (v != libc::RLIM_INFINITY).then_some(v);
     Limit {
-        current: limit_value(limit.rlim_cur),
-        maximum: limit_value(limit.rlim_max),
+        current: opt(limit.rlim_cur),
+        maximum: opt(limit.rlim_max),
     }
 }
 
 pub fn set_open_file_limit(limit: Limit) -> io::Result<()> {
-    let limit = libc::rlimit {
+    let raw_limit = libc::rlimit {
         rlim_cur: limit.current.unwrap_or(libc::RLIM_INFINITY),
         rlim_max: limit.maximum.unwrap_or(libc::RLIM_INFINITY),
     };
-    checked(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }).map(drop)
+    checked_unit(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const raw_limit) })
 }
 
 #[cfg(target_os = "linux")]
@@ -289,38 +285,48 @@ fn fitted<T: TryFrom<U>, U>(value: U) -> T {
 }
 
 #[cfg(target_os = "linux")]
-fn control_space() -> usize {
-    let descriptor_bytes = u32::try_from(size_of::<RawFd>()).expect("a descriptor fits");
-    usize::try_from(unsafe { libc::CMSG_SPACE(descriptor_bytes) }).expect("the space fits")
-}
-
-#[cfg(target_os = "linux")]
-pub fn send_descriptor(socket: impl AsFd, descriptor: BorrowedFd<'_>) -> io::Result<()> {
-    let space = control_space();
-    let mut control = vec![0_u64; space.div_ceil(size_of::<u64>())];
-    let mut byte = [0_u8];
-    let mut slice = libc::iovec {
+fn descriptor_message(
+    byte: &mut [u8; 1],
+    slice: &mut libc::iovec,
+    control: &mut Vec<u64>,
+) -> libc::msghdr {
+    let space = usize::try_from(unsafe {
+        libc::CMSG_SPACE(u32::try_from(size_of::<RawFd>()).expect("a descriptor fits"))
+    })
+    .expect("the space fits");
+    control.resize(space.div_ceil(size_of::<u64>()), 0);
+    *slice = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: byte.len(),
     };
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &raw mut slice;
+    message.msg_iov = slice;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = fitted(space);
+    message
+}
+
+#[cfg(target_os = "linux")]
+pub fn send_descriptor(socket: impl AsFd, descriptor: BorrowedFd<'_>) -> io::Result<()> {
+    let (mut byte, mut control) = ([0_u8], Vec::new());
+    let mut slice = libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    };
+    let message = descriptor_message(&mut byte, &mut slice, &mut control);
     let header = unsafe { libc::CMSG_FIRSTHDR(&raw const message) };
     assert!(!header.is_null(), "the control buffer holds one header");
-    let descriptor_bytes = u32::try_from(size_of::<RawFd>()).expect("a descriptor fits");
+    let fd_bytes = u32::try_from(size_of::<RawFd>()).expect("a descriptor fits");
     unsafe {
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = fitted(libc::CMSG_LEN(descriptor_bytes));
+        (*header).cmsg_len = fitted(libc::CMSG_LEN(fd_bytes));
         libc::CMSG_DATA(header)
             .cast::<RawFd>()
             .write_unaligned(descriptor.as_raw_fd());
     }
-    let sent = unsafe { libc::sendmsg(raw(&socket), &raw const message, 0) };
-    if sent < 0 {
+    if unsafe { libc::sendmsg(raw(&socket), &raw const message, 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -328,20 +334,13 @@ pub fn send_descriptor(socket: impl AsFd, descriptor: BorrowedFd<'_>) -> io::Res
 
 #[cfg(target_os = "linux")]
 pub fn receive_descriptor(socket: impl AsFd) -> io::Result<Option<OwnedFd>> {
-    let space = control_space();
-    let mut control = vec![0_u64; space.div_ceil(size_of::<u64>())];
-    let mut byte = [0_u8];
+    let (mut byte, mut control) = ([0_u8], Vec::new());
     let mut slice = libc::iovec {
-        iov_base: byte.as_mut_ptr().cast(),
-        iov_len: byte.len(),
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
     };
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &raw mut slice;
-    message.msg_iovlen = 1;
-    message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = fitted(space);
-    let received = unsafe { libc::recvmsg(raw(&socket), &raw mut message, libc::MSG_CMSG_CLOEXEC) };
-    if received < 0 {
+    let mut message = descriptor_message(&mut byte, &mut slice, &mut control);
+    if unsafe { libc::recvmsg(raw(&socket), &raw mut message, libc::MSG_CMSG_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
     let mut found = None;
@@ -354,23 +353,20 @@ pub fn receive_descriptor(socket: impl AsFd) -> io::Result<Option<OwnedFd>> {
                 (*header).cmsg_len,
             )
         };
-        let data_offset = unsafe { libc::CMSG_DATA(header).offset_from(header.cast::<u8>()) };
+        let offset = unsafe { libc::CMSG_DATA(header).offset_from(header.cast::<u8>()) };
         let data_bytes = fitted::<usize, _>(length)
-            .checked_sub(usize::try_from(data_offset).expect("data follows its header"))
+            .checked_sub(usize::try_from(offset).expect("data follows its header"))
             .expect("a control message is at least its header");
         if level == libc::SOL_SOCKET && kind == libc::SCM_RIGHTS {
-            let count = data_bytes / size_of::<RawFd>();
-            for index in 0..count {
-                let received = unsafe {
+            for index in 0..data_bytes / size_of::<RawFd>() {
+                let fd = unsafe {
                     libc::CMSG_DATA(header)
                         .cast::<RawFd>()
                         .add(index)
                         .read_unaligned()
                 };
-                let owned = unsafe { OwnedFd::from_raw_fd(received) };
-                if found.is_none() {
-                    found = Some(owned);
-                }
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                found.get_or_insert(owned);
             }
         }
         header = unsafe { libc::CMSG_NXTHDR(&raw const message, header) };

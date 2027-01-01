@@ -1,464 +1,291 @@
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
+use core::cmp::Reverse;
 
 use crate::container::{
     FOURCC_EXIF, FOURCC_EXTENDED, FOURCC_ICC_PROFILE, FOURCC_LOSSLESS, FOURCC_RIFF, FOURCC_WEBP,
     LOSSLESS_SIGNATURE,
 };
 use crate::error::WebpError;
-
-const DIMENSION_MAX: u32 = 16384;
-const DIMENSION_BITS: u8 = 14;
-const LITERAL_COUNT: usize = 256;
-const GREEN_ALPHABET: usize = 280;
-const CODE_LENGTH_LIMIT: u8 = 15;
-const CODE_LENGTH_CODE_LIMIT: u8 = 7;
-const CODE_LENGTH_SYMBOLS: usize = 16;
-const CODE_LENGTH_ORDER: [usize; 19] = [
-    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-];
-const RUN_LENGTH_MAX: usize = 4096;
-const RUN_LENGTH_PLAIN_MAX: usize = 4;
-const RGB_BYTES_PER_PIXEL: usize = 3;
-const RGBA_BYTES_PER_PIXEL: usize = 4;
-const OPAQUE: u8 = 255;
-const FLAG_EXIF: u8 = 1 << 3;
-const FLAG_ALPHA: u8 = 1 << 4;
-const FLAG_ICC_PROFILE: u8 = 1 << 5;
-const EXTENDED_HEADER_BYTES: u32 = 22;
-const RIFF_SIGNATURE_BYTES: u32 = 4;
-const CHUNK_HEADER_BYTES: u32 = 8;
-const TRANSFORM_SUBTRACT_GREEN: u64 = 0b101;
-const TRANSFORM_PREDICTOR: u64 = 0b111001;
-const PREDICTOR_SYMBOL: u8 = 2;
+use crate::lossless::CODE_LENGTH_ORDER;
 
 struct BitWriter {
     bytes: Vec<u8>,
-    buffer: u64,
-    bit_count: u8,
+    buf: u64,
+    bits: u8,
 }
 
 impl BitWriter {
-    fn write(&mut self, bits: u64, count: u8) {
-        assert!(count <= 64);
-        self.buffer |= bits << self.bit_count;
-        self.bit_count += count;
-        if self.bit_count >= 64 {
-            self.bytes.extend_from_slice(&self.buffer.to_le_bytes());
-            self.bit_count -= 64;
-            self.buffer = bits
-                .checked_shr(u32::from(count - self.bit_count))
-                .unwrap_or(0);
+    fn write(&mut self, val: u64, count: u8) {
+        self.buf |= val << self.bits;
+        self.bits += count;
+        if self.bits >= 64 {
+            self.bytes.extend_from_slice(&self.buf.to_le_bytes());
+            self.bits -= 64;
+            self.buf = val.checked_shr(u32::from(count - self.bits)).unwrap_or(0);
         }
     }
 
-    fn flush(&mut self) {
-        if !self.bit_count.is_multiple_of(8) {
-            self.write(0, 8 - self.bit_count % 8);
-        }
-        if self.bit_count > 0 {
-            self.bytes
-                .extend_from_slice(&self.buffer.to_le_bytes()[..usize::from(self.bit_count / 8)]);
-            self.buffer = 0;
-            self.bit_count = 0;
+    fn write_single(&mut self, sym: u8) {
+        if sym <= 1 {
+            self.write(1 | (u64::from(sym) << 3), 4);
+        } else {
+            self.write(5 | (u64::from(sym) << 3), 11);
         }
     }
 }
 
-fn write_single_symbol(writer: &mut BitWriter, symbol: u8) {
-    writer.write(1, 2);
-    if symbol <= 1 {
-        writer.write(0, 1);
-        writer.write(u64::from(symbol), 1);
-    } else {
-        writer.write(1, 1);
-        writer.write(u64::from(symbol), 8);
-    }
-}
-
-#[derive(Eq, PartialEq, Copy, Clone)]
-struct Item(u32, u16);
-
-impl Ord for Item {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.0.cmp(&self.0)
-    }
-}
-
-impl PartialOrd for Item {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn build_huffman_tree(
-    frequencies: &[u32],
-    lengths: &mut [u8],
-    codes: &mut [u16],
-    length_limit: u8,
-) -> bool {
-    assert_eq!(frequencies.len(), lengths.len());
-    assert_eq!(frequencies.len(), codes.len());
-    if frequencies
-        .iter()
-        .filter(|&&frequency| frequency > 0)
-        .count()
-        <= 1
-    {
-        lengths.fill(0);
+fn build_huffman(freqs: &[u32], lens: &mut [u8], codes: &mut [u16], limit: u8) -> bool {
+    if freqs.iter().filter(|&&f| f > 0).count() <= 1 {
+        lens.fill(0);
         codes.fill(0);
         return false;
     }
-    let symbol_count = frequencies.len();
-    let mut internal_nodes: Vec<(u16, u16)> = Vec::new();
-    let mut nodes: BinaryHeap<Item> = frequencies
+    let n = freqs.len();
+    let mut internal = Vec::new();
+    let mut heap: BinaryHeap<Reverse<(u32, u16)>> = freqs
         .iter()
         .enumerate()
-        .filter(|&(_, &frequency)| frequency > 0)
-        .map(|(index, &frequency)| Item(frequency, index as u16))
+        .filter(|&(_, &f)| f > 0)
+        .map(|(i, &f)| Reverse((f, i as u16)))
         .collect();
-    while nodes.len() > 1 {
-        let Some(Item(frequency, index)) = nodes.pop() else {
-            unreachable!("the heap holds two or more nodes");
-        };
-        let Some(mut root) = nodes.peek_mut() else {
-            unreachable!("the heap holds one or more nodes");
-        };
-        internal_nodes.push((index, root.1));
-        *root = Item(
-            frequency + root.0,
-            internal_nodes.len() as u16 + symbol_count as u16 - 1,
-        );
+    while heap.len() > 1 {
+        let Reverse((f1, i1)) = heap.pop().unwrap();
+        let mut top = heap.peek_mut().unwrap();
+        internal.push((i1, top.0.1));
+        *top = Reverse((f1 + top.0.0, (internal.len() + n - 1) as u16));
     }
-    lengths.fill(0);
-    let Some(root) = nodes.pop() else {
-        unreachable!("the heap holds the root");
-    };
-    let mut stack = Vec::new();
-    stack.push((root.1, 0u8));
-    while let Some((node, depth)) = stack.pop() {
+    lens.fill(0);
+    let mut stack = alloc::vec![(heap.pop().unwrap().0.1, 0u8)];
+    while let Some((node, d)) = stack.pop() {
         let node = usize::from(node);
-        if node < symbol_count {
-            lengths[node] = depth;
+        if node < n {
+            lens[node] = d;
         } else {
-            let (left, right) = internal_nodes[node - symbol_count];
-            stack.push((left, depth + 1));
-            stack.push((right, depth + 1));
+            let (l, r) = internal[node - n];
+            stack.extend([(l, d + 1), (r, d + 1)]);
         }
     }
-    let length_max = lengths.iter().copied().max().unwrap_or(0);
-    if length_max > length_limit {
-        limit_lengths(frequencies, lengths, length_limit);
+    if lens.iter().copied().max().unwrap_or(0) > limit {
+        let lim = usize::from(limit);
+        let mut counts = [0u32; 16];
+        for &l in lens.iter() {
+            counts[usize::from(l.min(limit))] += 1;
+        }
+        let mut total: u32 = counts[1..=lim]
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| c << (lim - 1 - i))
+            .sum();
+        while total > 1u32 << limit {
+            let mut l = lim - 1;
+            while counts[l] == 0 {
+                l -= 1;
+            }
+            counts[l] -= 1;
+            counts[lim] -= 1;
+            counts[l + 1] += 2;
+            total -= 1;
+        }
+        let mut order: Vec<_> = freqs
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, f)| f > 0)
+            .collect();
+        order.sort_unstable_by_key(|&(_, f)| f);
+        let mut l = limit;
+        for (i, _) in order {
+            while counts[usize::from(l)] == 0 {
+                l -= 1;
+            }
+            lens[i] = l;
+            counts[usize::from(l)] -= 1;
+        }
     }
     codes.fill(0);
     let mut code = 0u32;
-    for length in 1..=length_limit {
-        for (index, &symbol_length) in lengths.iter().enumerate() {
-            if symbol_length == length {
-                codes[index] = (code as u16).reverse_bits() >> (16 - length);
+    for len in 1..=limit {
+        for (i, &sl) in lens.iter().enumerate() {
+            if sl == len {
+                codes[i] = (code as u16).reverse_bits() >> (16 - len);
                 code += 1;
             }
         }
         code <<= 1;
     }
-    assert_eq!(code, 2 << length_limit);
     true
 }
 
-fn limit_lengths(frequencies: &[u32], lengths: &mut [u8], length_limit: u8) {
-    let limit = usize::from(length_limit);
-    let mut counts = [0u32; CODE_LENGTH_SYMBOLS];
-    for &length in lengths.iter() {
-        counts[usize::from(length.min(length_limit))] += 1;
-    }
-    let mut total = 0u32;
-    for (length, &count) in counts.iter().enumerate().skip(1).take(limit) {
-        total += count << (limit - length);
-    }
-    while total > 1u32 << length_limit {
-        let mut length = limit - 1;
-        while counts[length] == 0 {
-            length -= 1;
-        }
-        counts[length] -= 1;
-        counts[limit] -= 1;
-        counts[length + 1] += 2;
-        total -= 1;
-    }
-    let mut length = length_limit;
-    let mut order = frequencies.iter().copied().enumerate().collect::<Vec<_>>();
-    order.sort_unstable_by_key(|&(_, frequency)| frequency);
-    for &(index, frequency) in &order {
-        if frequency > 0 {
-            while counts[usize::from(length)] == 0 {
-                length -= 1;
-            }
-            lengths[index] = length;
-            counts[usize::from(length)] -= 1;
-        }
-    }
-}
-
-fn write_huffman_tree(
-    writer: &mut BitWriter,
-    frequencies: &[u32],
-    lengths: &mut [u8],
-    codes: &mut [u16],
-) {
-    if !build_huffman_tree(frequencies, lengths, codes, CODE_LENGTH_LIMIT) {
-        let symbol = frequencies
-            .iter()
-            .position(|&frequency| frequency > 0)
-            .unwrap_or(0);
-        write_single_symbol(writer, symbol as u8);
+fn write_tree(w: &mut BitWriter, freqs: &[u32], lens: &mut [u8], codes: &mut [u16]) {
+    if !build_huffman(freqs, lens, codes, 15) {
+        w.write_single(freqs.iter().position(|&f| f > 0).unwrap_or(0) as u8);
         return;
     }
-    let mut code_length_lengths = [0u8; CODE_LENGTH_SYMBOLS];
-    let mut code_length_codes = [0u16; CODE_LENGTH_SYMBOLS];
-    let mut code_length_frequencies = [0u32; CODE_LENGTH_SYMBOLS];
-    for &length in lengths.iter() {
-        code_length_frequencies[usize::from(length)] += 1;
+    let (mut cl_l, mut cl_c, mut cl_f) = ([0u8; 16], [0u16; 16], [0u32; 16]);
+    for &l in lens.iter() {
+        cl_f[usize::from(l)] += 1;
     }
-    let single_code_length = !build_huffman_tree(
-        &code_length_frequencies,
-        &mut code_length_lengths,
-        &mut code_length_codes,
-        CODE_LENGTH_CODE_LIMIT,
-    );
-    writer.write(0, 1);
-    writer.write((CODE_LENGTH_ORDER.len() - 4) as u64, 4);
-    for position in CODE_LENGTH_ORDER {
-        if position >= CODE_LENGTH_SYMBOLS || code_length_frequencies[position] == 0 {
-            writer.write(0, 3);
-        } else if single_code_length {
-            writer.write(1, 3);
+    let single = !build_huffman(&cl_f, &mut cl_l, &mut cl_c, 7);
+    w.write(15 << 1, 5);
+    for pos in CODE_LENGTH_ORDER {
+        let v = if pos >= 16 || cl_f[pos] == 0 {
+            0
+        } else if single {
+            1
         } else {
-            writer.write(u64::from(code_length_lengths[position]), 3);
-        }
+            u64::from(cl_l[pos])
+        };
+        w.write(v, 3);
     }
-    match lengths.len() {
-        LITERAL_COUNT => {
-            writer.write(1, 1);
-            writer.write(3, 3);
-            writer.write((LITERAL_COUNT - 2) as u64, 8);
-        }
-        GREEN_ALPHABET => writer.write(0, 1),
-        _ => unreachable!("alphabets have 256 or 280 symbols"),
+    if lens.len() == 256 {
+        w.write(1 | (3 << 1) | (254 << 4), 12);
+    } else {
+        w.write(0, 1);
     }
-    if !single_code_length {
-        for &length in lengths.iter() {
-            writer.write(
-                u64::from(code_length_codes[usize::from(length)]),
-                code_length_lengths[usize::from(length)],
-            );
+    if !single {
+        for &l in lens.iter() {
+            w.write(u64::from(cl_c[usize::from(l)]), cl_l[usize::from(l)]);
         }
     }
 }
 
-const fn length_to_symbol(length: u16) -> (u16, u8) {
-    let length = length - 1;
-    let highest_bit = length.ilog2() as u16;
-    let second_highest_bit = (length >> (highest_bit - 1)) & 1;
+fn run_length(pixels: &[u8], pos: usize) -> usize {
+    let px = &pixels[pos..pos + 4];
+    let (mut len, mut next) = (0, pos + 4);
+    while len < 4096 && pixels.get(next..next + 4) == Some(px) {
+        len += 1;
+        next += 4;
+    }
+    len
+}
+
+const fn run_symbol(len: usize) -> (usize, u8) {
+    if len <= 4 {
+        return (255 + len, 0);
+    }
+    let v = (len - 1) as u16;
+    let hi = v.ilog2() as u16;
     (
-        2 * highest_bit + second_highest_bit,
-        (highest_bit - 1) as u8,
+        256 + (2 * hi + ((v >> (hi - 1)) & 1)) as usize,
+        (hi - 1) as u8,
     )
 }
 
-fn run_length(pixels: &[u8], position: usize) -> usize {
-    let pixel = &pixels[position..position + RGBA_BYTES_PER_PIXEL];
-    let mut length = 0;
-    let mut next = position + RGBA_BYTES_PER_PIXEL;
-    while length < RUN_LENGTH_MAX && pixels.get(next..next + RGBA_BYTES_PER_PIXEL) == Some(pixel) {
-        length += 1;
-        next += RGBA_BYTES_PER_PIXEL;
-    }
-    length
-}
-
-fn run_symbol(length: usize) -> (usize, u8) {
-    if length <= RUN_LENGTH_PLAIN_MAX {
-        return (LITERAL_COUNT + length - 1, 0);
-    }
-    let (symbol, extra_bits) = length_to_symbol(length as u16);
-    (LITERAL_COUNT + usize::from(symbol), extra_bits)
-}
-
-struct Codes {
-    lengths: [[u8; GREEN_ALPHABET]; 4],
-    codes: [[u16; GREEN_ALPHABET]; 4],
-}
-
 fn encode_frame(pixels: &[u8], width: u32, height: u32, alpha: bool) -> Vec<u8> {
-    let mut writer = BitWriter {
+    let mut w = BitWriter {
         bytes: Vec::new(),
-        buffer: 0,
-        bit_count: 0,
+        buf: 0,
+        bits: 0,
     };
-    writer.write(u64::from(LOSSLESS_SIGNATURE), 8);
-    writer.write(u64::from(width) - 1, DIMENSION_BITS);
-    writer.write(u64::from(height) - 1, DIMENSION_BITS);
-    writer.write(u64::from(alpha), 1);
-    writer.write(0, 3);
-    writer.write(TRANSFORM_SUBTRACT_GREEN, 3);
-    writer.write(TRANSFORM_PREDICTOR, 6);
-    writer.write(0, 1);
-    write_single_symbol(&mut writer, PREDICTOR_SYMBOL);
+    w.write(u64::from(LOSSLESS_SIGNATURE), 8);
+    w.write(u64::from(width) - 1, 14);
+    w.write(u64::from(height) - 1, 14);
+    w.write(u64::from(alpha), 4);
+    w.write(0b101 | (0b111001 << 3), 10);
+    w.write_single(2);
     for _ in 0..4 {
-        write_single_symbol(&mut writer, 0);
+        w.write_single(0);
     }
-    writer.write(0, 1);
-    writer.write(0, 1);
-    writer.write(0, 1);
-    let residuals = residuals(pixels, width, height, alpha);
-    let frequencies = frequencies(&residuals, alpha);
-    let codes = write_codes(&mut writer, &frequencies, alpha);
-    write_single_symbol(&mut writer, 1);
-    write_pixels(&mut writer, &residuals, &codes, alpha);
-    writer.flush();
-    writer.bytes
-}
-
-fn residuals(pixels: &[u8], width: u32, height: u32, alpha: bool) -> Vec<u8> {
-    let mut residuals: Vec<u8> = if alpha {
+    w.write(0, 3);
+    let mut res: Vec<u8> = if alpha {
         pixels.to_vec()
     } else {
         pixels
-            .as_chunks::<RGB_BYTES_PER_PIXEL>()
+            .as_chunks::<3>()
             .0
             .iter()
-            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], OPAQUE])
+            .flat_map(|p| [p[0], p[1], p[2], 255])
             .collect()
     };
-    for pixel in residuals
-        .as_chunks_mut::<RGBA_BYTES_PER_PIXEL>()
-        .0
-        .iter_mut()
-    {
-        pixel[0] = pixel[0].wrapping_sub(pixel[1]);
-        pixel[2] = pixel[2].wrapping_sub(pixel[1]);
+    for px in res.as_chunks_mut::<4>().0 {
+        px[0] = px[0].wrapping_sub(px[1]);
+        px[2] = px[2].wrapping_sub(px[1]);
     }
-    let row_bytes = width as usize * RGBA_BYTES_PER_PIXEL;
+    let rb = width as usize * 4;
     for y in (1..height as usize).rev() {
-        let (previous, current) =
-            residuals[(y - 1) * row_bytes..][..row_bytes * 2].split_at_mut(row_bytes);
-        for (value, &above) in current.iter_mut().zip(previous.iter()) {
-            *value = value.wrapping_sub(above);
+        let (prev, cur) = res[(y - 1) * rb..][..rb * 2].split_at_mut(rb);
+        for (v, &above) in cur.iter_mut().zip(prev.iter()) {
+            *v = v.wrapping_sub(above);
         }
     }
-    for index in (RGBA_BYTES_PER_PIXEL..row_bytes).rev() {
-        residuals[index] = residuals[index].wrapping_sub(residuals[index - RGBA_BYTES_PER_PIXEL]);
+    for i in (4..rb).rev() {
+        res[i] = res[i].wrapping_sub(res[i - 4]);
     }
-    residuals[3] = residuals[3].wrapping_sub(OPAQUE);
-    residuals
-}
-
-fn frequencies(residuals: &[u8], alpha: bool) -> [[u32; GREEN_ALPHABET]; 4] {
-    let mut frequencies = [[0u32; GREEN_ALPHABET]; 4];
-    let mut position = 0;
-    while position < residuals.len() {
-        let pixel = &residuals[position..position + RGBA_BYTES_PER_PIXEL];
-        frequencies[0][usize::from(pixel[0])] += 1;
-        frequencies[1][usize::from(pixel[1])] += 1;
-        frequencies[2][usize::from(pixel[2])] += 1;
-        if alpha {
-            frequencies[3][usize::from(pixel[3])] += 1;
+    res[3] = res[3].wrapping_sub(255);
+    let mut freqs = [[0u32; 280]; 4];
+    let mut pos = 0;
+    while pos < res.len() {
+        for c in 0..if alpha { 4 } else { 3 } {
+            freqs[c][usize::from(res[pos + c])] += 1;
         }
-        let run = run_length(residuals, position);
+        let run = run_length(&res, pos);
         if run > 0 {
-            frequencies[1][run_symbol(run).0] += 1;
+            freqs[1][run_symbol(run).0] += 1;
         }
-        position += (1 + run) * RGBA_BYTES_PER_PIXEL;
+        pos += (1 + run) * 4;
     }
-    frequencies
-}
-
-fn write_codes(
-    writer: &mut BitWriter,
-    frequencies: &[[u32; GREEN_ALPHABET]; 4],
-    alpha: bool,
-) -> Codes {
-    let mut codes = Codes {
-        lengths: [[0; GREEN_ALPHABET]; 4],
-        codes: [[0; GREEN_ALPHABET]; 4],
-    };
-    {
-        let [lengths0, lengths1, lengths2, lengths3] = &mut codes.lengths;
-        let [codes0, codes1, codes2, codes3] = &mut codes.codes;
-        write_huffman_tree(writer, &frequencies[1], lengths1, codes1);
-        write_huffman_tree(
-            writer,
-            &frequencies[0][..LITERAL_COUNT],
-            &mut lengths0[..LITERAL_COUNT],
-            &mut codes0[..LITERAL_COUNT],
-        );
-        write_huffman_tree(
-            writer,
-            &frequencies[2][..LITERAL_COUNT],
-            &mut lengths2[..LITERAL_COUNT],
-            &mut codes2[..LITERAL_COUNT],
-        );
-        if alpha {
-            write_huffman_tree(
-                writer,
-                &frequencies[3][..LITERAL_COUNT],
-                &mut lengths3[..LITERAL_COUNT],
-                &mut codes3[..LITERAL_COUNT],
-            );
-        } else {
-            write_single_symbol(writer, 0);
+    let (mut lens, mut codes) = ([[0u8; 280]; 4], [[0u16; 280]; 4]);
+    for ch in [1, 0, 2, 3] {
+        if ch == 3 && !alpha {
+            w.write_single(0);
+            continue;
         }
+        let n = if ch == 1 { 280 } else { 256 };
+        write_tree(
+            &mut w,
+            &freqs[ch][..n],
+            &mut lens[ch][..n],
+            &mut codes[ch][..n],
+        );
     }
-    codes
-}
-
-fn write_pixels(writer: &mut BitWriter, residuals: &[u8], codes: &Codes, alpha: bool) {
-    let lengths = &codes.lengths;
-    let values = &codes.codes;
-    let mut position = 0;
-    while position < residuals.len() {
-        let pixel = &residuals[position..position + RGBA_BYTES_PER_PIXEL];
-        let (red, green, blue, transparency) = (
-            usize::from(pixel[0]),
-            usize::from(pixel[1]),
-            usize::from(pixel[2]),
-            usize::from(pixel[3]),
+    w.write_single(1);
+    pos = 0;
+    while pos < res.len() {
+        let px = &res[pos..pos + 4];
+        let (r, g, b, a) = (
+            usize::from(px[0]),
+            usize::from(px[1]),
+            usize::from(px[2]),
+            usize::from(px[3]),
         );
-        let length1 = lengths[1][green];
-        let length0 = lengths[0][red];
-        let length2 = lengths[2][blue];
-        let mut code = u64::from(values[1][green])
-            | (u64::from(values[0][red]) << length1)
-            | (u64::from(values[2][blue]) << (length1 + length0));
-        let mut count = length1 + length0 + length2;
+        let (lg, lr, lb) = (lens[1][g], lens[0][r], lens[2][b]);
+        let mut bits = u64::from(codes[1][g])
+            | (u64::from(codes[0][r]) << lg)
+            | (u64::from(codes[2][b]) << (lg + lr));
+        let mut count = lg + lr + lb;
         if alpha {
-            code |= u64::from(values[3][transparency]) << count;
-            count += lengths[3][transparency];
+            bits |= u64::from(codes[3][a]) << count;
+            count += lens[3][a];
         }
-        writer.write(code, count);
-        let run = run_length(residuals, position);
+        w.write(bits, count);
+        let run = run_length(&res, pos);
         if run > 0 {
-            let (symbol, extra_bits) = run_symbol(run);
-            writer.write(u64::from(values[1][symbol]), lengths[1][symbol]);
-            if run > RUN_LENGTH_PLAIN_MAX {
-                writer.write((run as u64 - 1) & ((1 << extra_bits) - 1), extra_bits);
+            let (sym, extra) = run_symbol(run);
+            w.write(u64::from(codes[1][sym]), lens[1][sym]);
+            if run > 4 {
+                w.write((run as u64 - 1) & ((1 << extra) - 1), extra);
             }
         }
-        position += (1 + run) * RGBA_BYTES_PER_PIXEL;
+        pos += (1 + run) * 4;
     }
+    if w.bits > 0 {
+        w.bytes
+            .extend_from_slice(&w.buf.to_le_bytes()[..usize::from(w.bits.div_ceil(8))]);
+    }
+    w.bytes
 }
 
-const fn chunk_size(inner_bytes: usize) -> u32 {
-    (inner_bytes + inner_bytes % 2) as u32 + CHUNK_HEADER_BYTES
+const fn chunk_size(len: usize) -> u32 {
+    (len + len % 2) as u32 + 8
 }
 
-fn write_chunk(output: &mut Vec<u8>, fourcc: [u8; 4], data: &[u8]) {
-    output.extend_from_slice(&fourcc);
-    output.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    output.extend_from_slice(data);
+fn write_chunk(out: &mut Vec<u8>, fourcc: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&fourcc);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
     if data.len() % 2 == 1 {
-        output.push(0);
+        out.push(0);
     }
 }
 
@@ -470,59 +297,52 @@ pub fn encode(
     icc_profile: Option<&[u8]>,
     exif: Option<&[u8]>,
 ) -> Result<Vec<u8>, WebpError> {
-    let bytes_per_pixel = if alpha {
-        RGBA_BYTES_PER_PIXEL
-    } else {
-        RGB_BYTES_PER_PIXEL
-    };
-    let expected = (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel as u64);
+    let expected = (u64::from(width) * u64::from(height)).saturating_mul(if alpha { 4 } else { 3 });
     if expected != pixels.len() as u64 {
         return Err(WebpError::PixelLength {
             expected,
             actual: pixels.len() as u64,
         });
     }
-    if width == 0 || width > DIMENSION_MAX || height == 0 || height > DIMENSION_MAX {
+    if width == 0 || width > 16384 || height == 0 || height > 16384 {
         return Err(WebpError::Dimensions { width, height });
     }
     let frame = encode_frame(pixels, width, height, alpha);
-    let icc_profile = icc_profile.unwrap_or_default();
-    let exif = exif.unwrap_or_default();
-    let mut output = Vec::new();
-    if icc_profile.is_empty() && exif.is_empty() {
-        output.extend_from_slice(&FOURCC_RIFF);
-        output.extend_from_slice(&(chunk_size(frame.len()) + RIFF_SIGNATURE_BYTES).to_le_bytes());
-        output.extend_from_slice(&FOURCC_WEBP);
-        write_chunk(&mut output, FOURCC_LOSSLESS, &frame);
-        return Ok(output);
+    let (icc, exif) = (icc_profile.unwrap_or_default(), exif.unwrap_or_default());
+    let extended = !icc.is_empty() || !exif.is_empty();
+    let total = chunk_size(frame.len())
+        + if extended {
+            22 + if icc.is_empty() {
+                0
+            } else {
+                chunk_size(icc.len())
+            } + if exif.is_empty() {
+                0
+            } else {
+                chunk_size(exif.len())
+            }
+        } else {
+            4
+        };
+    let mut out = Vec::with_capacity(total as usize + 8);
+    out.extend_from_slice(&FOURCC_RIFF);
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(&FOURCC_WEBP);
+    if extended {
+        let mut vp8x = [0u8; 10];
+        vp8x[0] = (u8::from(!icc.is_empty()) << 5)
+            | (u8::from(alpha) << 4)
+            | (u8::from(!exif.is_empty()) << 3);
+        vp8x[4..7].copy_from_slice(&(width - 1).to_le_bytes()[..3]);
+        vp8x[7..10].copy_from_slice(&(height - 1).to_le_bytes()[..3]);
+        write_chunk(&mut out, FOURCC_EXTENDED, &vp8x);
+        if !icc.is_empty() {
+            write_chunk(&mut out, FOURCC_ICC_PROFILE, icc);
+        }
     }
-    let mut total_bytes = EXTENDED_HEADER_BYTES + chunk_size(frame.len());
-    let mut flags = 0u8;
-    if !icc_profile.is_empty() {
-        total_bytes += chunk_size(icc_profile.len());
-        flags |= FLAG_ICC_PROFILE;
-    }
+    write_chunk(&mut out, FOURCC_LOSSLESS, &frame);
     if !exif.is_empty() {
-        total_bytes += chunk_size(exif.len());
-        flags |= FLAG_EXIF;
+        write_chunk(&mut out, FOURCC_EXIF, exif);
     }
-    if alpha {
-        flags |= FLAG_ALPHA;
-    }
-    output.extend_from_slice(&FOURCC_RIFF);
-    output.extend_from_slice(&total_bytes.to_le_bytes());
-    output.extend_from_slice(&FOURCC_WEBP);
-    let mut extended = [0u8; 10];
-    extended[0] = flags;
-    extended[4..7].copy_from_slice(&(width - 1).to_le_bytes()[..3]);
-    extended[7..10].copy_from_slice(&(height - 1).to_le_bytes()[..3]);
-    write_chunk(&mut output, FOURCC_EXTENDED, &extended);
-    if !icc_profile.is_empty() {
-        write_chunk(&mut output, FOURCC_ICC_PROFILE, icc_profile);
-    }
-    write_chunk(&mut output, FOURCC_LOSSLESS, &frame);
-    if !exif.is_empty() {
-        write_chunk(&mut output, FOURCC_EXIF, exif);
-    }
-    Ok(output)
+    Ok(out)
 }

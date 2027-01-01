@@ -8,15 +8,11 @@ mod color;
 mod decoder;
 mod encoder;
 mod error;
-mod headers;
 mod huffman;
 mod idct;
 mod marker;
 mod process;
-mod progressive;
-mod reader;
-mod sequential;
-mod upsample;
+mod scan;
 
 use alloc::vec::Vec;
 
@@ -75,23 +71,16 @@ pub fn decode(bytes: &[u8], pixel_bytes_max: u64) -> Result<Decoded, JpegError> 
     decoder.parse_headers()?;
     let header = decoder.header();
     let pixel_bytes = header.pixel_bytes();
-    if pixel_bytes > pixel_bytes_max {
-        return Err(JpegError::PixelBytes {
+    let length = (pixel_bytes <= pixel_bytes_max)
+        .then(|| usize::try_from(pixel_bytes).ok())
+        .flatten()
+        .ok_or(JpegError::PixelBytes {
             bytes: pixel_bytes,
             max: pixel_bytes_max,
-        });
-    }
-    let length = usize::try_from(pixel_bytes).map_err(|_| JpegError::PixelBytes {
-        bytes: pixel_bytes,
-        max: pixel_bytes_max,
-    })?;
+        })?;
     let icc_profile = decoder.icc_profile();
-    let exif = decoder.exif();
-    let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(length)
-        .map_err(|_| JpegError::Allocation)?;
-    pixels.resize(length, 0);
+    let exif = decoder.s.exif.take();
+    let mut pixels = process::zeroed(&[length])?;
     decoder.decode_into(&mut pixels)?;
     Ok(Decoded {
         width: header.width,

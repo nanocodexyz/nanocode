@@ -4,8 +4,6 @@ pub const TEDDY_PREFIX_BYTES_MAX: usize = 3;
 const NIBBLES: usize = 16;
 const NIBBLE_MASK: u8 = 0x0F;
 const NIBBLE_BITS: u32 = 4;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const NIBBLE_SHIFT: i32 = 4;
 
 type Masks = [[u8; NIBBLES]; TEDDY_PREFIX_BYTES_MAX];
 
@@ -35,10 +33,8 @@ impl Kernel {
             }
         }
         #[cfg(target_arch = "aarch64")]
-        {
-            if std::arch::is_aarch64_feature_detected!("neon") {
-                return Some(Self::Neon);
-            }
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return Some(Self::Neon);
         }
         None
     }
@@ -58,23 +54,14 @@ pub struct Teddy {
 
 impl Teddy {
     pub fn new(prefixes: &[(usize, &[u8])], prefix_len: usize) -> Option<Self> {
-        assert!(
-            (1..=TEDDY_PREFIX_BYTES_MAX).contains(&prefix_len),
-            "a Teddy prefix holds one to three bytes"
-        );
+        assert!((1..=TEDDY_PREFIX_BYTES_MAX).contains(&prefix_len));
         let kernel = Kernel::detect()?;
-        let mut low = [[0; NIBBLES]; TEDDY_PREFIX_BYTES_MAX];
-        let mut high = [[0; NIBBLES]; TEDDY_PREFIX_BYTES_MAX];
+        let (mut low, mut high) = (
+            [[0; NIBBLES]; TEDDY_PREFIX_BYTES_MAX],
+            [[0; NIBBLES]; TEDDY_PREFIX_BYTES_MAX],
+        );
         for &(bucket, prefix) in prefixes {
-            assert!(
-                bucket < TEDDY_BUCKETS,
-                "a Teddy bucket index is below eight"
-            );
-            assert_eq!(
-                prefix.len(),
-                prefix_len,
-                "every Teddy prefix has the prefix length"
-            );
+            assert!(bucket < TEDDY_BUCKETS && prefix.len() == prefix_len);
             for (offset, &byte) in prefix.iter().enumerate() {
                 low[offset][usize::from(byte & NIBBLE_MASK)] |= 1 << bucket;
                 high[offset][usize::from(byte >> NIBBLE_BITS)] |= 1 << bucket;
@@ -100,43 +87,37 @@ impl Teddy {
         if start + self.prefix_len > haystack.len() {
             return None;
         }
-        match self.kernel {
+        match (self.kernel, self.prefix_len) {
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx2 => match self.prefix_len {
-                1 => unsafe { x86::find_avx2::<1>(self, haystack, start) },
-                2 => unsafe { x86::find_avx2::<2>(self, haystack, start) },
-                _ => unsafe { x86::find_avx2::<3>(self, haystack, start) },
-            },
+            (Kernel::Avx2, 1) => unsafe { x86::find_avx2::<1>(self, haystack, start) },
             #[cfg(target_arch = "x86_64")]
-            Kernel::Ssse3 => match self.prefix_len {
-                1 => unsafe { x86::find_ssse3::<1>(self, haystack, start) },
-                2 => unsafe { x86::find_ssse3::<2>(self, haystack, start) },
-                _ => unsafe { x86::find_ssse3::<3>(self, haystack, start) },
-            },
+            (Kernel::Avx2, 2) => unsafe { x86::find_avx2::<2>(self, haystack, start) },
+            #[cfg(target_arch = "x86_64")]
+            (Kernel::Avx2, _) => unsafe { x86::find_avx2::<3>(self, haystack, start) },
+            #[cfg(target_arch = "x86_64")]
+            (Kernel::Ssse3, 1) => unsafe { x86::find_ssse3::<1>(self, haystack, start) },
+            #[cfg(target_arch = "x86_64")]
+            (Kernel::Ssse3, 2) => unsafe { x86::find_ssse3::<2>(self, haystack, start) },
+            #[cfg(target_arch = "x86_64")]
+            (Kernel::Ssse3, _) => unsafe { x86::find_ssse3::<3>(self, haystack, start) },
             #[cfg(target_arch = "aarch64")]
-            Kernel::Neon => match self.prefix_len {
-                1 => unsafe { arm::find_neon::<1>(self, haystack, start) },
-                2 => unsafe { arm::find_neon::<2>(self, haystack, start) },
-                _ => unsafe { arm::find_neon::<3>(self, haystack, start) },
-            },
+            (Kernel::Neon, 1) => unsafe { arm::find_neon::<1>(self, haystack, start) },
+            #[cfg(target_arch = "aarch64")]
+            (Kernel::Neon, 2) => unsafe { arm::find_neon::<2>(self, haystack, start) },
+            #[cfg(target_arch = "aarch64")]
+            (Kernel::Neon, _) => unsafe { arm::find_neon::<3>(self, haystack, start) },
         }
-    }
-
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn buckets_at<const N: usize>(&self, haystack: &[u8], at: usize) -> u8 {
-        let mut buckets = u8::MAX;
-        for offset in 0..N {
-            let byte = haystack[at + offset];
-            buckets &= self.low[offset][usize::from(byte & NIBBLE_MASK)]
-                & self.high[offset][usize::from(byte >> NIBBLE_BITS)];
-        }
-        buckets
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn find_tail<const N: usize>(&self, haystack: &[u8], start: usize) -> Option<(usize, u8)> {
         (start..=haystack.len() - N).find_map(|at| {
-            let buckets = self.buckets_at::<N>(haystack, at);
+            let mut buckets = u8::MAX;
+            for offset in 0..N {
+                let byte = haystack[at + offset];
+                buckets &= self.low[offset][usize::from(byte & NIBBLE_MASK)]
+                    & self.high[offset][usize::from(byte >> NIBBLE_BITS)];
+            }
             (buckets != 0).then_some((at, buckets))
         })
     }
@@ -144,42 +125,8 @@ impl Teddy {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use core::arch::x86_64::{
-        __m128i, __m256i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
-        _mm_set1_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_storeu_si128,
-        _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256,
-        _mm256_movemask_epi8, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
-        _mm256_srli_epi16, _mm256_storeu_si256,
-    };
-
-    use super::{NIBBLE_MASK, NIBBLE_SHIFT, NIBBLES, Teddy};
-
-    const SSE_LANES: usize = 16;
-    const AVX_LANES: usize = 32;
-
-    #[inline(always)]
-    fn load128(bytes: &[u8; SSE_LANES]) -> __m128i {
-        unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
-    }
-
-    #[inline(always)]
-    fn store128(value: __m128i) -> [u8; SSE_LANES] {
-        let mut bytes = [0; SSE_LANES];
-        unsafe { _mm_storeu_si128(bytes.as_mut_ptr().cast(), value) };
-        bytes
-    }
-
-    #[target_feature(enable = "avx2")]
-    fn load256(bytes: &[u8; AVX_LANES]) -> __m256i {
-        unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) }
-    }
-
-    #[target_feature(enable = "avx2")]
-    fn store256(value: __m256i) -> [u8; AVX_LANES] {
-        let mut bytes = [0; AVX_LANES];
-        unsafe { _mm256_storeu_si256(bytes.as_mut_ptr().cast(), value) };
-        bytes
-    }
+    use super::{NIBBLE_MASK, Teddy};
+    use core::arch::x86_64::*;
 
     #[target_feature(enable = "ssse3")]
     pub(super) fn find_ssse3<const N: usize>(
@@ -187,35 +134,36 @@ mod x86 {
         haystack: &[u8],
         start: usize,
     ) -> Option<(usize, u8)> {
-        let low: [__m128i; N] = core::array::from_fn(|offset| load128(&teddy.low[offset]));
-        let high: [__m128i; N] = core::array::from_fn(|offset| load128(&teddy.high[offset]));
+        let low: [__m128i; N] =
+            core::array::from_fn(|i| unsafe { _mm_loadu_si128(teddy.low[i].as_ptr().cast()) });
+        let high: [__m128i; N] =
+            core::array::from_fn(|i| unsafe { _mm_loadu_si128(teddy.high[i].as_ptr().cast()) });
         let nibble = _mm_set1_epi8(NIBBLE_MASK as i8);
         let mut at = start;
-        while at + SSE_LANES + N - 1 <= haystack.len() {
+        while at + 16 + N - 1 <= haystack.len() {
             let mut hits = _mm_set1_epi8(-1);
             for offset in 0..N {
-                let chunk = load128(
-                    haystack[at + offset..at + offset + SSE_LANES]
-                        .try_into()
-                        .expect("the window holds a block past every offset"),
-                );
-                let low_nibbles = _mm_and_si128(chunk, nibble);
-                let high_nibbles = _mm_and_si128(_mm_srli_epi16::<NIBBLE_SHIFT>(chunk), nibble);
+                let chunk = unsafe { _mm_loadu_si128(haystack[at + offset..].as_ptr().cast()) };
                 hits = _mm_and_si128(
                     hits,
                     _mm_and_si128(
-                        _mm_shuffle_epi8(low[offset], low_nibbles),
-                        _mm_shuffle_epi8(high[offset], high_nibbles),
+                        _mm_shuffle_epi8(low[offset], _mm_and_si128(chunk, nibble)),
+                        _mm_shuffle_epi8(
+                            high[offset],
+                            _mm_and_si128(_mm_srli_epi16::<4>(chunk), nibble),
+                        ),
                     ),
                 );
             }
-            let empty = _mm_movemask_epi8(_mm_cmpeq_epi8(hits, _mm_setzero_si128())) as u32;
-            let lanes = !empty & ((1 << SSE_LANES) - 1);
+            let lanes =
+                !(_mm_movemask_epi8(_mm_cmpeq_epi8(hits, _mm_setzero_si128())) as u32) & 0xFFFF;
             if lanes != 0 {
                 let lane = lanes.trailing_zeros() as usize;
-                return Some((at + lane, store128(hits)[lane]));
+                let mut bytes = [0u8; 16];
+                unsafe { _mm_storeu_si128(bytes.as_mut_ptr().cast(), hits) };
+                return Some((at + lane, bytes[lane]));
             }
-            at += SSE_LANES;
+            at += 16;
         }
         teddy.find_tail::<N>(haystack, at)
     }
@@ -226,38 +174,37 @@ mod x86 {
         haystack: &[u8],
         start: usize,
     ) -> Option<(usize, u8)> {
-        let table = |masks: &[u8; NIBBLES]| _mm256_broadcastsi128_si256(load128(masks));
-        let low: [__m256i; N] = core::array::from_fn(|offset| table(&teddy.low[offset]));
-        let high: [__m256i; N] = core::array::from_fn(|offset| table(&teddy.high[offset]));
+        let bcast = |m: &[u8; 16]| {
+            _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(m.as_ptr().cast()) })
+        };
+        let low: [__m256i; N] = core::array::from_fn(|i| bcast(&teddy.low[i]));
+        let high: [__m256i; N] = core::array::from_fn(|i| bcast(&teddy.high[i]));
         let nibble = _mm256_set1_epi8(NIBBLE_MASK as i8);
         let mut at = start;
-        while at + AVX_LANES + N - 1 <= haystack.len() {
+        while at + 32 + N - 1 <= haystack.len() {
             let mut hits = _mm256_set1_epi8(-1);
             for offset in 0..N {
-                let chunk = load256(
-                    haystack[at + offset..at + offset + AVX_LANES]
-                        .try_into()
-                        .expect("the window holds a block past every offset"),
-                );
-                let low_nibbles = _mm256_and_si256(chunk, nibble);
-                let high_nibbles =
-                    _mm256_and_si256(_mm256_srli_epi16::<NIBBLE_SHIFT>(chunk), nibble);
+                let chunk = unsafe { _mm256_loadu_si256(haystack[at + offset..].as_ptr().cast()) };
                 hits = _mm256_and_si256(
                     hits,
                     _mm256_and_si256(
-                        _mm256_shuffle_epi8(low[offset], low_nibbles),
-                        _mm256_shuffle_epi8(high[offset], high_nibbles),
+                        _mm256_shuffle_epi8(low[offset], _mm256_and_si256(chunk, nibble)),
+                        _mm256_shuffle_epi8(
+                            high[offset],
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(chunk), nibble),
+                        ),
                     ),
                 );
             }
-            let empty =
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(hits, _mm256_setzero_si256())) as u32;
-            let lanes = !empty;
+            let lanes =
+                !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(hits, _mm256_setzero_si256())) as u32);
             if lanes != 0 {
                 let lane = lanes.trailing_zeros() as usize;
-                return Some((at + lane, store256(hits)[lane]));
+                let mut bytes = [0u8; 32];
+                unsafe { _mm256_storeu_si256(bytes.as_mut_ptr().cast(), hits) };
+                return Some((at + lane, bytes[lane]));
             }
-            at += AVX_LANES;
+            at += 32;
         }
         teddy.find_tail::<N>(haystack, at)
     }
@@ -265,27 +212,8 @@ mod x86 {
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use core::arch::aarch64::{
-        uint8x16_t, vandq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vqtbl1q_u8,
-        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vst1q_u8, vtstq_u8,
-    };
-
-    use super::{NIBBLE_MASK, NIBBLE_SHIFT, Teddy};
-
-    const LANES: usize = 16;
-    const MASK_BITS_PER_LANE: u32 = 4;
-
-    #[target_feature(enable = "neon")]
-    fn load(bytes: &[u8; LANES]) -> uint8x16_t {
-        unsafe { vld1q_u8(bytes.as_ptr()) }
-    }
-
-    #[target_feature(enable = "neon")]
-    fn store(value: uint8x16_t) -> [u8; LANES] {
-        let mut bytes = [0; LANES];
-        unsafe { vst1q_u8(bytes.as_mut_ptr(), value) };
-        bytes
-    }
+    use super::{NIBBLE_MASK, Teddy};
+    use core::arch::aarch64::*;
 
     #[target_feature(enable = "neon")]
     pub(super) fn find_neon<const N: usize>(
@@ -293,34 +221,33 @@ mod arm {
         haystack: &[u8],
         start: usize,
     ) -> Option<(usize, u8)> {
-        let low: [uint8x16_t; N] = core::array::from_fn(|offset| load(&teddy.low[offset]));
-        let high: [uint8x16_t; N] = core::array::from_fn(|offset| load(&teddy.high[offset]));
+        let low: [uint8x16_t; N] =
+            core::array::from_fn(|i| unsafe { vld1q_u8(teddy.low[i].as_ptr()) });
+        let high: [uint8x16_t; N] =
+            core::array::from_fn(|i| unsafe { vld1q_u8(teddy.high[i].as_ptr()) });
         let nibble = vdupq_n_u8(NIBBLE_MASK);
         let mut at = start;
-        while at + LANES + N - 1 <= haystack.len() {
+        while at + 16 + N - 1 <= haystack.len() {
             let mut hits = vdupq_n_u8(u8::MAX);
             for offset in 0..N {
-                let chunk = load(
-                    haystack[at + offset..at + offset + LANES]
-                        .try_into()
-                        .expect("the window holds a block past every offset"),
-                );
+                let chunk = unsafe { vld1q_u8(haystack[at + offset..].as_ptr()) };
                 hits = vandq_u8(
                     hits,
                     vandq_u8(
                         vqtbl1q_u8(low[offset], vandq_u8(chunk, nibble)),
-                        vqtbl1q_u8(high[offset], vshrq_n_u8::<NIBBLE_SHIFT>(chunk)),
+                        vqtbl1q_u8(high[offset], vshrq_n_u8::<4>(chunk)),
                     ),
                 );
             }
             if vmaxvq_u8(hits) != 0 {
-                let nonzero = vtstq_u8(hits, hits);
-                let packed = vshrn_n_u16::<NIBBLE_SHIFT>(vreinterpretq_u16_u8(nonzero));
-                let lanes = vget_lane_u64::<0>(vreinterpret_u64_u8(packed));
-                let lane = (lanes.trailing_zeros() / MASK_BITS_PER_LANE) as usize;
-                return Some((at + lane, store(hits)[lane]));
+                let packed = vshrn_n_u16::<4>(vreinterpretq_u16_u8(vtstq_u8(hits, hits)));
+                let lane =
+                    (vget_lane_u64::<0>(vreinterpret_u64_u8(packed)).trailing_zeros() / 4) as usize;
+                let mut bytes = [0u8; 16];
+                unsafe { vst1q_u8(bytes.as_mut_ptr(), hits) };
+                return Some((at + lane, bytes[lane]));
             }
-            at += LANES;
+            at += 16;
         }
         teddy.find_tail::<N>(haystack, at)
     }

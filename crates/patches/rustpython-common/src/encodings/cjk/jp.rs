@@ -1,61 +1,16 @@
-//! Line-by-line Rust port of PyPy cjkcodecs `_codecs_jp.c`.
-
-use super::mappings_jisx0213_pair::{
-    JISX0213_PAIR_DECMAP, JISX0213_PAIR_DECMAP_DATA, JISX0213_PAIR_ENCMAP,
-};
+use super::mappings_jisx0213_pair::{decode_pair, encode_pair};
 use super::mappings_jp::{
-    CP932EXT_DECMAP, CP932EXT_DECMAP_DATA, CP932EXT_ENCMAP, CP932EXT_ENCMAP_DATA, JISX0208_DECMAP,
-    JISX0208_DECMAP_DATA, JISX0212_DECMAP, JISX0212_DECMAP_DATA, JISX0213_1_BMP_DECMAP,
-    JISX0213_1_BMP_DECMAP_DATA, JISX0213_1_EMP_DECMAP, JISX0213_1_EMP_DECMAP_DATA,
-    JISX0213_2_BMP_DECMAP, JISX0213_2_BMP_DECMAP_DATA, JISX0213_2_EMP_DECMAP,
-    JISX0213_2_EMP_DECMAP_DATA, JISX0213_BMP_ENCMAP, JISX0213_BMP_ENCMAP_DATA, JISX0213_EMP_ENCMAP,
-    JISX0213_EMP_ENCMAP_DATA, JISXCOMMON_ENCMAP, JISXCOMMON_ENCMAP_DATA, MULTIC, MapIndex, NOCHAR,
-    UNIINV,
+    CP932EXT_DECMAP, CP932EXT_ENCMAP, JISX0208_DECMAP, JISX0212_DECMAP, JISX0213_1_BMP_DECMAP,
+    JISX0213_1_EMP_DECMAP, JISX0213_2_BMP_DECMAP, JISX0213_2_EMP_DECMAP, JISX0213_BMP_ENCMAP,
+    JISX0213_EMP_ENCMAP, JISXCOMMON_ENCMAP,
 };
+use super::table::{MULTIC, NOCHAR};
 use super::{DecodeOne, EncodeOne};
 
 const EMPBASE: u32 = 0x20000;
 
-pub(super) fn try_map_decode(index: &[MapIndex; 256], data: &[u16], c1: u8, c2: u8) -> Option<u32> {
-    let page = index[c1 as usize];
-    if !page.present || c2 < page.bottom || c2 > page.top {
-        return None;
-    }
-    let value = data[page.offset + usize::from(c2 - page.bottom)];
-    (value != UNIINV).then_some(u32::from(value))
-}
-
-pub(super) fn try_map_encode(index: &[MapIndex; 256], data: &[u16], c: u32) -> Option<u16> {
-    if c > 0xffff {
-        return None;
-    }
-    let page = index[(c >> 8) as usize];
-    let low = c as u8;
-    if !page.present || low < page.bottom || low > page.top {
-        return None;
-    }
-    let value = data[page.offset + usize::from(low - page.bottom)];
-    (value != NOCHAR).then_some(value)
-}
-
-fn try_pair_decode(c1: u8, c2: u8) -> Option<u32> {
-    let page = JISX0213_PAIR_DECMAP[c1 as usize];
-    if !page.present || c2 < page.bottom || c2 > page.top {
-        return None;
-    }
-    let value = JISX0213_PAIR_DECMAP_DATA[page.offset + usize::from(c2 - page.bottom)];
-    (value != u32::from(super::mappings_jisx0213_pair::UNIINV)).then_some(value)
-}
-
 pub(super) fn find_pair_encode(first: u32, second: u32) -> Option<u16> {
-    if first > 0xffff || second > 0xffff {
-        return None;
-    }
-    let key = first << 16 | second;
-    JISX0213_PAIR_ENCMAP
-        .binary_search_by_key(&key, |entry| entry.uniseq)
-        .ok()
-        .map(|index| JISX0213_PAIR_ENCMAP[index].code)
+    encode_pair(first, second)
 }
 
 fn bytes1(c: u8) -> EncodeOne {
@@ -80,11 +35,6 @@ fn bytes3(c1: u8, c2: u8, c3: u8, consumed: usize) -> EncodeOne {
 }
 
 fn illegal_decode_lead() -> DecodeOne {
-    // [3.14-spec] `DecodeOne::Illegal(1)` ↔ PyPy `_codecs_jp.c`'s decoder
-    // bodies return the whole candidate width to `multibytecodec_decerror`.
-    // The directly observable span from pinned CPython 3.14.2 (and the real
-    // pypy3 oracle) ends after the lead byte, so this combined Rust engine /
-    // error-boundary carries that one-byte span explicitly.
     DecodeOne::Illegal(1)
 }
 
@@ -164,9 +114,9 @@ pub(super) fn encode_cp932(c: u32) -> EncodeOne {
         });
     }
 
-    let code = if let Some(code) = try_map_encode(&CP932EXT_ENCMAP, &CP932EXT_ENCMAP_DATA, c) {
+    let code = if let Some(code) = CP932EXT_ENCMAP.encode(c) {
         return bytes2((code >> 8) as u8, code as u8, 1);
-    } else if let Some(code) = try_map_encode(&JISXCOMMON_ENCMAP, &JISXCOMMON_ENCMAP_DATA, c) {
+    } else if let Some(code) = JISXCOMMON_ENCMAP.encode(c) {
         if code & 0x8000 != 0 {
             return EncodeOne::Illegal(1);
         }
@@ -205,12 +155,12 @@ pub(super) fn decode_cp932(input: &[u8]) -> DecodeOne {
         return DecodeOne::Incomplete;
     }
     let c2 = input[1];
-    if let Some(value) = try_map_decode(&CP932EXT_DECMAP, &CP932EXT_DECMAP_DATA, c, c2) {
+    if let Some(value) = CP932EXT_DECMAP.decode(c, c2) {
         return DecodeOne::Char(value, 2);
     }
     if ((0x81..=0x9f).contains(&c) || (0xe0..=0xea).contains(&c))
         && let Some((c1, c2)) = shift_to_jis(c, c2)
-        && let Some(value) = try_map_decode(&JISX0208_DECMAP, &JISX0208_DECMAP_DATA, c1, c2)
+        && let Some(value) = JISX0208_DECMAP.decode(c1, c2)
     {
         return DecodeOne::Char(value, 2);
     }
@@ -229,7 +179,7 @@ pub(super) fn encode_euc_jp(c: u32) -> EncodeOne {
     if c < 0x80 {
         return bytes1(c as u8);
     }
-    let code = if let Some(code) = try_map_encode(&JISXCOMMON_ENCMAP, &JISXCOMMON_ENCMAP_DATA, c) {
+    let code = if let Some(code) = JISXCOMMON_ENCMAP.encode(c) {
         code
     } else if let Some(code) = jisx0201_k_encode(c) {
         return bytes2(0x8e, code, 1);
@@ -269,13 +219,9 @@ pub(super) fn decode_euc_jp(input: &[u8]) -> DecodeOne {
         if input.len() < 3 {
             return DecodeOne::Incomplete;
         }
-        return try_map_decode(
-            &JISX0212_DECMAP,
-            &JISX0212_DECMAP_DATA,
-            input[1] ^ 0x80,
-            input[2] ^ 0x80,
-        )
-        .map_or_else(illegal_decode_lead, |value| DecodeOne::Char(value, 3));
+        return JISX0212_DECMAP
+            .decode(input[1] ^ 0x80, input[2] ^ 0x80)
+            .map_or_else(illegal_decode_lead, |value| DecodeOne::Char(value, 3));
     }
     if input.len() < 2 {
         return DecodeOne::Incomplete;
@@ -284,7 +230,8 @@ pub(super) fn decode_euc_jp(input: &[u8]) -> DecodeOne {
     if c == 0xa1 && c2 == 0xc0 {
         return DecodeOne::Char(0xff3c, 2);
     }
-    try_map_decode(&JISX0208_DECMAP, &JISX0208_DECMAP_DATA, c ^ 0x80, c2 ^ 0x80)
+    JISX0208_DECMAP
+        .decode(c ^ 0x80, c2 ^ 0x80)
         .map_or_else(illegal_decode_lead, |value| DecodeOne::Char(value, 2))
 }
 
@@ -304,7 +251,7 @@ pub(super) fn encode_shift_jis(c: u32) -> EncodeOne {
         return bytes1(code as u8);
     }
     let code = if code == NOCHAR {
-        if let Some(code) = try_map_encode(&JISXCOMMON_ENCMAP, &JISXCOMMON_ENCMAP_DATA, c) {
+        if let Some(code) = JISXCOMMON_ENCMAP.encode(c) {
             if code & 0x8000 != 0 {
                 return EncodeOne::Illegal(1);
             }
@@ -341,7 +288,8 @@ pub(super) fn decode_shift_jis(input: &[u8]) -> DecodeOne {
     if c1 == 0x21 && c2 == 0x40 {
         return DecodeOne::Char(0xff3c, 2);
     }
-    try_map_decode(&JISX0208_DECMAP, &JISX0208_DECMAP_DATA, c1, c2)
+    JISX0208_DECMAP
+        .decode(c1, c2)
         .map_or_else(illegal_decode_lead, |value| DecodeOne::Char(value, 2))
 }
 
@@ -384,7 +332,7 @@ pub(super) fn encode_jisx0213_code(
             None
         };
         if code.is_none() {
-            code = try_map_encode(&JISX0213_BMP_ENCMAP, &JISX0213_BMP_ENCMAP_DATA, c);
+            code = JISX0213_BMP_ENCMAP.encode(c);
         }
         if let Some(mut code) = code {
             if code == MULTIC {
@@ -393,11 +341,6 @@ pub(super) fn encode_jisx0213_code(
                         return Err(EncodeOne::Incomplete);
                     }
                     code = find_pair_encode(c, 0).ok_or(EncodeOne::Illegal(1))?;
-                // [3.14-spec] PyPy `_codecs_jp.c::jisx0213_encoder` treats
-                // the zero-second pair-map entry as an actual pair and eats
-                // the caller's trailing NUL.  CPython 3.14's
-                // `multibytecodec_support.TestBase.test_null_terminator`
-                // requires that observable NUL to remain a separate byte.
                 } else if input[1] != 0
                     && let Some(pair) = find_pair_encode(c, input[1])
                 {
@@ -408,11 +351,7 @@ pub(super) fn encode_jisx0213_code(
             }
             return Ok((code, 1));
         }
-        if let Some(code) = try_map_encode(&JISXCOMMON_ENCMAP, &JISXCOMMON_ENCMAP_DATA, c) {
-            // PyPy `_codecs_jp.c`'s `euc_jis_2004_encoder` accepts JIS X 0212
-            // entries from `jisxcommon`, while `shift_jis_2004_encoder` and
-            // `_codecs_iso2022.c`'s `jisx0213_encoder` reject them.  The high
-            // bit is a codeset-2 marker only on the EUC path.
+        if let Some(code) = JISXCOMMON_ENCMAP.encode(c) {
             if allow_jisx0212_common || code & 0x8000 == 0 {
                 return Ok((code, 1));
             }
@@ -422,7 +361,8 @@ pub(super) fn encode_jisx0213_code(
         if config_2000 && c == 0x20b9f {
             return Err(EncodeOne::Illegal(1));
         }
-        try_map_encode(&JISX0213_EMP_ENCMAP, &JISX0213_EMP_ENCMAP_DATA, c & 0xffff)
+        JISX0213_EMP_ENCMAP
+            .encode(c & 0xffff)
             .map(|code| (code, 1))
             .ok_or(EncodeOne::Illegal(1))
     } else {
@@ -472,16 +412,16 @@ pub(super) fn decode_jisx0213_plane1(
     if compat_fullwidth_tilde && c1 == 0x22 && c2 == 0x32 {
         return DecodeOne::Char(0xff5e, consumed);
     }
-    if let Some(value) = try_map_decode(&JISX0208_DECMAP, &JISX0208_DECMAP_DATA, c1, c2)
-        .or_else(|| try_map_decode(&JISX0213_1_BMP_DECMAP, &JISX0213_1_BMP_DECMAP_DATA, c1, c2))
+    if let Some(value) = JISX0208_DECMAP
+        .decode(c1, c2)
+        .or_else(|| JISX0213_1_BMP_DECMAP.decode(c1, c2))
     {
         return DecodeOne::Char(value, consumed);
     }
-    if let Some(value) = try_map_decode(&JISX0213_1_EMP_DECMAP, &JISX0213_1_EMP_DECMAP_DATA, c1, c2)
-    {
+    if let Some(value) = JISX0213_1_EMP_DECMAP.decode(c1, c2) {
         return DecodeOne::Char(EMPBASE | value, consumed);
     }
-    if let Some(value) = try_pair_decode(c1, c2) {
+    if let Some(value) = decode_pair(c1, c2) {
         return DecodeOne::Pair(value >> 16, value & 0xffff, consumed);
     }
     illegal_decode_lead()
@@ -496,12 +436,10 @@ pub(super) fn decode_jisx0213_plane2(
     if config_2000 && c1 == 0x7d && c2 == 0x3b {
         return DecodeOne::Char(0x9b1d, consumed);
     }
-    if let Some(value) = try_map_decode(&JISX0213_2_BMP_DECMAP, &JISX0213_2_BMP_DECMAP_DATA, c1, c2)
-    {
+    if let Some(value) = JISX0213_2_BMP_DECMAP.decode(c1, c2) {
         return DecodeOne::Char(value, consumed);
     }
-    if let Some(value) = try_map_decode(&JISX0213_2_EMP_DECMAP, &JISX0213_2_EMP_DECMAP_DATA, c1, c2)
-    {
+    if let Some(value) = JISX0213_2_EMP_DECMAP.decode(c1, c2) {
         return DecodeOne::Char(EMPBASE | value, consumed);
     }
     illegal_decode_lead()
@@ -532,7 +470,8 @@ pub(super) fn decode_euc_jis_2004(input: &[u8], config_2000: bool) -> DecodeOne 
         if !matches!(decoded, DecodeOne::Illegal(_)) {
             return decoded;
         }
-        return try_map_decode(&JISX0212_DECMAP, &JISX0212_DECMAP_DATA, c2, c3)
+        return JISX0212_DECMAP
+            .decode(c2, c3)
             .map_or_else(illegal_decode_lead, |value| DecodeOne::Char(value, 3));
     }
     if input.len() < 2 {
@@ -553,9 +492,7 @@ pub(super) fn encode_shift_jis_2004(
     let (code, consumed) = match encode_jisx0213_code(input, final_input, config_2000, false) {
         Ok((code, consumed)) if code & 0x8000 == 0 || c > 0xffff => (code, consumed),
         Ok((code, consumed)) => {
-            if (config_2000 && c == 0x9b1d)
-                || try_map_encode(&JISX0213_BMP_ENCMAP, &JISX0213_BMP_ENCMAP_DATA, c).is_some()
-            {
+            if (config_2000 && c == 0x9b1d) || JISX0213_BMP_ENCMAP.encode(c).is_some() {
                 (code, consumed)
             } else {
                 return EncodeOne::Illegal(1);

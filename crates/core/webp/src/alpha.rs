@@ -4,62 +4,30 @@ use alloc::vec::Vec;
 use crate::error::WebpError;
 use crate::lossless;
 
-const PREPROCESSING_SHIFT: u8 = 4;
-const FILTERING_SHIFT: u8 = 2;
-const FIELD_MASK: u8 = 0b11;
-const PREPROCESSING_LEVEL_MAX: u8 = 1;
-const COMPRESSION_RAW: u8 = 0;
-const COMPRESSION_LOSSLESS: u8 = 1;
-const RGBA_BYTES_PER_PIXEL: usize = 4;
-const ALPHA_OFFSET: usize = 3;
-const GREEN_OFFSET: usize = 1;
-
-#[derive(Clone, Copy)]
-enum Filtering {
-    None,
-    Horizontal,
-    Vertical,
-    Gradient,
-}
-
 pub(crate) struct AlphaPlane {
-    filtering: Filtering,
+    filtering: u8,
     values: Vec<u8>,
 }
 
 pub(crate) fn read(stream: &[u8], width: u16, height: u16) -> Result<AlphaPlane, WebpError> {
-    let Some((&info, rest)) = stream.split_first() else {
-        return Err(WebpError::Truncated);
-    };
-    if (info >> PREPROCESSING_SHIFT) & FIELD_MASK > PREPROCESSING_LEVEL_MAX {
+    let (&info, rest) = stream.split_first().ok_or(WebpError::Truncated)?;
+    if (info >> 4) & 3 > 1 {
         return Err(WebpError::AlphaPreprocessing);
     }
-    let filtering = match (info >> FILTERING_SHIFT) & FIELD_MASK {
-        0 => Filtering::None,
-        1 => Filtering::Horizontal,
-        2 => Filtering::Vertical,
-        _ => Filtering::Gradient,
-    };
     let count = usize::from(width) * usize::from(height);
-    let values = match info & FIELD_MASK {
-        COMPRESSION_RAW => {
-            if rest.len() < count {
-                return Err(WebpError::Truncated);
-            }
-            rest[..count].to_vec()
-        }
-        COMPRESSION_LOSSLESS => {
-            let mut rgba = vec![0; count * RGBA_BYTES_PER_PIXEL];
+    let values = match info & 3 {
+        0 => rest.get(..count).ok_or(WebpError::Truncated)?.to_vec(),
+        1 => {
+            let mut rgba = vec![0; count * 4];
             lossless::decode_implicit(rest, width, height, &mut rgba)?;
-            rgba.as_chunks::<RGBA_BYTES_PER_PIXEL>()
-                .0
-                .iter()
-                .map(|pixel| pixel[GREEN_OFFSET])
-                .collect()
+            rgba.as_chunks::<4>().0.iter().map(|p| p[1]).collect()
         }
         _ => return Err(WebpError::AlphaCompression),
     };
-    Ok(AlphaPlane { filtering, values })
+    Ok(AlphaPlane {
+        filtering: (info >> 2) & 3,
+        values,
+    })
 }
 
 pub(crate) fn apply(
@@ -69,41 +37,45 @@ pub(crate) fn apply(
     rgba: &mut [u8],
 ) -> Result<(), WebpError> {
     let count = width * height;
-    if count > plane.values.len() || count * RGBA_BYTES_PER_PIXEL > rgba.len() {
+    if count > plane.values.len() || count * 4 > rgba.len() {
         return Err(WebpError::FramePixels);
     }
-    let pixel = RGBA_BYTES_PER_PIXEL;
-    let row_bytes = width * pixel;
-    let values = &plane.values[..count];
-    let alpha = &mut rgba[..count * pixel];
-    if let Filtering::None = plane.filtering {
-        for (output, &value) in alpha
-            .as_chunks_mut::<RGBA_BYTES_PER_PIXEL>()
+    let row_bytes = width * 4;
+    let alpha = &mut rgba[..count * 4];
+    if plane.filtering == 0 {
+        for (dst, &v) in alpha
+            .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(values)
+            .zip(&plane.values[..count])
         {
-            output[ALPHA_OFFSET] = value;
+            dst[3] = v;
         }
         return Ok(());
     }
-    for (index, &value) in values.iter().enumerate() {
-        let position = index * pixel + ALPHA_OFFSET;
-        let x = index % width;
-        let predictor = match (x, index < width, plane.filtering) {
+    for (i, &v) in plane.values[..count].iter().enumerate() {
+        let pos = i * 4 + 3;
+        let pred = match (i % width, i < width, plane.filtering) {
             (0, true, _) => 0,
-            (_, true, _) => alpha[position - pixel],
-            (0, false, _) => alpha[position - row_bytes],
-            (_, false, Filtering::Horizontal) => alpha[position - pixel],
-            (_, false, Filtering::Gradient) => {
-                let left = i16::from(alpha[position - pixel]);
-                let top = i16::from(alpha[position - row_bytes]);
-                let top_left = i16::from(alpha[position - row_bytes - pixel]);
-                (left + top - top_left).clamp(0, i16::from(u8::MAX)) as u8
-            }
-            (_, false, _) => alpha[position - row_bytes],
+            (_, true, _) | (_, false, 1) => alpha[pos - 4],
+            (_, false, 3) if i % width != 0 => (i16::from(alpha[pos - 4])
+                + i16::from(alpha[pos - row_bytes])
+                - i16::from(alpha[pos - row_bytes - 4]))
+            .clamp(0, 255) as u8,
+            _ => alpha[pos - row_bytes],
         };
-        alpha[position] = predictor.wrapping_add(value);
+        alpha[pos] = pred.wrapping_add(v);
     }
     Ok(())
+}
+
+pub(crate) fn strip_alpha(rgba: &[u8], rgb: &mut [u8]) {
+    for (dst, src) in rgb
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(rgba.as_chunks::<4>().0)
+    {
+        dst.copy_from_slice(&src[..3]);
+    }
 }

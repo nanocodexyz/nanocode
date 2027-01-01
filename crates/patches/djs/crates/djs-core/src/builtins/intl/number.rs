@@ -1,9 +1,6 @@
 use super::data::{CURRENCIES, CURRENCY_SYMBOLS, NUM_LOCALES};
+use super::numdata;
 use super::numtext::S;
-use super::numdata::{
-    COMPACT_PATTERNS, COMPACT_PERCENT_GAP, COMPOUND_PATTERNS, CURRENCY_NAMES, CURRENCY_SYMBOLS_L,
-    PER_PATTERNS, PERCENT_PER, PLURAL_RANGES, RANGES, UNIT_PATTERNS,
-};
 use super::{Parts, Spec, plural_en_like, range, type_err};
 use crate::interp::conv::Fault;
 use alloc::format;
@@ -32,8 +29,6 @@ pub(crate) struct Currency {
     pub digits: u8,
 }
 
-/// The regional data a locale reads ahead of its language's: the generated tables keep a
-/// regional row only where it differs from its language's.
 pub(super) fn data_key(locale: &str) -> Option<&'static str> {
     let mut it = locale.split('-');
     let lang = it.next()?;
@@ -51,38 +46,30 @@ pub(super) fn data_key(locale: &str) -> Option<&'static str> {
     })
 }
 
-/// The keys a locale's rows are looked up by: its regional data's, then its language's.
 pub(super) fn keys(locale: &str) -> [&str; 2] {
     let lang = locale.split('-').next().unwrap_or("en");
     [data_key(locale).unwrap_or(lang), lang]
 }
 
-/// A locale's row: its regional one, else its language's.
-pub(super) fn find_row<'a, T>(rows: &'a [T], locale: &str, f: impl Fn(&T, &str) -> bool) -> Option<&'a T> {
-    keys(locale).iter().find_map(|k| rows.iter().find(|r| f(r, k)))
+pub(super) fn find_by_locale<T>(locale: &str, f: impl Fn(&str) -> Option<T>) -> Option<T> {
+    keys(locale).into_iter().find_map(f)
 }
 
-/// The key of a table whose regional rows replace its language's as a whole (a missing row
-/// means something there): the locale's regional data where REGIONAL_TABLES names it, else its
-/// language's when it has rows, else en.
 pub(super) fn table_key<'a>(locale: &'a str, table: &str, has: impl Fn(&str) -> bool) -> &'a str {
     let [k, lang] = keys(locale);
-    if super::numdata::REGIONAL_TABLES.iter().any(|r| r.0 == table && r.1 == k) {
+    if numdata::has_regional_table(table, k) {
         k
     } else if has(lang) || table != "compact" {
-        // A language without compound or auto rows composes its own; compact falls to en's.
         lang
     } else {
         "en"
     }
 }
 
-/// Whether a locale writes Arabic-Indic digits (ar in most Arab League regions, as ICU).
 pub(super) fn arab_digits(locale: &str) -> bool {
     super::date::numbering_system(locale) == "arab"
 }
 
-/// A minus or plus sign's leading bidi mark (ar's LRM, ALM), which ICU gives as a literal.
 fn sign_mark(loc: &NumLocale) -> (&'static str, &'static str) {
     match loc.minus.char_indices().nth(1) {
         Some((i, _)) => (&loc.minus[..i], &loc.minus[i..]),
@@ -90,7 +77,6 @@ fn sign_mark(loc: &NumLocale) -> (&'static str, &'static str) {
     }
 }
 
-/// The exponent separator of a language that writes its own.
 fn exp_sep(lang: &str) -> &'static str {
     match lang {
         "uk" => "\u{415}",
@@ -100,8 +86,20 @@ fn exp_sep(lang: &str) -> &'static str {
     }
 }
 
-/// ta's accounting pattern groups in threes (¤#,##0.00), its others as Indian.
-static TA_ACCT: NumLocale = NumLocale { tag: "ta", dec: ".", grp: ",", min2: false, indian: false, minus: "-", cur: "\u{a4}#", neg_cur: "-\u{a4}#", acct: "(\u{a4}#)", pct: "#%", neg_pct: "-#%", nan: "NaN" };
+static TA_ACCT: NumLocale = NumLocale {
+    tag: "ta",
+    dec: ".",
+    grp: ",",
+    min2: false,
+    indian: false,
+    minus: "-",
+    cur: "\u{a4}#",
+    neg_cur: "-\u{a4}#",
+    acct: "(\u{a4}#)",
+    pct: "#%",
+    neg_pct: "-#%",
+    nan: "NaN",
+};
 
 static FA_ARABEXT_SPACED: NumLocale = NumLocale {
     tag: "fa-arabext",
@@ -118,44 +116,117 @@ static FA_ARABEXT_SPACED: NumLocale = NumLocale {
     nan: "\u{646}\u{627}\u{639}\u{62f}\u{62f}",
 };
 
-/// bn's percent pattern groups in threes (#,##0%), its others as Indian.
-static BN_PERCENT: NumLocale = NumLocale { tag: "bn", dec: ".", grp: ",", min2: false, indian: false, minus: "-", cur: "#\u{a4}", neg_cur: "-#\u{a4}", acct: "(#\u{a4})", pct: "#%", neg_pct: "-#%", nan: "NaN" };
+static BN_PERCENT: NumLocale = NumLocale {
+    tag: "bn",
+    dec: ".",
+    grp: ",",
+    min2: false,
+    indian: false,
+    minus: "-",
+    cur: "#\u{a4}",
+    neg_cur: "-#\u{a4}",
+    acct: "(#\u{a4})",
+    pct: "#%",
+    neg_pct: "-#%",
+    nan: "NaN",
+};
 
 fn pct_sign(loc: &NumLocale) -> &'static str {
-    if is_arab(loc) || loc.tag == "fa-arabext" || loc.tag == "fa-AF-arabext" { "\u{66a}" } else { "%" }
+    if is_arab(loc) || loc.tag == "fa-arabext" || loc.tag == "fa-AF-arabext" {
+        "\u{66a}"
+    } else {
+        "%"
+    }
 }
 
 fn is_arab(loc: &NumLocale) -> bool {
     loc.tag == "ar-arab" || loc.tag == "arab" || loc.tag == "arabext"
 }
 
-/// Arabic-Indic symbols and patterns outside ar (en-u-nu-arab), which ICU takes from root but
-/// for a few languages' own (zh's currency pattern, ko's and zh-Hant's minus).
-const ROOT_ARAB: NumLocale = NumLocale { tag: "arab", dec: "\u{66b}", grp: "\u{66c}", min2: false, indian: false, minus: "\u{61c}-", cur: "#\u{a0}\u{a4}", neg_cur: "-#\u{a0}\u{a4}", acct: "-#\u{a0}\u{a4}", pct: "#%\u{61c}", neg_pct: "-#%\u{61c}", nan: "NaN" };
-/// Extended Arabic-Indic (arabext) outside ar: the arab separators with LRM-wrapped signs.
-static ROOT_ARABEXT: NumLocale = NumLocale { tag: "arabext", minus: "\u{200e}-\u{200e}", pct: "#\u{a0}%", neg_pct: "-#\u{a0}%", ..ROOT_ARAB };
+const ROOT_ARAB: NumLocale = NumLocale {
+    tag: "arab",
+    dec: "\u{66b}",
+    grp: "\u{66c}",
+    min2: false,
+    indian: false,
+    minus: "\u{61c}-",
+    cur: "#\u{a0}\u{a4}",
+    neg_cur: "-#\u{a0}\u{a4}",
+    acct: "-#\u{a0}\u{a4}",
+    pct: "#%\u{61c}",
+    neg_pct: "-#%\u{61c}",
+    nan: "NaN",
+};
+
+static ROOT_ARABEXT: NumLocale = NumLocale {
+    tag: "arabext",
+    minus: "\u{200e}-\u{200e}",
+    pct: "#\u{a0}%",
+    neg_pct: "-#\u{a0}%",
+    ..ROOT_ARAB
+};
 static ARAB_ROWS: [(&str, NumLocale); 5] = [
-    ("min2", NumLocale { min2: true, ..ROOT_ARAB }),
-    ("nl", NumLocale { pct: "#\u{a0}%\u{61c}", neg_pct: "-#\u{a0}%\u{61c}", ..ROOT_ARAB }),
-    ("ko", NumLocale { minus: "\u{200f}-", ..ROOT_ARAB }),
-    ("zh", NumLocale { cur: "\u{a4}#", neg_cur: "-\u{a4}#", acct: "-\u{a4}#", ..ROOT_ARAB }),
-    ("zh-Hant", NumLocale { minus: "-", nan: "\u{975e}\u{6578}\u{503c}", ..ROOT_ARAB }),
+    (
+        "min2",
+        NumLocale {
+            min2: true,
+            ..ROOT_ARAB
+        },
+    ),
+    (
+        "nl",
+        NumLocale {
+            pct: "#\u{a0}%\u{61c}",
+            neg_pct: "-#\u{a0}%\u{61c}",
+            ..ROOT_ARAB
+        },
+    ),
+    (
+        "ko",
+        NumLocale {
+            minus: "\u{200f}-",
+            ..ROOT_ARAB
+        },
+    ),
+    (
+        "zh",
+        NumLocale {
+            cur: "\u{a4}#",
+            neg_cur: "-\u{a4}#",
+            acct: "-\u{a4}#",
+            ..ROOT_ARAB
+        },
+    ),
+    (
+        "zh-Hant",
+        NumLocale {
+            minus: "-",
+            nan: "\u{975e}\u{6578}\u{503c}",
+            ..ROOT_ARAB
+        },
+    ),
 ];
 
-/// The symbols a locale formats with in numbering system nu: Arabic-Indic ones for arab, else
-/// the locale's (Latin ones in ar-EG when nu is latn), whose ASCII digits map to nu afterwards.
 pub(super) fn num_locale_nu(locale: &str, nu: &str) -> &'static NumLocale {
     let ar = locale.split('-').next() == Some("ar");
     match nu {
         "arab" if ar => num_locale("ar-EG"),
-        // fa writes arabext with its own symbols
+
         "arabext" if locale.split('-').next() == Some("fa") => {
-            num_locale(if locale.split('-').any(|s| s == "AF") { "fa-AF-arabext" } else { "fa-arabext" })
+            num_locale(if locale.split('-').any(|s| s == "AF") {
+                "fa-AF-arabext"
+            } else {
+                "fa-arabext"
+            })
         }
         "arabext" if !ar => &ROOT_ARABEXT,
         "arab" if !ar => {
             let own = num_locale(locale);
-            let key = if own.tag == "zh-Hant" || own.tag == "ko" || own.tag == "nl" { own.tag } else { own.tag.split('-').next().unwrap_or("") };
+            let key = if own.tag == "zh-Hant" || own.tag == "ko" || own.tag == "nl" {
+                own.tag
+            } else {
+                own.tag.split('-').next().unwrap_or("")
+            };
             ARAB_ROWS
                 .iter()
                 .find(|r| r.0 == key)
@@ -169,7 +240,11 @@ pub(super) fn num_locale_nu(locale: &str, nu: &str) -> &'static NumLocale {
 
 pub(super) fn num_locale(tag: &str) -> &'static NumLocale {
     let lang = tag.split('-').next().unwrap_or("en");
-    let tag = if arab_digits(tag) { "ar-arab" } else { data_key(tag).unwrap_or(tag) };
+    let tag = if arab_digits(tag) {
+        "ar-arab"
+    } else {
+        data_key(tag).unwrap_or(tag)
+    };
     NUM_LOCALES
         .iter()
         .find(|l| l.tag == tag)
@@ -245,9 +320,49 @@ fn is_unit(u: &str) -> bool {
     }
 }
 
-/// Currencies whose amounts don't have two fraction digits in ICU (node 22's resolvedOptions for
-/// every Intl.supportedValuesOf('currency'), with CLF and UYW, which it leaves out).
-const CURRENCY_DIGITS: [(&str, u8); 41] = [("AFN", 0), ("ALL", 0), ("BHD", 3), ("BIF", 0), ("CLF", 4), ("CLP", 0), ("COP", 0), ("DJF", 0), ("GNF", 0), ("HUF", 0), ("IDR", 0), ("IQD", 0), ("IRR", 0), ("ISK", 0), ("JOD", 3), ("JPY", 0), ("KMF", 0), ("KPW", 0), ("KRW", 0), ("KWD", 3), ("LAK", 0), ("LBP", 0), ("LYD", 3), ("MGA", 0), ("MMK", 0), ("OMR", 3), ("PKR", 0), ("PYG", 0), ("RWF", 0), ("SLL", 0), ("SOS", 0), ("SYP", 0), ("TND", 3), ("UGX", 0), ("UYW", 4), ("VND", 0), ("VUV", 0), ("XAF", 0), ("XOF", 0), ("XPF", 0), ("YER", 0)];
+const CURRENCY_DIGITS: [(&str, u8); 41] = [
+    ("AFN", 0),
+    ("ALL", 0),
+    ("BHD", 3),
+    ("BIF", 0),
+    ("CLF", 4),
+    ("CLP", 0),
+    ("COP", 0),
+    ("DJF", 0),
+    ("GNF", 0),
+    ("HUF", 0),
+    ("IDR", 0),
+    ("IQD", 0),
+    ("IRR", 0),
+    ("ISK", 0),
+    ("JOD", 3),
+    ("JPY", 0),
+    ("KMF", 0),
+    ("KPW", 0),
+    ("KRW", 0),
+    ("KWD", 3),
+    ("LAK", 0),
+    ("LBP", 0),
+    ("LYD", 3),
+    ("MGA", 0),
+    ("MMK", 0),
+    ("OMR", 3),
+    ("PKR", 0),
+    ("PYG", 0),
+    ("RWF", 0),
+    ("SLL", 0),
+    ("SOS", 0),
+    ("SYP", 0),
+    ("TND", 3),
+    ("UGX", 0),
+    ("UYW", 4),
+    ("VND", 0),
+    ("VUV", 0),
+    ("XAF", 0),
+    ("XOF", 0),
+    ("XPF", 0),
+    ("YER", 0),
+];
 
 fn currency_digits(code: &str) -> u32 {
     if let Some(d) = CURRENCY_DIGITS.iter().find(|c| c.0 == code) {
@@ -290,7 +405,7 @@ pub(super) struct Digits {
     pub max_sd: u32,
     pub kind: &'static str,
     pub priority: &'static str,
-    /// roundingIncrement: rounding by fraction digits goes to multiples of inc units of the last digit.
+
     pub inc: u32,
 }
 
@@ -409,7 +524,7 @@ pub(super) fn digit_options(
         d.min_sd = 1;
         d.max_sd = 2;
         d.kind = "morePrecision";
-        // As node 22: resolvedOptions says auto once trailingZeroDisplay strips.
+
         d.priority = if tzd == "stripIfInteger" {
             "auto"
         } else {
@@ -444,9 +559,12 @@ pub(super) fn digit_options(
     out.later("roundingIncrement", &format!("#{inc}"));
     out.later("roundingMode", mode);
     out.later("roundingPriority", d.priority);
-    // As node 22: resolvedOptions says auto for weeks, which still strip (V8 reads it off the
-    // skeleton, where duration-week's /w is the stripIfInteger stem's).
-    let tzd = if out.get("unit") == Some("week") { "auto" } else { tzd };
+
+    let tzd = if out.get("unit") == Some("week") {
+        "auto"
+    } else {
+        tzd
+    };
     out.later("trailingZeroDisplay", tzd);
     Ok(d)
 }
@@ -491,7 +609,7 @@ pub(super) fn resolve(locale: &str, tags: &[String], raw: &Spec) -> Result<Spec,
         ));
     }
     let ud = raw.choose("unitDisplay", &["short", "narrow", "long"], "short", n)?;
-    // A missing currency or unit is refused before notation is read, as V8 does.
+
     if style == "currency" && currency.is_none() {
         return type_err("Currency code is required with currency style.");
     }
@@ -512,12 +630,10 @@ pub(super) fn resolve(locale: &str, tags: &[String], raw: &Spec) -> Result<Spec,
             };
             out.put("currency", c);
             out.put("currencyDisplay", cd);
-            // As V8: a currency's name has no accounting form.
-            // As node 22: signDisplay never drops the accounting form.
+
             let sd_never = raw.get("signDisplay") == Some("never");
             out.put("currencySign", if sd_never { "standard" } else { cs });
-            // As node 22 (V8 12): the currency's digits whatever the notation (newer V8 drops
-            // them outside standard notation); compact without digit options rounds its own way.
+
             (currency_digits(c), currency_digits(c))
         }
         "unit" => {
@@ -581,7 +697,9 @@ fn same_double(x: &Num, y: &Num) -> bool {
         s.parse::<f64>().ok()
     };
     match (x, y) {
-        (Num::Dec(a), Num::Dec(b)) => a.digits != b.digits && f(a).is_some_and(|v| Some(v) == f(b) && v != 0.0),
+        (Num::Dec(a), Num::Dec(b)) => {
+            a.digits != b.digits && f(a).is_some_and(|v| Some(v) == f(b) && v != 0.0)
+        }
         _ => false,
     }
 }
@@ -648,17 +766,28 @@ pub(super) fn parse_decimal(s: &str) -> Num {
     Num::Dec(d)
 }
 
-/// JS StrWhiteSpaceChar: WhiteSpace and LineTerminator.
 fn js_space(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+    matches!(
+        c,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
 }
 
-/// ToIntlMathematicalValue of a string, as V8 reads it: a StringNumericLiteral (whitespace, 0x/0o/0b
-/// integers, Infinity) whose decimal value stays exact, except that one past the double range is ±∞.
 pub(super) fn parse_intl_string(s: &str) -> Num {
     let t = s.trim_matches(js_space);
     if t.is_empty() {
-        return Num::Dec(Dec { neg: false, digits: Vec::new(), exp: 0 });
+        return Num::Dec(Dec {
+            neg: false,
+            digits: Vec::new(),
+            exp: 0,
+        });
     }
     let b = t.as_bytes();
     if b.len() > 2 && b[0] == b'0' {
@@ -669,10 +798,11 @@ pub(super) fn parse_intl_string(s: &str) -> Num {
             _ => 0,
         };
         if radix != 0 {
-            // Exact integer: decimal digits, least significant first.
             let mut dec: Vec<u8> = Vec::new();
             for c in t[2..].chars() {
-                let Some(v) = c.to_digit(radix) else { return Num::Nan };
+                let Some(v) = c.to_digit(radix) else {
+                    return Num::Nan;
+                };
                 let mut carry = v;
                 for d in dec.iter_mut() {
                     let x = u32::from(*d) * radix + carry;
@@ -685,7 +815,11 @@ pub(super) fn parse_intl_string(s: &str) -> Num {
                 }
             }
             dec.reverse();
-            let mut d = Dec { neg: false, exp: dec.len() as i32, digits: dec };
+            let mut d = Dec {
+                neg: false,
+                exp: dec.len() as i32,
+                digits: dec,
+            };
             d.trim();
             return Num::Dec(d);
         }
@@ -721,14 +855,18 @@ pub(super) fn parse_intl_string(s: &str) -> Num {
         }
     };
     let (ip, fp) = mant.split_once('.').unwrap_or((mant, ""));
-    if (ip.is_empty() && fp.is_empty()) || !ip.bytes().chain(fp.bytes()).all(|c| c.is_ascii_digit()) {
+    if (ip.is_empty() && fp.is_empty()) || !ip.bytes().chain(fp.bytes()).all(|c| c.is_ascii_digit())
+    {
         return Num::Nan;
     }
     let exp = (ip.len() as i64 + e).clamp(-(1 << 30), 1 << 30) as i32;
-    let mut d = Dec { neg, digits: ip.bytes().chain(fp.bytes()).map(|c| c - b'0').collect(), exp };
+    let mut d = Dec {
+        neg,
+        digits: ip.bytes().chain(fp.bytes()).map(|c| c - b'0').collect(),
+        exp,
+    };
     d.trim();
     if !d.is_zero() && d.exp > 300 {
-        // Past the double range, V8 reads ±∞: decide with a correctly rounded parse.
         let mut s = String::from("0.");
         s.extend(d.digits.iter().map(|x| char::from(b'0' + x)));
         s.push_str(&format!("e{}", d.exp));
@@ -819,8 +957,6 @@ fn round_at(d: &Dec, keep: i32, mode: &str) -> Dec {
     r
 }
 
-/// The plural category of r × 10^e, with ICU's exponent operand: CLDR's many for fr, es, pt, it and ca
-/// holds for an exponent outside 0..5, ahead of their other rules.
 fn plural_exp(lang: &str, r: &Rounded, e: i32, exp: i32) -> &'static str {
     if matches!(lang, "fr" | "es" | "pt" | "it" | "ca") && !(0..=5).contains(&exp) {
         return "many";
@@ -855,7 +991,6 @@ pub(super) struct Rounded {
     pub min_int: i32,
 }
 
-/// d × k, for a small k.
 fn mul_small(d: &Dec, k: u32) -> Dec {
     let mut digits = Vec::with_capacity(d.digits.len() + 4);
     let mut carry = 0u32;
@@ -880,12 +1015,11 @@ fn mul_small(d: &Dec, k: u32) -> Dec {
     r
 }
 
-/// d rounded to a multiple of inc × 10^-fd (inc is 1, 2, 5, 10, 20, 25, 50, … 5000).
 fn round_increment_mode(d: &Dec, fd: i32, inc: u32, mode: &str) -> Dec {
     if d.is_zero() {
         return d.clone();
     }
-    // d / inc = d × (10^z / inc) / 10^z, with 10^z / inc an integer for inc = a × 10^k, a in 1, 2, 5, 25.
+
     let mut a = inc;
     let mut k = 0;
     while a.is_multiple_of(10) {
@@ -976,14 +1110,19 @@ fn group(int: &str, loc: &NumLocale, mode: &str) -> Vec<String> {
     groups
 }
 
-/// Locales whose currency amounts use other separators than their numbers (decimal, group).
 const CURRENCY_SEPARATORS: [(&str, &str, &str); 2] = [("de-AT", ",", "."), ("fr-CH", ".", "'")];
 
 fn digits_parts(r: &Rounded, loc: &NumLocale, grouping: &str, out: &mut Parts) {
     digits_parts_sep(r, loc, grouping, None, out);
 }
 
-fn digits_parts_sep(r: &Rounded, loc: &NumLocale, grouping: &str, cur: Option<&str>, out: &mut Parts) {
+fn digits_parts_sep(
+    r: &Rounded,
+    loc: &NumLocale,
+    grouping: &str,
+    cur: Option<&str>,
+    out: &mut Parts,
+) {
     let seps = cur.and_then(|_| CURRENCY_SEPARATORS.iter().find(|c| c.0 == loc.tag));
     let (dec, grp) = seps.map_or((loc.dec, loc.grp), |c| (c.1, c.2));
     let d = &r.dec;
@@ -1018,13 +1157,16 @@ fn digits_parts_sep(r: &Rounded, loc: &NumLocale, grouping: &str, cur: Option<&s
     }
 }
 
-/// ASCII digits in the locale's numbering system.
 fn digits_of(loc: &NumLocale, s: &str) -> String {
     if !is_arab(loc) {
         return s.to_string();
     }
     s.chars()
-        .map(|c| c.to_digit(10).and_then(|d| char::from_u32(0x660 + d)).unwrap_or(c))
+        .map(|c| {
+            c.to_digit(10)
+                .and_then(|d| char::from_u32(0x660 + d))
+                .unwrap_or(c)
+        })
         .collect()
 }
 
@@ -1032,7 +1174,7 @@ pub(super) fn plural_of(lang: &str, r: &Rounded, ordinal: bool) -> &'static str 
     let d = &r.dec;
     let visible = (d.digits.len() as i32 - d.exp).max(r.min_frac).max(0) as u32;
     let mut int: u64 = 0;
-    // As ICU's operand i: the integer's lowest 18 digits.
+
     for i in (d.exp - 18).max(0)..d.exp.max(0) {
         int = int * 10 + u64::from(d.digits.get(i as usize).copied().unwrap_or(0));
     }
@@ -1046,13 +1188,15 @@ pub(super) fn plural_of(lang: &str, r: &Rounded, ordinal: bool) -> &'static str 
         };
         fraction = fraction * 10 + u64::from(c);
     }
-    // ICU evaluates the rules on doubles: past 2^53 i loses its low digits.
+
     let int = int as f64 as u64;
     let n: f64 = if d.digits.is_empty() {
         0.0
     } else {
         let ds: String = d.digits.iter().map(|g| (b'0' + g) as char).collect();
-        format!("{ds}e{}", d.exp - d.digits.len() as i32).parse().unwrap_or(0.0)
+        format!("{ds}e{}", d.exp - d.digits.len() as i32)
+            .parse()
+            .unwrap_or(0.0)
     };
     plural_en_like(lang, int, visible, fraction, n, ordinal)
 }
@@ -1121,7 +1265,7 @@ fn affix_parts(
                 if sign.is_some() && !mark.is_empty() {
                     out.push("literal", mark);
                 }
-                // A mark on both sides (arabext's LRM-wrapped minus) closes after the sign too.
+
                 let (minus, after) = match minus.char_indices().nth(1) {
                     Some((i, _)) => (&minus[..i], &minus[i..]),
                     None => (minus, ""),
@@ -1146,7 +1290,6 @@ fn affix_parts(
             '\u{a4}' => {
                 flush(&mut lit, out);
                 if let Some((ty, s)) = sym {
-                    // ICU's currency spacing: only next to a digit (not NaN or ∞).
                     let text = body.text();
                     let next_digit = chars.get(i + 1) == Some(&'#')
                         && text.chars().next().is_some_and(|c| c.is_numeric());
@@ -1182,8 +1325,6 @@ pub(super) fn format(spec: &Spec, x: Num) -> Formatted {
     format_full(spec, x, false, None).0
 }
 
-/// x formatted, with the approximately sign at the sign's place when approx, and the plural
-/// category of a unit or currency name taken from plural when given; with x's own category.
 fn format_full(
     spec: &Spec,
     x: Num,
@@ -1200,22 +1341,38 @@ fn format_full(
         }
     }
     let items = &mut f.parts.items;
-    let first_num = items.iter().position(|p| matches!(p.0, "integer" | "nan" | "infinity"));
-    let sign_at = items.iter().position(|p| matches!(p.0, "minusSign" | "plusSign" | "approximatelySign"));
-    // sw's compact currency patterns put the sign next to the number (₩ -1M)
-    let sw_cur = spec.get("locale").is_some_and(|l| l.split('-').next() == Some("sw"))
+    let first_num = items
+        .iter()
+        .position(|p| matches!(p.0, "integer" | "nan" | "infinity"));
+    let sign_at = items
+        .iter()
+        .position(|p| matches!(p.0, "minusSign" | "plusSign" | "approximatelySign"));
+
+    let sw_cur = spec
+        .get("locale")
+        .is_some_and(|l| l.split('-').next() == Some("sw"))
         && spec.get("style") == Some("currency")
         && items.iter().any(|p| p.0 == "compact")
-        // except its millions and trillions in the other plural form (-₩ 1.2M, ₩ -1M)
-        && !(items.iter().any(|p| p.0 == "compact" && matches!(p.1.as_str(), "M" | "T"))
-            && (items.iter().any(|p| p.0 == "fraction") || items.iter().filter(|p| p.0 == "integer").map(|p| p.1.as_str()).ne(["1"])));
+        && !(items
+            .iter()
+            .any(|p| p.0 == "compact" && matches!(p.1.as_str(), "M" | "T"))
+            && (items.iter().any(|p| p.0 == "fraction")
+                || items
+                    .iter()
+                    .filter(|p| p.0 == "integer")
+                    .map(|p| p.1.as_str())
+                    .ne(["1"])));
     if let (Some(n), Some(s)) = (first_num, sign_at)
-        && let Some(c) = items.get(s..n).and_then(|r| r.iter().rposition(|p| p.0 == "compact" || (sw_cur && p.0 == "currency")))
+        && let Some(c) = items.get(s..n).and_then(|r| {
+            r.iter()
+                .rposition(|p| p.0 == "compact" || (sw_cur && p.0 == "currency"))
+        })
     {
         {
-            // every sign ahead of the compact prefix follows it, in order
             let c = s + c;
-            let signs: Vec<_> = (s..c).filter(|&j| matches!(items[j].0, "minusSign" | "plusSign" | "approximatelySign")).collect();
+            let signs: Vec<_> = (s..c)
+                .filter(|&j| matches!(items[j].0, "minusSign" | "plusSign" | "approximatelySign"))
+                .collect();
             let moved: Vec<_> = signs.iter().rev().map(|&j| items.remove(j)).collect();
             let at = n - moved.len();
             for sg in moved {
@@ -1223,22 +1380,31 @@ fn format_full(
             }
         }
     }
-    // fa's compact symbol is spaced only for a compacted or negative number, or by ICU's currency
-    // spacing (a symbol ending in a letter before a digit: $MX ۰)
-    let fa_ext = spec.get("locale").is_some_and(|l| l.split('-').next() == Some("fa") && !l.split('-').any(|s| s == "AF")) && nu == "arabext";
+
+    let fa_ext = spec
+        .get("locale")
+        .is_some_and(|l| l.split('-').next() == Some("fa") && !l.split('-').any(|s| s == "AF"))
+        && nu == "arabext";
     let bare = spec.get("notation") == Some("compact")
         && spec.get("currencySign") != Some("accounting")
         && !items.iter().any(|p| p.0 == "compact");
     if fa_ext
         && bare
         && let Some(c) = items.iter().position(|p| p.0 == "currency")
-        && items.get(c + 1).is_some_and(|p| p.0 == "literal" && p.1 == "\u{a0}")
-        && !(items[c].1.chars().last().is_some_and(char::is_alphabetic) && items.get(c + 2).is_some_and(|p| p.0 == "integer"))
+        && items
+            .get(c + 1)
+            .is_some_and(|p| p.0 == "literal" && p.1 == "\u{a0}")
+        && !(items[c].1.chars().last().is_some_and(char::is_alphabetic)
+            && items.get(c + 2).is_some_and(|p| p.0 == "integer"))
     {
         items.remove(c + 1);
     }
-    if spec.get("locale").is_some_and(|l| l.split('-').next() == Some("he"))
-        && let Some(c) = items.iter().position(|p| p.0 == "currency" && p.1 == "CN\u{a5}")
+    if spec
+        .get("locale")
+        .is_some_and(|l| l.split('-').next() == Some("he"))
+        && let Some(c) = items
+            .iter()
+            .position(|p| p.0 == "currency" && p.1 == "CN\u{a5}")
     {
         {
             if c > 0 && items[c - 1].0 == "literal" {
@@ -1250,16 +1416,25 @@ fn format_full(
             items.insert(c + 1, ("literal", "\u{200e}".to_string()));
         }
     }
-    // Han digits aren't decimal digits to ICU's currency spacing, so no space joins them to a code.
-    // (A space the locale's own pattern has, as de's "# ¤", stays.)
-    let loc = num_locale_nu(super::numsys::base_locale(spec.get("locale").unwrap_or("en-US")), nu);
-    let own_space = [loc.cur, loc.neg_cur, loc.acct].iter().any(|p| p.contains("\u{a0}\u{a4}") || p.contains("\u{a4}\u{a0}"));
+
+    let loc = num_locale_nu(
+        super::numsys::base_locale(spec.get("locale").unwrap_or("en-US")),
+        nu,
+    );
+    let own_space = [loc.cur, loc.neg_cur, loc.acct]
+        .iter()
+        .any(|p| p.contains("\u{a0}\u{a4}") || p.contains("\u{a4}\u{a0}"));
     if nu == "hanidec" && !own_space {
         let items = &mut f.parts.items;
         let mut i = 1;
         while i + 1 < items.len() {
-            let pair = |a: &str, b: &str| (a == "currency" && b == "integer") || (a == "integer" && b == "currency");
-            if items[i].0 == "literal" && items[i].1 == "\u{a0}" && pair(items[i - 1].0, items[i + 1].0) {
+            let pair = |a: &str, b: &str| {
+                (a == "currency" && b == "integer") || (a == "integer" && b == "currency")
+            };
+            if items[i].0 == "literal"
+                && items[i].1 == "\u{a0}"
+                && pair(items[i - 1].0, items[i + 1].0)
+            {
                 items.remove(i);
             } else {
                 i += 1;
@@ -1279,32 +1454,44 @@ fn format_full_latn(
     let nu = spec.get("numberingSystem").unwrap_or("latn");
     let lang = locale.split('-').next().unwrap_or("en");
     let style = spec.get("style").unwrap_or("decimal");
-    // en-IN's accounting pattern groups in threes ($100,000.00), its others (and names) as Indian.
+
     let loc = if locale.starts_with("en-IN")
         && style == "currency"
         && spec.get("currencySign") == Some("accounting")
         && spec.get("currencyDisplay") != Some("name")
     {
         num_locale_nu("en", nu)
-    } else if lang == "ta" && style == "currency" && spec.get("currencySign") == Some("accounting") && spec.get("currencyDisplay") != Some("name") {
+    } else if lang == "ta"
+        && style == "currency"
+        && spec.get("currencySign") == Some("accounting")
+        && spec.get("currencyDisplay") != Some("name")
+    {
         &TA_ACCT
     } else if lang == "bn"
         && spec.get("notation").unwrap_or("standard") == "standard"
-        && (style == "percent" || (style == "unit" && spec.get("unit").is_some_and(|u| u == "percent" || u.starts_with("percent-per-")) && spec.get("unitDisplay") != Some("long")))
+        && (style == "percent"
+            || (style == "unit"
+                && spec
+                    .get("unit")
+                    .is_some_and(|u| u == "percent" || u.starts_with("percent-per-"))
+                && spec.get("unitDisplay") != Some("long")))
     {
         &BN_PERCENT
     } else {
         num_locale_nu(locale, nu)
     };
     let notation = spec.get("notation").unwrap_or("standard");
-    // fa in its own digits spaces the symbol in accounting and compact patterns (‎$ ۱)
-    let loc = if loc.tag == "fa-arabext" && style == "currency" && (notation == "compact" || spec.get("currencySign") == Some("accounting")) {
+
+    let loc = if loc.tag == "fa-arabext"
+        && style == "currency"
+        && (notation == "compact" || spec.get("currencySign") == Some("accounting"))
+    {
         &FA_ARABEXT_SPACED
     } else {
         loc
     };
     let grouping = spec.get("useGrouping").unwrap_or("auto");
-    // ICU groups compact numbers as min2 under auto.
+
     let grouping = if notation == "compact" && grouping == "auto" {
         "min2"
     } else {
@@ -1374,7 +1561,21 @@ fn format_full_latn(
                     zero = r.dec.is_zero();
                     plural = plural_exp(lang, &r, e, e);
                     digits_parts(&r, loc, grouping, &mut body);
-                    body.push("exponentSeparator", if loc.tag == "ar-arab" { "\u{623}\u{633}" } else if loc.tag == "arab" { "\u{627}\u{633}" } else if loc.tag == "arabext" || loc.tag == "fa-arabext" || loc.tag == "fa-AF-arabext" { "\u{d7}\u{6f1}\u{6f0}^" } else { exp_sep(lang) });
+                    body.push(
+                        "exponentSeparator",
+                        if loc.tag == "ar-arab" {
+                            "\u{623}\u{633}"
+                        } else if loc.tag == "arab" {
+                            "\u{627}\u{633}"
+                        } else if loc.tag == "arabext"
+                            || loc.tag == "fa-arabext"
+                            || loc.tag == "fa-AF-arabext"
+                        {
+                            "\u{d7}\u{6f1}\u{6f0}^"
+                        } else {
+                            exp_sep(lang)
+                        },
+                    );
                     if e < 0 {
                         let (mark, minus) = sign_mark(loc);
                         if !mark.is_empty() {
@@ -1382,18 +1583,16 @@ fn format_full_latn(
                         }
                         body.push("exponentMinusSign", minus);
                     }
-                    body.push("exponentInteger", &digits_of(loc, &e.unsigned_abs().to_string()));
+                    body.push(
+                        "exponentInteger",
+                        &digits_of(loc, &e.unsigned_abs().to_string()),
+                    );
                 }
                 "compact" => {
-                    // ICU has no long compact form for a currency's symbol or code.
                     let long = spec.get("compactDisplay") == Some("long")
                         && (style != "currency" || spec.get("currencyDisplay") == Some("name"));
-                    let tl = table_key(locale, "compact", |k| COMPACT_PATTERNS.iter().any(|t| t.0 == k));
-                    let row = |mag: i32| {
-                        COMPACT_PATTERNS
-                            .iter()
-                            .find(|t| t.0 == tl && t.1 == long && i32::from(t.2) == mag.min(20))
-                    };
+                    let tl = table_key(locale, "compact", numdata::has_compact_locale);
+                    let row = |mag: i32| numdata::compact_pattern(tl, long, mag.min(20) as u8);
                     let mut mag = if d.is_zero() { 0 } else { d.exp - 1 };
                     let mut r;
                     let mut pat;
@@ -1404,7 +1603,7 @@ fn format_full_latn(
                         if mag >= 3
                             && let Some(t) = row(mag)
                         {
-                            m.exp -= i32::from(t.3);
+                            m.exp -= i32::from(t.0);
                             pat = Some(t);
                         }
                         r = round(&m, &g, mode, strip);
@@ -1421,9 +1620,6 @@ fn format_full_latn(
                         break;
                     }
                     zero = r.dec.is_zero();
-                    // ICU picks the compact pattern by the shown number's category, and a
-                    // unit's or currency's name by the whole value's, rounded as the unscaled
-                    // value would be (pl 1,2 mln funty for 1200001.6, funtów for 1200001.4).
                     let shown = plural_of(lang, &r, false);
                     plural = if scale > 0 {
                         plural_of(lang, &round(&d, &g, mode, strip), false)
@@ -1432,14 +1628,11 @@ fn format_full_latn(
                     };
                     if let Some(t) = pat {
                         let exactly_one = r.dec.digits == [1] && r.dec.exp == 1 && !d.neg;
-                        compact_affix = Some(
-                            if exactly_one && !t.5.is_empty() {
-                                t.5.get()
-                            } else {
-                                plural_pick(&t.4, shown)
-                            }
-                            .to_string(),
-                        );
+                        compact_affix = Some(if exactly_one && !t.2.is_empty() {
+                            t.2.get()
+                        } else {
+                            plural_pick(&t.1, shown)
+                        });
                     }
                     digits_parts(&r, loc, grouping, &mut body);
                 }
@@ -1447,7 +1640,8 @@ fn format_full_latn(
                     let r = round(&d, &g, mode, strip);
                     zero = r.dec.is_zero();
                     plural = plural_of(lang, &r, false);
-                    let cur = (style == "currency" && spec.get("currencyDisplay") != Some("name")).then_some("");
+                    let cur = (style == "currency" && spec.get("currencyDisplay") != Some("name"))
+                        .then_some("");
                     digits_parts_sep(&r, loc, grouping, cur, &mut body);
                 }
             }
@@ -1457,14 +1651,14 @@ fn format_full_latn(
     if let Some(p) = compact_affix {
         let (pre, post) = match p.split_once("{0}") {
             Some((a, b)) => (a, b),
-            // a pattern without the number (fr mille)
+
             None => {
                 body = Parts::default();
                 ("", p.as_str())
             }
         };
         let mut nb = Parts::default();
-        // Spaces and bidi marks (he's RLM) around the compact text are literals.
+
         let lit = |c: char| c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}');
         let affix = |nb: &mut Parts, s: &str| {
             let core = s.trim_matches(lit);
@@ -1489,26 +1683,29 @@ fn format_full_latn(
         affix(&mut nb, post);
         body = nb;
     }
-    // NaN is unsigned, but signDisplay always gives it a plus sign.
+
     let sign = if x_is_nan(&body) {
         if sd == "always" { Some(false) } else { None }
     } else {
         sign_of(sd, neg, zero)
     };
-    let ap = if approx && (loc.tag == "arab" || loc.tag == "arabext") {
-        Some("~")
+    let ap_owned = if approx && (loc.tag == "arab" || loc.tag == "arabext") {
+        Some(String::from("~"))
     } else if approx {
-        find_row(RANGES, locale, |r, k| r.0 == k)
-            .or(RANGES.first())
-            .map(|r| r.2.get())
+        Some(
+            find_by_locale(locale, numdata::range_row)
+                .map_or_else(numdata::first_range_approx, |r| r.1)
+                .get(),
+        )
     } else {
         None
     };
+    let ap = ap_owned.as_deref();
     let signed = sign.is_some() || ap.is_some();
     let own_plural = plural;
     let plural = plural_of_range.unwrap_or(plural);
     let mut out = Parts::default();
-    // ICU lays out a compact percent unit as a compact percent (tr %-0,001, ar 1.2 ألف٪).
+
     let layout = if style == "unit"
         && spec.get("unit") == Some("percent")
         && notation == "compact"
@@ -1524,16 +1721,10 @@ fn format_full_latn(
             let cd = spec.get("currencyDisplay").unwrap_or("symbol");
             let entry = CURRENCIES.iter().find(|c| c.code == code);
             if cd == "name" {
-                let row = find_row(CURRENCY_NAMES, locale, |(l, c, _), k| *l == k && *c == code)
-                    .or_else(|| {
-                        CURRENCY_NAMES
-                            .iter()
-                            .find(|(l, c, _)| *l == "en" && *c == code)
-                    });
-                let pattern = row.map_or_else(
-                    || format!("{{0}} {code}"),
-                    |r| plural_pick(&r.2, plural).to_string(),
-                );
+                let row = find_by_locale(locale, |k| numdata::currency_name(k, code))
+                    .or_else(|| numdata::currency_name("en", code));
+                let pattern =
+                    row.map_or_else(|| format!("{{0}} {code}"), |r| plural_pick(&r, plural));
                 let mut num = Parts::default();
                 affix_parts(
                     if signed { "-#" } else { "#" },
@@ -1547,37 +1738,35 @@ fn format_full_latn(
                 wrap_pattern(&pattern, &num, "currency", &mut out);
                 return (Formatted { parts: out }, own_plural);
             }
-            let by_lang = find_row(CURRENCY_SYMBOLS_L, locale, |(l, c, _, _), k| *l == k && *c == code)
-                .or_else(|| {
-                    CURRENCY_SYMBOLS_L
-                        .iter()
-                        .find(|(l, c, _, _)| *l == "en" && *c == code)
-                });
-            let sym: &str = match cd {
-                "code" => code,
+            let by_lang = find_by_locale(locale, |k| numdata::currency_symbol(k, code))
+                .or_else(|| numdata::currency_symbol("en", code));
+            let sym_owned: String = match cd {
+                "code" => code.to_string(),
                 "narrowSymbol" => by_lang
-                    .map(|t| t.3.get())
-                    .or(entry.map(|c| c.narrow))
-                    .unwrap_or(code),
+                    .map(|t| t.1.get())
+                    .or_else(|| entry.map(|c| c.narrow.to_string()))
+                    .unwrap_or_else(|| code.to_string()),
                 _ => CURRENCY_SYMBOLS
                     .iter()
                     .find(|(l, c, _)| *c == code && *l == locale && l.contains('-'))
-                    .map(|t| t.2)
-                    .or(by_lang.map(|t| t.2.get()))
-                    .or(entry.map(|c| c.symbol))
-                    .unwrap_or(code),
+                    .map(|t| t.2.to_string())
+                    .or_else(|| by_lang.map(|t| t.0.get()))
+                    .or_else(|| entry.map(|c| c.symbol.to_string()))
+                    .unwrap_or_else(|| code.to_string()),
             };
+            let sym: &str = sym_owned.as_str();
             let acct = spec.get("currencySign") == Some("accounting");
             let pat = match sign {
-                // ICU's compact patterns have no accounting form, and sign them ahead of
-                // everything (nl -US$ 1,2K, where its own negative pattern is US$ -1,2).
                 _ if compacted && signed => with_sign(loc.cur),
                 Some(true) if acct => loc.acct.to_string(),
-                // An accounting pattern in parentheses has its own positive form (ar ؜5₩), which
-                // a plus sign leads (en +€1.00, nl +€ 1,00).
+
                 None | Some(false) if acct && !compacted && loc.acct.starts_with('(') => {
                     let pos = &loc.acct[1..loc.acct.len() - 1];
-                    if sign.is_some() { format!("-{pos}") } else { pos.to_string() }
+                    if sign.is_some() {
+                        format!("-{pos}")
+                    } else {
+                        pos.to_string()
+                    }
                 }
                 None if !signed => loc.cur.to_string(),
                 _ => loc.neg_cur.to_string(),
@@ -1601,28 +1790,30 @@ fn format_full_latn(
         }
         "percent" => {
             let pat = if notation == "compact" {
-                // ICU signs a compact percent next to its number (tr %-50), and ar's has
-                // neither its marks nor its own sign (0٪).
                 let p = if lang == "ar" { "#\u{66a}" } else { loc.pct };
-                if signed { p.replacen('#', "-#", 1) } else { p.to_string() }
+                if signed {
+                    p.replacen('#', "-#", 1)
+                } else {
+                    p.to_string()
+                }
             } else if signed {
                 with_sign(loc.neg_pct)
             } else {
                 loc.pct.to_string()
             };
             affix_parts(&pat, sign, ap, &body, None, loc, &mut out);
-            // ICU marks a compact percent's sign as a unit.
-            // ICU marks a compact percent's sign as a unit, spaced its own way.
+
             if notation == "compact" {
-                let gap = find_row(COMPACT_PERCENT_GAP, locale, |r, k| r.0 == k).map(|r| r.1.get());
+                let gap = find_by_locale(locale, numdata::compact_percent_gap).map(S::get);
                 for i in 0..out.items.len() {
                     if out.items[i].0 == "percentSign" {
                         out.items[i].0 = "unit";
-                        let spaced = i > 0 && out.items[i - 1].0 == "literal" && out.items[i - 1].1.trim().is_empty();
+                        let spaced = i > 0
+                            && out.items[i - 1].0 == "literal"
+                            && out.items[i - 1].1.trim().is_empty();
                         match lang {
                             "da" => out.items[i].1 = "pct.".to_string(),
                             "sw" => {
-                                // sw puts its word for percent ahead of the number (asilimia elfu 1.2)
                                 out.items.remove(i);
                                 if spaced {
                                     out.items.remove(i - 1);
@@ -1633,14 +1824,15 @@ fn format_full_latn(
                             }
                             _ => {}
                         }
-                        match gap {
+                        match gap.as_deref() {
                             Some("") if spaced => {
                                 out.items.remove(i - 1);
                                 break;
                             }
                             Some(gap) if spaced => out.items[i - 1].1 = gap.to_string(),
-                            // es-MX spaces it though its percent pattern doesn't (0 %).
-                            Some(gap) if !gap.is_empty() && i > 0 && out.items[i - 1].0 != "literal" => {
+                            Some(gap)
+                                if !gap.is_empty() && i > 0 && out.items[i - 1].0 != "literal" =>
+                            {
                                 out.items.insert(i, ("literal", gap.to_string()));
                                 break;
                             }
@@ -1659,8 +1851,12 @@ fn format_full_latn(
             };
             let pattern = unit_pattern(locale, unit, disp, plural);
             let mut num = Parts::default();
-            // ICU signs a percent unit ahead of its sign (tr -%5), as the percent style.
-            let lead = signed && (unit == "percent" || unit.starts_with("percent-per-")) && disp != 1 && notation != "compact" && !pattern.starts_with("{0}");
+
+            let lead = signed
+                && (unit == "percent" || unit.starts_with("percent-per-"))
+                && disp != 1
+                && notation != "compact"
+                && !pattern.starts_with("{0}");
             if lead {
                 affix_parts("-", sign, ap, &body, None, loc, &mut out);
             }
@@ -1674,9 +1870,9 @@ fn format_full_latn(
                 &mut num,
             );
             wrap_pattern(&pattern, &num, "unit", &mut out);
-            // A compact percent unit is spaced as a compact percent.
+
             if notation == "compact"
-                && let Some(gap) = find_row(COMPACT_PERCENT_GAP, locale, |r, k| r.0 == k).map(|r| r.1)
+                && let Some(gap) = find_by_locale(locale, numdata::compact_percent_gap).map(S::get)
             {
                 for i in 1..out.items.len() {
                     if out.items[i].0 == "unit"
@@ -1684,7 +1880,7 @@ fn format_full_latn(
                         && out.items[i - 1].0 == "literal"
                         && out.items[i - 1].1.trim().is_empty()
                     {
-                        out.items[i - 1].1 = gap.to_string();
+                        out.items[i - 1].1 = gap.clone();
                     }
                 }
             }
@@ -1704,9 +1900,6 @@ fn format_full_latn(
     (Formatted { parts: out }, own_plural)
 }
 
-/// A formatted number split as ICU's range formatter sees it: the outer modifier (a unit's or
-/// currency name's text), the middle one (sign, symbol, percent sign, compact suffix) on each
-/// side of the number, and the number itself with its exponent (the inner modifier).
 struct Layers {
     outer_pre: Vec<(&'static str, String)>,
     middle_pre: Vec<(&'static str, String)>,
@@ -1772,8 +1965,6 @@ fn text_of(v: &[(&'static str, String)]) -> String {
     v.iter().map(|(_, s)| s.as_str()).collect()
 }
 
-/// The length ICU's range formatter sees of a middle modifier: a space ICU's currency spacing
-/// put next to the symbol (ja 元 1.00) is not in it, but one in the pattern (de 1,00 €) is.
 fn middle_len(m: &str, style: &str, loc: &NumLocale) -> usize {
     let n = m.chars().count();
     if style == "currency" && !loc.cur.contains(|c: char| c.is_whitespace()) {
@@ -1782,23 +1973,17 @@ fn middle_len(m: &str, style: &str, loc: &NumLocale) -> usize {
     n
 }
 
-/// The plural category of a range whose ends have categories a and b.
 pub(super) fn plural_range(lang: &str, a: &str, b: &'static str) -> &'static str {
-    PLURAL_RANGES
-        .iter()
-        .find(|r| r.0 == lang && r.1 == a && r.2 == b)
-        .map_or(b, |r| r.3.get())
+    numdata::plural_range(lang, a, b).unwrap_or(b)
 }
 
-/// formatRange's parts, as (type, value, source), the way ICU's range formatter with its
-/// default collapse (auto) and identity fallback (approximately) makes them.
 pub(super) fn format_range(
     spec: &Spec,
     x: Num,
     y: Num,
 ) -> Vec<(&'static str, String, &'static str)> {
     let mut out = format_range_parts(spec, x, y);
-    // As V8: a range in a locale whose own digits the option replaced with latn keeps its own.
+
     if let Some(nu) = spec.get("@rnu") {
         for (t, v, _) in out.iter_mut() {
             if matches!(*t, "integer" | "fraction") {
@@ -1809,17 +1994,12 @@ pub(super) fn format_range(
     out
 }
 
-fn format_range_parts(
-    spec: &Spec,
-    x: Num,
-    y: Num,
-) -> Vec<(&'static str, String, &'static str)> {
+fn format_range_parts(spec: &Spec, x: Num, y: Num) -> Vec<(&'static str, String, &'static str)> {
     let locale = super::numsys::base_locale(spec.get("locale").unwrap_or("en-US"));
     let nu = spec.get("numberingSystem").unwrap_or("latn");
     let lang = locale.split('-').next().unwrap_or("en");
     let style = spec.get("style").unwrap_or("decimal");
-    // A unit's or currency name's text is ICU's outer modifier; so is a compact percent's sign,
-    // but a percent unit's is a middle one.
+
     let has_outer = (style == "unit"
         && (!spec.get("unit").unwrap_or("").starts_with("percent")
             || spec.get("unitDisplay") == Some("long")))
@@ -1828,8 +2008,7 @@ fn format_range_parts(
             && spec.get("notation") == Some("compact"));
     let (a, pa) = format_full(spec, x.clone(), false, None);
     let (b, pb) = format_full(spec, y.clone(), false, None);
-    // As V8: two values that are the same double are one value (approximately) even when
-    // their exact decimals differ.
+
     if a.parts.text() == b.parts.text() || same_double(&x, &y) {
         let (p, _) = format_full(spec, x, true, None);
         return p
@@ -1839,24 +2018,32 @@ fn format_range_parts(
             .map(|(t, v)| (t, v, "shared"))
             .collect();
     }
-    // A plural form without the number (he מעלה אחת) shows the number in a range, as other's.
+
     let numbered = |f: Formatted, v: &Num| {
-        if f.parts.items.iter().any(|p| matches!(p.0, "integer" | "nan" | "infinity")) {
+        if f.parts
+            .items
+            .iter()
+            .any(|p| matches!(p.0, "integer" | "nan" | "infinity"))
+        {
             f
         } else {
             format_full(spec, v.clone(), false, Some("other")).0
         }
     };
     let (a, b) = (numbered(a, &x), numbered(b, &y));
-    // A start whose plural form leads with its unit (he one: kB‏‎+0.9) takes the end's layout.
+
     let lead_unit = |f: &Formatted| f.parts.items.first().is_some_and(|p| p.0 == "unit");
-    let a = if lead_unit(&a) && !lead_unit(&b) { format_full(spec, x.clone(), false, Some("other")).0 } else { a };
-    let lang_r = if RANGES.iter().any(|r| r.0 == lang) {
+    let a = if lead_unit(&a) && !lead_unit(&b) {
+        format_full(spec, x.clone(), false, Some("other")).0
+    } else {
+        a
+    };
+    let lang_r = if numdata::has_range_locale(lang) {
         lang
     } else {
         "en"
     };
-    let range_row = find_row(RANGES, locale, |r, k| r.0 == k).filter(|_| lang_r == lang);
+    let range_row = find_by_locale(locale, numdata::range_row).filter(|_| lang_r == lang);
     let pl = plural_range(lang_r, pa, pb);
     let (bo, _) = format_full(spec, y, false, Some(pl));
     let (l1, l2, lo) = (
@@ -1864,18 +2051,15 @@ fn format_range_parts(
         layers(&b.parts, has_outer),
         layers(&bo.parts, has_outer),
     );
-    // Outer modifiers name the same unit or currency, so they always collapse (with the
-    // range's plural); the middle one collapses when it is the same and longer than one
-    // character; the inner one never does.
+
     let m1 = text_of(&l1.middle_pre) + &text_of(&l1.middle_post);
     let collapse_middle = text_of(&l1.middle_pre) == text_of(&l2.middle_pre)
         && text_of(&l1.middle_post) == text_of(&l2.middle_post)
         && middle_len(&m1, style, num_locale_nu(locale, nu)) > 1;
     let repeat = l1.inner_len > 0 || (!collapse_middle && !m1.is_empty());
     let mut sep = range_row
-        .or_else(|| RANGES.iter().find(|r| r.0 == "en"))
-        .map_or("–", |r| r.1.get())
-        .to_string();
+        .or_else(|| numdata::range_row("en"))
+        .map_or_else(|| String::from("–"), |r| r.0.get());
     if repeat {
         if !sep.starts_with(char::is_whitespace) {
             sep.insert(0, ' ');
@@ -1893,11 +2077,14 @@ fn format_range_parts(
         }
     };
     put(&lo.outer_pre, "shared", &mut out);
-    // the outer text's trailing bidi marks are the start's (he B‏‎-5 – 2.5)
-    if let (Some(last), Some(("literal", m))) = (out.last_mut(), l1.outer_pre.last().map(|p| (p.0, p.1.as_str())))
-        && last.0 == "literal"
+
+    if let (Some(last), Some(("literal", m))) = (
+        out.last_mut(),
+        l1.outer_pre.last().map(|p| (p.0, p.1.as_str())),
+    ) && last.0 == "literal"
         && l1.outer_pre.len() == lo.outer_pre.len()
-        && m.chars().all(|c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}'))
+        && m.chars()
+            .all(|c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}'))
     {
         last.1 = m.to_string();
     }
@@ -1907,9 +2094,14 @@ fn format_range_parts(
     for (l, src) in [(&l1, "startRange"), (&l2, "endRange")] {
         let mut pre = &l.middle_pre[..];
         if src == "endRange" {
-            // ICU's end span starts after a leading right-to-left mark (ar 3.00 € – ‏5.00 €).
             let mut s = sep.clone();
-            if !collapse_middle && let Some((("literal", m), rest)) = pre.split_first().map(|(a, r)| ((a.0, a.1.as_str()), r)) && !m.is_empty() && m.chars().all(|c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}')) {
+            if !collapse_middle
+                && let Some((("literal", m), rest)) =
+                    pre.split_first().map(|(a, r)| ((a.0, a.1.as_str()), r))
+                && !m.is_empty()
+                && m.chars()
+                    .all(|c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}'))
+            {
                 s.push_str(m);
                 pre = rest;
             }
@@ -1920,11 +2112,11 @@ fn format_range_parts(
         }
         put(&l.number, src, &mut out);
         if !collapse_middle {
-            // ...and the start's ends before a trailing bidi mark (ar 5‎%‎ – 2.5‎%‎), which
-            // joins the separator.
             let post = &l.middle_post[..];
             match post.split_last() {
-                Some((("literal", m), rest)) if src == "startRange" && matches!(m.as_str(), "\u{200e}" | "\u{61c}") => {
+                Some((("literal", m), rest))
+                    if src == "startRange" && matches!(m.as_str(), "\u{200e}" | "\u{61c}") =>
+                {
                     put(rest, src, &mut out);
                     sep.insert_str(0, m);
                 }
@@ -1936,13 +2128,15 @@ fn format_range_parts(
         put(&l1.middle_post, "shared", &mut out);
     }
     put(&lo.outer_post, "shared", &mut out);
-    // A collapsed currency whose spacing ICU inserts (es-MX EUR 3.00-5.00) leaves its spans one
-    // character early, as node reports them: a part belongs to a span it lies wholly in.
+
     let loc = num_locale_nu(locale, nu);
     if collapse_middle
         && style == "currency"
         && loc.cur.contains("\u{a4}#")
-        && l1.middle_pre.last().is_some_and(|(t, v)| *t == "literal" && v == "\u{a0}")
+        && l1
+            .middle_pre
+            .last()
+            .is_some_and(|(t, v)| *t == "literal" && v == "\u{a0}")
     {
         let mut spans: [(usize, usize); 2] = [(usize::MAX, 0); 2];
         let mut at = 0;
@@ -1980,16 +2174,16 @@ fn x_is_nan(p: &Parts) -> bool {
 
 const PLURALS: [&str; 6] = ["zero", "one", "two", "few", "many", "other"];
 
-/// A generated row's form for a plural category ("" in a row means the same as other).
-fn plural_pick(row: &[S; 6], plural: &str) -> &'static str {
+fn plural_pick(row: &[S; 6], plural: &str) -> String {
     let i = PLURALS.iter().position(|p| *p == plural).unwrap_or(5);
-    if row[i].is_empty() { row[5].get() } else { row[i].get() }
+    if row[i].is_empty() {
+        row[5].get()
+    } else {
+        row[i].get()
+    }
 }
 
-/// Splits a "{0}" pattern around the formatted number: the text around it is a part of type
-/// `ty` with its outer spaces as literals.
 fn wrap_pattern(pattern: &str, num: &Parts, ty: &'static str, out: &mut Parts) {
-    // ar names one and two without the number (متر, متران).
     let numberless = !pattern.contains("{0}");
     let (pre, post) = pattern.split_once("{0}").unwrap_or(("", pattern));
     for (s, is_pre) in [(pre, true), (post, false)] {
@@ -1999,7 +2193,7 @@ fn wrap_pattern(pattern: &str, num: &Parts, ty: &'static str, out: &mut Parts) {
         if s.is_empty() {
             continue;
         }
-        // ICU gives the spaces and bidi marks around a unit's text as literals (ar ‎%‎).
+
         let edge = |c: char| c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}');
         let core = s.trim_matches(edge);
         let ws_l = s.len() - s.trim_start_matches(edge).len();
@@ -2017,46 +2211,42 @@ fn wrap_pattern(pattern: &str, num: &Parts, ty: &'static str, out: &mut Parts) {
 
 fn unit_pattern(locale: &str, unit: &str, disp: usize, plural: &str) -> String {
     let lang = locale.split('-').next().unwrap_or("en");
-    let locale = if UNIT_PATTERNS.iter().any(|r| r.0 == lang) {
+    let locale = if numdata::has_unit_locale(lang) {
         locale
     } else {
         "en"
     };
     let d = disp as u8;
     let simple = |u: &str| {
-        find_row(UNIT_PATTERNS, locale, |r, k| r.0 == k && r.1 == u && r.2 == d)
-            .map(|r| plural_pick(&r.3, plural))
+        find_by_locale(locale, |k| numdata::unit_pattern(k, u, d)).map(|r| plural_pick(&r, plural))
     };
     if let Some(p) = simple(unit) {
-        // ar's Arabic-Indic percent unit has its own sign and mark (٥٪؜).
         if unit == "percent" && arab_digits(locale) {
             return p.replace("\u{200e}%\u{200e}", "\u{66a}\u{61c}");
         }
-        return p.to_string();
+        return p;
     }
-    let ck = table_key(locale, "compound", |k| COMPOUND_PATTERNS.iter().any(|r| r.0 == k));
-    if let Some(r) = COMPOUND_PATTERNS
-        .iter()
-        .find(|r| r.0 == ck && r.1 == unit && r.2 == d)
-    {
-        return plural_pick(&r.3, plural).to_string();
+    let ck = table_key(locale, "compound", numdata::has_compound_locale);
+    if let Some(r) = numdata::compound_pattern(ck, unit, d) {
+        return plural_pick(&r, plural);
     }
     if let Some((a, b)) = unit.split_once("-per-") {
         if a == "percent"
-            && let Some(r) = PERCENT_PER
-                .iter()
-                .find(|r| r.0 == table_key(locale, "percent_per", |k| PERCENT_PER.iter().any(|r| r.0 == k)) && r.1 == d)
+            && let Some(r) = numdata::percent_per(
+                table_key(locale, "percent_per", numdata::has_percent_per_locale),
+                d,
+            )
         {
-            let p = plural_pick(&r.2, plural);
+            let p = plural_pick(&r, plural);
             if arab_digits(locale) {
                 return p.replace("\u{200e}%\u{200e}", "\u{66a}\u{61c}");
             }
-            return p.to_string();
+            return p;
         }
         if let Some(x) = simple(a)
-            && let Some(per) = find_row(PER_PATTERNS, locale, |r, k| r.0 == k && r.1 == b && r.2 == d)
+            && let Some(per) = find_by_locale(locale, |k| numdata::per_pattern(k, b, d))
         {
-            return per.3.replacen("{0}", x, 1);
+            return per.get().replacen("{0}", &x, 1);
         }
     }
     "{0}".to_string()

@@ -17,13 +17,15 @@ pub const PURGE_ZEROES: bool = cfg!(not(target_vendor = "apple"));
 
 #[cold]
 pub fn broken(what: &str) -> ! {
-    let prefix = b"nanocode allocator invariant broken: ";
-    unsafe {
-        libc::write(libc::STDERR_FILENO, prefix.as_ptr().cast(), prefix.len());
-        libc::write(libc::STDERR_FILENO, what.as_ptr().cast(), what.len());
-        libc::write(libc::STDERR_FILENO, b"\n".as_ptr().cast(), 1);
-        libc::abort()
+    for msg in [
+        b"nanocode allocator invariant broken: ".as_slice(),
+        what.as_bytes(),
+        b"
+",
+    ] {
+        unsafe { libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len()) };
     }
+    unsafe { libc::abort() }
 }
 
 #[inline]
@@ -38,10 +40,9 @@ pub fn page_bytes() -> usize {
     if cached != 0 {
         return cached;
     }
-    let read = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let Some(bytes) = usize::try_from(read)
+    let Some(bytes) = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .ok()
-        .filter(|bytes| bytes.is_power_of_two())
+        .filter(|b| b.is_power_of_two())
     else {
         broken("the system page size is a power of two");
     };
@@ -69,8 +70,7 @@ pub unsafe fn map_aligned(bytes: usize, align: usize) -> usize {
     super::stats::mapped(total);
     let start = raw.addr();
     let aligned = (start + align - 1) & !(align - 1);
-    let tail = aligned + bytes;
-    let end = start + total;
+    let (tail, end) = (aligned + bytes, start + total);
     unsafe {
         if aligned > start {
             unmap(start, aligned - start);
@@ -83,8 +83,10 @@ pub unsafe fn map_aligned(bytes: usize, align: usize) -> usize {
 }
 
 pub unsafe fn unmap(address: usize, bytes: usize) {
-    let result = unsafe { libc::munmap(address as *mut c_void, bytes) };
-    check(result == 0, "munmap releases a range this allocator mapped");
+    check(
+        unsafe { libc::munmap(address as *mut c_void, bytes) } == 0,
+        "munmap releases a range this allocator mapped",
+    );
     super::stats::unmapped(bytes);
 }
 
@@ -94,8 +96,7 @@ pub unsafe fn purge(address: usize, bytes: usize) {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub unsafe fn grow_in_place(address: usize, bytes: usize, bytes_new: usize) -> bool {
-    let moved = unsafe { libc::mremap(address as *mut c_void, bytes, bytes_new, 0) };
-    if moved == libc::MAP_FAILED {
+    if unsafe { libc::mremap(address as *mut c_void, bytes, bytes_new, 0) } == libc::MAP_FAILED {
         return false;
     }
     super::stats::mapped(bytes_new - bytes);

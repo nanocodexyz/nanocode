@@ -1,31 +1,15 @@
-use super::numdata::{ENDS, TEXT};
+use super::numdata;
+use alloc::string::String;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct S(pub(super) u16);
 
 impl S {
-    pub(super) fn get(self) -> &'static str {
-        let i = usize::from(self.0);
-        &TEXT[ENDS[i] as usize..ENDS[i + 1] as usize]
+    pub(super) fn get(self) -> String {
+        numdata::text(self.0)
     }
-}
 
-impl PartialEq<&str> for S {
-    fn eq(&self, other: &&str) -> bool {
-        self.get() == *other
-    }
-}
-
-impl PartialEq<str> for S {
-    fn eq(&self, other: &str) -> bool {
-        self.get() == other
-    }
-}
-
-impl core::ops::Deref for S {
-    type Target = str;
-
-    fn deref(&self) -> &'static str {
-        self.get()
+    pub(super) fn is_empty(self) -> bool {
+        self.0 == 0
     }
 }

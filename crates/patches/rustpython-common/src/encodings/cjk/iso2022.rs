@@ -1,18 +1,13 @@
-//! Line-by-line Rust port of PyPy cjkcodecs `_codecs_iso2022.c`.
-
 use super::jp::{
     decode_jisx0213_plane1, decode_jisx0213_plane2, emulate_2000_encode_bmp, encode_jisx0213_code,
-    find_pair_encode, jisx0201_decode, try_map_decode, try_map_encode,
+    find_pair_encode, jisx0201_decode,
 };
-use super::mappings_cn::{
-    GB2312_DECMAP, GB2312_DECMAP_DATA, GBCOMMON_ENCMAP, GBCOMMON_ENCMAP_DATA,
-};
+use super::mappings_cn::{GB2312_DECMAP, GBCOMMON_ENCMAP};
 use super::mappings_jp::{
-    JISX0208_DECMAP, JISX0208_DECMAP_DATA, JISX0212_DECMAP, JISX0212_DECMAP_DATA,
-    JISX0213_BMP_ENCMAP, JISX0213_BMP_ENCMAP_DATA, JISXCOMMON_ENCMAP, JISXCOMMON_ENCMAP_DATA,
-    MULTIC,
+    JISX0208_DECMAP, JISX0212_DECMAP, JISX0213_BMP_ENCMAP, JISXCOMMON_ENCMAP,
 };
-use super::mappings_kr::{CP949_ENCMAP, CP949_ENCMAP_DATA, KSX1001_DECMAP, KSX1001_DECMAP_DATA};
+use super::mappings_kr::{CP949_ENCMAP, KSX1001_DECMAP};
+use super::table::MULTIC;
 use super::{Codec, DecodeOne, EncodeOne};
 
 const ESC: u8 = 0x1b;
@@ -223,60 +218,6 @@ pub(super) fn prepare_encode_state(state: &mut [u8; 8]) {
     }
 }
 
-fn raw_map(index: &[super::mappings_kr::MapIndex; 256], data: &[u16], c: u32) -> Option<u16> {
-    if c > 0xffff {
-        return None;
-    }
-    let page = index[(c >> 8) as usize];
-    let low = c as u8;
-    if !page.present || low < page.bottom || low > page.top {
-        return None;
-    }
-    let value = data[page.offset + usize::from(low - page.bottom)];
-    (value != super::mappings_kr::NOCHAR).then_some(value)
-}
-
-fn raw_map_cn(index: &[super::mappings_cn::MapIndex; 256], data: &[u16], c: u32) -> Option<u16> {
-    if c > 0xffff {
-        return None;
-    }
-    let page = index[(c >> 8) as usize];
-    let low = c as u8;
-    if !page.present || low < page.bottom || low > page.top {
-        return None;
-    }
-    let value = data[page.offset + usize::from(low - page.bottom)];
-    (value != super::mappings_cn::NOCHAR).then_some(value)
-}
-
-fn raw_decode_kr(
-    index: &[super::mappings_kr::MapIndex; 256],
-    data: &[u16],
-    c1: u8,
-    c2: u8,
-) -> Option<u32> {
-    let page = index[c1 as usize];
-    if !page.present || c2 < page.bottom || c2 > page.top {
-        return None;
-    }
-    let value = data[page.offset + usize::from(c2 - page.bottom)];
-    (value != super::mappings_kr::UNIINV).then_some(u32::from(value))
-}
-
-fn raw_decode_cn(
-    index: &[super::mappings_cn::MapIndex; 256],
-    data: &[u16],
-    c1: u8,
-    c2: u8,
-) -> Option<u32> {
-    let page = index[c1 as usize];
-    if !page.present || c2 < page.bottom || c2 > page.top {
-        return None;
-    }
-    let value = data[page.offset + usize::from(c2 - page.bottom)];
-    (value != super::mappings_cn::UNIINV).then_some(u32::from(value))
-}
-
 fn encode_pair_only(
     input: &[u32],
     final_input: bool,
@@ -289,7 +230,7 @@ fn encode_pair_only(
     if config_2000 && emulate_2000_encode_bmp(c).is_err() {
         return Err(EncodeOne::Illegal(1));
     }
-    if try_map_encode(&JISX0213_BMP_ENCMAP, &JISX0213_BMP_ENCMAP_DATA, c) != Some(MULTIC) {
+    if JISX0213_BMP_ENCMAP.encode(c) != Some(MULTIC) {
         return Err(EncodeOne::Illegal(1));
     }
     if input.len() < 2 {
@@ -314,9 +255,7 @@ fn encode_mapping(
 ) -> Result<(u16, usize), EncodeOne> {
     let c = input[0];
     let mapped = match mapping {
-        Mapping::Ksx1001 => {
-            raw_map(&CP949_ENCMAP, &CP949_ENCMAP_DATA, c).filter(|code| code & 0x8000 == 0)
-        }
+        Mapping::Ksx1001 => CP949_ENCMAP.encode(c).filter(|code| code & 0x8000 == 0),
         Mapping::JisX0201R => {
             if c < 0x80 && c != 0x5c && c != 0x7e {
                 Some(c as u16)
@@ -333,11 +272,13 @@ fn encode_mapping(
             if c == 0xff3c {
                 Some(0x2140)
             } else {
-                try_map_encode(&JISXCOMMON_ENCMAP, &JISXCOMMON_ENCMAP_DATA, c)
+                JISXCOMMON_ENCMAP
+                    .encode(c)
                     .filter(|code| code & 0x8000 == 0)
             }
         }
-        Mapping::JisX0212 => try_map_encode(&JISXCOMMON_ENCMAP, &JISXCOMMON_ENCMAP_DATA, c)
+        Mapping::JisX0212 => JISXCOMMON_ENCMAP
+            .encode(c)
             .filter(|code| code & 0x8000 != 0)
             .map(|code| code & 0x7fff),
         Mapping::JisX0213_2000_1PairOnly => return encode_pair_only(input, final_input, true),
@@ -355,9 +296,7 @@ fn encode_mapping(
             }
             None
         }
-        Mapping::Gb2312 => {
-            raw_map_cn(&GBCOMMON_ENCMAP, &GBCOMMON_ENCMAP_DATA, c).filter(|code| code & 0x8000 == 0)
-        }
+        Mapping::Gb2312 => GBCOMMON_ENCMAP.encode(c).filter(|code| code & 0x8000 == 0),
         Mapping::Iso8859_1 | Mapping::Iso8859_7 => None,
     };
     mapped.map(|code| (code, 1)).ok_or(EncodeOne::Illegal(1))
@@ -595,7 +534,7 @@ fn decode_mapping(mapping: Mapping, input: &[u8], width: usize) -> DecodeOne {
     let c1 = input[0];
     let c2 = input.get(1).copied().unwrap_or(0);
     let mapped = match mapping {
-        Mapping::Ksx1001 => raw_decode_kr(&KSX1001_DECMAP, &KSX1001_DECMAP_DATA, c1, c2),
+        Mapping::Ksx1001 => KSX1001_DECMAP.decode(c1, c2),
         Mapping::JisX0201R => jisx0201_decode(c1),
         Mapping::JisX0201K => {
             jisx0201_decode(c1 ^ 0x80).filter(|value| (0xff61..=0xff9f).contains(value))
@@ -604,10 +543,10 @@ fn decode_mapping(mapping: Mapping, input: &[u8], width: usize) -> DecodeOne {
             if (c1, c2) == (0x21, 0x40) {
                 Some(0xff3c)
             } else {
-                try_map_decode(&JISX0208_DECMAP, &JISX0208_DECMAP_DATA, c1, c2)
+                JISX0208_DECMAP.decode(c1, c2)
             }
         }
-        Mapping::JisX0212 => try_map_decode(&JISX0212_DECMAP, &JISX0212_DECMAP_DATA, c1, c2),
+        Mapping::JisX0212 => JISX0212_DECMAP.decode(c1, c2),
         Mapping::JisX0213_2000_1 | Mapping::JisX0213_2000_1PairOnly => {
             return match decode_jisx0213_plane1(c1, c2, true, width, true, false) {
                 DecodeOne::Illegal(_) => DecodeOne::Illegal(width),
@@ -615,12 +554,6 @@ fn decode_mapping(mapping: Mapping, input: &[u8], width: usize) -> DecodeOne {
             };
         }
         Mapping::JisX0213_2000_2 => {
-            // PyPy `_codecs_iso2022.c::jisx0213_2000_2_decoder` expands
-            // `EMULATE_JISX0213_2000_DECODE_PLANE2` and then, deliberately
-            // without `else`, runs the 2004 table lookup.  Thus row 0x7d,
-            // cell 0x3b is first assigned U+9B1D and then overwritten by the
-            // table's U+9B1C.  The EUC/Shift-JIS decoders put `else` there and
-            // must keep U+9B1D, so preserve the ISO-only ordering here.
             let table = decode_jisx0213_plane2(c1, c2, false, width);
             if !matches!(table, DecodeOne::Illegal(_)) {
                 return table;
@@ -642,7 +575,7 @@ fn decode_mapping(mapping: Mapping, input: &[u8], width: usize) -> DecodeOne {
                 decoded => decoded,
             };
         }
-        Mapping::Gb2312 => raw_decode_cn(&GB2312_DECMAP, &GB2312_DECMAP_DATA, c1, c2),
+        Mapping::Gb2312 => GB2312_DECMAP.decode(c1, c2),
         Mapping::Iso8859_1 | Mapping::Iso8859_7 => None,
     };
     mapped.map_or(DecodeOne::Illegal(width), |value| {

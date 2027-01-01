@@ -1,1027 +1,601 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::huffman::DecodeTable;
 use super::{
-    ALPHABET_SIZE_MAX, BLOCK_BYTES_PER_LEVEL, BLOCK_MAGIC, BYTE_VALUES, Bzip2Error, END_MAGIC,
-    GROUP_SYMBOLS, GROUPS_MAX, LEVEL_MAX, LEVEL_MIN, RLE_RUN_BYTES, RUN_A, RUN_B, SELECTORS_MAX,
-    STREAM_MAGIC,
+    ALPHABET_SIZE_MAX, BLOCK_BYTES_PER_LEVEL, BLOCK_MAGIC, BYTE_VALUES, Bzip2Error,
+    CODE_LENGTH_SLOTS, CRC_INITIAL, DecompressStatus, END_MAGIC, GROUP_SYMBOLS, GROUPS_MAX, RUN_A,
+    RUN_B, SELECTORS_MAX, STREAM_MAGIC, crc_combine, crc_update,
 };
 
-const WIDE_REFILL_BYTES: usize = u64::BITS as usize / u8::BITS as usize;
-const WIDE_REFILL_BITS_MAX: u32 = u64::BITS - 1;
-const BYTE_ALIGNMENT_MASK: u32 = !(u8::BITS - 1);
-const CRC_BYTES: usize = 4;
-const ORIGIN_BYTES: usize = 3;
-const ORIGIN_SLACK: u32 = 10;
-const IN_USE_GROUPS: usize = 16;
-const IN_USE_GROUP_BYTES: usize = 16;
-const GROUPS_MIN: u32 = 2;
-const GROUP_COUNT_BITS: u32 = 3;
-const SELECTOR_COUNT_BITS: u32 = 15;
-const TABLE_START_BITS: u32 = 5;
 const CODE_LENGTH_DECODE_MAX: u8 = 20;
-const RUN_LOG_LIMIT: u8 = 21;
-const MTF_SLOTS: usize = 4096;
-const MTF_LIST_BYTES: usize = 16;
-const MTF_LISTS: usize = BYTE_VALUES / MTF_LIST_BYTES;
-const RLE_RUN_LENGTH_MIN: u32 = RLE_RUN_BYTES as u32;
 
-pub(super) struct Input<'a> {
-    bytes: &'a [u8],
-    pub(super) position: usize,
+static RANDOM_RUN_LENGTHS: [u16; 512] = [
+    619, 720, 127, 481, 931, 816, 813, 233, 566, 247, 985, 724, 205, 454, 863, 491, 741, 242, 949,
+    214, 733, 859, 335, 708, 621, 574, 73, 654, 730, 472, 419, 436, 278, 496, 867, 210, 399, 680,
+    480, 51, 878, 465, 811, 169, 869, 675, 611, 697, 867, 561, 862, 687, 507, 283, 482, 129, 807,
+    591, 733, 623, 150, 238, 59, 379, 684, 877, 625, 169, 643, 105, 170, 607, 520, 932, 727, 476,
+    693, 425, 174, 647, 73, 122, 335, 530, 442, 853, 695, 249, 445, 515, 909, 545, 703, 919, 874,
+    474, 882, 500, 594, 612, 641, 801, 220, 162, 819, 984, 589, 513, 495, 799, 161, 604, 958, 533,
+    221, 400, 386, 867, 600, 782, 382, 596, 414, 171, 516, 375, 682, 485, 911, 276, 98, 553, 163,
+    354, 666, 933, 424, 341, 533, 870, 227, 730, 475, 186, 263, 647, 537, 686, 600, 224, 469, 68,
+    770, 919, 190, 373, 294, 822, 808, 206, 184, 943, 795, 384, 383, 461, 404, 758, 839, 887, 715,
+    67, 618, 276, 204, 918, 873, 777, 604, 560, 951, 160, 578, 722, 79, 804, 96, 409, 713, 940,
+    652, 934, 970, 447, 318, 353, 859, 672, 112, 785, 645, 863, 803, 350, 139, 93, 354, 99, 820,
+    908, 609, 772, 154, 274, 580, 184, 79, 626, 630, 742, 653, 282, 762, 623, 680, 81, 927, 626,
+    789, 125, 411, 521, 938, 300, 821, 78, 343, 175, 128, 250, 170, 774, 972, 275, 999, 639, 495,
+    78, 352, 126, 857, 956, 358, 619, 580, 124, 737, 594, 701, 612, 669, 112, 134, 694, 363, 992,
+    809, 743, 168, 974, 944, 375, 748, 52, 600, 747, 642, 182, 862, 81, 344, 805, 988, 739, 511,
+    655, 814, 334, 249, 515, 897, 955, 664, 981, 649, 113, 974, 459, 893, 228, 433, 837, 553, 268,
+    926, 240, 102, 654, 459, 51, 686, 754, 806, 760, 493, 403, 415, 394, 687, 700, 946, 670, 656,
+    610, 738, 392, 760, 799, 887, 653, 978, 321, 576, 617, 626, 502, 894, 679, 243, 440, 680, 879,
+    194, 572, 640, 724, 926, 56, 204, 700, 707, 151, 457, 449, 797, 195, 791, 558, 945, 679, 297,
+    59, 87, 824, 713, 663, 412, 693, 342, 606, 134, 108, 571, 364, 631, 212, 174, 643, 304, 329,
+    343, 97, 430, 751, 497, 314, 983, 374, 822, 928, 140, 206, 73, 263, 980, 736, 876, 478, 430,
+    305, 170, 514, 364, 692, 829, 82, 855, 953, 676, 246, 369, 970, 294, 750, 807, 827, 150, 790,
+    288, 923, 804, 378, 215, 828, 592, 281, 565, 555, 710, 82, 896, 831, 547, 261, 524, 462, 293,
+    465, 502, 56, 661, 821, 976, 991, 658, 869, 905, 758, 745, 193, 768, 550, 608, 933, 378, 286,
+    215, 979, 792, 961, 61, 688, 793, 644, 986, 403, 106, 366, 905, 644, 372, 567, 466, 434, 645,
+    210, 389, 550, 919, 135, 780, 773, 635, 389, 707, 100, 626, 958, 165, 504, 920, 176, 193, 713,
+    857, 265, 203, 50, 668, 108, 645, 990, 626, 197, 510, 357, 358, 850, 858, 364, 936, 638,
+];
+
+struct DecodeTable {
+    limit: [i32; CODE_LENGTH_SLOTS],
+    base: [i32; CODE_LENGTH_SLOTS],
+    perm: [u16; ALPHABET_SIZE_MAX],
+    min_len: u8,
 }
 
-impl<'a> Input<'a> {
-    pub(super) const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
+impl DecodeTable {
+    const fn new() -> Self {
+        Self {
+            limit: [0; CODE_LENGTH_SLOTS],
+            base: [0; CODE_LENGTH_SLOTS],
+            perm: [0; ALPHABET_SIZE_MAX],
+            min_len: 0,
+        }
     }
 
-    const fn remaining(&self) -> usize {
-        self.bytes.len() - self.position
+    fn build(&mut self, lengths: &[u8]) {
+        let min_len = lengths.iter().copied().min().unwrap();
+        let max_len = lengths.iter().copied().max().unwrap();
+        self.min_len = min_len;
+        let mut next = 0;
+        for len in min_len..=max_len {
+            for (sym, &l) in lengths.iter().enumerate() {
+                if l == len {
+                    self.perm[next] = sym as u16;
+                    next += 1;
+                }
+            }
+        }
+        self.base.fill(0);
+        for &l in lengths {
+            self.base[usize::from(l) + 1] += 1;
+        }
+        for i in 1..CODE_LENGTH_SLOTS {
+            self.base[i] += self.base[i - 1];
+        }
+        self.limit.fill(0);
+        let mut code = 0;
+        let (lo, hi) = (usize::from(min_len), usize::from(max_len));
+        for len in lo..=hi {
+            code += self.base[len + 1] - self.base[len];
+            self.limit[len] = code - 1;
+            code <<= 1;
+        }
+        for len in lo..hi {
+            self.base[len + 1] = 2 * (self.limit[len] + 1) - self.base[len + 1];
+        }
     }
 }
 
+#[derive(Clone, Copy, Default)]
 struct BitReader {
-    buffer: u64,
+    buf: u64,
     live: u32,
 }
 
 impl BitReader {
-    #[inline(always)]
-    fn bits(&mut self, input: &mut Input<'_>, count: u32, wide: bool) -> Option<u32> {
-        loop {
-            if self.live >= count {
-                let value = (self.buffer >> (self.live - count)) & ((1 << count) - 1);
-                self.live -= count;
-                return Some(u32::try_from(value).expect("at most 20 bits fit in u32"));
-            }
-            if wide && input.remaining() >= WIDE_REFILL_BYTES {
-                let mut word = [0; WIDE_REFILL_BYTES];
-                word.copy_from_slice(
-                    &input.bytes[input.position..input.position + WIDE_REFILL_BYTES],
-                );
-                let read = u64::from_be_bytes(word);
-                let refill_bits = (WIDE_REFILL_BITS_MAX - self.live) & BYTE_ALIGNMENT_MASK;
-                self.buffer = (self.buffer << refill_bits) | (read >> (u64::BITS - refill_bits));
-                self.live += refill_bits;
-                input.position += (refill_bits / u8::BITS) as usize;
-                continue;
-            }
-            let &byte = input.bytes.get(input.position)?;
-            input.position += 1;
-            self.buffer = (self.buffer << u8::BITS) | u64::from(byte);
-            self.live += u8::BITS;
+    fn bits(&mut self, input: &[u8], pos: &mut usize, count: u32) -> Option<u64> {
+        while self.live < count {
+            let &byte = input.get(*pos)?;
+            *pos += 1;
+            self.buf = (self.buf << 8) | u64::from(byte);
+            self.live += 8;
+        }
+        self.live -= count;
+        Some((self.buf >> self.live) & ((1u64 << count) - 1))
+    }
+
+    fn refill_to(&mut self, input: &[u8], pos: &mut usize, target: u32) {
+        while self.live < target {
+            let Some(&byte) = input.get(*pos) else {
+                break;
+            };
+            *pos += 1;
+            self.buf = (self.buf << 8) | u64::from(byte);
+            self.live += 8;
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
-    StreamMagic {
-        index: usize,
-    },
-    BlockSize,
+    StreamHeader(usize),
+    BlockMagic,
     BlockHeader,
-    BlockMagic {
-        index: usize,
-    },
-    EndMagic {
-        index: usize,
-    },
-    BlockCrc {
-        index: usize,
-    },
-    Randomised,
-    Origin {
-        index: usize,
-    },
-    GroupInUse {
-        group: usize,
-    },
-    ByteInUse {
-        group: usize,
-        index: usize,
-    },
-    TableCount,
-    SelectorCount,
-    Selector {
-        index: usize,
-        value: u8,
-    },
-    TableStart {
-        table: usize,
-    },
-    LengthBit {
-        table: usize,
-        symbol: usize,
-        length: u8,
-    },
-    LengthDirection {
-        table: usize,
-        symbol: usize,
-        length: u8,
-    },
-    SymbolStart,
-    SymbolExtend {
-        length: u8,
-        code: i32,
-    },
+    Symbols,
     Output,
-    CombinedCrc {
-        index: usize,
-    },
+    CombinedCrc,
     Finished,
     Failed(Bzip2Error),
 }
 
-impl Phase {
-    const fn wide(self) -> bool {
-        !matches!(self, Self::EndMagic { .. } | Self::CombinedCrc { .. })
-    }
-}
-
-pub(super) enum Step {
-    Continue,
-    Suspend,
-    BlockReady,
-    StreamEnd,
-}
-
 struct Tables {
-    group_in_use: [bool; IN_USE_GROUPS],
-    in_use: [bool; BYTE_VALUES],
-    sequence_to_byte: [u8; BYTE_VALUES],
+    seq_to_byte: [u8; BYTE_VALUES],
     symbols_in_use: usize,
-    alphabet_size: usize,
-    group_count: usize,
     selector_count: usize,
-    selector_moves: [u8; SELECTORS_MAX],
     selectors: [u8; SELECTORS_MAX],
-    lengths: [[u8; ALPHABET_SIZE_MAX]; GROUPS_MAX],
     decode: [DecodeTable; GROUPS_MAX],
-}
-
-struct Symbols {
-    recent: [u8; MTF_SLOTS],
-    list_starts: [u16; MTF_LISTS],
+    mtf: [u8; BYTE_VALUES],
     counts: [u32; BYTE_VALUES],
-    next_group: usize,
-    group_remaining: usize,
-    group_table: usize,
-    block_bytes: usize,
-    run: Option<(u32, u8)>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Output {
-    position: u32,
-    current: u8,
-    used: usize,
-    run_length: u32,
-    run_byte: u8,
-    crc: u32,
-    random: Option<(u16, usize)>,
+impl Default for Tables {
+    fn default() -> Self {
+        Self {
+            seq_to_byte: [0; BYTE_VALUES],
+            symbols_in_use: 0,
+            selector_count: 0,
+            selectors: [0; SELECTORS_MAX],
+            decode: core::array::from_fn(|_| DecodeTable::new()),
+            mtf: [0; BYTE_VALUES],
+            counts: [0; BYTE_VALUES],
+        }
+    }
 }
 
 pub(super) struct Decoder {
     pub(super) phase: Phase,
     reader: BitReader,
+    hdr_buf: Vec<u8>,
     block_size: usize,
     links: Vec<u32>,
     stored_block_crc: u32,
-    pub(super) stored_combined_crc: u32,
-    pub(super) calculated_combined_crc: u32,
+    calculated_combined_crc: u32,
     randomised: bool,
     origin: u32,
     tables: Box<Tables>,
-    symbols: Box<Symbols>,
-    pub(super) output: Output,
+    next_group: usize,
+    group_remaining: usize,
+    group_table: usize,
+    block_bytes: usize,
+    run_acc: u32,
+    run_log: u8,
+    out_pos: u32,
+    out_used: usize,
+    out_last: u8,
+    out_same: u8,
+    out_repeat: u16,
+    out_crc: u32,
+    rand_to_go: u16,
+    rand_idx: usize,
 }
 
 impl Decoder {
     pub(super) fn new() -> Self {
         Self {
-            phase: Phase::StreamMagic { index: 0 },
-            reader: BitReader { buffer: 0, live: 0 },
+            phase: Phase::StreamHeader(0),
+            reader: BitReader::default(),
+            hdr_buf: Vec::new(),
             block_size: 0,
             links: Vec::new(),
             stored_block_crc: 0,
-            stored_combined_crc: 0,
             calculated_combined_crc: 0,
             randomised: false,
             origin: 0,
-            tables: Box::new(Tables {
-                group_in_use: [false; IN_USE_GROUPS],
-                in_use: [false; BYTE_VALUES],
-                sequence_to_byte: [0; BYTE_VALUES],
-                symbols_in_use: 0,
-                alphabet_size: 0,
-                group_count: 0,
-                selector_count: 0,
-                selector_moves: [0; SELECTORS_MAX],
-                selectors: [0; SELECTORS_MAX],
-                lengths: [[0; ALPHABET_SIZE_MAX]; GROUPS_MAX],
-                decode: core::array::from_fn(|_| DecodeTable::new()),
-            }),
-            symbols: Box::new(Symbols {
-                recent: [0; MTF_SLOTS],
-                list_starts: [0; MTF_LISTS],
-                counts: [0; BYTE_VALUES],
-                next_group: 0,
-                group_remaining: 0,
-                group_table: 0,
-                block_bytes: 0,
-                run: None,
-            }),
-            output: Output {
-                position: 0,
-                current: 0,
-                used: 0,
-                run_length: 0,
-                run_byte: 0,
-                crc: 0,
-                random: None,
-            },
+            tables: Box::default(),
+            next_group: 0,
+            group_remaining: 0,
+            group_table: 0,
+            block_bytes: 0,
+            run_acc: 0,
+            run_log: 0,
+            out_pos: 0,
+            out_used: 0,
+            out_last: 0,
+            out_same: 0,
+            out_repeat: 0,
+            out_crc: 0,
+            rand_to_go: 0,
+            rand_idx: 0,
         }
     }
 
-    fn bits(&mut self, input: &mut Input<'_>, count: u32) -> Option<u32> {
-        let wide = self.phase.wide();
-        self.reader.bits(input, count, wide)
-    }
-
-    fn byte(&mut self, input: &mut Input<'_>) -> Option<u8> {
-        self.bits(input, u8::BITS)
-            .map(|value| u8::try_from(value).expect("eight bits fit in a byte"))
-    }
-
-    pub(super) fn decode(&mut self, input: &mut Input<'_>) -> Result<Step, Bzip2Error> {
+    pub(super) fn run(
+        &mut self,
+        input: &[u8],
+        pos: &mut usize,
+        output: &mut [u8],
+        written: &mut usize,
+    ) -> Result<DecompressStatus, Bzip2Error> {
         loop {
-            let step = match self.phase {
-                Phase::StreamMagic { .. }
-                | Phase::BlockSize
-                | Phase::BlockHeader
-                | Phase::BlockMagic { .. }
-                | Phase::EndMagic { .. }
-                | Phase::CombinedCrc { .. } => self.frame_step(input)?,
-                Phase::BlockCrc { .. }
-                | Phase::Randomised
-                | Phase::Origin { .. }
-                | Phase::GroupInUse { .. }
-                | Phase::ByteInUse { .. } => self.block_header_step(input)?,
-                Phase::TableCount | Phase::SelectorCount | Phase::Selector { .. } => {
-                    self.selector_step(input)?
-                }
-                Phase::TableStart { .. }
-                | Phase::LengthBit { .. }
-                | Phase::LengthDirection { .. } => self.length_step(input)?,
-                Phase::SymbolStart | Phase::SymbolExtend { .. } => self.symbol_step(input)?,
-                Phase::Output | Phase::Finished | Phase::Failed(_) => {
-                    unreachable!("the stream driver decodes only in a decoding phase")
-                }
-            };
-            if !matches!(step, Step::Continue) {
-                return Ok(step);
-            }
-        }
-    }
-
-    fn frame_step(&mut self, input: &mut Input<'_>) -> Result<Step, Bzip2Error> {
-        let phase = self.phase;
-        let Some(byte) = self.byte(input) else {
-            return Ok(Step::Suspend);
-        };
-        match phase {
-            Phase::StreamMagic { index } => {
-                if byte != STREAM_MAGIC[index] {
-                    return Err(Bzip2Error::DataMagic);
-                }
-                self.phase = if index + 1 == STREAM_MAGIC.len() {
-                    Phase::BlockSize
-                } else {
-                    Phase::StreamMagic { index: index + 1 }
-                };
-            }
-            Phase::BlockSize => {
-                let digit = byte.wrapping_sub(b'0');
-                if !(LEVEL_MIN..=LEVEL_MAX).contains(&digit) {
-                    return Err(Bzip2Error::DataMagic);
-                }
-                self.block_size = usize::from(digit);
-                self.links = alloc::vec![0; self.block_size * BLOCK_BYTES_PER_LEVEL];
-                self.phase = Phase::BlockHeader;
-            }
-            Phase::BlockHeader => {
-                self.phase = if byte == BLOCK_MAGIC[0] {
-                    Phase::BlockMagic { index: 1 }
-                } else if byte == END_MAGIC[0] {
-                    Phase::EndMagic { index: 1 }
-                } else {
-                    return Err(Bzip2Error::Data);
-                };
-            }
-            Phase::BlockMagic { index } => {
-                if byte != BLOCK_MAGIC[index] {
-                    return Err(Bzip2Error::Data);
-                }
-                self.phase = if index + 1 == BLOCK_MAGIC.len() {
-                    self.stored_block_crc = 0;
-                    Phase::BlockCrc { index: 0 }
-                } else {
-                    Phase::BlockMagic { index: index + 1 }
-                };
-            }
-            Phase::EndMagic { index } => {
-                if byte != END_MAGIC[index] {
-                    return Err(Bzip2Error::Data);
-                }
-                self.phase = if index + 1 == END_MAGIC.len() {
-                    self.stored_combined_crc = 0;
-                    Phase::CombinedCrc { index: 0 }
-                } else {
-                    Phase::EndMagic { index: index + 1 }
-                };
-            }
-            Phase::CombinedCrc { index } => {
-                self.stored_combined_crc = (self.stored_combined_crc << u8::BITS) | u32::from(byte);
-                if index + 1 == CRC_BYTES {
-                    self.phase = Phase::Finished;
-                    return Ok(Step::StreamEnd);
-                }
-                self.phase = Phase::CombinedCrc { index: index + 1 };
-            }
-            _ => unreachable!("frame_step runs only in a frame phase"),
-        }
-        Ok(Step::Continue)
-    }
-}
-
-impl Decoder {
-    fn block_header_step(&mut self, input: &mut Input<'_>) -> Result<Step, Bzip2Error> {
-        match self.phase {
-            Phase::BlockCrc { index } => {
-                let Some(byte) = self.byte(input) else {
-                    return Ok(Step::Suspend);
-                };
-                self.stored_block_crc = (self.stored_block_crc << u8::BITS) | u32::from(byte);
-                self.phase = if index + 1 == CRC_BYTES {
-                    Phase::Randomised
-                } else {
-                    Phase::BlockCrc { index: index + 1 }
-                };
-            }
-            Phase::Randomised => {
-                let Some(bit) = self.bits(input, 1) else {
-                    return Ok(Step::Suspend);
-                };
-                self.randomised = bit != 0;
-                self.origin = 0;
-                self.phase = Phase::Origin { index: 0 };
-            }
-            Phase::Origin { index } => {
-                let Some(byte) = self.byte(input) else {
-                    return Ok(Step::Suspend);
-                };
-                self.origin = (self.origin << u8::BITS) | u32::from(byte);
-                if index + 1 < ORIGIN_BYTES {
-                    self.phase = Phase::Origin { index: index + 1 };
-                    return Ok(Step::Continue);
-                }
-                let block_size = u32::try_from(self.block_size).expect("a level fits in u32");
-                let level_bytes = u32::try_from(BLOCK_BYTES_PER_LEVEL).expect("100000 fits in u32");
-                if self.origin > ORIGIN_SLACK + level_bytes * block_size {
-                    return Err(Bzip2Error::Data);
-                }
-                self.phase = Phase::GroupInUse { group: 0 };
-            }
-            Phase::GroupInUse { group } => {
-                let Some(bit) = self.bits(input, 1) else {
-                    return Ok(Step::Suspend);
-                };
-                self.tables.group_in_use[group] = bit == 1;
-                if group + 1 < IN_USE_GROUPS {
-                    self.phase = Phase::GroupInUse { group: group + 1 };
-                    return Ok(Step::Continue);
-                }
-                self.tables.in_use.fill(false);
-                return self.next_used_group(0);
-            }
-            Phase::ByteInUse { group, index } => {
-                let Some(bit) = self.bits(input, 1) else {
-                    return Ok(Step::Suspend);
-                };
-                if bit == 1 {
-                    self.tables.in_use[group * IN_USE_GROUP_BYTES + index] = true;
-                }
-                if index + 1 < IN_USE_GROUP_BYTES {
-                    self.phase = Phase::ByteInUse {
-                        group,
-                        index: index + 1,
-                    };
-                    return Ok(Step::Continue);
-                }
-                return self.next_used_group(group + 1);
-            }
-            _ => unreachable!("block_header_step runs only in a block header phase"),
-        }
-        Ok(Step::Continue)
-    }
-
-    fn next_used_group(&mut self, first: usize) -> Result<Step, Bzip2Error> {
-        if let Some(group) = (first..IN_USE_GROUPS).find(|&group| self.tables.group_in_use[group]) {
-            self.phase = Phase::ByteInUse { group, index: 0 };
-            return Ok(Step::Continue);
-        }
-        let tables = &mut *self.tables;
-        tables.symbols_in_use = 0;
-        for (byte, &used) in tables.in_use.iter().enumerate() {
-            if used {
-                tables.sequence_to_byte[tables.symbols_in_use] =
-                    u8::try_from(byte).expect("a byte index fits in u8");
-                tables.symbols_in_use += 1;
-            }
-        }
-        if tables.symbols_in_use == 0 {
-            return Err(Bzip2Error::Data);
-        }
-        tables.alphabet_size = tables.symbols_in_use + 2;
-        self.phase = Phase::TableCount;
-        Ok(Step::Continue)
-    }
-
-    fn selector_step(&mut self, input: &mut Input<'_>) -> Result<Step, Bzip2Error> {
-        match self.phase {
-            Phase::TableCount => {
-                let Some(count) = self.bits(input, GROUP_COUNT_BITS) else {
-                    return Ok(Step::Suspend);
-                };
-                let groups_max = u32::try_from(GROUPS_MAX).expect("6 fits in u32");
-                if !(GROUPS_MIN..=groups_max).contains(&count) {
-                    return Err(Bzip2Error::Data);
-                }
-                self.tables.group_count = count as usize;
-                self.phase = Phase::SelectorCount;
-            }
-            Phase::SelectorCount => {
-                let Some(count) = self.bits(input, SELECTOR_COUNT_BITS) else {
-                    return Ok(Step::Suspend);
-                };
-                if count < 1 {
-                    return Err(Bzip2Error::Data);
-                }
-                self.tables.selector_count = count as usize;
-                self.phase = Phase::Selector { index: 0, value: 0 };
-            }
-            Phase::Selector { index, value } => {
-                let Some(bit) = self.bits(input, 1) else {
-                    return Ok(Step::Suspend);
-                };
-                if bit != 0 {
-                    let value = value + 1;
-                    if usize::from(value) >= self.tables.group_count {
+            match self.phase {
+                Phase::Finished => return Err(Bzip2Error::Sequence),
+                Phase::Failed(err) => return Err(err),
+                Phase::Output => {
+                    self.write_output(output, written)?;
+                    if self.out_used != self.block_bytes || self.out_repeat != 0 {
+                        return Ok(DecompressStatus::InProgress);
+                    }
+                    let crc = !self.out_crc;
+                    if crc != self.stored_block_crc {
                         return Err(Bzip2Error::Data);
                     }
-                    self.phase = Phase::Selector { index, value };
-                    return Ok(Step::Continue);
+                    self.calculated_combined_crc = crc_combine(self.calculated_combined_crc, crc);
+                    self.phase = Phase::BlockMagic;
                 }
-                if index < SELECTORS_MAX {
-                    self.tables.selector_moves[index] = value;
-                }
-                if index + 1 < self.tables.selector_count {
-                    self.phase = Phase::Selector {
-                        index: index + 1,
-                        value: 0,
+                Phase::StreamHeader(i) => {
+                    let Some(b) = self.reader.bits(input, pos, 8) else {
+                        return Ok(DecompressStatus::InProgress);
                     };
-                    return Ok(Step::Continue);
+                    let b = b as u8;
+                    if i < 3 {
+                        if b != STREAM_MAGIC[i] {
+                            return Err(Bzip2Error::DataMagic);
+                        }
+                        self.phase = Phase::StreamHeader(i + 1);
+                    } else {
+                        let digit = b.wrapping_sub(b'0');
+                        if !(1..=9).contains(&digit) {
+                            return Err(Bzip2Error::DataMagic);
+                        }
+                        self.block_size = usize::from(digit);
+                        self.links
+                            .resize(self.block_size * BLOCK_BYTES_PER_LEVEL, 0);
+                        self.phase = Phase::BlockMagic;
+                    }
                 }
-                self.decode_selectors();
-                self.phase = Phase::TableStart { table: 0 };
-            }
-            _ => unreachable!("selector_step runs only in a selector phase"),
-        }
-        Ok(Step::Continue)
-    }
-
-    fn decode_selectors(&mut self) {
-        let tables = &mut *self.tables;
-        tables.selector_count = tables.selector_count.min(SELECTORS_MAX);
-        let mut recent: [u8; GROUPS_MAX] =
-            core::array::from_fn(|index| u8::try_from(index).expect("a table index fits in u8"));
-        for index in 0..tables.selector_count {
-            let moves = usize::from(tables.selector_moves[index]);
-            recent[..=moves].rotate_right(1);
-            tables.selectors[index] = recent[0];
-        }
-    }
-}
-
-impl Decoder {
-    fn length_step(&mut self, input: &mut Input<'_>) -> Result<Step, Bzip2Error> {
-        match self.phase {
-            Phase::TableStart { table } => {
-                let Some(length) = self.bits(input, TABLE_START_BITS) else {
-                    return Ok(Step::Suspend);
-                };
-                let length = u8::try_from(length).expect("five bits fit in a byte");
-                self.enter_length(table, 0, length)
-            }
-            Phase::LengthBit {
-                table,
-                symbol,
-                length,
-            } => {
-                let Some(bit) = self.bits(input, 1) else {
-                    return Ok(Step::Suspend);
-                };
-                if bit != 0 {
-                    self.phase = Phase::LengthDirection {
-                        table,
-                        symbol,
-                        length,
+                Phase::BlockMagic => {
+                    let Some(magic) = self.reader.bits(input, pos, 48) else {
+                        return Ok(DecompressStatus::InProgress);
                     };
-                    return Ok(Step::Continue);
+                    self.phase = match magic {
+                        BLOCK_MAGIC => Phase::BlockHeader,
+                        END_MAGIC => Phase::CombinedCrc,
+                        _ => return Err(Bzip2Error::Data),
+                    };
                 }
-                self.tables.lengths[table][symbol] = length;
-                self.enter_length(table, symbol + 1, length)
+                Phase::CombinedCrc => {
+                    let Some(crc) = self.reader.bits(input, pos, 32) else {
+                        return Ok(DecompressStatus::InProgress);
+                    };
+                    self.phase = Phase::Finished;
+                    if self.calculated_combined_crc != crc as u32 {
+                        return Err(Bzip2Error::Data);
+                    }
+                    return Ok(DecompressStatus::StreamEnd);
+                }
+                Phase::BlockHeader => {
+                    if !self.read_block_header(input, pos)? {
+                        return Ok(DecompressStatus::InProgress);
+                    }
+                    self.phase = Phase::Symbols;
+                }
+                Phase::Symbols => {
+                    if !self.decode_symbols(input, pos)? {
+                        return Ok(DecompressStatus::InProgress);
+                    }
+                }
             }
-            Phase::LengthDirection {
-                table,
-                symbol,
-                length,
-            } => {
-                let Some(bit) = self.bits(input, 1) else {
-                    return Ok(Step::Suspend);
-                };
-                let length = if bit == 0 { length + 1 } else { length - 1 };
-                self.enter_length(table, symbol, length)
-            }
-            _ => unreachable!("length_step runs only in a code length phase"),
         }
     }
 
-    fn enter_length(
-        &mut self,
-        table: usize,
-        symbol: usize,
-        length: u8,
-    ) -> Result<Step, Bzip2Error> {
-        if symbol < self.tables.alphabet_size {
-            if !(1..=CODE_LENGTH_DECODE_MAX).contains(&length) {
-                return Err(Bzip2Error::Data);
+    fn read_block_header(&mut self, input: &[u8], pos: &mut usize) -> Result<bool, Bzip2Error> {
+        if self.hdr_buf.is_empty() {
+            let (saved_reader, saved_pos) = (self.reader, *pos);
+            if self.parse_block_header(input, pos)? {
+                return Ok(true);
             }
-            self.phase = Phase::LengthBit {
-                table,
-                symbol,
-                length,
-            };
-            return Ok(Step::Continue);
+            self.reader = saved_reader;
+            self.hdr_buf.extend_from_slice(&input[saved_pos..]);
+            *pos = input.len();
+            return Ok(false);
         }
-        if table + 1 < self.tables.group_count {
-            self.phase = Phase::TableStart { table: table + 1 };
-            return Ok(Step::Continue);
-        }
-        self.start_symbols()?;
-        self.phase = Phase::SymbolStart;
-        Ok(Step::Continue)
-    }
-
-    fn start_symbols(&mut self) -> Result<(), Bzip2Error> {
-        let tables = &mut *self.tables;
-        for (decode, lengths) in tables.decode[..tables.group_count]
-            .iter_mut()
-            .zip(&tables.lengths)
-        {
-            decode.build(&lengths[..tables.alphabet_size]);
-        }
-        let symbols = &mut *self.symbols;
-        symbols.counts.fill(0);
-        let mut slot = MTF_SLOTS;
-        for list in (0..MTF_LISTS).rev() {
-            for offset in (0..MTF_LIST_BYTES).rev() {
-                slot -= 1;
-                symbols.recent[slot] =
-                    u8::try_from(list * MTF_LIST_BYTES + offset).expect("a byte index fits in u8");
-            }
-            symbols.list_starts[list] = u16::try_from(slot).expect("an MTF slot fits in u16");
-        }
-        symbols.block_bytes = 0;
-        symbols.next_group = 0;
-        symbols.group_remaining = 0;
-        symbols.run = None;
-        self.next_group_position()
-    }
-
-    fn next_group_position(&mut self) -> Result<(), Bzip2Error> {
-        let symbols = &mut *self.symbols;
-        if symbols.group_remaining == 0 {
-            let tables = &*self.tables;
-            let Some(&table) = tables.selectors[..tables.selector_count].get(symbols.next_group)
-            else {
-                return Err(Bzip2Error::Data);
-            };
-            symbols.next_group += 1;
-            symbols.group_table = usize::from(table);
-            symbols.group_remaining = GROUP_SYMBOLS;
-        }
-        symbols.group_remaining -= 1;
-        Ok(())
-    }
-}
-
-impl Decoder {
-    fn symbol_step(&mut self, input: &mut Input<'_>) -> Result<Step, Bzip2Error> {
-        let wide = self.phase.wide();
+        let mut buf = core::mem::take(&mut self.hdr_buf);
         loop {
-            let table = &self.tables.decode[self.symbols.group_table];
-            let reader = &mut self.reader;
-            let (mut length, mut code) = match self.phase {
-                Phase::SymbolStart => {
-                    let length = table.length_min;
-                    let Some(code) = reader.bits(input, u32::from(length), wide) else {
-                        return Ok(Step::Suspend);
-                    };
-                    (length, code as i32)
+            let add = (input.len() - *pos).min(65536);
+            buf.extend_from_slice(&input[*pos..*pos + add]);
+            *pos += add;
+            let saved = self.reader;
+            let mut hpos = 0;
+            match self.parse_block_header(&buf, &mut hpos) {
+                Ok(true) => {
+                    *pos -= buf.len() - hpos;
+                    return Ok(true);
                 }
-                Phase::SymbolExtend { length, code } => {
-                    let Some(bit) = reader.bits(input, 1, wide) else {
-                        return Ok(Step::Suspend);
-                    };
-                    (length, (code << 1) | bit as i32)
+                Ok(false) if *pos < input.len() => {
+                    self.reader = saved;
                 }
-                _ => unreachable!("symbol_step runs only in a symbol phase"),
-            };
-            let symbol = loop {
-                if length > CODE_LENGTH_DECODE_MAX {
+                Ok(false) => {
+                    self.reader = saved;
+                    self.hdr_buf = buf;
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn parse_block_header(&mut self, input: &[u8], pos: &mut usize) -> Result<bool, Bzip2Error> {
+        let Some(crc) = self.reader.bits(input, pos, 32) else {
+            return Ok(false);
+        };
+        let Some(orig) = self.reader.bits(input, pos, 25) else {
+            return Ok(false);
+        };
+        let origin = (orig & 0xFF_FFFF) as u32;
+        if origin > 10 + (self.block_size * BLOCK_BYTES_PER_LEVEL) as u32 {
+            return Err(Bzip2Error::Data);
+        }
+        let Some(group_mask) = self.reader.bits(input, pos, 16) else {
+            return Ok(false);
+        };
+        let mut symbols_in_use = 0usize;
+        for g in 0..16 {
+            if (group_mask as u16) & (0x8000 >> g) != 0 {
+                let Some(mask) = self.reader.bits(input, pos, 16) else {
+                    return Ok(false);
+                };
+                for i in 0..16 {
+                    if (mask as u16) & (0x8000 >> i) != 0 {
+                        self.tables.seq_to_byte[symbols_in_use] = (g * 16 + i) as u8;
+                        symbols_in_use += 1;
+                    }
+                }
+            }
+        }
+        if symbols_in_use == 0 {
+            return Err(Bzip2Error::Data);
+        }
+        let alphabet_size = symbols_in_use + 2;
+        let Some(hdr) = self.reader.bits(input, pos, 18) else {
+            return Ok(false);
+        };
+        let (groups, selectors) = ((hdr >> 15) as usize, (hdr & 0x7FFF) as usize);
+        if !(2..=GROUPS_MAX).contains(&groups) || selectors < 1 {
+            return Err(Bzip2Error::Data);
+        }
+        for idx in 0..selectors {
+            let mut val = 0u8;
+            loop {
+                let Some(bit) = self.reader.bits(input, pos, 1) else {
+                    return Ok(false);
+                };
+                if bit == 0 {
+                    break;
+                }
+                val += 1;
+                if usize::from(val) >= groups {
                     return Err(Bzip2Error::Data);
                 }
-                let slot = usize::from(length);
-                if code <= table.limit[slot] {
-                    let index = code - table.base[slot];
-                    let Some(&symbol) = usize::try_from(index)
-                        .ok()
-                        .and_then(|index| table.permutation.get(index))
-                    else {
+            }
+            if idx < SELECTORS_MAX {
+                self.tables.selectors[idx] = val;
+            }
+        }
+        let selector_count = selectors.min(SELECTORS_MAX);
+        let mut recent: [u8; GROUPS_MAX] = core::array::from_fn(|i| i as u8);
+        for s in &mut self.tables.selectors[..selector_count] {
+            let m = usize::from(*s);
+            recent[..=m].rotate_right(1);
+            *s = recent[0];
+        }
+        let mut lengths = [0u8; ALPHABET_SIZE_MAX];
+        for g in 0..groups {
+            let Some(start) = self.reader.bits(input, pos, 5) else {
+                return Ok(false);
+            };
+            let mut cur = start as u8;
+            for slot in &mut lengths[..alphabet_size] {
+                loop {
+                    if !(1..=CODE_LENGTH_DECODE_MAX).contains(&cur) {
                         return Err(Bzip2Error::Data);
+                    }
+                    let Some(bit) = self.reader.bits(input, pos, 1) else {
+                        return Ok(false);
                     };
-                    break symbol;
+                    if bit == 0 {
+                        break;
+                    }
+                    let Some(dir) = self.reader.bits(input, pos, 1) else {
+                        return Ok(false);
+                    };
+                    cur = if dir == 0 { cur + 1 } else { cur - 1 };
                 }
-                length += 1;
-                let Some(bit) = reader.bits(input, 1, wide) else {
-                    self.phase = Phase::SymbolExtend { length, code };
-                    return Ok(Step::Suspend);
-                };
-                code = (code << 1) | bit as i32;
+                *slot = cur;
+            }
+            self.tables.decode[g].build(&lengths[..alphabet_size]);
+        }
+        self.stored_block_crc = crc as u32;
+        self.randomised = (orig >> 24) != 0;
+        self.origin = origin;
+        self.tables.symbols_in_use = symbols_in_use;
+        self.tables.selector_count = selector_count;
+        self.tables.counts.fill(0);
+        self.tables.mtf = core::array::from_fn(|i| i as u8);
+        self.block_bytes = 0;
+        self.next_group = 0;
+        self.group_remaining = 0;
+        self.run_acc = 0;
+        self.run_log = 0;
+        self.next_group_pos()?;
+        Ok(true)
+    }
+
+    fn next_group_pos(&mut self) -> Result<(), Bzip2Error> {
+        if self.group_remaining == 0 {
+            let &table = self.tables.selectors[..self.tables.selector_count]
+                .get(self.next_group)
+                .ok_or(Bzip2Error::Data)?;
+            self.next_group += 1;
+            self.group_table = usize::from(table);
+            self.group_remaining = GROUP_SYMBOLS;
+        }
+        self.group_remaining -= 1;
+        Ok(())
+    }
+
+    fn decode_symbols(&mut self, input: &[u8], pos: &mut usize) -> Result<bool, Bzip2Error> {
+        loop {
+            self.reader
+                .refill_to(input, pos, u32::from(CODE_LENGTH_DECODE_MAX));
+            let table = &self.tables.decode[self.group_table];
+            let mut len = table.min_len;
+            let sym = loop {
+                if len > CODE_LENGTH_DECODE_MAX {
+                    return Err(Bzip2Error::Data);
+                }
+                if u32::from(len) > self.reader.live {
+                    return Ok(false);
+                }
+                let code = ((self.reader.buf >> (self.reader.live - u32::from(len)))
+                    & ((1u64 << len) - 1)) as i32;
+                let slot = usize::from(len);
+                if code <= table.limit[slot] {
+                    let idx =
+                        usize::try_from(code - table.base[slot]).map_err(|_| Bzip2Error::Data)?;
+                    let &sym = table.perm.get(idx).ok_or(Bzip2Error::Data)?;
+                    self.reader.live -= u32::from(len);
+                    break sym;
+                }
+                len += 1;
             };
-            self.phase = Phase::SymbolStart;
-            if self.accept_symbol(symbol)? {
+            if sym == RUN_A || sym == RUN_B {
+                if self.run_log >= 21 {
+                    return Err(Bzip2Error::Data);
+                }
+                self.run_acc += (u32::from(sym) + 1) << self.run_log;
+                self.run_log += 1;
+                self.next_group_pos()?;
+                continue;
+            }
+            if self.run_log > 0 {
+                let byte = self.tables.seq_to_byte[usize::from(self.tables.mtf[0])];
+                let end = self.block_bytes + self.run_acc as usize;
+                self.links
+                    .get_mut(self.block_bytes..end)
+                    .ok_or(Bzip2Error::Data)?
+                    .fill(u32::from(byte));
+                self.tables.counts[usize::from(byte)] += self.run_acc;
+                self.block_bytes = end;
+                self.run_acc = 0;
+                self.run_log = 0;
+            }
+            if usize::from(sym) == self.tables.symbols_in_use + 1 {
                 self.finish_block()?;
-                return Ok(Step::BlockReady);
+                return Ok(true);
             }
-        }
-    }
-
-    fn accept_symbol(&mut self, symbol: u16) -> Result<bool, Bzip2Error> {
-        let is_run = symbol == RUN_A || symbol == RUN_B;
-        if let Some((accumulated, log)) = self.symbols.run {
-            if is_run {
-                return self.extend_run(symbol, accumulated, log).map(|()| false);
-            }
-            let symbols = &mut *self.symbols;
-            let front = symbols.recent[usize::from(symbols.list_starts[0])];
-            let byte = self.tables.sequence_to_byte[usize::from(front)];
-            symbols.counts[usize::from(byte)] += accumulated;
-            let start = symbols.block_bytes;
-            let end = start + accumulated as usize;
-            let Some(slots) = self.links.get_mut(start..end) else {
+            let idx = usize::from(sym - 1);
+            if self.block_bytes >= self.block_size * BLOCK_BYTES_PER_LEVEL
+                || idx >= self.tables.symbols_in_use
+            {
                 return Err(Bzip2Error::Data);
-            };
-            slots.fill(u32::from(byte));
-            symbols.block_bytes = end;
-            symbols.run = None;
-        }
-        if usize::from(symbol) == self.tables.symbols_in_use + 1 {
-            return Ok(true);
-        }
-        if is_run {
-            return self.extend_run(symbol, 0, 0).map(|()| false);
-        }
-        if self.symbols.block_bytes >= BLOCK_BYTES_PER_LEVEL * self.block_size {
-            return Err(Bzip2Error::Data);
-        }
-        let position = move_to_front(&mut self.symbols, usize::from(symbol - 1));
-        let byte = self.tables.sequence_to_byte[usize::from(position)];
-        let symbols = &mut *self.symbols;
-        symbols.counts[usize::from(byte)] += 1;
-        self.links[symbols.block_bytes] = u32::from(byte);
-        symbols.block_bytes += 1;
-        self.next_group_position()?;
-        Ok(false)
-    }
-
-    fn extend_run(&mut self, symbol: u16, accumulated: u32, log: u8) -> Result<(), Bzip2Error> {
-        if log >= RUN_LOG_LIMIT {
-            return Err(Bzip2Error::Data);
-        }
-        let digit = u32::from(symbol - RUN_A) + 1;
-        self.symbols.run = Some((accumulated + (digit << log), log + 1));
-        self.next_group_position()
-    }
-}
-
-fn move_to_front(symbols: &mut Symbols, index: usize) -> u8 {
-    let recent = &mut symbols.recent;
-    let starts = &mut symbols.list_starts;
-    if index < MTF_LIST_BYTES {
-        let start = usize::from(starts[0]);
-        let value = recent[start + index];
-        recent[start..=start + index].rotate_right(1);
-        return value;
-    }
-    let mut list = index / MTF_LIST_BYTES;
-    let offset = index % MTF_LIST_BYTES;
-    let base = usize::from(starts[list]);
-    let value = recent[base + offset];
-    recent.copy_within(base..base + offset, base + 1);
-    starts[list] += 1;
-    while list > 0 {
-        starts[list] -= 1;
-        recent[usize::from(starts[list])] =
-            recent[usize::from(starts[list - 1]) + MTF_LIST_BYTES - 1];
-        list -= 1;
-    }
-    starts[0] -= 1;
-    recent[usize::from(starts[0])] = value;
-    if starts[0] == 0 {
-        let mut slot = MTF_SLOTS;
-        for list in (0..MTF_LISTS).rev() {
-            for offset in (0..MTF_LIST_BYTES).rev() {
-                slot -= 1;
-                recent[slot] = recent[usize::from(starts[list]) + offset];
             }
-            starts[list] = u16::try_from(slot).expect("an MTF slot fits in u16");
+            let front = self.tables.mtf[idx];
+            self.tables.mtf[..=idx].rotate_right(1);
+            let byte = self.tables.seq_to_byte[usize::from(front)];
+            self.tables.counts[usize::from(byte)] += 1;
+            self.links[self.block_bytes] = u32::from(byte);
+            self.block_bytes += 1;
+            self.next_group_pos()?;
         }
     }
-    value
-}
 
-impl Decoder {
     fn finish_block(&mut self) -> Result<(), Bzip2Error> {
-        let block_bytes = self.symbols.block_bytes;
-        let origin = self.origin as usize;
-        if origin >= block_bytes {
+        let (n, origin) = (self.block_bytes, self.origin as usize);
+        if origin >= n {
             return Err(Bzip2Error::Data);
         }
-        let block_bytes_u32 = u32::try_from(block_bytes).expect("a block is under 1 MB");
-        if self
-            .symbols
-            .counts
-            .iter()
-            .any(|&count| count > block_bytes_u32)
-        {
+        let mut starts = [0u32; BYTE_VALUES + 1];
+        for (b, &c) in self.tables.counts.iter().enumerate() {
+            if c > n as u32 {
+                return Err(Bzip2Error::Data);
+            }
+            starts[b + 1] = starts[b] + c;
+        }
+        if starts[BYTE_VALUES] != n as u32 {
             return Err(Bzip2Error::Data);
         }
-        let mut starts = [0_u32; BYTE_VALUES + 1];
-        for (byte, &count) in self.symbols.counts.iter().enumerate() {
-            starts[byte + 1] = starts[byte] + count;
-        }
-        if starts.iter().any(|&start| start > block_bytes_u32) {
-            return Err(Bzip2Error::Data);
-        }
-        let links = &mut self.links[..block_bytes];
-        for index in 0..block_bytes {
-            let byte = usize::from(links[index].to_le_bytes()[0]);
-            let slot = &mut starts[byte];
-            links[*slot as usize] |=
-                u32::try_from(index << u8::BITS).expect("a block is under 1 MB");
+        let links = &mut self.links[..n];
+        for i in 0..n {
+            let slot = &mut starts[usize::from(links[i] as u8)];
+            links[*slot as usize] |= (i as u32) << 8;
             *slot += 1;
         }
-        let first = (links[origin] >> u8::BITS) as usize;
-        let link = links[first];
-        assert!(((link >> u8::BITS) as usize) < block_bytes);
-        let mut current = link.to_le_bytes()[0];
-        let mut random = None;
-        if self.randomised {
-            let mut state = (0, 0);
-            next_random(&mut state);
-            current ^= u8::from(state.0 == 1);
-            random = Some(state);
-        }
-        self.output = Output {
-            position: link >> u8::BITS,
-            current,
-            used: 1,
-            run_length: 0,
-            run_byte: 0,
-            crc: super::crc::INITIAL,
-            random,
-        };
+        self.out_pos = links[origin] >> 8;
+        self.out_used = 0;
+        self.out_last = 0;
+        self.out_same = 0;
+        self.out_repeat = 0;
+        self.out_crc = CRC_INITIAL;
+        self.rand_to_go = 0;
+        self.rand_idx = 0;
         self.phase = Phase::Output;
         Ok(())
     }
 
-    pub(super) const fn block_done(&self) -> bool {
-        self.output.used == self.symbols.block_bytes + 1 && self.output.run_length == 0
-    }
-
-    pub(super) const fn block_crc_matches(&self) -> bool {
-        !self.output.crc == self.stored_block_crc
-    }
-
-    pub(super) const fn block_crc(&self) -> u32 {
-        !self.output.crc
-    }
-
-    pub(super) fn write_output(
-        &mut self,
-        output: &mut [u8],
-        written: &mut usize,
-    ) -> Result<(), Bzip2Error> {
-        if self.output.random.is_some() {
-            self.write_randomised(output, written)
-        } else {
-            self.write_plain(output, written)
-        }
-    }
-}
-
-fn next_random(state: &mut (u16, usize)) {
-    if state.0 == 0 {
-        state.0 = super::random::RANDOM_RUN_LENGTHS[state.1];
-        state.1 += 1;
-        if state.1 == super::random::RANDOM_RUN_LENGTHS.len() {
-            state.1 = 0;
-        }
-    }
-    state.0 -= 1;
-}
-
-#[inline(always)]
-fn follow(links: &[u32], position: u32) -> Result<(u32, u8), Bzip2Error> {
-    let &link = links.get(position as usize).ok_or(Bzip2Error::Data)?;
-    Ok((link >> u8::BITS, link.to_le_bytes()[0]))
-}
-
-enum RunStart {
-    End,
-    Byte,
-    Run,
-}
-
-#[inline(always)]
-fn start_run(links: &[u32], end: usize, state: &mut Output) -> Result<RunStart, Bzip2Error> {
-    if state.used > end {
-        return Err(Bzip2Error::Data);
-    }
-    if state.used == end {
-        state.run_length = 0;
-        return Ok(RunStart::End);
-    }
-    state.run_byte = state.current;
-    let next;
-    (state.position, next) = follow(links, state.position)?;
-    state.used += 1;
-    if next != state.current || state.used == end {
-        state.current = next;
-        return Ok(RunStart::Byte);
-    }
-    for run_length in [2, 3] {
-        state.run_length = run_length;
-        let next;
-        (state.position, next) = follow(links, state.position)?;
-        state.used += 1;
-        if state.used == end {
-            return Ok(RunStart::Run);
-        }
-        if next != state.current {
-            state.current = next;
-            return Ok(RunStart::Run);
-        }
-    }
-    let extra;
-    (state.position, extra) = follow(links, state.position)?;
-    state.used += 1;
-    state.run_length = u32::from(extra) + RLE_RUN_LENGTH_MIN;
-    (state.position, state.current) = follow(links, state.position)?;
-    state.used += 1;
-    Ok(RunStart::Run)
-}
-
-impl Decoder {
-    fn write_plain(&mut self, output: &mut [u8], written: &mut usize) -> Result<(), Bzip2Error> {
-        let links = &self.links[..self.block_size * BLOCK_BYTES_PER_LEVEL];
-        let end = self.symbols.block_bytes + 1;
-        let mut state = self.output;
-        let mut cursor = *written;
-        'refill: loop {
-            if state.run_length > 0 {
-                let bound = (output.len() - cursor).min(state.run_length as usize);
-                output[cursor..cursor + bound].fill(state.run_byte);
-                for _ in 0..bound {
-                    state.crc = super::crc::update(state.crc, state.run_byte);
+    fn write_output(&mut self, output: &mut [u8], written: &mut usize) -> Result<(), Bzip2Error> {
+        while *written < output.len() {
+            if self.out_repeat > 0 {
+                let n = (output.len() - *written).min(usize::from(self.out_repeat));
+                output[*written..*written + n].fill(self.out_last);
+                for _ in 0..n {
+                    self.out_crc = crc_update(self.out_crc, self.out_last);
                 }
-                cursor += bound;
-                state.run_length -=
-                    u32::try_from(bound).expect("a bound under a run length fits in u32");
-                if cursor == output.len() {
-                    break 'refill;
+                *written += n;
+                self.out_repeat -= n as u16;
+                continue;
+            }
+            if self.out_used >= self.block_bytes {
+                if self.out_same == 4 {
+                    return Err(Bzip2Error::Data);
+                }
+                break;
+            }
+            let &link = self
+                .links
+                .get(self.out_pos as usize)
+                .ok_or(Bzip2Error::Data)?;
+            self.out_pos = link >> 8;
+            let mut byte = link as u8;
+            if self.randomised {
+                if self.rand_to_go == 0 {
+                    self.rand_to_go = RANDOM_RUN_LENGTHS[self.rand_idx];
+                    self.rand_idx = (self.rand_idx + 1) & 511;
+                }
+                self.rand_to_go -= 1;
+                if self.rand_to_go == 1 {
+                    byte ^= 1;
                 }
             }
-            loop {
-                match start_run(links, end, &mut state)? {
-                    RunStart::End => break 'refill,
-                    RunStart::Run => continue 'refill,
-                    RunStart::Byte => {
-                        if cursor == output.len() {
-                            state.run_length = 1;
-                            break 'refill;
-                        }
-                        output[cursor] = state.run_byte;
-                        state.crc = super::crc::update(state.crc, state.run_byte);
-                        cursor += 1;
-                    }
+            self.out_used += 1;
+            if self.out_same == 4 {
+                self.out_repeat = u16::from(byte);
+                self.out_same = 0;
+            } else {
+                if self.out_same > 0 && byte == self.out_last {
+                    self.out_same += 1;
+                } else {
+                    self.out_last = byte;
+                    self.out_same = 1;
                 }
-            }
-        }
-        self.output = state;
-        *written = cursor;
-        Ok(())
-    }
-}
-
-impl Decoder {
-    fn next_randomised(&mut self) -> Result<u8, Bzip2Error> {
-        let state = &mut self.output;
-        let (position, byte) = follow(&self.links, state.position)?;
-        state.position = position;
-        let random = state
-            .random
-            .as_mut()
-            .expect("a randomised block carries its random state");
-        next_random(random);
-        Ok(byte ^ u8::from(random.0 == 1))
-    }
-
-    fn write_randomised(
-        &mut self,
-        output: &mut [u8],
-        written: &mut usize,
-    ) -> Result<(), Bzip2Error> {
-        let end = self.symbols.block_bytes + 1;
-        loop {
-            loop {
-                let state = &mut self.output;
-                if state.run_length == 0 {
-                    if *written == output.len() {
-                        return Ok(());
-                    }
-                    break;
-                }
-                if *written == output.len() {
-                    return Ok(());
-                }
-                output[*written] = state.run_byte;
+                output[*written] = byte;
+                self.out_crc = crc_update(self.out_crc, byte);
                 *written += 1;
-                state.crc = super::crc::update(state.crc, state.run_byte);
-                state.run_length -= 1;
             }
-            if self.output.used == end {
-                return Ok(());
-            }
-            if self.output.used > end {
-                return Err(Bzip2Error::Data);
-            }
-            self.output.run_byte = self.output.current;
-            self.output.run_length = 1;
-            if !self.randomised_run_continues(end)? {
-                continue;
-            }
-            self.output.run_length = 2;
-            if !self.randomised_run_continues(end)? {
-                continue;
-            }
-            self.output.run_length = 3;
-            if !self.randomised_run_continues(end)? {
-                continue;
-            }
-            let extra = self.next_randomised()?;
-            self.output.used += 1;
-            self.output.run_length = u32::from(extra) + RLE_RUN_LENGTH_MIN;
-            self.output.current = self.next_randomised()?;
-            self.output.used += 1;
         }
-    }
-
-    fn randomised_run_continues(&mut self, end: usize) -> Result<bool, Bzip2Error> {
-        let next = self.next_randomised()?;
-        self.output.used += 1;
-        if self.output.used == end {
-            return Ok(false);
-        }
-        if next != self.output.current {
-            self.output.current = next;
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(())
     }
 }

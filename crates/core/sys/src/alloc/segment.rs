@@ -14,16 +14,12 @@ pub const OWNER_ABANDONED: u64 = u64::MAX;
 pub const KIND_SMALL: usize = 1;
 pub const KIND_LARGE: usize = 2;
 const LARGE_HEADER_BYTES: usize = 4096;
-const ABANDONED_SLOTS: usize = 1024;
-const SEGMENT_CACHE_SLOTS: usize = 16;
-const LARGE_CACHE_SLOTS: usize = 6;
 const LARGE_CACHE_BYTES_MAX: usize = 256 << 10;
 const LARGE_CACHE_FIT: usize = 2;
-const LARGE_UNITS_LIMIT: usize = SEGMENT_BYTES;
 
-pub static ABANDONED: Slots<ABANDONED_SLOTS> = Slots::new();
-static SEGMENT_CACHE: Slots<SEGMENT_CACHE_SLOTS> = Slots::new();
-static LARGE_CACHE: Slots<LARGE_CACHE_SLOTS> = Slots::new();
+pub static ABANDONED: Slots<1024> = Slots::new();
+static SEGMENT_CACHE: Slots<16> = Slots::new();
+static LARGE_CACHE: Slots<6> = Slots::new();
 static LARGE_CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Block {
@@ -187,9 +183,7 @@ impl Page {
         if list.is_null() {
             return;
         }
-        let capacity = self.capacity();
-        let mut tail = list;
-        let mut count = 1;
+        let (capacity, mut tail, mut count) = (self.capacity(), list, 1);
         unsafe {
             while !(*tail).next.is_null() {
                 tail = (*tail).next;
@@ -220,8 +214,7 @@ pub const fn span_mask(start: usize, span: usize) -> u64 {
 }
 
 pub const fn find_run(free: u64, span: usize) -> Option<usize> {
-    let mut runs = free;
-    let mut shift = 1;
+    let (mut runs, mut shift) = (free, 1);
     while shift < span {
         runs &= free >> shift;
         shift += 1;
@@ -241,10 +234,7 @@ pub fn segment_of(pointer: *mut u8) -> *mut Segment {
 #[inline]
 pub unsafe fn page_of(segment: *mut Segment, pointer: *mut u8) -> *mut Page {
     let slice = (pointer.addr() - segment.addr()) / SLICE_BYTES;
-    unsafe {
-        let head = (*segment).pages[slice].head.get();
-        (&raw mut (*segment).pages[head]).cast()
-    }
+    unsafe { (&raw mut (*segment).pages[(*segment).pages[slice].head.get()]).cast() }
 }
 
 pub unsafe fn acquire(owner: u64) -> *mut Segment {
@@ -259,24 +249,24 @@ pub unsafe fn acquire(owner: u64) -> *mut Segment {
     }
     let segment = base as *mut Segment;
     unsafe {
-        (*segment).kind.set(KIND_SMALL);
-        (*segment).mapping_bytes.set(SEGMENT_BYTES);
-        (*segment).owner.store(owner, Ordering::Relaxed);
-        (*segment).free_slices.set(SLICES_FREE_ALL);
-        (*segment).dirty_slices.set(0);
-        (*segment).next.set(null_mut());
-        (*segment).prev.set(null_mut());
-        if cached == 0 {
-            return segment;
-        }
-        for page in &(*segment).pages {
-            check(
-                page.thread_free.load(Ordering::Relaxed).is_null(),
-                "a reused segment has no pending frees",
-            );
-            page.block_bytes.set(0);
-            page.used.set(0);
-            page.free.set(null_mut());
+        let seg = &*segment;
+        seg.kind.set(KIND_SMALL);
+        seg.mapping_bytes.set(SEGMENT_BYTES);
+        seg.owner.store(owner, Ordering::Relaxed);
+        seg.free_slices.set(SLICES_FREE_ALL);
+        seg.dirty_slices.set(0);
+        seg.next.set(null_mut());
+        seg.prev.set(null_mut());
+        if cached != 0 {
+            for page in &seg.pages {
+                check(
+                    page.thread_free.load(Ordering::Relaxed).is_null(),
+                    "a reused segment has no pending frees",
+                );
+                page.block_bytes.set(0);
+                page.used.set(0);
+                page.free.set(null_mut());
+            }
         }
     }
     segment
@@ -284,8 +274,8 @@ pub unsafe fn acquire(owner: u64) -> *mut Segment {
 
 pub unsafe fn purge_dirty(segment: *mut Segment) -> u64 {
     unsafe {
-        let free = (*segment).free_slices.get();
-        let dirty = (*segment).dirty_slices.get() & free;
+        let seg = &*segment;
+        let dirty = seg.dirty_slices.get() & seg.free_slices.get();
         let mut rest = dirty;
         while rest != 0 {
             let start = rest.trailing_zeros() as usize;
@@ -293,9 +283,7 @@ pub unsafe fn purge_dirty(segment: *mut Segment) -> u64 {
             os::purge(segment.addr() + start * SLICE_BYTES, run * SLICE_BYTES);
             rest &= !span_mask(start, run);
         }
-        (*segment)
-            .dirty_slices
-            .set((*segment).dirty_slices.get() & !dirty);
+        seg.dirty_slices.set(seg.dirty_slices.get() & !dirty);
         dirty
     }
 }
@@ -319,26 +307,19 @@ pub enum Contents {
     Dirty,
 }
 
-pub unsafe fn large_allocate(bytes: usize, align: usize) -> *mut u8 {
-    unsafe { large_allocate_with(bytes, align).0 }
-}
-
 pub unsafe fn large_allocate_with(bytes: usize, align: usize) -> (*mut u8, Contents) {
     let offset = align.max(LARGE_HEADER_BYTES);
-    if offset >= SEGMENT_BYTES {
-        return (null_mut(), Contents::Dirty);
-    }
     let page = os::page_bytes();
-    let Some(need) = offset
-        .checked_add(bytes)
-        .and_then(|end| end.checked_next_multiple_of(page))
+    let Some(need) = (offset < SEGMENT_BYTES)
+        .then(|| offset.checked_add(bytes)?.checked_next_multiple_of(page))
+        .flatten()
     else {
         return (null_mut(), Contents::Dirty);
     };
     let units = need / page;
-    let cached = if units < LARGE_UNITS_LIMIT {
-        LARGE_CACHE.take(|value| {
-            let have = value & (SEGMENT_BYTES - 1);
+    let cached = if units < SEGMENT_BYTES {
+        LARGE_CACHE.take(|v| {
+            let have = v & (SEGMENT_BYTES - 1);
             have >= units && have <= units * LARGE_CACHE_FIT
         })
     } else {
@@ -371,9 +352,10 @@ pub unsafe fn large_free(segment: *mut Segment) {
     let bytes = unsafe { (*segment).mapping_bytes.get() };
     super::stats::given(bytes);
     let units = bytes / os::page_bytes();
-    if units < LARGE_UNITS_LIMIT {
-        let before = LARGE_CACHED_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if before + bytes <= LARGE_CACHE_BYTES_MAX && LARGE_CACHE.put(segment.addr() | units) {
+    if units < SEGMENT_BYTES {
+        if LARGE_CACHED_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes <= LARGE_CACHE_BYTES_MAX
+            && LARGE_CACHE.put(segment.addr() | units)
+        {
             return;
         }
         LARGE_CACHED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
@@ -390,7 +372,7 @@ pub unsafe fn large_resize(segment: *mut Segment, pointer: *mut u8, bytes_new: u
     }
     let Some(need) = offset
         .checked_add(bytes_new)
-        .and_then(|end| end.checked_next_multiple_of(os::page_bytes()))
+        .and_then(|e| e.checked_next_multiple_of(os::page_bytes()))
     else {
         return false;
     };

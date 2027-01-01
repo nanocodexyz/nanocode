@@ -1,61 +1,20 @@
 use std::sync::OnceLock;
 
-use super::{
-    bits::BitWriter,
-    fse::{self, CState, CTable},
+use crate::{
+    entropy::bitstream::highbit32,
+    sequence::{
+        LITERAL_LENGTH_BASELINES, LITERAL_LENGTH_EXTRA_BITS, MATCH_LENGTH_BASELINES,
+        MATCH_LENGTH_EXTRA_BITS, SEQ_PARTS,
+    },
 };
-use crate::sequence::{
-    LITERAL_LENGTH_BASELINES, LITERAL_LENGTH_DEFAULT_DISTRIBUTION, LITERAL_LENGTH_EXTRA_BITS,
-    LL_DEFAULT_LOG, MATCH_LENGTH_BASELINES, MATCH_LENGTH_DEFAULT_DISTRIBUTION,
-    MATCH_LENGTH_EXTRA_BITS, ML_DEFAULT_LOG, OF_DEFAULT_LOG, OFFSET_DEFAULT_DISTRIBUTION,
-};
+
+use super::fse::{self, BitWriter, CState, CTable};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sequence {
     pub(crate) literal_length: u32,
     pub(crate) match_length: u32,
     pub(crate) offset_base: u32,
-}
-
-const OFFSET_CODES: usize = 32;
-const LONG_COUNT_FROM: usize = 0x80;
-const LONGEST_COUNT_FROM: usize = 0x7F00;
-const LOW_PROBABILITY_FROM: usize = 2048;
-const LITERAL_CODE_TABLE: usize = 64;
-const MATCH_CODE_TABLE: usize = 128;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Literal,
-    Offset,
-    Match,
-}
-
-impl Kind {
-    const ALL: [Self; 3] = [Self::Literal, Self::Offset, Self::Match];
-
-    const fn table_log_max(self) -> u32 {
-        match self {
-            Self::Literal | Self::Match => 9,
-            Self::Offset => 8,
-        }
-    }
-
-    const fn symbols(self) -> usize {
-        match self {
-            Self::Literal => LITERAL_LENGTH_BASELINES.len(),
-            Self::Offset => OFFSET_CODES,
-            Self::Match => MATCH_LENGTH_BASELINES.len(),
-        }
-    }
-
-    const fn defaults(self) -> (&'static [i16], u32) {
-        match self {
-            Self::Literal => (&LITERAL_LENGTH_DEFAULT_DISTRIBUTION, LL_DEFAULT_LOG),
-            Self::Offset => (&OFFSET_DEFAULT_DISTRIBUTION, OF_DEFAULT_LOG),
-            Self::Match => (&MATCH_LENGTH_DEFAULT_DISTRIBUTION, ML_DEFAULT_LOG),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -69,58 +28,6 @@ enum Table {
     },
 }
 
-#[derive(Clone, Copy)]
-enum Mode {
-    Predefined = 0,
-    Rle = 1,
-    Compressed = 2,
-    Repeat = 3,
-}
-
-const fn code_table<const N: usize>(baselines: &[u32], shift: u32) -> [u8; N] {
-    let mut table = [0_u8; N];
-    let mut value = 0;
-    while value < N {
-        let mut code = 0;
-        while code + 1 < baselines.len() && baselines[code + 1] <= value as u32 + shift {
-            code += 1;
-        }
-        table[value] = code as u8;
-        value += 1;
-    }
-    table
-}
-
-static LITERAL_CODES: [u8; LITERAL_CODE_TABLE] = code_table(&LITERAL_LENGTH_BASELINES, 0);
-static MATCH_CODES: [u8; MATCH_CODE_TABLE] = code_table(&MATCH_LENGTH_BASELINES, 3);
-const LITERAL_CODE_DELTA: u32 = 19;
-const MATCH_CODE_DELTA: u32 = 36;
-
-#[inline]
-fn literal_code(length: u32) -> u8 {
-    match LITERAL_CODES.get(length as usize) {
-        Some(&code) => code,
-        None => (fse::highbit(length) + LITERAL_CODE_DELTA) as u8,
-    }
-}
-
-#[inline]
-fn match_code(length: u32) -> u8 {
-    let base = length - 3;
-    match MATCH_CODES.get(base as usize) {
-        Some(&code) => code,
-        None => (fse::highbit(base) + MATCH_CODE_DELTA) as u8,
-    }
-}
-
-const SMALL_SEQUENCE_COUNT: usize = 16;
-const FLUSHED_BITS_MAX: u32 = u8::BITS - 1;
-const STATE_BITS_MAX: u32 = Kind::Literal.table_log_max()
-    + Kind::Offset.table_log_max()
-    + Kind::Match.table_log_max();
-const EXTRA_BITS_AFTER_STATES: u32 = u64::BITS - FLUSHED_BITS_MAX - STATE_BITS_MAX;
-const EXTRA_BITS_AFTER_FLUSH: u32 = u64::BITS - 1 - FLUSHED_BITS_MAX;
-
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Built {
     #[default]
@@ -130,44 +37,42 @@ enum Built {
     Pending,
 }
 
-const fn pad64_u32(src: &[u32]) -> [u32; 64] {
-    let mut out = [0; 64];
-    let mut i = 0;
-    while i < src.len() {
-        out[i] = src[i];
-        i += 1;
+const fn code_table<const N: usize>(baselines: &[u32], shift: u32) -> [u8; N] {
+    let mut table = [0u8; N];
+    let mut v = 0;
+    while v < N {
+        let mut c = 0;
+        while c + 1 < baselines.len() && baselines[c + 1] <= v as u32 + shift {
+            c += 1;
+        }
+        table[v] = c as u8;
+        v += 1;
     }
-    out
+    table
 }
 
-const fn pad64_u8(src: &[u8]) -> [u8; 64] {
-    let mut out = [0; 64];
-    let mut i = 0;
-    while i < src.len() {
-        out[i] = src[i];
-        i += 1;
-    }
-    out
-}
-
-const LL_BASELINES_64: [u32; 64] = pad64_u32(&LITERAL_LENGTH_BASELINES);
-const LL_EXTRA_BITS_64: [u8; 64] = pad64_u8(&LITERAL_LENGTH_EXTRA_BITS);
-const ML_BASELINES_64: [u32; 64] = pad64_u32(&MATCH_LENGTH_BASELINES);
-const ML_EXTRA_BITS_64: [u8; 64] = pad64_u8(&MATCH_LENGTH_EXTRA_BITS);
+static LITERAL_CODES: [u8; 64] = code_table(&LITERAL_LENGTH_BASELINES, 0);
+static MATCH_CODES: [u8; 128] = code_table(&MATCH_LENGTH_BASELINES, 3);
 
 fn predefined_ctables() -> &'static [CTable; 3] {
     static PREDEFINED: OnceLock<[CTable; 3]> = OnceLock::new();
     PREDEFINED.get_or_init(|| {
         let mut spread = Vec::new();
-        Kind::ALL.map(|kind| {
-            let (defaults, default_log) = kind.defaults();
-            let mut table = CTable::with_max_log(default_log);
-            table.build(defaults, defaults.len() - 1, default_log, &mut spread);
-            table
+        core::array::from_fn(|i| {
+            let p = &SEQ_PARTS[i];
+            let mut t = CTable::default();
+            t.build(
+                p.default_dist,
+                p.default_dist.len() - 1,
+                p.default_log,
+                &mut spread,
+            );
+            t
         })
     })
 }
 
+#[derive(Default)]
 pub(crate) struct SequenceCoder {
     committed: [Option<Table>; 3],
     pending: [Option<Table>; 3],
@@ -176,294 +81,191 @@ pub(crate) struct SequenceCoder {
     tables: [CTable; 3],
     spread: Vec<u8>,
     description: Vec<u8>,
-    bit_buf: [u8; 256],
-}
-
-impl Default for SequenceCoder {
-    fn default() -> Self {
-        Self {
-            committed: [None; 3],
-            pending: [None; 3],
-            built: [Built::None; 3],
-            codes: [Vec::new(), Vec::new(), Vec::new()],
-            tables: [CTable::default(), CTable::default(), CTable::default()],
-            spread: Vec::new(),
-            description: Vec::new(),
-            bit_buf: [0; 256],
-        }
-    }
 }
 
 impl SequenceCoder {
-    pub(crate) const fn reset(&mut self) {
-        self.committed = [None; 3];
-        self.pending = [None; 3];
-        self.built = [Built::None; 3];
-    }
-
     pub(crate) const fn commit(&mut self) {
-        let mut index = 0;
-        while index < 3 {
-            self.committed[index] = self.pending[index];
-            if matches!(self.built[index], Built::Pending) {
-                self.built[index] = Built::Committed;
+        let mut i = 0;
+        while i < 3 {
+            self.committed[i] = self.pending[i];
+            if matches!(self.built[i], Built::Pending) {
+                self.built[i] = Built::Committed;
             }
-            index += 1;
+            i += 1;
         }
     }
 
     pub(crate) fn write(&mut self, out: &mut Vec<u8>, sequences: &[Sequence]) {
         self.pending = self.committed;
         let count = sequences.len();
-        if count < LONG_COUNT_FROM {
+        if count < 0x80 {
             out.push(count as u8);
-        } else if count < LONGEST_COUNT_FROM {
-            out.extend_from_slice(&[((count >> 8) + LONG_COUNT_FROM) as u8, count as u8]);
+        } else if count < 0x7F00 {
+            out.extend_from_slice(&[((count >> 8) + 0x80) as u8, count as u8]);
         } else {
-            let rest = u16::try_from(count - LONGEST_COUNT_FROM)
-                .expect("a block's sequences fit the count field");
             out.push(0xFF);
-            out.extend_from_slice(&rest.to_le_bytes());
+            out.extend_from_slice(&((count - 0x7F00) as u16).to_le_bytes());
         }
         if count == 0 {
             return;
         }
-        let mut counts = [[0_u32; 64]; 3];
+        let mut counts = [[0u32; 64]; 3];
         for codes in &mut self.codes {
             codes.clear();
             codes.reserve(count);
         }
-        let [literal_codes, offset_codes, match_codes] = &mut self.codes;
-        for sequence in sequences {
-            debug_assert!(
-                sequence.match_length >= 3,
-                "a match is at least three bytes"
-            );
-            debug_assert!(sequence.offset_base >= 1, "an offset value is at least one");
-            let literal = literal_code(sequence.literal_length);
-            let offset = fse::highbit(sequence.offset_base) as u8;
-            let matched = match_code(sequence.match_length);
-            counts[0][usize::from(literal) & 63] += 1;
-            counts[1][usize::from(offset) & 63] += 1;
-            counts[2][usize::from(matched) & 63] += 1;
-            literal_codes.push(literal);
-            offset_codes.push(offset);
-            match_codes.push(matched);
+        let [ll_codes, of_codes, ml_codes] = &mut self.codes;
+        for seq in sequences {
+            let ll = LITERAL_CODES
+                .get(seq.literal_length as usize)
+                .copied()
+                .unwrap_or_else(|| (highbit32(seq.literal_length) + 19) as u8);
+            let of = highbit32(seq.offset_base) as u8;
+            let ml_b = seq.match_length - 3;
+            let ml = MATCH_CODES
+                .get(ml_b as usize)
+                .copied()
+                .unwrap_or_else(|| (highbit32(ml_b) + 36) as u8);
+            counts[0][usize::from(ll)] += 1;
+            counts[1][usize::from(of)] += 1;
+            counts[2][usize::from(ml)] += 1;
+            ll_codes.push(ll);
+            of_codes.push(of);
+            ml_codes.push(ml);
         }
         let modes_at = out.len();
         out.push(0);
-        let mut modes = 0_u8;
-        for (index, kind) in Kind::ALL.into_iter().enumerate() {
-            let mode = self.choose(index, kind, &counts[index], out);
-            modes |= (mode as u8) << (6 - 2 * index);
+        let mut modes = 0u8;
+        for i in 0..3 {
+            modes |= self.choose(i, &counts[i], out) << (6 - 2 * i);
         }
         out[modes_at] = modes;
         self.encode(out, sequences);
     }
 
-    fn choose(
-        &mut self,
-        index: usize,
-        kind: Kind,
-        counts: &[u32; 64],
-        out: &mut Vec<u8>,
-    ) -> Mode {
-        let total = self.codes[index].len();
-        let max_symbol = counts.iter().rposition(|&n| n > 0).unwrap_or(0);
-        debug_assert!(max_symbol < kind.symbols(), "a code is in its alphabet");
-        if counts[max_symbol] as usize == total {
-            out.push(max_symbol as u8);
-            self.tables[index].rle(max_symbol as u8);
-            self.pending[index] = Some(Table::Rle);
-            self.built[index] = Built::Pending;
-            return Mode::Rle;
+    fn choose(&mut self, i: usize, counts: &[u32; 64], out: &mut Vec<u8>) -> u8 {
+        let total = self.codes[i].len();
+        let max_sym = counts.iter().rposition(|&n| n > 0).unwrap_or(0);
+        if counts[max_sym] as usize == total {
+            out.push(max_sym as u8);
+            self.tables[i].rle(max_sym as u8);
+            self.pending[i] = Some(Table::Rle);
+            self.built[i] = Built::Pending;
+            return 1;
         }
-        let (defaults, default_log) = kind.defaults();
-        let predefined = fse::cost_bits(counts, max_symbol, defaults, default_log);
-        let repeat = match self.committed[index] {
-            Some(Table::Predefined) => predefined,
+        let part = &SEQ_PARTS[i];
+        let pre = fse::cost_bits(counts, max_sym, part.default_dist, part.default_log);
+        let rep = match self.committed[i] {
+            Some(Table::Predefined) => pre,
             Some(Table::Compressed {
                 norm,
-                max_symbol: covered,
+                max_symbol: c,
                 table_log,
-            }) if max_symbol <= covered => {
-                fse::cost_bits(counts, max_symbol, &norm[..=covered], table_log)
-            }
+            }) if max_sym <= c => fse::cost_bits(counts, max_sym, &norm[..=c], table_log),
             _ => None,
         };
-        let best_reused = match (repeat, predefined) {
-            (Some(repeat), Some(predefined)) if predefined < repeat => {
-                Some((Mode::Predefined, predefined))
-            }
-            (Some(repeat), _) => Some((Mode::Repeat, repeat)),
-            (None, Some(predefined)) => Some((Mode::Predefined, predefined)),
+        let reused = match (rep, pre) {
+            (Some(r), Some(p)) if p < r => Some((0u8, p)),
+            (Some(r), _) => Some((3u8, r)),
+            (None, Some(p)) => Some((0u8, p)),
             (None, None) => None,
         };
-        if total <= SMALL_SEQUENCE_COUNT
-            && let Some((mode, _)) = best_reused
+        if total <= 16
+            && let Some((mode, _)) = reused
         {
-            return self.apply_reused(index, mode);
+            return self.apply_reused(i, mode);
         }
-        let table_log = fse::optimal_table_log(kind.table_log_max(), total, max_symbol);
-        let mut norm = [0_i16; MATCH_LENGTH_BASELINES.len()];
-        fse::normalize(
-            &mut norm,
-            table_log,
-            counts,
-            total,
-            max_symbol,
-            total >= LOW_PROBABILITY_FROM,
-        );
+        let table_log = fse::optimal_table_log(part.max_log, total, max_sym);
+        let mut norm = [0i16; MATCH_LENGTH_BASELINES.len()];
+        fse::normalize(&mut norm, table_log, counts, total, max_sym, total >= 2048);
         self.description.clear();
-        fse::write_description(&mut self.description, &norm, max_symbol, table_log);
-        let compressed = fse::cost_bits(counts, max_symbol, &norm, table_log)
-            .expect("a distribution covers its own symbols")
-            + ((self.description.len() as u64) << 19);
-        match best_reused {
-            Some((mode, cost)) if cost <= compressed => self.apply_reused(index, mode),
-            _ => {
-                out.extend_from_slice(&self.description);
-                self.tables[index].build(&norm, max_symbol, table_log, &mut self.spread);
-                self.pending[index] = Some(Table::Compressed {
-                    norm,
-                    max_symbol,
-                    table_log,
-                });
-                self.built[index] = Built::Pending;
-                Mode::Compressed
-            }
+        fse::write_description(&mut self.description, &norm, max_sym, table_log);
+        let comp = fse::cost_bits(counts, max_sym, &norm, table_log).unwrap()
+            + (self.description.len() * 8) as f64;
+        if let Some((mode, cost)) = reused
+            && cost <= comp
+        {
+            return self.apply_reused(i, mode);
         }
+        out.extend_from_slice(&self.description);
+        self.tables[i].build(&norm, max_sym, table_log, &mut self.spread);
+        self.pending[i] = Some(Table::Compressed {
+            norm,
+            max_symbol: max_sym,
+            table_log,
+        });
+        self.built[i] = Built::Pending;
+        2
     }
 
-    fn apply_reused(&mut self, index: usize, mode: Mode) -> Mode {
-        match mode {
-            Mode::Repeat => {
-                match self.committed[index] {
-                    Some(Table::Compressed {
-                        norm,
-                        max_symbol,
-                        table_log,
-                    }) => {
-                        if self.built[index] != Built::Committed {
-                            self.tables[index].build(
-                                &norm,
-                                max_symbol,
-                                table_log,
-                                &mut self.spread,
-                            );
-                            self.built[index] = Built::Committed;
-                        }
-                    }
-                    _ => {
-                        self.built[index] = Built::Predefined;
-                    }
+    fn apply_reused(&mut self, i: usize, mode: u8) -> u8 {
+        if mode == 3 {
+            if let Some(Table::Compressed {
+                norm,
+                max_symbol,
+                table_log,
+            }) = self.committed[i]
+            {
+                if self.built[i] != Built::Committed {
+                    self.tables[i].build(&norm, max_symbol, table_log, &mut self.spread);
+                    self.built[i] = Built::Committed;
                 }
-                Mode::Repeat
+            } else {
+                self.built[i] = Built::Predefined;
             }
-            Mode::Predefined => {
-                self.built[index] = Built::Predefined;
-                self.pending[index] = Some(Table::Predefined);
-                Mode::Predefined
-            }
-            other => other,
+        } else {
+            self.built[i] = Built::Predefined;
+            self.pending[i] = Some(Table::Predefined);
         }
+        mode
     }
 
     fn encode(&mut self, out: &mut Vec<u8>, sequences: &[Sequence]) {
-        let [literal_codes, offset_codes, match_codes] = &self.codes;
-        let predefined = predefined_ctables();
-        let literal_table = if self.built[0] == Built::Predefined {
-            &predefined[0]
-        } else {
-            &self.tables[0]
+        let [ll_codes, of_codes, ml_codes] = &self.codes;
+        let pre = predefined_ctables();
+        let t = |i: usize| {
+            if self.built[i] == Built::Predefined {
+                &pre[i]
+            } else {
+                &self.tables[i]
+            }
         };
-        let offset_table = if self.built[1] == Built::Predefined {
-            &predefined[1]
-        } else {
-            &self.tables[1]
-        };
-        let match_table = if self.built[2] == Built::Predefined {
-            &predefined[2]
-        } else {
-            &self.tables[2]
-        };
+        let (ll_t, of_t, ml_t) = (t(0), t(1), t(2));
         let last = sequences.len() - 1;
-        let literal_head = &literal_codes[..last];
-        let offset_head = &offset_codes[..last];
-        let match_head = &match_codes[..last];
-        let seq_head = &sequences[..last];
-        let mut bits = BitWriter::new(out, &mut self.bit_buf);
-        let mut match_state = CState::new(match_table, match_codes[last]);
-        let mut offset_state = CState::new(offset_table, offset_codes[last]);
-        let mut literal_state = CState::new(literal_table, literal_codes[last]);
+        let mut bits = BitWriter::new(out);
+        let mut ml_s = CState::new(ml_t, ml_codes[last]);
+        let mut of_s = CState::new(of_t, of_codes[last]);
+        let mut ll_s = CState::new(ll_t, ll_codes[last]);
         add_extra(
             &mut bits,
             &sequences[last],
-            literal_codes[last],
-            offset_codes[last],
-            match_codes[last],
+            ll_codes[last],
+            of_codes[last],
+            ml_codes[last],
         );
-        bits.flush();
-        for index in (0..last).rev() {
-            let (literal_code, offset_code, match_code) = (
-                literal_head[index],
-                offset_head[index],
-                match_head[index],
-            );
-            let sequence = &seq_head[index];
-            offset_state.encode_unflushed(&mut bits, offset_table, offset_code);
-            match_state.encode_unflushed(&mut bits, match_table, match_code);
-            literal_state.encode_unflushed(&mut bits, literal_table, literal_code);
-            let literal = usize::from(literal_code) & 63;
-            let matched = usize::from(match_code) & 63;
-            let literal_bits = u32::from(LL_EXTRA_BITS_64[literal]);
-            let match_bits = u32::from(ML_EXTRA_BITS_64[matched]);
-            let offset_bits = u32::from(offset_code);
-            let extra_bits = literal_bits + match_bits + offset_bits;
-            if extra_bits >= EXTRA_BITS_AFTER_STATES {
-                bits.flush();
-            }
-            bits.add_clean(
-                u64::from(sequence.literal_length - LL_BASELINES_64[literal])
-                    | (u64::from(sequence.match_length - ML_BASELINES_64[matched]) << literal_bits),
-                literal_bits + match_bits,
-            );
-            if extra_bits > EXTRA_BITS_AFTER_FLUSH {
-                bits.flush();
-            }
-            bits.add_clean(
-                u64::from(sequence.offset_base - (1 << offset_code)),
-                offset_bits,
-            );
-            bits.flush();
+        for i in (0..last).rev() {
+            let (ll, of, ml) = (ll_codes[i], of_codes[i], ml_codes[i]);
+            of_s.encode(&mut bits, of_t, of);
+            ml_s.encode(&mut bits, ml_t, ml);
+            ll_s.encode(&mut bits, ll_t, ll);
+            add_extra(&mut bits, &sequences[i], ll, of, ml);
         }
-        match_state.flush(&mut bits, match_table);
-        offset_state.flush(&mut bits, offset_table);
-        literal_state.flush(&mut bits, literal_table);
+        ml_s.flush(&mut bits, ml_t);
+        of_s.flush(&mut bits, of_t);
+        ll_s.flush(&mut bits, ll_t);
         bits.close();
     }
 }
 
 #[inline]
-fn add_extra(
-    bits: &mut BitWriter<'_>,
-    sequence: &Sequence,
-    literal_code: u8,
-    offset_code: u8,
-    match_code: u8,
-) {
-    let literal_code = usize::from(literal_code) & 63;
-    let match_code = usize::from(match_code) & 63;
-    let literal_bits = u32::from(LL_EXTRA_BITS_64[literal_code]);
-    let match_bits = u32::from(ML_EXTRA_BITS_64[match_code]);
-    let literal_extra = u64::from(sequence.literal_length - LL_BASELINES_64[literal_code]);
-    let match_extra = u64::from(sequence.match_length - ML_BASELINES_64[match_code]);
-    bits.add(
-        literal_extra | (match_extra << literal_bits),
-        literal_bits + match_bits,
+fn add_extra(bits: &mut BitWriter<'_>, seq: &Sequence, ll: u8, of: u8, ml: u8) {
+    let (li, mi) = (usize::from(ll), usize::from(ml));
+    let (lb, mb) = (
+        u32::from(LITERAL_LENGTH_EXTRA_BITS[li]),
+        u32::from(MATCH_LENGTH_EXTRA_BITS[mi]),
     );
-    bits.add(
-        u64::from(sequence.offset_base - (1 << offset_code)),
-        u32::from(offset_code),
-    );
+    let le = u64::from(seq.literal_length - LITERAL_LENGTH_BASELINES[li]);
+    let me = u64::from(seq.match_length - MATCH_LENGTH_BASELINES[mi]);
+    bits.add(le | (me << lb), lb + mb);
+    bits.add(u64::from(seq.offset_base - (1 << of)), u32::from(of));
 }

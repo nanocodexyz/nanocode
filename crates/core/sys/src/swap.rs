@@ -40,8 +40,8 @@ fn nodes() -> impl Iterator<Item = &'static Node> {
 }
 
 fn claim() -> &'static Node {
-    if let Some(node) = nodes().find(|node| {
-        node.claimed
+    if let Some(node) = nodes().find(|n| {
+        n.claimed
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
     }) {
@@ -78,34 +78,29 @@ thread_local! {
 }
 
 fn with_node<R>(work: impl FnOnce(&'static Node) -> R) -> R {
-    let local = LOCAL.try_with(|local| {
+    match LOCAL.try_with(|local| {
         local.0.get().unwrap_or_else(|| {
             let node = claim();
             local.0.set(Some(node));
             node
         })
-    });
-    match local {
+    }) {
         Ok(node) => work(node),
         Err(_) => {
             let node = claim();
-            let output = work(node);
+            let out = work(node);
             node.claimed.store(false, Ordering::SeqCst);
-            output
+            out
         }
     }
 }
 
 mod sealed {
     pub trait Sealed {}
-
     pub trait Raw: Sized {
         type Base;
-
         fn into_raw(self) -> *mut Self::Base;
-
         fn as_raw(&self) -> *mut Self::Base;
-
         unsafe fn from_raw(raw: *mut Self::Base) -> Self;
     }
 }
@@ -113,22 +108,17 @@ mod sealed {
 use sealed::Raw;
 
 pub trait Pointer: Raw {}
-
 impl<T> Pointer for Arc<T> {}
-
 impl<T> Pointer for Option<Arc<T>> {}
 
 impl<T> Raw for Arc<T> {
     type Base = T;
-
     fn into_raw(self) -> *mut T {
         Self::into_raw(self).cast_mut()
     }
-
     fn as_raw(&self) -> *mut T {
         Self::as_ptr(self).cast_mut()
     }
-
     unsafe fn from_raw(raw: *mut T) -> Self {
         assert!(!raw.is_null(), "a Swap of an Arc never holds null");
         unsafe { Self::from_raw(raw) }
@@ -137,21 +127,15 @@ impl<T> Raw for Arc<T> {
 
 impl<T> Raw for Option<Arc<T>> {
     type Base = T;
-
     fn into_raw(self) -> *mut T {
-        self.map_or(ptr::null_mut(), |value| Arc::into_raw(value).cast_mut())
+        self.map_or(ptr::null_mut(), |v| Arc::into_raw(v).cast_mut())
     }
-
     fn as_raw(&self) -> *mut T {
         self.as_ref()
-            .map_or(ptr::null_mut(), |value| Arc::as_ptr(value).cast_mut())
+            .map_or(ptr::null_mut(), |v| Arc::as_ptr(v).cast_mut())
     }
-
     unsafe fn from_raw(raw: *mut T) -> Self {
-        if raw.is_null() {
-            return None;
-        }
-        Some(unsafe { Arc::from_raw(raw) })
+        (!raw.is_null()).then(|| unsafe { Arc::from_raw(raw) })
     }
 }
 
@@ -167,23 +151,9 @@ fn release<T>(raw: *mut T) {
 }
 
 struct Release(fn(*mut ()));
-
-fn release_erased<T>(raw: *mut ()) {
-    release(raw.cast::<T>());
-}
-
 struct Releaser<T>(PhantomData<T>);
-
 impl<T> Releaser<T> {
-    const RELEASE: &'static Release = &Release(release_erased::<T>);
-}
-
-fn debt_paid<T>() -> usize {
-    ptr::from_ref(Releaser::<T>::RELEASE).expose_provenance() | DEBT_PAID_TAG
-}
-
-fn pending_paid<T>(raw: *mut T) -> usize {
-    raw.expose_provenance() | PENDING_PAID_TAG
+    const RELEASE: &'static Release = &Release(|raw| release(raw.cast::<T>()));
 }
 
 const fn is_debt_paid(seen: usize) -> bool {
@@ -200,6 +170,22 @@ fn release_paid_debt(seen: usize, raw: *mut ()) {
     (release.0)(raw);
 }
 
+fn promote_debt<T>(slot: &AtomicUsize, raw: *mut T) {
+    increment(raw);
+    let seen = slot.swap(FREE, Ordering::SeqCst);
+    if seen != raw.addr() {
+        release_paid_debt(seen, raw.cast());
+    }
+}
+
+fn check_aligned<T>(raw: *mut T) {
+    assert_eq!(
+        raw.addr() & TAG_MASK,
+        0,
+        "an Arc's value is aligned past the tag bits"
+    );
+}
+
 enum Protected<T> {
     Debt(*mut T),
     Owned(*mut T),
@@ -212,11 +198,7 @@ struct Storage<T> {
 
 impl<T> Storage<T> {
     fn new(raw: *mut T) -> Self {
-        assert_eq!(
-            raw.addr() & TAG_MASK,
-            0,
-            "an Arc's value is aligned past the tag bits"
-        );
+        check_aligned(raw);
         Self {
             pointer: AtomicPtr::new(raw),
             owns: PhantomData,
@@ -249,10 +231,6 @@ impl<T> Storage<T> {
             slot.store(FREE, Ordering::SeqCst);
             release_paid_debt(seen, current.cast());
         }
-        self.protect_pending(slot)
-    }
-
-    fn protect_pending(&self, slot: &AtomicUsize) -> Protected<T> {
         let pending = self.pending();
         slot.store(pending, Ordering::SeqCst);
         let current = self.pointer.load(Ordering::SeqCst);
@@ -275,11 +253,7 @@ impl<T> Storage<T> {
         with_node(|node| match self.protect(&node.transient) {
             Protected::Owned(raw) => raw,
             Protected::Debt(raw) => {
-                increment(raw);
-                let seen = node.transient.swap(FREE, Ordering::SeqCst);
-                if seen != raw.addr() {
-                    release_paid_debt(seen, raw.cast());
-                }
+                promote_debt(&node.transient, raw);
                 raw
             }
         })
@@ -305,30 +279,22 @@ impl<T> Storage<T> {
     }
 
     fn swap(&self, new: *mut T) -> *mut T {
-        assert_eq!(
-            new.addr() & TAG_MASK,
-            0,
-            "an Arc's value is aligned past the tag bits"
-        );
+        check_aligned(new);
         let old = self.pointer.swap(new, Ordering::SeqCst);
         self.settle(old);
         old
     }
 
     fn compare_exchange(&self, current: *mut T, new: *mut T) -> bool {
-        assert_eq!(
-            new.addr() & TAG_MASK,
-            0,
-            "an Arc's value is aligned past the tag bits"
-        );
-        let exchanged = self
+        check_aligned(new);
+        let ok = self
             .pointer
             .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
-        if exchanged {
+        if ok {
             self.settle(current);
         }
-        exchanged
+        ok
     }
 
     fn settle(&self, old: *mut T) {
@@ -340,12 +306,8 @@ impl<T> Storage<T> {
             let mut seen = slot.load(Ordering::SeqCst);
             if seen == pending {
                 let fresh = self.load_owned();
-                match slot.compare_exchange(
-                    pending,
-                    pending_paid(fresh),
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
+                let paid = fresh.expose_provenance() | PENDING_PAID_TAG;
+                match slot.compare_exchange(pending, paid, Ordering::SeqCst, Ordering::SeqCst) {
                     Ok(_) => continue,
                     Err(now) => {
                         release(fresh);
@@ -373,8 +335,9 @@ fn pay<T>(slot: &AtomicUsize, seen: usize, old: *mut T) {
         return;
     }
     increment(old);
+    let paid = ptr::from_ref(Releaser::<T>::RELEASE).expose_provenance() | DEBT_PAID_TAG;
     if slot
-        .compare_exchange(seen, debt_paid::<T>(), Ordering::SeqCst, Ordering::SeqCst)
+        .compare_exchange(seen, paid, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         release(old);
@@ -388,10 +351,7 @@ pub struct Guard<P: Pointer> {
 
 impl<P: Pointer> Guard<P> {
     fn owned(raw: *mut P::Base) -> Self {
-        Self {
-            value: ManuallyDrop::new(unsafe { P::from_raw(raw) }),
-            debt: None,
-        }
+        Self::from_inner(unsafe { P::from_raw(raw) })
     }
 
     pub const fn from_inner(value: P) -> Self {
@@ -403,13 +363,8 @@ impl<P: Pointer> Guard<P> {
 
     pub fn into_inner(guard: Self) -> P {
         let mut guard = ManuallyDrop::new(guard);
-        let raw = guard.value.as_raw();
         if let Some(slot) = guard.debt.take() {
-            increment(raw);
-            let seen = slot.swap(FREE, Ordering::SeqCst);
-            if seen != raw.addr() {
-                release_paid_debt(seen, raw.cast());
-            }
+            promote_debt(slot, guard.value.as_raw());
         }
         unsafe { ManuallyDrop::take(&mut guard.value) }
     }
@@ -418,9 +373,8 @@ impl<P: Pointer> Guard<P> {
 impl<P: Pointer> Drop for Guard<P> {
     fn drop(&mut self) {
         if let Some(slot) = self.debt.take() {
-            let raw = self.value.as_raw();
             let seen = slot.swap(FREE, Ordering::SeqCst);
-            if seen == raw.addr() {
+            if seen == self.value.as_raw().addr() {
                 return;
             }
             assert!(
@@ -434,7 +388,6 @@ impl<P: Pointer> Drop for Guard<P> {
 
 impl<P: Pointer> Deref for Guard<P> {
     type Target = P;
-
     fn deref(&self) -> &P {
         &self.value
     }
@@ -453,14 +406,14 @@ impl<P: Pointer + Default> Default for Guard<P> {
 }
 
 impl<P: Pointer + fmt::Debug> fmt::Debug for Guard<P> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.value.fmt(formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.value.fmt(f)
     }
 }
 
 impl<P: Pointer + fmt::Display> fmt::Display for Guard<P> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.value.fmt(formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.value.fmt(f)
     }
 }
 
@@ -469,7 +422,6 @@ pub trait AsRaw<T>: sealed::Sealed {
 }
 
 impl<T> sealed::Sealed for &Arc<T> {}
-
 impl<T> AsRaw<T> for &Arc<T> {
     fn as_raw(&self) -> *mut T {
         Arc::as_ptr(self).cast_mut()
@@ -477,7 +429,6 @@ impl<T> AsRaw<T> for &Arc<T> {
 }
 
 impl<T> sealed::Sealed for &Option<Arc<T>> {}
-
 impl<T> AsRaw<T> for &Option<Arc<T>> {
     fn as_raw(&self) -> *mut T {
         Raw::as_raw(*self)
@@ -485,7 +436,6 @@ impl<T> AsRaw<T> for &Option<Arc<T>> {
 }
 
 impl<P: Pointer> sealed::Sealed for &Guard<P> {}
-
 impl<P: Pointer> AsRaw<P::Base> for &Guard<P> {
     fn as_raw(&self) -> *mut P::Base {
         self.value.as_raw()
@@ -493,7 +443,6 @@ impl<P: Pointer> AsRaw<P::Base> for &Guard<P> {
 }
 
 impl<T> sealed::Sealed for *const T {}
-
 impl<T> AsRaw<T> for *const T {
     fn as_raw(&self) -> *mut T {
         self.cast_mut()
@@ -501,7 +450,6 @@ impl<T> AsRaw<T> for *const T {
 }
 
 impl<T> sealed::Sealed for *mut T {}
-
 impl<T> AsRaw<T> for *mut T {
     fn as_raw(&self) -> *mut T {
         *self
@@ -514,7 +462,6 @@ pub struct Swapped<P: Pointer> {
 }
 
 pub type Swap<T> = Swapped<Arc<T>>;
-
 pub type SwapOption<T> = Swapped<Option<Arc<T>>>;
 
 impl<P: Pointer> Swapped<P> {
@@ -527,8 +474,7 @@ impl<P: Pointer> Swapped<P> {
 
     pub fn into_inner(self) -> P {
         let mut this = ManuallyDrop::new(self);
-        let raw = this.storage.settle_debts();
-        unsafe { P::from_raw(raw) }
+        unsafe { P::from_raw(this.storage.settle_debts()) }
     }
 
     pub fn load(&self) -> Guard<P> {
@@ -536,8 +482,7 @@ impl<P: Pointer> Swapped<P> {
     }
 
     pub fn load_full(&self) -> P {
-        let raw = self.storage.load_owned();
-        unsafe { P::from_raw(raw) }
+        unsafe { P::from_raw(self.storage.load_owned()) }
     }
 
     pub fn store(&self, value: P) {
@@ -545,13 +490,11 @@ impl<P: Pointer> Swapped<P> {
     }
 
     pub fn swap(&self, value: P) -> P {
-        let raw = self.storage.swap(value.into_raw());
-        unsafe { P::from_raw(raw) }
+        unsafe { P::from_raw(self.storage.swap(value.into_raw())) }
     }
 
     pub fn compare_and_swap<C: AsRaw<P::Base>, N: Into<P>>(&self, current: C, new: N) -> Guard<P> {
-        let expected = current.as_raw();
-        let new = new.into().into_raw();
+        let (expected, new) = (current.as_raw(), new.into().into_raw());
         loop {
             let previous = self.load();
             if previous.as_raw() != expected {
@@ -572,8 +515,7 @@ impl<P: Pointer> Swapped<P> {
     {
         let mut current = self.load();
         loop {
-            let new = change(&current);
-            let previous = self.compare_and_swap(&current, new);
+            let previous = self.compare_and_swap(&current, change(&current));
             if previous.as_raw() == current.as_raw() {
                 return Guard::into_inner(previous);
             }
@@ -626,66 +568,37 @@ impl<P: Pointer> From<P> for Swapped<P> {
 }
 
 impl<P: Pointer + fmt::Debug> fmt::Debug for Swapped<P> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("ArcSwapAny")
-            .field(&*self.load())
-            .finish()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ArcSwapAny").field(&*self.load()).finish()
     }
 }
 
 impl<P: Pointer + fmt::Display> fmt::Display for Swapped<P> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (*self.load()).fmt(formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (*self.load()).fmt(f)
     }
 }
 
-pub struct Enclosed<T> {
-    storage: Storage<T>,
-    holds: PhantomData<Arc<T>>,
-}
+pub struct Enclosed<T>(Swap<T>);
 
 impl<T> Enclosed<T> {
     pub fn from_pointee(value: T) -> Self {
-        Self {
-            storage: Storage::new(Arc::into_raw(Arc::new(value)).cast_mut()),
-            holds: PhantomData,
-        }
+        Self(Swap::from_pointee(value))
     }
 
     pub fn load_full(&self) -> Arc<T> {
-        let raw = self.storage.load_owned();
-        unsafe { <Arc<T> as Raw>::from_raw(raw) }
+        self.0.load_full()
     }
 
     pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
-        read(&self.storage.load_guard::<Arc<T>>())
+        read(&self.0.load())
     }
 
     pub fn swap(&self, value: Arc<T>) -> Arc<T> {
-        let raw = self.storage.swap(Raw::into_raw(value));
-        unsafe { <Arc<T> as Raw>::from_raw(raw) }
+        self.0.swap(value)
     }
 
     pub fn compare_and_swap(&self, current: &Arc<T>, new: Arc<T>) -> Arc<T> {
-        let expected = Arc::as_ptr(current).cast_mut();
-        let new = Raw::into_raw(new);
-        loop {
-            let previous = self.storage.load_guard::<Arc<T>>();
-            if Raw::as_raw(&*previous) != expected {
-                release(new);
-                return Guard::into_inner(previous);
-            }
-            if self.storage.compare_exchange(expected, new) {
-                drop(previous);
-                return unsafe { <Arc<T> as Raw>::from_raw(expected) };
-            }
-        }
-    }
-}
-
-impl<T> Drop for Enclosed<T> {
-    fn drop(&mut self) {
-        release(*self.storage.pointer.get_mut());
+        Guard::into_inner(self.0.compare_and_swap(current, new))
     }
 }

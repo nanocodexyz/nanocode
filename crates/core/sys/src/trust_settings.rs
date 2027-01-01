@@ -1,72 +1,25 @@
-use crate::libc;
+use crate::{core_foundation::Object, libc};
 use std::{
     ffi::{CStr, c_void},
-    fmt,
-    marker::PhantomData,
-    mem,
+    fmt, mem,
     num::NonZeroI32,
     ptr::{self, NonNull},
-    slice,
     sync::OnceLock,
 };
 
 type OsStatus = i32;
-type Index = isize;
-type TypeId = usize;
-type Boolean = u8;
-type StringEncoding = u32;
-type NumberType = isize;
 type Reference = *const c_void;
-
-#[repr(C)]
-struct Range {
-    location: Index,
-    length: Index,
-}
-
 type CopyCertificates = unsafe extern "C" fn(u32, *mut Reference) -> OsStatus;
 type CopyTrustSettings = unsafe extern "C" fn(Reference, u32, *mut Reference) -> OsStatus;
 type CopyData = unsafe extern "C" fn(Reference) -> Reference;
 type CopyErrorMessage = unsafe extern "C" fn(OsStatus, *mut c_void) -> Reference;
-type GetLength = unsafe extern "C" fn(Reference) -> Index;
-type GetValueAtIndex = unsafe extern "C" fn(Reference, Index) -> Reference;
-type Release = unsafe extern "C" fn(Reference);
-type GetBytePointer = unsafe extern "C" fn(Reference) -> *const u8;
-type GetValueIfPresent = unsafe extern "C" fn(Reference, Reference, *mut Reference) -> Boolean;
-type CreateString =
-    unsafe extern "C" fn(Reference, *const u8, Index, StringEncoding, Boolean) -> Reference;
-type Equal = unsafe extern "C" fn(Reference, Reference) -> Boolean;
-type GetNumberValue = unsafe extern "C" fn(Reference, NumberType, *mut c_void) -> Boolean;
-type GetTypeId = unsafe extern "C" fn(Reference) -> TypeId;
-type ClassTypeId = unsafe extern "C" fn() -> TypeId;
-type GetBytes = unsafe extern "C" fn(
-    Reference,
-    Range,
-    StringEncoding,
-    u8,
-    Boolean,
-    *mut u8,
-    Index,
-    *mut Index,
-) -> Index;
 
 const SECURITY_PATH: &CStr = c"/System/Library/Frameworks/Security.framework/Security";
-const CORE_FOUNDATION_PATH: &CStr =
-    c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
 const STATUS_SUCCESS: OsStatus = 0;
 const STATUS_NO_TRUST_SETTINGS: OsStatus = -25263;
-const DOMAIN_USER: u32 = 0;
-const DOMAIN_ADMIN: u32 = 1;
-const DOMAIN_SYSTEM: u32 = 2;
 const RESULT_TRUST_ROOT: i64 = 1;
 const RESULT_TRUST_AS_ROOT: i64 = 2;
 const RESULT_DENY: i64 = 3;
-const NUMBER_SIGNED_64: NumberType = 4;
-const ENCODING_UTF8: StringEncoding = 0x0800_0100;
-const FALSE: Boolean = 0;
-const POLICY_NAME_KEY: &str = "kSecTrustSettingsPolicyName";
-const SSL_SERVER_POLICY_NAME: &str = "sslServer";
-const RESULT_KEY: &str = "kSecTrustSettingsResult";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Domain {
@@ -78,9 +31,9 @@ pub enum Domain {
 impl Domain {
     const fn value(self) -> u32 {
         match self {
-            Self::User => DOMAIN_USER,
-            Self::Admin => DOMAIN_ADMIN,
-            Self::System => DOMAIN_SYSTEM,
+            Self::User => 0,
+            Self::Admin => 1,
+            Self::System => 2,
         }
     }
 }
@@ -181,33 +134,33 @@ impl fmt::Display for TrustSettingsError {
 impl std::error::Error for TrustSettingsError {}
 
 pub fn certificates(domain: Domain) -> Result<Vec<Certificate>, TrustSettingsError> {
-    let library = library().map_err(TrustSettingsError::Library)?;
+    let library = LIBRARY
+        .get_or_init(Library::load)
+        .as_ref()
+        .map_err(|error| TrustSettingsError::Library(error.clone()))?;
     let Some(array) = library
         .copy_certificates(domain)
         .map_err(TrustSettingsError::Status)?
     else {
         return Ok(Vec::new());
     };
-    let keys = Keys {
-        policy_name: library.create_string(POLICY_NAME_KEY),
-        ssl_server: library.create_string(SSL_SERVER_POLICY_NAME),
-        result: library.create_string(RESULT_KEY),
-    };
-    let certificates = library
-        .array_values(array.borrow())
+    let policy_name = Object::static_string("kSecTrustSettingsPolicyName");
+    let ssl_server = Object::static_string("sslServer");
+    let result_key = Object::static_string("kSecTrustSettingsResult");
+    Ok(array
+        .array_values(usize::MAX)
         .into_iter()
         .map(|certificate| Certificate {
-            der: library.certificate_der(certificate),
-            trust: library.trust_setting(certificate, domain, &keys),
+            der: library.certificate_der(&certificate),
+            trust: library.trust_setting(
+                &certificate,
+                domain,
+                &policy_name,
+                &ssl_server,
+                &result_key,
+            ),
         })
-        .collect();
-    Ok(certificates)
-}
-
-struct Keys {
-    policy_name: Owned,
-    ssl_server: Owned,
-    result: Owned,
+        .collect())
 }
 
 struct Library {
@@ -215,45 +168,16 @@ struct Library {
     copy_trust_settings: CopyTrustSettings,
     copy_data: CopyData,
     copy_error_message: CopyErrorMessage,
-    array_count: GetLength,
-    array_value: GetValueAtIndex,
-    release: Release,
-    data_length: GetLength,
-    data_bytes: GetBytePointer,
-    dictionary_value: GetValueIfPresent,
-    dictionary_type: ClassTypeId,
-    create_string: CreateString,
-    string_length: GetLength,
-    string_bytes: GetBytes,
-    equal: Equal,
-    number_value: GetNumberValue,
-    number_type: ClassTypeId,
-    type_of: GetTypeId,
 }
 
 static LIBRARY: OnceLock<Result<Library, LibraryError>> = OnceLock::new();
 
-fn library() -> Result<&'static Library, LibraryError> {
-    LIBRARY
-        .get_or_init(Library::load)
-        .as_ref()
-        .map_err(Clone::clone)
-}
-
 fn dynamic_error() -> Option<String> {
     let message = unsafe { libc::dlerror() };
-    if message.is_null() {
-        return None;
-    }
-    let message = unsafe { CStr::from_ptr(message) };
-    Some(message.to_string_lossy().into_owned())
-}
-
-fn open(path: &'static CStr) -> Result<NonNull<c_void>, LibraryError> {
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-    NonNull::new(handle).ok_or_else(|| LibraryError {
-        name: path,
-        message: dynamic_error(),
+    (!message.is_null()).then(|| {
+        unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned()
     })
 }
 
@@ -270,26 +194,16 @@ fn resolve(handle: NonNull<c_void>, name: &'static CStr) -> Result<*mut c_void, 
 
 impl Library {
     fn load() -> Result<Self, LibraryError> {
-        let security = open(SECURITY_PATH)?;
-        let core_foundation = open(CORE_FOUNDATION_PATH)?;
+        let handle =
+            unsafe { libc::dlopen(SECURITY_PATH.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        let security = NonNull::new(handle).ok_or_else(|| LibraryError {
+            name: SECURITY_PATH,
+            message: dynamic_error(),
+        })?;
         let copy_certificates = resolve(security, c"SecTrustSettingsCopyCertificates")?;
         let copy_trust_settings = resolve(security, c"SecTrustSettingsCopyTrustSettings")?;
         let copy_data = resolve(security, c"SecCertificateCopyData")?;
         let copy_error_message = resolve(security, c"SecCopyErrorMessageString")?;
-        let array_count = resolve(core_foundation, c"CFArrayGetCount")?;
-        let array_value = resolve(core_foundation, c"CFArrayGetValueAtIndex")?;
-        let release = resolve(core_foundation, c"CFRelease")?;
-        let data_length = resolve(core_foundation, c"CFDataGetLength")?;
-        let data_bytes = resolve(core_foundation, c"CFDataGetBytePtr")?;
-        let dictionary_value = resolve(core_foundation, c"CFDictionaryGetValueIfPresent")?;
-        let dictionary_type = resolve(core_foundation, c"CFDictionaryGetTypeID")?;
-        let create_string = resolve(core_foundation, c"CFStringCreateWithBytes")?;
-        let string_length = resolve(core_foundation, c"CFStringGetLength")?;
-        let string_bytes = resolve(core_foundation, c"CFStringGetBytes")?;
-        let equal = resolve(core_foundation, c"CFEqual")?;
-        let number_value = resolve(core_foundation, c"CFNumberGetValue")?;
-        let number_type = resolve(core_foundation, c"CFNumberGetTypeID")?;
-        let type_of = resolve(core_foundation, c"CFGetTypeID")?;
         Ok(unsafe {
             Self {
                 copy_certificates: mem::transmute::<*mut c_void, CopyCertificates>(
@@ -302,54 +216,25 @@ impl Library {
                 copy_error_message: mem::transmute::<*mut c_void, CopyErrorMessage>(
                     copy_error_message,
                 ),
-                array_count: mem::transmute::<*mut c_void, GetLength>(array_count),
-                array_value: mem::transmute::<*mut c_void, GetValueAtIndex>(array_value),
-                release: mem::transmute::<*mut c_void, Release>(release),
-                data_length: mem::transmute::<*mut c_void, GetLength>(data_length),
-                data_bytes: mem::transmute::<*mut c_void, GetBytePointer>(data_bytes),
-                dictionary_value: mem::transmute::<*mut c_void, GetValueIfPresent>(
-                    dictionary_value,
-                ),
-                dictionary_type: mem::transmute::<*mut c_void, ClassTypeId>(dictionary_type),
-                create_string: mem::transmute::<*mut c_void, CreateString>(create_string),
-                string_length: mem::transmute::<*mut c_void, GetLength>(string_length),
-                string_bytes: mem::transmute::<*mut c_void, GetBytes>(string_bytes),
-                equal: mem::transmute::<*mut c_void, Equal>(equal),
-                number_value: mem::transmute::<*mut c_void, GetNumberValue>(number_value),
-                number_type: mem::transmute::<*mut c_void, ClassTypeId>(number_type),
-                type_of: mem::transmute::<*mut c_void, GetTypeId>(type_of),
             }
         })
     }
 
-    fn owned(&'static self, reference: Reference) -> Option<Owned> {
-        NonNull::new(reference.cast_mut()).map(|reference| Owned {
-            reference,
-            library: self,
-        })
-    }
-
-    fn status(&'static self, code: OsStatus) -> Status {
+    fn status(&self, code: OsStatus) -> Status {
         let code = NonZeroI32::new(code).expect("a failing OSStatus is not errSecSuccess");
-        Status {
-            code,
-            message: self.error_message(code.get()),
+        let message = unsafe {
+            Object::from_create_rule((self.copy_error_message)(code.get(), ptr::null_mut()))
         }
+        .and_then(|object| object.text());
+        Status { code, message }
     }
 
-    fn error_message(&'static self, code: OsStatus) -> Option<String> {
-        let message = unsafe { (self.copy_error_message)(code, ptr::null_mut()) };
-        let message = self.owned(message)?;
-        Some(self.string(message.borrow()))
-    }
-
-    fn copy_certificates(&'static self, domain: Domain) -> Result<Option<Owned>, Status> {
+    fn copy_certificates(&self, domain: Domain) -> Result<Option<Object>, Status> {
         let mut array: Reference = ptr::null();
-        let status = unsafe { (self.copy_certificates)(domain.value(), &mut array) };
-        match status {
+        match unsafe { (self.copy_certificates)(domain.value(), &mut array) } {
             STATUS_NO_TRUST_SETTINGS => Ok(None),
             STATUS_SUCCESS => {
-                let array = self.owned(array);
+                let array = unsafe { Object::from_create_rule(array) };
                 assert!(
                     array.is_some(),
                     "SecTrustSettingsCopyCertificates succeeded without an array"
@@ -360,161 +245,41 @@ impl Library {
         }
     }
 
-    fn copy_trust_settings(
-        &'static self,
-        certificate: Borrowed<'_>,
-        domain: Domain,
-    ) -> Result<Owned, Status> {
-        let mut array: Reference = ptr::null();
-        let status = unsafe {
-            (self.copy_trust_settings)(certificate.reference(), domain.value(), &mut array)
-        };
-        if status != STATUS_SUCCESS {
-            return Err(self.status(status));
-        }
-        Ok(self
-            .owned(array)
-            .expect("SecTrustSettingsCopyTrustSettings succeeded without an array"))
-    }
-
-    fn array_values<'array>(&'static self, array: Borrowed<'array>) -> Vec<Borrowed<'array>> {
-        let count = unsafe { (self.array_count)(array.reference()) };
-        assert!(count >= 0, "CFArrayGetCount is never negative");
-        (0..count)
-            .map(|index| {
-                let value = unsafe { (self.array_value)(array.reference(), index) };
-                Borrowed::new(value).expect("a Security array holds no null values")
-            })
-            .collect()
-    }
-
-    fn certificate_der(&'static self, certificate: Borrowed<'_>) -> Vec<u8> {
-        let data = unsafe { (self.copy_data)(certificate.reference()) };
-        let data = self
-            .owned(data)
+    fn certificate_der(&self, certificate: &Object) -> Vec<u8> {
+        let data = unsafe { Object::from_create_rule((self.copy_data)(certificate.as_ptr())) }
             .expect("SecCertificateCopyData returns the certificate's data");
-        let length = unsafe { (self.data_length)(data.borrow().reference()) };
-        let length = usize::try_from(length).expect("CFDataGetLength is never negative");
-        let bytes = unsafe { (self.data_bytes)(data.borrow().reference()) };
-        if bytes.is_null() {
-            return Vec::new();
-        }
-        let bytes = unsafe { slice::from_raw_parts(bytes, length) };
-        bytes.to_vec()
-    }
-
-    fn create_string(&'static self, text: &'static str) -> Owned {
-        let length = Index::try_from(text.len()).expect("a key's length fits a CFIndex");
-        let string = unsafe {
-            (self.create_string)(ptr::null(), text.as_ptr(), length, ENCODING_UTF8, FALSE)
-        };
-        self.owned(string)
-            .expect("CFStringCreateWithBytes creates a string from UTF-8")
-    }
-
-    fn string(&'static self, string: Borrowed<'_>) -> String {
-        let length = unsafe { (self.string_length)(string.reference()) };
-        let range = || Range {
-            location: 0,
-            length,
-        };
-        let mut required: Index = 0;
-        unsafe {
-            (self.string_bytes)(
-                string.reference(),
-                range(),
-                ENCODING_UTF8,
-                0,
-                FALSE,
-                ptr::null_mut(),
-                0,
-                &mut required,
-            )
-        };
-        let capacity =
-            usize::try_from(required).expect("CFStringGetBytes never needs a negative length");
-        let mut buffer = vec![0_u8; capacity];
-        let mut used: Index = 0;
-        let written = unsafe {
-            (self.string_bytes)(
-                string.reference(),
-                range(),
-                ENCODING_UTF8,
-                0,
-                FALSE,
-                buffer.as_mut_ptr(),
-                required,
-                &mut used,
-            )
-        };
-        assert_eq!(written, length, "CFStringGetBytes converts every character");
-        assert_eq!(
-            used, required,
-            "CFStringGetBytes fills the length it asked for"
-        );
-        String::from_utf8(buffer).expect("CFStringGetBytes with kCFStringEncodingUTF8 writes UTF-8")
-    }
-
-    fn dictionary_value<'value>(
-        &'static self,
-        dictionary: Borrowed<'value>,
-        key: Borrowed<'_>,
-    ) -> Option<Borrowed<'value>> {
-        let mut value: Reference = ptr::null();
-        let present =
-            unsafe { (self.dictionary_value)(dictionary.reference(), key.reference(), &mut value) };
-        if present == FALSE {
-            return None;
-        }
-        Some(Borrowed::new(value).expect("a CFDictionary holds no null values"))
-    }
-
-    fn equal(&'static self, left: Borrowed<'_>, right: Borrowed<'_>) -> bool {
-        unsafe { (self.equal)(left.reference(), right.reference()) != FALSE }
-    }
-
-    fn is_type(&'static self, value: Borrowed<'_>, class: ClassTypeId) -> bool {
-        let found = unsafe { (self.type_of)(value.reference()) };
-        let expected = unsafe { class() };
-        found == expected
-    }
-
-    fn number(&'static self, number: Borrowed<'_>) -> Option<i64> {
-        assert!(
-            self.is_type(number, self.number_type),
-            "kSecTrustSettingsResult is a CFNumber"
-        );
-        let mut value: i64 = 0;
-        let converted = unsafe {
-            (self.number_value)(
-                number.reference(),
-                NUMBER_SIGNED_64,
-                ptr::from_mut(&mut value).cast(),
-            )
-        };
-        (converted != FALSE).then_some(value)
+        data.data_bytes()
     }
 
     fn trust_setting(
-        &'static self,
-        certificate: Borrowed<'_>,
+        &self,
+        certificate: &Object,
         domain: Domain,
-        keys: &Keys,
+        policy_name: &Object,
+        ssl_server: &Object,
+        result_key: &Object,
     ) -> Result<Option<TrustSetting>, Status> {
-        let settings = self.copy_trust_settings(certificate, domain)?;
-        for setting in self.array_values(settings.borrow()) {
-            assert!(
-                self.is_type(setting, self.dictionary_type),
-                "a trust setting is a CFDictionary"
-            );
-            if let Some(name) = self.dictionary_value(setting, keys.policy_name.borrow())
-                && !self.equal(name, keys.ssl_server.borrow())
+        let mut array: Reference = ptr::null();
+        let status =
+            unsafe { (self.copy_trust_settings)(certificate.as_ptr(), domain.value(), &mut array) };
+        if status != STATUS_SUCCESS {
+            return Err(self.status(status));
+        }
+        let settings = unsafe { Object::from_create_rule(array) }
+            .expect("SecTrustSettingsCopyTrustSettings succeeded without an array");
+        for setting in settings.array_values(usize::MAX) {
+            assert!(setting.is_dictionary(), "a trust setting is a CFDictionary");
+            if let Some(name) = setting.dictionary_find(policy_name)
+                && &name != ssl_server
             {
                 continue;
             }
-            let result = self
-                .dictionary_value(setting, keys.result.borrow())
-                .and_then(|number| self.number(number))
+            let result = setting
+                .dictionary_find(result_key)
+                .and_then(|number| {
+                    assert!(number.is_number(), "kSecTrustSettingsResult is a CFNumber");
+                    number.integer()
+                })
                 .unwrap_or(RESULT_TRUST_ROOT);
             match result {
                 RESULT_TRUST_ROOT => return Ok(Some(TrustSetting::TrustRoot)),
@@ -524,44 +289,5 @@ impl Library {
             }
         }
         Ok(None)
-    }
-}
-
-struct Owned {
-    reference: NonNull<c_void>,
-    library: &'static Library,
-}
-
-impl Owned {
-    const fn borrow(&self) -> Borrowed<'_> {
-        Borrowed {
-            reference: self.reference,
-            owner: PhantomData,
-        }
-    }
-}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        unsafe { (self.library.release)(self.reference.as_ptr()) }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Borrowed<'owner> {
-    reference: NonNull<c_void>,
-    owner: PhantomData<&'owner Owned>,
-}
-
-impl Borrowed<'_> {
-    fn new(reference: Reference) -> Option<Self> {
-        NonNull::new(reference.cast_mut()).map(|reference| Self {
-            reference,
-            owner: PhantomData,
-        })
-    }
-
-    const fn reference(self) -> Reference {
-        self.reference.as_ptr().cast_const()
     }
 }

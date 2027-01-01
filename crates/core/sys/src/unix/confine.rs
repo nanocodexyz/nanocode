@@ -28,19 +28,43 @@ struct NetPortAttributes {
     port: u64,
 }
 
+fn zero_ok(result: libc::c_int) -> io::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn nonneg(result: libc::c_int) -> io::Result<libc::c_int> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+fn add_rule<T>(ruleset: impl AsFd, kind: libc::c_int, attr: &T) -> io::Result<()> {
+    zero_ok(unsafe {
+        libc::syscall(
+            libc::SYS_landlock_add_rule,
+            ruleset.as_fd().as_raw_fd(),
+            kind,
+            std::ptr::from_ref(attr),
+            NO_FLAGS,
+        )
+    } as libc::c_int)
+}
+
 pub fn landlock_abi_version() -> io::Result<i32> {
-    let version = unsafe {
+    nonneg(unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
             std::ptr::null::<RulesetAttributes>(),
             0usize,
             LANDLOCK_CREATE_RULESET_VERSION,
         )
-    } as libc::c_int;
-    if version < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(version)
+    } as libc::c_int)
 }
 
 pub fn landlock_create_ruleset(
@@ -48,22 +72,19 @@ pub fn landlock_create_ruleset(
     handled_access_net: u64,
     scoped: u64,
 ) -> io::Result<OwnedFd> {
-    let attributes = RulesetAttributes {
+    let attr = RulesetAttributes {
         handled_access_fs,
         handled_access_net,
         scoped,
     };
-    let fd = unsafe {
+    let fd = nonneg(unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
-            &raw const attributes,
+            &raw const attr,
             size_of::<RulesetAttributes>(),
             NO_FLAGS,
         )
-    } as libc::c_int;
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    } as libc::c_int)?;
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -72,23 +93,14 @@ pub fn landlock_add_path_beneath_rule(
     parent: impl AsFd,
     allowed_access: u64,
 ) -> io::Result<()> {
-    let attributes = PathBeneathAttributes {
-        allowed_access,
-        parent_fd: parent.as_fd().as_raw_fd(),
-    };
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_landlock_add_rule,
-            ruleset.as_fd().as_raw_fd(),
-            LANDLOCK_RULE_PATH_BENEATH,
-            &raw const attributes,
-            NO_FLAGS,
-        )
-    } as libc::c_int;
-    match result {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
+    add_rule(
+        ruleset,
+        LANDLOCK_RULE_PATH_BENEATH,
+        &PathBeneathAttributes {
+            allowed_access,
+            parent_fd: parent.as_fd().as_raw_fd(),
+        },
+    )
 }
 
 pub fn landlock_add_net_port_rule(
@@ -96,53 +108,34 @@ pub fn landlock_add_net_port_rule(
     port: u64,
     allowed_access: u64,
 ) -> io::Result<()> {
-    let attributes = NetPortAttributes {
-        allowed_access,
-        port,
-    };
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_landlock_add_rule,
-            ruleset.as_fd().as_raw_fd(),
-            LANDLOCK_RULE_NET_PORT,
-            &raw const attributes,
-            NO_FLAGS,
-        )
-    } as libc::c_int;
-    match result {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
+    add_rule(
+        ruleset,
+        LANDLOCK_RULE_NET_PORT,
+        &NetPortAttributes {
+            allowed_access,
+            port,
+        },
+    )
 }
 
 pub fn landlock_restrict_self(ruleset: impl AsFd, flags: u32) -> io::Result<()> {
-    let result = unsafe {
+    zero_ok(unsafe {
         libc::syscall(
             libc::SYS_landlock_restrict_self,
             ruleset.as_fd().as_raw_fd(),
             flags,
         )
-    } as libc::c_int;
-    match result {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
+    } as libc::c_int)
 }
 
 pub fn is_directory(fd: impl AsFd) -> io::Result<bool> {
     let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstat(fd.as_fd().as_raw_fd(), status.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let status = unsafe { status.assume_init() };
-    Ok(status.st_mode & libc::S_IFMT == libc::S_IFDIR)
+    zero_ok(unsafe { libc::fstat(fd.as_fd().as_raw_fd(), status.as_mut_ptr()) })?;
+    Ok(unsafe { status.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR)
 }
 
 pub fn set_no_new_privileges() -> io::Result<()> {
-    match unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
+    zero_ok(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })
 }
 
 #[repr(C)]
@@ -179,10 +172,12 @@ impl std::fmt::Display for SeccompError {
             ),
             Self::NoNewPrivileges(error) => write!(f, "Error calling `prctl`: {error}"),
             Self::Seccomp(error) => write!(f, "Error calling `seccomp`: {error}"),
-            Self::ThreadSync(thread) => write!(
-                f,
-                "Seccomp filter synchronization failed in thread `{thread}`"
-            ),
+            Self::ThreadSync(thread) => {
+                write!(
+                    f,
+                    "Seccomp filter synchronization failed in thread `{thread}`"
+                )
+            }
         }
     }
 }
@@ -209,10 +204,10 @@ pub fn install_seccomp_filter(program: &[SocketFilter]) -> Result<(), SeccompErr
         )
     };
     if result < 0 {
-        return Err(SeccompError::Seccomp(io::Error::last_os_error()));
+        Err(SeccompError::Seccomp(io::Error::last_os_error()))
+    } else if result > 0 {
+        Err(SeccompError::ThreadSync(result))
+    } else {
+        Ok(())
     }
-    if result > 0 {
-        return Err(SeccompError::ThreadSync(result));
-    }
-    Ok(())
 }

@@ -12,7 +12,7 @@ use core::ops::{
 use core::str::FromStr;
 
 use crate::limbs::{self, DoubleLimb, LIMB_BITS, LIMB_BITS_U64, Limb};
-use crate::{ParseBigIntError, radix};
+use crate::{ParseBigIntError, Pow, TryFromBigIntError, radix};
 
 #[derive(Clone)]
 enum Magnitude {
@@ -30,9 +30,7 @@ impl BigUint {
     pub const ONE: Self = Self::new_const(1);
 
     pub const fn new_const(value: u32) -> Self {
-        Self {
-            magnitude: Magnitude::Small(value as Limb),
-        }
+        Self::from_limb(value as Limb)
     }
 
     pub(crate) const fn from_limb(value: Limb) -> Self {
@@ -44,7 +42,7 @@ impl BigUint {
     pub(crate) fn from_limbs(mut limbs: Vec<Limb>) -> Self {
         limbs::normalize(&mut limbs);
         match limbs.len() {
-            0 => Self::from_limb(0),
+            0 => Self::ZERO,
             1 => Self::from_limb(limbs[0]),
             _ => Self {
                 magnitude: Magnitude::Large(limbs),
@@ -103,6 +101,10 @@ impl BigUint {
         matches!(self.magnitude, Magnitude::Small(1))
     }
 
+    pub(crate) fn signed_parts(&self) -> (bool, &Self) {
+        (false, self)
+    }
+
     pub fn new(digits: Vec<u32>) -> Self {
         Self::from_slice(&digits)
     }
@@ -111,9 +113,7 @@ impl BigUint {
         let limbs = slice
             .chunks(2)
             .map(|pair| {
-                let low = Limb::from(pair[0]);
-                let high = pair.get(1).map_or(0, |&value| Limb::from(value));
-                low | (high << u32::BITS)
+                Limb::from(pair[0]) | (pair.get(1).map_or(0, |&v| Limb::from(v)) << u32::BITS)
             })
             .collect();
         Self::from_limbs(limbs)
@@ -124,27 +124,23 @@ impl BigUint {
     }
 
     pub fn from_bytes_be(bytes: &[u8]) -> Self {
-        let mut limbs = Vec::with_capacity(bytes.len().div_ceil(size_of::<Limb>()));
-        for chunk in bytes.rchunks(size_of::<Limb>()) {
-            limbs.push(
-                chunk
-                    .iter()
-                    .fold(0, |limb, &byte| (limb << u8::BITS) | Limb::from(byte)),
-            );
-        }
+        let limbs = bytes
+            .rchunks(size_of::<Limb>())
+            .map(|chunk| chunk.iter().fold(0, |limb, &b| (limb << 8) | Limb::from(b)))
+            .collect();
         Self::from_limbs(limbs)
     }
 
     pub fn from_bytes_le(bytes: &[u8]) -> Self {
-        let mut limbs = Vec::with_capacity(bytes.len().div_ceil(size_of::<Limb>()));
-        for chunk in bytes.chunks(size_of::<Limb>()) {
-            limbs.push(
+        let limbs = bytes
+            .chunks(size_of::<Limb>())
+            .map(|chunk| {
                 chunk
                     .iter()
                     .rev()
-                    .fold(0, |limb, &byte| (limb << u8::BITS) | Limb::from(byte)),
-            );
-        }
+                    .fold(0, |limb, &b| (limb << 8) | Limb::from(b))
+            })
+            .collect();
         Self::from_limbs(limbs)
     }
 
@@ -185,8 +181,9 @@ impl BigUint {
     }
 
     pub fn parse_bytes(bytes: &[u8], radix: u32) -> Option<Self> {
-        let text = core::str::from_utf8(bytes).ok()?;
-        <Self as crate::Num>::from_str_radix(text, radix).ok()
+        core::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| <Self as crate::Num>::from_str_radix(text, radix).ok())
     }
 
     pub fn to_str_radix(&self, radix: u32) -> String {
@@ -202,9 +199,8 @@ impl BigUint {
     }
 
     pub fn trailing_ones(&self) -> u64 {
-        let limbs = self.limbs();
         let mut count = 0;
-        for &limb in limbs {
+        for &limb in self.limbs() {
             let ones = u64::from(limb.trailing_ones());
             count += ones;
             if ones < LIMB_BITS_U64 {
@@ -222,12 +218,7 @@ impl BigUint {
     }
 
     pub fn bit(&self, bit: u64) -> bool {
-        let limbs = self.limbs();
-        let index = bit / LIMB_BITS_U64;
-        if index >= limbs.len() as u64 {
-            return false;
-        }
-        (limbs[index as usize] >> (bit % LIMB_BITS_U64)) & 1 == 1
+        limbs::bit(self.limbs(), bit)
     }
 
     pub fn set_bit(&mut self, bit: u64, value: bool) {
@@ -256,8 +247,10 @@ impl BigUint {
         if self.is_zero() || self.is_one() {
             return self.clone();
         }
-        if let Some(shift) = self.power_of_two_exponent() {
-            return &Self::ONE << shift.checked_mul(exponent).expect("power fits in memory");
+        if let Some(zeros) = self.trailing_zeros()
+            && zeros + 1 == self.bits()
+        {
+            return &Self::ONE << zeros.checked_mul(exponent).expect("power fits in memory");
         }
         let mut result = self.limbs().to_vec();
         let top = u64::BITS - 1 - exponent.leading_zeros();
@@ -268,11 +261,6 @@ impl BigUint {
             }
         }
         Self::from_limbs(result)
-    }
-
-    fn power_of_two_exponent(&self) -> Option<u64> {
-        let zeros = self.trailing_zeros()?;
-        (zeros + 1 == self.bits()).then_some(zeros)
     }
 
     pub fn modpow(&self, exponent: &Self, modulus: &Self) -> Self {
@@ -286,13 +274,10 @@ impl BigUint {
         let base = self % modulus;
         let modulus_limbs = modulus.limbs();
         let mut result: Vec<Limb> = vec![1];
-        let exponent_limbs = exponent.limbs();
-        let exponent_bits = exponent.bits();
-        for bit in (0..exponent_bits).rev() {
+        for bit in (0..exponent.bits()).rev() {
             let squared = limbs::square(&result);
             result = limbs::div_rem(limbs::trim(&squared), modulus_limbs).1;
-            let index = (bit / LIMB_BITS_U64) as usize;
-            if (exponent_limbs[index] >> (bit % LIMB_BITS_U64)) & 1 == 1 {
+            if exponent.bit(bit) {
                 let product = limbs::mul(&result, base.limbs());
                 result = limbs::div_rem(&product, modulus_limbs).1;
             }
@@ -317,12 +302,10 @@ impl BigUint {
         if bits <= u64::from(degree) {
             return Self::ONE;
         }
-        let degree_wide = u64::from(degree);
-        let mut estimate = &Self::ONE << bits.div_ceil(degree_wide);
-        let degree_less_one = Self::from(degree - 1);
-        let degree_value = Self::from(degree);
+        let mut estimate = &Self::ONE << bits.div_ceil(u64::from(degree));
+        let (degree_less_one, degree_value) = (Self::from(degree - 1), Self::from(degree));
         loop {
-            let power = estimate.pow(degree - 1);
+            let power = estimate.pow_u64(u64::from(degree - 1));
             let next = (&degree_less_one * &estimate + self / &power) / &degree_value;
             if next >= estimate {
                 return estimate;
@@ -343,43 +326,16 @@ impl BigUint {
         if residue.is_zero() {
             return None;
         }
-        let mut old_remainder = crate::BigInt::from(modulus.clone());
-        let mut remainder = crate::BigInt::from(residue);
-        let mut old_coefficient = crate::BigInt::from(0);
-        let mut coefficient = crate::BigInt::from(1);
-        while !remainder.is_zero_value() {
-            let quotient = &old_remainder / &remainder;
-            let next_remainder = &old_remainder - &quotient * &remainder;
-            old_remainder = core::mem::replace(&mut remainder, next_remainder);
-            let next_coefficient = &old_coefficient - &quotient * &coefficient;
-            old_coefficient = core::mem::replace(&mut coefficient, next_coefficient);
-        }
-        if !old_remainder.magnitude().is_one() {
+        let modulus_signed = crate::BigInt::from(modulus.clone());
+        let egcd = crate::BigInt::from(residue).extended_gcd(&modulus_signed);
+        if !egcd.gcd.magnitude().is_one() {
             return None;
         }
-        let modulus_signed = crate::BigInt::from(modulus.clone());
-        let mut inverse = old_coefficient % &modulus_signed;
+        let mut inverse = egcd.x % &modulus_signed;
         if inverse.is_negative_value() {
             inverse += &modulus_signed;
         }
         inverse.into_biguint()
-    }
-
-    pub(crate) fn gcd_value(&self, other: &Self) -> Self {
-        crate::gcd::gcd(self, other)
-    }
-
-    pub(crate) fn sub_checked(&self, other: &Self) -> Option<Self> {
-        match (self.small(), other.small()) {
-            (Some(left), Some(right)) => left.checked_sub(right).map(Self::from_limb),
-            _ => match limbs::compare(self.limbs(), other.limbs()) {
-                Ordering::Less => None,
-                Ordering::Equal => Some(Self::ZERO),
-                Ordering::Greater => {
-                    Some(Self::from_limbs(limbs::sub(self.limbs(), other.limbs())))
-                }
-            },
-        }
     }
 
     pub(crate) fn div_rem_value(&self, other: &Self) -> (Self, Self) {
@@ -415,10 +371,6 @@ impl BigUint {
         Self::from_limbs(limbs::shr(self.limbs(), bits))
     }
 
-    pub(crate) fn low_bits_nonzero(&self, bits: u64) -> bool {
-        self.trailing_zeros().is_some_and(|zeros| zeros < bits)
-    }
-
     pub(crate) fn shl_signed(&self, bits: i128) -> Self {
         if bits >= 0 {
             self.shl_bits(u64::try_from(bits).expect("shift fits in memory"))
@@ -428,81 +380,58 @@ impl BigUint {
     }
 
     pub(crate) fn shr_signed(&self, bits: i128) -> Self {
-        if bits >= 0 {
-            self.shr_bits(u64::try_from(bits).unwrap_or(u64::MAX))
-        } else {
-            self.shl_bits(u64::try_from(bits.unsigned_abs()).expect("shift fits in memory"))
-        }
+        self.shl_signed(bits.saturating_neg())
     }
 }
 
 pub struct U32Digits<'a> {
-    limbs: core::slice::Iter<'a, Limb>,
-    next_high: Option<u32>,
-    back_low: Option<u32>,
-    last_high_is_zero: bool,
-    remaining: usize,
+    limbs: &'a [Limb],
+    front: usize,
+    back: usize,
 }
 
 impl<'a> U32Digits<'a> {
     fn new(limbs: &'a [Limb]) -> Self {
-        let last_high_is_zero = limbs.last().is_some_and(|&top| top >> u32::BITS == 0);
+        let trim_high = usize::from(limbs.last().is_some_and(|&top| top >> u32::BITS == 0));
         Self {
-            limbs: limbs.iter(),
-            next_high: None,
-            back_low: None,
-            last_high_is_zero,
-            remaining: 2 * limbs.len() - usize::from(last_high_is_zero),
+            limbs,
+            front: 0,
+            back: 2 * limbs.len() - trim_high,
         }
+    }
+
+    fn digit_at(&self, index: usize) -> u32 {
+        (self.limbs[index / 2] >> ((index & 1) as u32 * u32::BITS)) as u32
     }
 }
 
 impl Iterator for U32Digits<'_> {
     type Item = u32;
-
     fn next(&mut self) -> Option<u32> {
-        if self.remaining == 0 {
+        if self.front == self.back {
             return None;
         }
-        self.remaining -= 1;
-        if let Some(high) = self.next_high.take() {
-            return Some(high);
-        }
-        if let Some(&limb) = self.limbs.next() {
-            self.next_high = Some((limb >> u32::BITS) as u32);
-            return Some(limb as u32);
-        }
-        self.back_low.take()
+        let digit = self.digit_at(self.front);
+        self.front += 1;
+        Some(digit)
     }
-
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+        let len = self.back - self.front;
+        (len, Some(len))
     }
 }
 
 impl DoubleEndedIterator for U32Digits<'_> {
     fn next_back(&mut self) -> Option<u32> {
-        if self.remaining == 0 {
+        if self.front == self.back {
             return None;
         }
-        self.remaining -= 1;
-        if let Some(low) = self.back_low.take() {
-            return Some(low);
-        }
-        if let Some(&limb) = self.limbs.next_back() {
-            if self.last_high_is_zero {
-                self.last_high_is_zero = false;
-                return Some(limb as u32);
-            }
-            self.back_low = Some(limb as u32);
-            return Some((limb >> u32::BITS) as u32);
-        }
-        self.next_high.take()
+        self.back -= 1;
+        Some(self.digit_at(self.back))
     }
 }
 
 impl ExactSizeIterator for U32Digits<'_> {}
-
 impl core::iter::FusedIterator for U32Digits<'_> {}
 
 pub struct U64Digits<'a> {
@@ -511,11 +440,9 @@ pub struct U64Digits<'a> {
 
 impl Iterator for U64Digits<'_> {
     type Item = u64;
-
     fn next(&mut self) -> Option<u64> {
         self.limbs.next().copied()
     }
-
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.limbs.size_hint()
     }
@@ -528,12 +455,6 @@ impl DoubleEndedIterator for U64Digits<'_> {
 }
 
 impl ExactSizeIterator for U64Digits<'_> {}
-
-impl Default for BigUint {
-    fn default() -> Self {
-        Self::ZERO
-    }
-}
 
 impl PartialEq for BigUint {
     fn eq(&self, other: &Self) -> bool {
@@ -558,12 +479,6 @@ impl Ord for BigUint {
     }
 }
 
-impl PartialOrd for BigUint {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 fn add_values(left: &BigUint, right: &BigUint) -> BigUint {
     if let (Some(a), Some(b)) = (left.small(), right.small()) {
         return BigUint::from_double_limb(DoubleLimb::from(a) + DoubleLimb::from(b));
@@ -572,8 +487,15 @@ fn add_values(left: &BigUint, right: &BigUint) -> BigUint {
 }
 
 fn sub_values(left: &BigUint, right: &BigUint) -> BigUint {
-    left.sub_checked(right)
-        .expect("Cannot subtract a Natural from a smaller Natural")
+    let result = match (left.small(), right.small()) {
+        (Some(a), Some(b)) => a.checked_sub(b).map(BigUint::from_limb),
+        _ => match limbs::compare(left.limbs(), right.limbs()) {
+            Ordering::Less => None,
+            Ordering::Equal => Some(BigUint::ZERO),
+            Ordering::Greater => Some(BigUint::from_limbs(limbs::sub(left.limbs(), right.limbs()))),
+        },
+    };
+    result.expect("Cannot subtract a Natural from a smaller Natural")
 }
 
 fn mul_values(left: &BigUint, right: &BigUint) -> BigUint {
@@ -598,403 +520,305 @@ fn rem_values(left: &BigUint, right: &BigUint) -> BigUint {
     left.div_rem_value(right).1
 }
 
-fn bitwise_values(left: &BigUint, right: &BigUint, operation: fn(Limb, Limb) -> Limb) -> BigUint {
-    let left = left.limbs();
-    let right = right.limbs();
-    let length = left.len().max(right.len());
-    let limbs = (0..length)
-        .map(|index| {
-            operation(
-                left.get(index).copied().unwrap_or(0),
-                right.get(index).copied().unwrap_or(0),
+pub(crate) fn bitwise_values(
+    left: &BigUint,
+    right: &BigUint,
+    op: fn(Limb, Limb) -> Limb,
+) -> BigUint {
+    let (left, right) = (left.limbs(), right.limbs());
+    let limbs = (0..left.len().max(right.len()))
+        .map(|i| {
+            op(
+                left.get(i).copied().unwrap_or(0),
+                right.get(i).copied().unwrap_or(0),
             )
         })
         .collect();
     BigUint::from_limbs(limbs)
 }
 
-fn bitand_values(left: &BigUint, right: &BigUint) -> BigUint {
-    bitwise_values(left, right, |a, b| a & b)
+pub(crate) fn fmt_radix(
+    negative: bool,
+    mag: &BigUint,
+    radix: u32,
+    prefix: &str,
+    upper: bool,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    let mut digits = mag.to_str_radix(radix);
+    if upper {
+        digits.make_ascii_uppercase();
+    }
+    f.pad_integral(!negative, prefix, &digits)
 }
 
-fn bitor_values(left: &BigUint, right: &BigUint) -> BigUint {
-    bitwise_values(left, right, |a, b| a | b)
-}
-
-fn bitxor_values(left: &BigUint, right: &BigUint) -> BigUint {
-    bitwise_values(left, right, |a, b| a ^ b)
-}
-
-macro_rules! forward_binary {
-    ($type:ty, $trait:ident, $method:ident, $function:path) => {
-        impl $trait<&$type> for &$type {
-            type Output = $type;
-
-            fn $method(self, other: &$type) -> $type {
-                $function(self, other)
+macro_rules! impl_binop {
+    ($lhs:ty, $rhs:ty, $out:ty, $trait:ident, $method:ident, |$a:ident, $b:ident| $body:expr) => {
+        impl $trait<$rhs> for $lhs {
+            type Output = $out;
+            fn $method(self, other: $rhs) -> $out {
+                let ($a, $b) = (&self, &other);
+                $body
             }
         }
-
-        impl $trait<$type> for &$type {
-            type Output = $type;
-
-            fn $method(self, other: $type) -> $type {
-                $function(self, &other)
+        impl $trait<&$rhs> for $lhs {
+            type Output = $out;
+            fn $method(self, other: &$rhs) -> $out {
+                let ($a, $b) = (&self, other);
+                $body
             }
         }
-
-        impl $trait<&$type> for $type {
-            type Output = $type;
-
-            fn $method(self, other: &$type) -> $type {
-                $function(&self, other)
+        impl $trait<$rhs> for &$lhs {
+            type Output = $out;
+            fn $method(self, other: $rhs) -> $out {
+                let ($a, $b) = (self, &other);
+                $body
             }
         }
-
-        impl $trait<$type> for $type {
-            type Output = $type;
-
-            fn $method(self, other: $type) -> $type {
-                $function(&self, &other)
+        impl $trait<&$rhs> for &$lhs {
+            type Output = $out;
+            fn $method(self, other: &$rhs) -> $out {
+                let ($a, $b) = (self, other);
+                $body
             }
         }
     };
 }
 
-macro_rules! forward_assign {
-    ($type:ty, $trait:ident, $method:ident, $function:path) => {
-        impl $trait<&$type> for $type {
-            fn $method(&mut self, other: &$type) {
-                *self = $function(self, other);
+macro_rules! impl_assign {
+    ($lhs:ty, $rhs:ty, $trait:ident, $method:ident, |$a:ident, $b:ident| $body:expr) => {
+        impl $trait<$rhs> for $lhs {
+            fn $method(&mut self, other: $rhs) {
+                let ($a, $b) = (&*self, &other);
+                *self = $body;
             }
         }
-
-        impl $trait<$type> for $type {
-            fn $method(&mut self, other: $type) {
-                *self = $function(self, &other);
-            }
-        }
-    };
-}
-
-macro_rules! forward_primitive {
-    ($type:ty, $primitive:ty, $trait:ident, $method:ident, $function:path) => {
-        impl $trait<$primitive> for $type {
-            type Output = $type;
-
-            fn $method(self, other: $primitive) -> $type {
-                $function(&self, &<$type>::from(other))
-            }
-        }
-
-        impl $trait<$primitive> for &$type {
-            type Output = $type;
-
-            fn $method(self, other: $primitive) -> $type {
-                $function(self, &<$type>::from(other))
-            }
-        }
-
-        impl $trait<&$primitive> for $type {
-            type Output = $type;
-
-            fn $method(self, other: &$primitive) -> $type {
-                $function(&self, &<$type>::from(*other))
-            }
-        }
-
-        impl $trait<&$primitive> for &$type {
-            type Output = $type;
-
-            fn $method(self, other: &$primitive) -> $type {
-                $function(self, &<$type>::from(*other))
-            }
-        }
-
-        impl $trait<$type> for $primitive {
-            type Output = $type;
-
-            fn $method(self, other: $type) -> $type {
-                $function(&<$type>::from(self), &other)
-            }
-        }
-
-        impl $trait<&$type> for $primitive {
-            type Output = $type;
-
-            fn $method(self, other: &$type) -> $type {
-                $function(&<$type>::from(self), other)
-            }
-        }
-
-        impl $trait<$type> for &$primitive {
-            type Output = $type;
-
-            fn $method(self, other: $type) -> $type {
-                $function(&<$type>::from(*self), &other)
-            }
-        }
-
-        impl $trait<&$type> for &$primitive {
-            type Output = $type;
-
-            fn $method(self, other: &$type) -> $type {
-                $function(&<$type>::from(*self), other)
+        impl $trait<&$rhs> for $lhs {
+            fn $method(&mut self, other: &$rhs) {
+                let ($a, $b) = (&*self, other);
+                *self = $body;
             }
         }
     };
 }
 
-macro_rules! forward_primitive_assign {
-    ($type:ty, $primitive:ty, $trait:ident, $method:ident, $function:path) => {
-        impl $trait<$primitive> for $type {
-            fn $method(&mut self, other: $primitive) {
-                *self = $function(self, &<$type>::from(other));
-            }
-        }
+macro_rules! forward_binary_ops {
+    ($type:ty; $(($trait:ident, $method:ident, $assign:ident, $assign_method:ident, |$a:ident, $b:ident| $body:expr)),*) => {$(
+        impl_binop!($type, $type, $type, $trait, $method, |$a, $b| $body);
+        impl_assign!($type, $type, $assign, $assign_method, |$a, $b| $body);
+    )*};
+}
 
-        impl $trait<&$primitive> for $type {
-            fn $method(&mut self, other: &$primitive) {
-                *self = $function(self, &<$type>::from(*other));
-            }
-        }
-    };
+macro_rules! forward_primitive_ops {
+    ($type:ty, $prim:ty; $(($trait:ident, $method:ident, $assign:ident, $assign_method:ident, $func:path)),*) => {$(
+        impl_binop!($type, $prim, $type, $trait, $method, |a, b| $func(a, &<$type>::from(*b)));
+        impl_binop!($prim, $type, $type, $trait, $method, |a, b| $func(&<$type>::from(*a), b));
+        impl_assign!($type, $prim, $assign, $assign_method, |a, b| $func(a, &<$type>::from(*b)));
+    )*};
 }
 
 macro_rules! forward_shift {
-    ($type:ty, $primitive:ty) => {
-        impl Shl<$primitive> for $type {
-            type Output = $type;
+    ($type:ty; $($prim:ty),*) => {$(
+        impl_binop!($type, $prim, $type, Shl, shl, |a, b| a.shl_signed(*b as i128));
+        impl_binop!($type, $prim, $type, Shr, shr, |a, b| a.shr_signed(*b as i128));
+        impl_assign!($type, $prim, ShlAssign, shl_assign, |a, b| a.shl_signed(*b as i128));
+        impl_assign!($type, $prim, ShrAssign, shr_assign, |a, b| a.shr_signed(*b as i128));
+    )*};
+}
 
-            fn shl(self, bits: $primitive) -> $type {
-                self.shl_signed(bits as i128)
+macro_rules! forward_pow {
+    ($type:ty; $($prim:ty),*) => {
+        $(impl_binop!($type, $prim, $type, Pow, pow, |a, e| a.pow_u64(*e as u64));)*
+        impl_binop!($type, BigUint, $type, Pow, pow, |a, e| a
+            .pow_u64(crate::natural::pow_exponent_of(e)));
+    };
+}
+
+macro_rules! impl_radix_format {
+    ($type:ty; $(($trait:ident, $radix:expr, $prefix:expr, $upper:expr)),*) => {$(
+        impl fmt::$trait for $type {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let (negative, mag) = self.signed_parts();
+                if !negative
+                    && let Some(value) = mag.small()
+                {
+                    return fmt::$trait::fmt(&value, f);
+                }
+                crate::natural::fmt_radix(negative, mag, $radix, $prefix, $upper, f)
             }
         }
+    )*};
+}
 
-        impl Shl<$primitive> for &$type {
-            type Output = $type;
-
-            fn shl(self, bits: $primitive) -> $type {
-                self.shl_signed(bits as i128)
+macro_rules! impl_common_big_traits {
+    ($type:ty) => {
+        impl Default for $type {
+            fn default() -> Self {
+                Self::ZERO
             }
         }
-
-        impl Shl<&$primitive> for $type {
-            type Output = $type;
-
-            fn shl(self, bits: &$primitive) -> $type {
-                self.shl_signed(*bits as i128)
+        impl PartialOrd for $type {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
             }
         }
-
-        impl Shl<&$primitive> for &$type {
-            type Output = $type;
-
-            fn shl(self, bits: &$primitive) -> $type {
-                self.shl_signed(*bits as i128)
+        impl fmt::Debug for $type {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(self, f)
             }
         }
-
-        impl Shr<$primitive> for $type {
-            type Output = $type;
-
-            fn shr(self, bits: $primitive) -> $type {
-                self.shr_signed(bits as i128)
+        impl FromStr for $type {
+            type Err = ParseBigIntError;
+            fn from_str(text: &str) -> Result<Self, ParseBigIntError> {
+                <Self as crate::Num>::from_str_radix(text, 10)
             }
         }
-
-        impl Shr<$primitive> for &$type {
-            type Output = $type;
-
-            fn shr(self, bits: $primitive) -> $type {
-                self.shr_signed(bits as i128)
+        impl crate::Zero for $type {
+            fn zero() -> Self {
+                Self::ZERO
+            }
+            fn is_zero(&self) -> bool {
+                self.signed_parts().1.is_zero()
             }
         }
-
-        impl Shr<&$primitive> for $type {
-            type Output = $type;
-
-            fn shr(self, bits: &$primitive) -> $type {
-                self.shr_signed(*bits as i128)
+        impl crate::One for $type {
+            fn one() -> Self {
+                Self::ONE
+            }
+            fn is_one(&self) -> bool {
+                let (neg, mag) = self.signed_parts();
+                !neg && mag.is_one()
             }
         }
-
-        impl Shr<&$primitive> for &$type {
-            type Output = $type;
-
-            fn shr(self, bits: &$primitive) -> $type {
-                self.shr_signed(*bits as i128)
+        impl<T> Sum<T> for $type
+        where
+            Self: Add<T, Output = Self>,
+        {
+            fn sum<I: Iterator<Item = T>>(iter: I) -> Self {
+                iter.fold(Self::ZERO, Add::add)
             }
         }
-
-        impl ShlAssign<$primitive> for $type {
-            fn shl_assign(&mut self, bits: $primitive) {
-                *self = self.shl_signed(bits as i128);
+        impl<T> Product<T> for $type
+        where
+            Self: Mul<T, Output = Self>,
+        {
+            fn product<I: Iterator<Item = T>>(iter: I) -> Self {
+                iter.fold(Self::ONE, Mul::mul)
             }
         }
-
-        impl ShlAssign<&$primitive> for $type {
-            fn shl_assign(&mut self, bits: &$primitive) {
-                *self = self.shl_signed(*bits as i128);
+        impl crate::ToPrimitive for $type {
+            fn to_i128(&self) -> Option<i128> {
+                i128::try_from(self).ok()
+            }
+            fn to_u128(&self) -> Option<u128> {
+                u128::try_from(self).ok()
+            }
+            fn to_f32(&self) -> Option<f32> {
+                let (negative, mag) = self.signed_parts();
+                crate::float::natural_to_f32(mag.limbs(), negative)
+            }
+            fn to_f64(&self) -> Option<f64> {
+                let (negative, mag) = self.signed_parts();
+                crate::float::natural_to_f64(mag.limbs(), negative)
             }
         }
-
-        impl ShrAssign<$primitive> for $type {
-            fn shr_assign(&mut self, bits: $primitive) {
-                *self = self.shr_signed(bits as i128);
-            }
-        }
-
-        impl ShrAssign<&$primitive> for $type {
-            fn shr_assign(&mut self, bits: &$primitive) {
-                *self = self.shr_signed(*bits as i128);
-            }
-        }
+        impl_radix_format!($type;
+            (Display, 10, "", false),
+            (Binary, 2, "0b", false),
+            (Octal, 8, "0o", false),
+            (LowerHex, 16, "0x", false),
+            (UpperHex, 16, "0x", true)
+        );
     };
 }
 
 pub(crate) use {
-    forward_assign, forward_binary, forward_primitive, forward_primitive_assign, forward_shift,
+    forward_binary_ops, forward_pow, forward_primitive_ops, forward_shift, impl_assign, impl_binop,
+    impl_common_big_traits, impl_radix_format,
 };
 
-forward_binary!(BigUint, Add, add, add_values);
-forward_binary!(BigUint, Sub, sub, sub_values);
-forward_binary!(BigUint, Mul, mul, mul_values);
-forward_binary!(BigUint, Div, div, div_values);
-forward_binary!(BigUint, Rem, rem, rem_values);
-forward_binary!(BigUint, BitAnd, bitand, bitand_values);
-forward_binary!(BigUint, BitOr, bitor, bitor_values);
-forward_binary!(BigUint, BitXor, bitxor, bitxor_values);
-forward_assign!(BigUint, AddAssign, add_assign, add_values);
-forward_assign!(BigUint, SubAssign, sub_assign, sub_values);
-forward_assign!(BigUint, MulAssign, mul_assign, mul_values);
-forward_assign!(BigUint, DivAssign, div_assign, div_values);
-forward_assign!(BigUint, RemAssign, rem_assign, rem_values);
-forward_assign!(BigUint, BitAndAssign, bitand_assign, bitand_values);
-forward_assign!(BigUint, BitOrAssign, bitor_assign, bitor_values);
-forward_assign!(BigUint, BitXorAssign, bitxor_assign, bitxor_values);
+impl_common_big_traits!(BigUint);
+
+forward_binary_ops!(BigUint;
+    (Add, add, AddAssign, add_assign, |a, b| add_values(a, b)),
+    (Sub, sub, SubAssign, sub_assign, |a, b| sub_values(a, b)),
+    (Mul, mul, MulAssign, mul_assign, |a, b| mul_values(a, b)),
+    (Div, div, DivAssign, div_assign, |a, b| div_values(a, b)),
+    (Rem, rem, RemAssign, rem_assign, |a, b| rem_values(a, b)),
+    (BitAnd, bitand, BitAndAssign, bitand_assign, |a, b| bitwise_values(a, b, |x, y| x & y)),
+    (BitOr, bitor, BitOrAssign, bitor_assign, |a, b| bitwise_values(a, b, |x, y| x | y)),
+    (BitXor, bitxor, BitXorAssign, bitxor_assign, |a, b| bitwise_values(a, b, |x, y| x ^ y))
+);
 
 macro_rules! unsigned_primitive {
-    ($($primitive:ty),*) => {$(
-        impl From<$primitive> for BigUint {
-            fn from(value: $primitive) -> Self {
+    ($($prim:ty),*) => {$(
+        impl From<$prim> for BigUint {
+            fn from(value: $prim) -> Self {
                 Self::from_double_limb(value as DoubleLimb)
             }
         }
-
-        forward_primitive!(BigUint, $primitive, Add, add, add_values);
-        forward_primitive!(BigUint, $primitive, Sub, sub, sub_values);
-        forward_primitive!(BigUint, $primitive, Mul, mul, mul_values);
-        forward_primitive!(BigUint, $primitive, Div, div, div_values);
-        forward_primitive!(BigUint, $primitive, Rem, rem, rem_values);
-        forward_primitive_assign!(BigUint, $primitive, AddAssign, add_assign, add_values);
-        forward_primitive_assign!(BigUint, $primitive, SubAssign, sub_assign, sub_values);
-        forward_primitive_assign!(BigUint, $primitive, MulAssign, mul_assign, mul_values);
-        forward_primitive_assign!(BigUint, $primitive, DivAssign, div_assign, div_values);
-        forward_primitive_assign!(BigUint, $primitive, RemAssign, rem_assign, rem_values);
-
-        impl crate::Pow<$primitive> for BigUint {
-            type Output = BigUint;
-
-            fn pow(self, exponent: $primitive) -> BigUint {
-                self.pow_u64(exponent as u64)
+        impl ToBigUint for $prim {
+            fn to_biguint(&self) -> Option<BigUint> {
+                Some(BigUint::from(*self))
             }
         }
-
-        impl crate::Pow<$primitive> for &BigUint {
-            type Output = BigUint;
-
-            fn pow(self, exponent: $primitive) -> BigUint {
-                self.pow_u64(exponent as u64)
-            }
-        }
-
-        impl crate::Pow<&$primitive> for BigUint {
-            type Output = BigUint;
-
-            fn pow(self, exponent: &$primitive) -> BigUint {
-                self.pow_u64(*exponent as u64)
-            }
-        }
-
-        impl crate::Pow<&$primitive> for &BigUint {
-            type Output = BigUint;
-
-            fn pow(self, exponent: &$primitive) -> BigUint {
-                self.pow_u64(*exponent as u64)
-            }
-        }
-
-        impl TryFrom<&BigUint> for $primitive {
-            type Error = crate::TryFromBigIntError<()>;
-
-            fn try_from(value: &BigUint) -> Result<Self, Self::Error> {
-                value
-                    .to_double_limb()
-                    .and_then(|wide| <$primitive>::try_from(wide).ok())
-                    .ok_or(crate::TryFromBigIntError::new(()))
-            }
-        }
-
-        impl TryFrom<BigUint> for $primitive {
-            type Error = crate::TryFromBigIntError<BigUint>;
-
-            fn try_from(value: BigUint) -> Result<Self, Self::Error> {
-                <$primitive>::try_from(&value).map_err(|_| crate::TryFromBigIntError::new(value))
-            }
-        }
+        forward_primitive_ops!(BigUint, $prim;
+            (Add, add, AddAssign, add_assign, add_values),
+            (Sub, sub, SubAssign, sub_assign, sub_values),
+            (Mul, mul, MulAssign, mul_assign, mul_values),
+            (Div, div, DivAssign, div_assign, div_values),
+            (Rem, rem, RemAssign, rem_assign, rem_values)
+        );
     )*};
 }
 
 unsigned_primitive!(u8, u16, u32, u64, usize, u128);
+forward_pow!(BigUint; u8, u16, u32, u64, usize, u128);
+forward_shift!(BigUint; u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 
-macro_rules! signed_primitive {
-    ($($primitive:ty),*) => {$(
-        impl TryFrom<$primitive> for BigUint {
-            type Error = crate::TryFromBigIntError<()>;
-
-            fn try_from(value: $primitive) -> Result<Self, Self::Error> {
-                u128::try_from(value)
-                    .map(Self::from)
-                    .map_err(|_| crate::TryFromBigIntError::new(()))
-            }
-        }
-
-        impl TryFrom<&BigUint> for $primitive {
-            type Error = crate::TryFromBigIntError<()>;
-
+macro_rules! try_from_biguint {
+    ($($prim:ty),*) => {$(
+        impl TryFrom<&BigUint> for $prim {
+            type Error = TryFromBigIntError<()>;
             fn try_from(value: &BigUint) -> Result<Self, Self::Error> {
                 value
                     .to_double_limb()
-                    .and_then(|wide| <$primitive>::try_from(wide).ok())
-                    .ok_or(crate::TryFromBigIntError::new(()))
+                    .and_then(|wide| <$prim>::try_from(wide).ok())
+                    .ok_or(TryFromBigIntError::new(()))
             }
         }
-
-        impl TryFrom<BigUint> for $primitive {
-            type Error = crate::TryFromBigIntError<BigUint>;
-
+        impl TryFrom<BigUint> for $prim {
+            type Error = TryFromBigIntError<BigUint>;
             fn try_from(value: BigUint) -> Result<Self, Self::Error> {
-                <$primitive>::try_from(&value).map_err(|_| crate::TryFromBigIntError::new(value))
+                <$prim>::try_from(&value).map_err(|_| TryFromBigIntError::new(value))
             }
         }
     )*};
 }
 
-signed_primitive!(i8, i16, i32, i64, isize, i128);
+try_from_biguint!(
+    u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128
+);
 
-forward_shift!(BigUint, u8);
-forward_shift!(BigUint, u16);
-forward_shift!(BigUint, u32);
-forward_shift!(BigUint, u64);
-forward_shift!(BigUint, usize);
-forward_shift!(BigUint, u128);
-forward_shift!(BigUint, i8);
-forward_shift!(BigUint, i16);
-forward_shift!(BigUint, i32);
-forward_shift!(BigUint, i64);
-forward_shift!(BigUint, isize);
-forward_shift!(BigUint, i128);
+macro_rules! try_into_biguint {
+    ($($prim:ty),*) => {$(
+        impl TryFrom<$prim> for BigUint {
+            type Error = TryFromBigIntError<()>;
+            fn try_from(value: $prim) -> Result<Self, Self::Error> {
+                u128::try_from(value)
+                    .map(Self::from)
+                    .map_err(|_| TryFromBigIntError::new(()))
+            }
+        }
+        impl ToBigUint for $prim {
+            fn to_biguint(&self) -> Option<BigUint> {
+                BigUint::try_from(*self).ok()
+            }
+        }
+    )*};
+}
+
+try_into_biguint!(i8, i16, i32, i64, isize, i128);
 
 impl From<bool> for BigUint {
     fn from(value: bool) -> Self {
@@ -1002,7 +826,7 @@ impl From<bool> for BigUint {
     }
 }
 
-fn saturating_exponent(exponent: &BigUint) -> u64 {
+pub(crate) fn pow_exponent_of(exponent: &BigUint) -> u64 {
     match exponent.limbs() {
         [] => 0,
         [value] => *value,
@@ -1010,244 +834,20 @@ fn saturating_exponent(exponent: &BigUint) -> u64 {
     }
 }
 
-impl crate::Pow<Self> for BigUint {
-    type Output = Self;
-
-    fn pow(self, exponent: Self) -> Self {
-        self.pow_u64(saturating_exponent(&exponent))
-    }
-}
-
-impl crate::Pow<&Self> for BigUint {
-    type Output = Self;
-
-    fn pow(self, exponent: &Self) -> Self {
-        self.pow_u64(saturating_exponent(exponent))
-    }
-}
-
-impl crate::Pow<BigUint> for &BigUint {
-    type Output = BigUint;
-
-    fn pow(self, exponent: BigUint) -> BigUint {
-        self.pow_u64(saturating_exponent(&exponent))
-    }
-}
-
-impl crate::Pow<&BigUint> for &BigUint {
-    type Output = BigUint;
-
-    fn pow(self, exponent: &BigUint) -> BigUint {
-        self.pow_u64(saturating_exponent(exponent))
-    }
-}
-
-pub(crate) fn pow_exponent_of(exponent: &BigUint) -> u64 {
-    saturating_exponent(exponent)
-}
-
-impl<T> Sum<T> for BigUint
-where
-    Self: Add<T, Output = Self>,
-{
-    fn sum<I: Iterator<Item = T>>(iter: I) -> Self {
-        iter.fold(Self::ZERO, Add::add)
-    }
-}
-
-impl<T> Product<T> for BigUint
-where
-    Self: Mul<T, Output = Self>,
-{
-    fn product<I: Iterator<Item = T>>(iter: I) -> Self {
-        iter.fold(Self::ONE, Mul::mul)
-    }
-}
-
-impl fmt::Display for BigUint {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(value) = self.small() {
-            return fmt::Display::fmt(&value, formatter);
-        }
-        formatter.pad_integral(true, "", &self.to_str_radix(10))
-    }
-}
-
-impl fmt::Debug for BigUint {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, formatter)
-    }
-}
-
-macro_rules! radix_format {
-    ($trait:ident, $radix:expr, $prefix:expr, $upper:expr) => {
-        impl fmt::$trait for BigUint {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                if let Some(value) = self.small() {
-                    return fmt::$trait::fmt(&value, formatter);
-                }
-                let mut digits = self.to_str_radix($radix);
-                if $upper {
-                    digits.make_ascii_uppercase();
-                }
-                formatter.pad_integral(true, $prefix, &digits)
-            }
-        }
-    };
-}
-
-radix_format!(Binary, 2, "0b", false);
-radix_format!(Octal, 8, "0o", false);
-radix_format!(LowerHex, 16, "0x", false);
-radix_format!(UpperHex, 16, "0x", true);
-
-impl crate::Zero for BigUint {
-    fn zero() -> Self {
-        Self::ZERO
-    }
-
-    fn is_zero(&self) -> bool {
-        Self::is_zero(self)
-    }
-}
-
-impl crate::One for BigUint {
-    fn one() -> Self {
-        Self::ONE
-    }
-
-    fn is_one(&self) -> bool {
-        Self::is_one(self)
-    }
-}
-
 impl crate::Num for BigUint {
     type FromStrRadixErr = ParseBigIntError;
-
     fn from_str_radix(text: &str, radix: u32) -> Result<Self, ParseBigIntError> {
         radix::parse_natural(text, radix).map(Self::from_limbs)
     }
 }
 
-impl FromStr for BigUint {
-    type Err = ParseBigIntError;
-
-    fn from_str(text: &str) -> Result<Self, ParseBigIntError> {
-        <Self as crate::Num>::from_str_radix(text, 10)
-    }
-}
-
-impl crate::ToPrimitive for BigUint {
-    fn to_i64(&self) -> Option<i64> {
-        i64::try_from(self).ok()
-    }
-
-    fn to_u64(&self) -> Option<u64> {
-        u64::try_from(self).ok()
-    }
-
-    fn to_isize(&self) -> Option<isize> {
-        isize::try_from(self).ok()
-    }
-
-    fn to_i8(&self) -> Option<i8> {
-        i8::try_from(self).ok()
-    }
-
-    fn to_i16(&self) -> Option<i16> {
-        i16::try_from(self).ok()
-    }
-
-    fn to_i32(&self) -> Option<i32> {
-        i32::try_from(self).ok()
-    }
-
-    fn to_i128(&self) -> Option<i128> {
-        i128::try_from(self).ok()
-    }
-
-    fn to_usize(&self) -> Option<usize> {
-        usize::try_from(self).ok()
-    }
-
-    fn to_u8(&self) -> Option<u8> {
-        u8::try_from(self).ok()
-    }
-
-    fn to_u16(&self) -> Option<u16> {
-        u16::try_from(self).ok()
-    }
-
-    fn to_u32(&self) -> Option<u32> {
-        u32::try_from(self).ok()
-    }
-
-    fn to_u128(&self) -> Option<u128> {
-        u128::try_from(self).ok()
-    }
-
-    fn to_f32(&self) -> Option<f32> {
-        crate::float::natural_to_f32(self.limbs(), false)
-    }
-
-    fn to_f64(&self) -> Option<f64> {
-        crate::float::natural_to_f64(self.limbs(), false)
-    }
-}
-
 impl crate::FromPrimitive for BigUint {
-    fn from_i64(value: i64) -> Option<Self> {
-        Self::try_from(value).ok()
-    }
-
-    fn from_u64(value: u64) -> Option<Self> {
-        Some(Self::from(value))
-    }
-
-    fn from_isize(value: isize) -> Option<Self> {
-        Self::try_from(value).ok()
-    }
-
-    fn from_i8(value: i8) -> Option<Self> {
-        Self::try_from(value).ok()
-    }
-
-    fn from_i16(value: i16) -> Option<Self> {
-        Self::try_from(value).ok()
-    }
-
-    fn from_i32(value: i32) -> Option<Self> {
-        Self::try_from(value).ok()
-    }
-
     fn from_i128(value: i128) -> Option<Self> {
         Self::try_from(value).ok()
     }
-
-    fn from_usize(value: usize) -> Option<Self> {
-        Some(Self::from(value))
-    }
-
-    fn from_u8(value: u8) -> Option<Self> {
-        Some(Self::from(value))
-    }
-
-    fn from_u16(value: u16) -> Option<Self> {
-        Some(Self::from(value))
-    }
-
-    fn from_u32(value: u32) -> Option<Self> {
-        Some(Self::from(value))
-    }
-
     fn from_u128(value: u128) -> Option<Self> {
         Some(Self::from(value))
     }
-
-    fn from_f32(value: f32) -> Option<Self> {
-        Self::from_f64(f64::from(value))
-    }
-
     fn from_f64(value: f64) -> Option<Self> {
         crate::float::f64_to_natural(value)
             .map(|(negative, magnitude)| if negative { Self::ZERO } else { magnitude })
@@ -1255,48 +855,9 @@ impl crate::FromPrimitive for BigUint {
 }
 
 impl crate::Integer for BigUint {
-    fn div_floor(&self, other: &Self) -> Self {
-        self / other
-    }
-
-    fn mod_floor(&self, other: &Self) -> Self {
-        self % other
-    }
-
-    fn gcd(&self, other: &Self) -> Self {
-        self.gcd_value(other)
-    }
-
-    fn lcm(&self, other: &Self) -> Self {
-        if self.is_zero() || other.is_zero() {
-            return Self::ZERO;
-        }
-        self / &self.gcd_value(other) * other
-    }
-
-    fn is_multiple_of(&self, other: &Self) -> bool {
-        if other.is_zero() {
-            return self.is_zero();
-        }
-        (self % other).is_zero()
-    }
-
-    fn is_even(&self) -> bool {
-        self.limbs().first().is_none_or(|limb| limb & 1 == 0)
-    }
-
-    fn is_odd(&self) -> bool {
-        !crate::Integer::is_even(self)
-    }
-
-    fn div_rem(&self, other: &Self) -> (Self, Self) {
-        self.div_rem_value(other)
-    }
-
     fn div_mod_floor(&self, other: &Self) -> (Self, Self) {
         self.div_rem_value(other)
     }
-
     fn div_ceil(&self, other: &Self) -> Self {
         let (quotient, remainder) = self.div_rem_value(other);
         if remainder.is_zero() {
@@ -1304,6 +865,28 @@ impl crate::Integer for BigUint {
         } else {
             quotient + 1u32
         }
+    }
+    fn gcd(&self, other: &Self) -> Self {
+        crate::gcd::gcd(self, other)
+    }
+    fn lcm(&self, other: &Self) -> Self {
+        if self.is_zero() || other.is_zero() {
+            return Self::ZERO;
+        }
+        self / &crate::gcd::gcd(self, other) * other
+    }
+    fn is_multiple_of(&self, other: &Self) -> bool {
+        if other.is_zero() {
+            self.is_zero()
+        } else {
+            (self % other).is_zero()
+        }
+    }
+    fn is_even(&self) -> bool {
+        self.limbs().first().is_none_or(|limb| limb & 1 == 0)
+    }
+    fn div_rem(&self, other: &Self) -> (Self, Self) {
+        self.div_rem_value(other)
     }
 }
 
@@ -1314,24 +897,6 @@ pub trait ToBigUint {
 impl ToBigUint for BigUint {
     fn to_biguint(&self) -> Option<BigUint> {
         Some(self.clone())
-    }
-}
-
-macro_rules! to_biguint_primitive {
-    ($($primitive:ty),*) => {$(
-        impl ToBigUint for $primitive {
-            fn to_biguint(&self) -> Option<BigUint> {
-                <BigUint as crate::FromPrimitive>::from_i128(*self as i128)
-            }
-        }
-    )*};
-}
-
-to_biguint_primitive!(i8, i16, i32, i64, isize, i128, u8, u16, u32, u64, usize);
-
-impl ToBigUint for u128 {
-    fn to_biguint(&self) -> Option<BigUint> {
-        Some(BigUint::from(*self))
     }
 }
 

@@ -1,31 +1,3 @@
-#[cfg(target_arch = "aarch64")]
-use core::arch::aarch64::{
-    int16x8_t, int32x4_t, uint8x8_t, uint8x16x3_t, vaddq_s32, vcgeq_f32, vcleq_f32, vcombine_s16,
-    vcombine_u8, vcombine_u16, vcreate_u8, vcvtq_f32_s32, vcvtq_s32_f32, vdivq_f32, vdupq_n_f32,
-    vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vget_lane_u64, vget_low_s16, vld1q_s16, vld1q_s32,
-    vld3_u8, vmaxvq_u32, vminq_u16, vmlal_high_n_s16, vmlal_n_s16, vmlaq_n_s32, vmlsq_n_s32,
-    vmovl_high_s16, vmovl_s16, vmovl_u8, vmovn_s32, vmulq_n_s32, vorrq_s32, vqmovun_s16,
-    vqmovun_s32, vqshrn_n_s32, vreinterpret_u64_u8, vreinterpretq_s16_u16, vreinterpretq_s32_s64,
-    vreinterpretq_s32_u32, vreinterpretq_s64_s32, vreinterpretq_u32_s32, vshlq_n_s32, vshrq_n_s32,
-    vshrq_n_u32, vst1q_s16, vst1q_s32, vst3q_u8, vsubq_f32, vsubq_s16, vsubq_s32, vtrn1q_s32,
-    vtrn2q_s32, vzip1q_s64, vzip2q_s64,
-};
-#[cfg(target_arch = "x86_64")]
-use core::arch::x86_64::{
-    __m128i, __m256i, _CMP_GE_OQ, _CMP_LE_OQ, _mm_loadu_si128, _mm_or_si128, _mm_packus_epi16,
-    _mm_set_epi64x, _mm_setzero_si128, _mm_shuffle_epi8, _mm_storeu_si128, _mm256_add_epi16,
-    _mm256_add_epi32, _mm256_castps_si256, _mm256_castsi256_si128, _mm256_cmp_ps,
-    _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32, _mm256_cvttps_epi32, _mm256_div_ps,
-    _mm256_extract_epi64, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16,
-    _mm256_max_epi16, _mm256_min_epi16, _mm256_mullo_epi16, _mm256_mullo_epi32, _mm256_or_si256,
-    _mm256_packs_epi32, _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256,
-    _mm256_permute4x64_epi64, _mm256_permutevar8x32_epi32, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_set1_ps, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_slli_epi32, _mm256_srai_epi16,
-    _mm256_srai_epi32, _mm256_srli_epi32, _mm256_storeu_si256, _mm256_sub_epi16, _mm256_sub_epi32,
-    _mm256_sub_ps, _mm256_testz_si256, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32,
-    _mm256_unpackhi_epi64, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
-};
-
 const BLOCK_SIDE: usize = 8;
 const BLOCK_COEFFICIENTS: usize = BLOCK_SIDE * BLOCK_SIDE;
 const CONVERSION_PIXELS: usize = 16;
@@ -105,7 +77,12 @@ mod factors {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use factors::*;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 type Rows<'a> = [&'a mut [i16; BLOCK_SIDE]; BLOCK_SIDE];
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+type Pixels = [[u8; CONVERSION_PIXELS * RGB_BYTES]];
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+type Samples = [[i16; CONVERSION_PIXELS]];
 
 #[cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -143,19 +120,27 @@ pub fn inverse_dct(
         end.is_some_and(|end| end <= output.len()),
         "the block fits the output"
     );
-    run_inverse_dct(coefficients, output_rows(output, position, stride));
-    true
-}
-
-fn output_rows(output: &mut [i16], position: usize, stride: usize) -> Rows<'_> {
-    let mut rest = &mut output[position..];
-    core::array::from_fn(|row| {
-        let (head, tail) = core::mem::take(&mut rest).split_at_mut(BLOCK_SIDE);
-        if row + 1 < BLOCK_SIDE {
-            rest = &mut tail[stride - BLOCK_SIDE..];
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let mut rest = &mut output[position..];
+        let rows: Rows<'_> = core::array::from_fn(|row| {
+            let (head, tail) = core::mem::take(&mut rest).split_at_mut(BLOCK_SIDE);
+            if row + 1 < BLOCK_SIDE {
+                rest = &mut tail[stride - BLOCK_SIDE..];
+            }
+            head.try_into().expect("a row holds eight samples")
+        });
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::inverse_dct(coefficients, rows);
         }
-        head.try_into().expect("a row holds eight samples")
-    })
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            arm::inverse_dct(coefficients, rows);
+        }
+    }
+    let _ = coefficients;
+    true
 }
 
 pub fn ycbcr_to_rgb(luma: &[i16], blue: &[i16], red: &[i16], target: &mut [u8]) -> usize {
@@ -171,14 +156,23 @@ pub fn ycbcr_to_rgb(luma: &[i16], blue: &[i16], red: &[i16], target: &mut [u8]) 
         "the target holds the row"
     );
     let pixels = luma.len() / CONVERSION_PIXELS * CONVERSION_PIXELS;
-    run_ycbcr_to_rgb(
-        luma[..pixels].as_chunks::<CONVERSION_PIXELS>().0,
-        blue[..pixels].as_chunks::<CONVERSION_PIXELS>().0,
-        red[..pixels].as_chunks::<CONVERSION_PIXELS>().0,
-        target[..pixels * RGB_BYTES]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let l = luma[..pixels].as_chunks::<CONVERSION_PIXELS>().0;
+        let b = blue[..pixels].as_chunks::<CONVERSION_PIXELS>().0;
+        let r = red[..pixels].as_chunks::<CONVERSION_PIXELS>().0;
+        let t = target[..pixels * RGB_BYTES]
             .as_chunks_mut::<{ CONVERSION_PIXELS * RGB_BYTES }>()
-            .0,
-    );
+            .0;
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ycbcr_to_rgb(l, b, r, t);
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            arm::ycbcr_to_rgb(l, b, r, t);
+        }
+    }
     pixels
 }
 
@@ -195,18 +189,11 @@ pub fn upsample_horizontal(input: &[i16], output: &mut [i16]) -> usize {
     if centers == 0 {
         return 0;
     }
-    run_upsample_horizontal(&input[..centers + 2], &mut output[2..2 + 2 * centers]);
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        x86::upsample_horizontal(&input[..centers + 2], &mut output[2..2 + 2 * centers]);
+    }
     centers
-}
-
-#[cfg(target_arch = "x86_64")]
-fn run_upsample_horizontal(input: &[i16], output: &mut [i16]) {
-    unsafe { x86::upsample_horizontal(input, output) }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn run_upsample_horizontal(_: &[i16], _: &mut [i16]) {
-    unreachable!("only the x86_64 kernel is called");
 }
 
 pub fn upsample_vertical(input: &[i16], near: &[i16], far: &[i16], output: &mut [i16]) -> usize {
@@ -228,52 +215,24 @@ pub fn upsample_vertical(input: &[i16], near: &[i16], far: &[i16], output: &mut 
     if samples == 0 {
         return 0;
     }
-    let (top, bottom) = output.split_at_mut(input.len());
-    run_upsample_vertical(&input[..samples], &near[..samples], &mut top[..samples]);
-    run_upsample_vertical(&input[..samples], &far[..samples], &mut bottom[..samples]);
-    samples
-}
-
-#[cfg(target_arch = "x86_64")]
-fn run_upsample_vertical(input: &[i16], neighbour: &[i16], output: &mut [i16]) {
-    unsafe {
-        x86::upsample_vertical(
-            input.as_chunks::<UPSAMPLE_CENTERS>().0,
-            neighbour.as_chunks::<UPSAMPLE_CENTERS>().0,
-            output.as_chunks_mut::<UPSAMPLE_CENTERS>().0,
-        );
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (top, bottom) = output.split_at_mut(input.len());
+        let i = input[..samples].as_chunks::<UPSAMPLE_CENTERS>().0;
+        unsafe {
+            x86::upsample_vertical(
+                i,
+                near[..samples].as_chunks::<UPSAMPLE_CENTERS>().0,
+                top[..samples].as_chunks_mut::<UPSAMPLE_CENTERS>().0,
+            );
+            x86::upsample_vertical(
+                i,
+                far[..samples].as_chunks::<UPSAMPLE_CENTERS>().0,
+                bottom[..samples].as_chunks_mut::<UPSAMPLE_CENTERS>().0,
+            );
+        }
     }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn run_upsample_vertical(_: &[i16], _: &[i16], _: &mut [i16]) {
-    unreachable!("only the x86_64 kernel is called");
-}
-
-#[cfg(target_arch = "x86_64")]
-fn lanes<const COUNT: usize>(window: &[i16; UPSAMPLE_WINDOW], start: usize) -> &[i16; COUNT] {
-    window[start..start + COUNT]
-        .try_into()
-        .expect("the lanes lie inside the window")
-}
-
-#[cfg(target_arch = "x86_64")]
-fn upsample_windows<'a>(
-    input: &'a [i16],
-    output: &'a mut [i16],
-) -> impl Iterator<Item = (&'a [i16; UPSAMPLE_WINDOW], &'a mut [i16; UPSAMPLE_OUTPUTS])> {
-    output
-        .as_chunks_mut::<UPSAMPLE_OUTPUTS>()
-        .0
-        .iter_mut()
-        .enumerate()
-        .map(move |(index, target)| {
-            let start = index * UPSAMPLE_CENTERS;
-            let window: &[i16; UPSAMPLE_WINDOW] = input[start..start + UPSAMPLE_WINDOW]
-                .try_into()
-                .expect("the window holds the centers and both neighbours");
-            (window, target)
-        })
+    samples
 }
 
 pub fn forward_dct_quantize(
@@ -288,7 +247,15 @@ pub fn forward_dct_quantize(
         table.iter().all(|&factor| factor > 0),
         "quantization factors are at least one"
     );
-    run_forward_dct_quantize(samples, table, output);
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        x86::forward_dct_quantize(samples, table, output);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        arm::forward_dct_quantize(samples, table, output);
+    }
+    let _ = (samples, output);
     true
 }
 
@@ -299,97 +266,22 @@ pub fn rgb_to_ycbcr(
     if !vector_unit() {
         return false;
     }
-    run_rgb_to_ycbcr(rows, planes);
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        x86::rgb_to_ycbcr(rows, planes);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        arm::rgb_to_ycbcr(rows, planes);
+    }
+    let _ = (rows, planes);
     true
-}
-
-#[cfg(target_arch = "x86_64")]
-fn run_forward_dct_quantize(
-    samples: &[u8; BLOCK_COEFFICIENTS],
-    table: &[u8; BLOCK_COEFFICIENTS],
-    output: &mut [i32; BLOCK_COEFFICIENTS],
-) {
-    unsafe { x86::forward_dct_quantize(samples, table, output) }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn run_forward_dct_quantize(
-    samples: &[u8; BLOCK_COEFFICIENTS],
-    table: &[u8; BLOCK_COEFFICIENTS],
-    output: &mut [i32; BLOCK_COEFFICIENTS],
-) {
-    unsafe { arm::forward_dct_quantize(samples, table, output) }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn run_forward_dct_quantize(
-    _: &[u8; BLOCK_COEFFICIENTS],
-    _: &[u8; BLOCK_COEFFICIENTS],
-    _: &mut [i32; BLOCK_COEFFICIENTS],
-) {
-    unreachable!("vector_unit is false without a vector unit");
-}
-
-#[cfg(target_arch = "x86_64")]
-fn run_rgb_to_ycbcr(
-    rows: &[[u8; ENCODE_ROW_BYTES]; BLOCK_SIDE],
-    planes: &mut [[u8; BLOCK_COEFFICIENTS]; PLANES],
-) {
-    unsafe { x86::rgb_to_ycbcr(rows, planes) }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn run_rgb_to_ycbcr(
-    rows: &[[u8; ENCODE_ROW_BYTES]; BLOCK_SIDE],
-    planes: &mut [[u8; BLOCK_COEFFICIENTS]; PLANES],
-) {
-    unsafe { arm::rgb_to_ycbcr(rows, planes) }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn run_rgb_to_ycbcr(
-    _: &[[u8; ENCODE_ROW_BYTES]; BLOCK_SIDE],
-    _: &mut [[u8; BLOCK_COEFFICIENTS]; PLANES],
-) {
-    unreachable!("vector_unit is false without a vector unit");
-}
-
-type Pixels = [[u8; CONVERSION_PIXELS * RGB_BYTES]];
-type Samples = [[i16; CONVERSION_PIXELS]];
-
-#[cfg(target_arch = "x86_64")]
-fn run_ycbcr_to_rgb(luma: &Samples, blue: &Samples, red: &Samples, target: &mut Pixels) {
-    unsafe { x86::ycbcr_to_rgb(luma, blue, red, target) }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn run_ycbcr_to_rgb(luma: &Samples, blue: &Samples, red: &Samples, target: &mut Pixels) {
-    unsafe { arm::ycbcr_to_rgb(luma, blue, red, target) }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn run_ycbcr_to_rgb(_: &Samples, _: &Samples, _: &Samples, _: &mut Pixels) {
-    unreachable!("vector_unit is false without a vector unit");
-}
-
-#[cfg(target_arch = "x86_64")]
-fn run_inverse_dct(coefficients: &[i32; BLOCK_COEFFICIENTS], rows: Rows<'_>) {
-    unsafe { x86::inverse_dct(coefficients, rows) }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn run_inverse_dct(coefficients: &[i32; BLOCK_COEFFICIENTS], rows: Rows<'_>) {
-    unsafe { arm::inverse_dct(coefficients, rows) }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn run_inverse_dct(_: &[i32; BLOCK_COEFFICIENTS], _: Rows<'_>) {
-    unreachable!("vector_unit is false without a vector unit");
 }
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::*;
+    use core::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
     pub(super) fn upsample_vertical(
@@ -414,26 +306,30 @@ mod x86 {
     pub(super) fn upsample_horizontal(input: &[i16], output: &mut [i16]) {
         let three = _mm256_set1_epi16(3);
         let two = _mm256_set1_epi16(2);
-        for (window, target) in upsample_windows(input, output) {
-            let left =
-                unsafe { _mm256_loadu_si256(lanes::<UPSAMPLE_CENTERS>(window, 0).as_ptr().cast()) };
-            let center =
-                unsafe { _mm256_loadu_si256(lanes::<UPSAMPLE_CENTERS>(window, 1).as_ptr().cast()) };
-            let right =
-                unsafe { _mm256_loadu_si256(lanes::<UPSAMPLE_CENTERS>(window, 2).as_ptr().cast()) };
-            let base = _mm256_add_epi16(_mm256_mullo_epi16(center, three), two);
-            let even = _mm256_srai_epi16::<2>(_mm256_add_epi16(base, left));
-            let odd = _mm256_srai_epi16::<2>(_mm256_add_epi16(base, right));
+        for (index, target) in output
+            .as_chunks_mut::<UPSAMPLE_OUTPUTS>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let window: &[i16; UPSAMPLE_WINDOW] = input
+                [index * UPSAMPLE_CENTERS..index * UPSAMPLE_CENTERS + UPSAMPLE_WINDOW]
+                .try_into()
+                .expect("the window holds the centers and both neighbours");
+            let load = |at: usize| unsafe { _mm256_loadu_si256(window[at..].as_ptr().cast()) };
+            let base = _mm256_add_epi16(_mm256_mullo_epi16(load(1), three), two);
+            let even = _mm256_srai_epi16::<2>(_mm256_add_epi16(base, load(0)));
+            let odd = _mm256_srai_epi16::<2>(_mm256_add_epi16(base, load(2)));
             let low = _mm256_unpacklo_epi16(even, odd);
             let high = _mm256_unpackhi_epi16(even, odd);
-            let (first, second) = target.as_chunks_mut::<UPSAMPLE_CENTERS>().0.split_at_mut(1);
+            let out = target.as_chunks_mut::<UPSAMPLE_CENTERS>().0;
             unsafe {
                 _mm256_storeu_si256(
-                    first[0].as_mut_ptr().cast(),
+                    out[0].as_mut_ptr().cast(),
                     _mm256_permute2x128_si256::<0x20>(low, high),
                 );
                 _mm256_storeu_si256(
-                    second[0].as_mut_ptr().cast(),
+                    out[1].as_mut_ptr().cast(),
                     _mm256_permute2x128_si256::<0x31>(low, high),
                 );
             }
@@ -447,83 +343,65 @@ mod x86 {
 
     #[target_feature(enable = "avx2")]
     fn butterfly<const SHIFT: i32>(input: [__m256i; 8], rounding: __m256i) -> [__m256i; 8] {
-        let p1 = times(_mm256_add_epi32(input[2], input[6]), FIX_0_541196100);
-        let t2 = _mm256_add_epi32(p1, times(input[6], -FIX_1_847759065));
-        let t3 = _mm256_add_epi32(p1, times(input[2], FIX_0_765366865));
-        let t0 = _mm256_slli_epi32::<EVEN_SHIFT>(_mm256_add_epi32(input[0], input[4]));
-        let t1 = _mm256_slli_epi32::<EVEN_SHIFT>(_mm256_sub_epi32(input[0], input[4]));
-        let x0 = _mm256_add_epi32(_mm256_add_epi32(t0, t3), rounding);
-        let x3 = _mm256_add_epi32(_mm256_sub_epi32(t0, t3), rounding);
-        let x1 = _mm256_add_epi32(_mm256_add_epi32(t1, t2), rounding);
-        let x2 = _mm256_add_epi32(_mm256_sub_epi32(t1, t2), rounding);
-        let p3 = _mm256_add_epi32(input[7], input[3]);
-        let p4 = _mm256_add_epi32(input[5], input[1]);
-        let p1 = _mm256_add_epi32(input[7], input[1]);
-        let p2 = _mm256_add_epi32(input[5], input[3]);
-        let p5 = times(_mm256_add_epi32(p3, p4), FIX_1_175875602);
-        let t0 = times(input[7], FIX_0_298631336);
-        let t1 = times(input[5], FIX_2_053119869);
-        let t2 = times(input[3], FIX_3_072711026);
-        let t3 = times(input[1], FIX_1_501321110);
-        let p1 = _mm256_add_epi32(p5, times(p1, -FIX_0_899976223));
-        let p2 = _mm256_add_epi32(p5, times(p2, -FIX_2_562915447));
-        let p3 = times(p3, -FIX_1_961570560);
-        let p4 = times(p4, -FIX_0_390180644);
-        let t3 = _mm256_add_epi32(t3, _mm256_add_epi32(p1, p4));
-        let t2 = _mm256_add_epi32(t2, _mm256_add_epi32(p2, p3));
-        let t1 = _mm256_add_epi32(t1, _mm256_add_epi32(p2, p4));
-        let t0 = _mm256_add_epi32(t0, _mm256_add_epi32(p1, p3));
+        let add = |a, b| _mm256_add_epi32(a, b);
+        let sub = |a, b| _mm256_sub_epi32(a, b);
+        let p1 = times(add(input[2], input[6]), FIX_0_541196100);
+        let t2 = add(p1, times(input[6], -FIX_1_847759065));
+        let t3 = add(p1, times(input[2], FIX_0_765366865));
+        let t0 = _mm256_slli_epi32::<EVEN_SHIFT>(add(input[0], input[4]));
+        let t1 = _mm256_slli_epi32::<EVEN_SHIFT>(sub(input[0], input[4]));
+        let (x0, x3) = (add(add(t0, t3), rounding), add(sub(t0, t3), rounding));
+        let (x1, x2) = (add(add(t1, t2), rounding), add(sub(t1, t2), rounding));
+        let (p3, p4) = (add(input[7], input[3]), add(input[5], input[1]));
+        let p5 = times(add(p3, p4), FIX_1_175875602);
+        let p1 = add(p5, times(add(input[7], input[1]), -FIX_0_899976223));
+        let p2 = add(p5, times(add(input[5], input[3]), -FIX_2_562915447));
+        let (p3, p4) = (times(p3, -FIX_1_961570560), times(p4, -FIX_0_390180644));
+        let t0 = add(times(input[7], FIX_0_298631336), add(p1, p3));
+        let t1 = add(times(input[5], FIX_2_053119869), add(p2, p4));
+        let t2 = add(times(input[3], FIX_3_072711026), add(p2, p3));
+        let t3 = add(times(input[1], FIX_1_501321110), add(p1, p4));
         [
-            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(x0, t3)),
-            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(x1, t2)),
-            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(x2, t1)),
-            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(x3, t0)),
-            _mm256_srai_epi32::<SHIFT>(_mm256_sub_epi32(x3, t0)),
-            _mm256_srai_epi32::<SHIFT>(_mm256_sub_epi32(x2, t1)),
-            _mm256_srai_epi32::<SHIFT>(_mm256_sub_epi32(x1, t2)),
-            _mm256_srai_epi32::<SHIFT>(_mm256_sub_epi32(x0, t3)),
+            add(x0, t3),
+            add(x1, t2),
+            add(x2, t1),
+            add(x3, t0),
+            sub(x3, t0),
+            sub(x2, t1),
+            sub(x1, t2),
+            sub(x0, t3),
         ]
+        .map(|v| _mm256_srai_epi32::<SHIFT>(v))
     }
 
     #[target_feature(enable = "avx2")]
-    fn transpose(rows: [__m256i; 8]) -> [__m256i; 8] {
-        let t0 = _mm256_unpacklo_epi32(rows[0], rows[1]);
-        let t1 = _mm256_unpackhi_epi32(rows[0], rows[1]);
-        let t2 = _mm256_unpacklo_epi32(rows[2], rows[3]);
-        let t3 = _mm256_unpackhi_epi32(rows[2], rows[3]);
-        let t4 = _mm256_unpacklo_epi32(rows[4], rows[5]);
-        let t5 = _mm256_unpackhi_epi32(rows[4], rows[5]);
-        let t6 = _mm256_unpacklo_epi32(rows[6], rows[7]);
-        let t7 = _mm256_unpackhi_epi32(rows[6], rows[7]);
-        let u0 = _mm256_unpacklo_epi64(t0, t2);
-        let u1 = _mm256_unpackhi_epi64(t0, t2);
-        let u2 = _mm256_unpacklo_epi64(t1, t3);
-        let u3 = _mm256_unpackhi_epi64(t1, t3);
-        let u4 = _mm256_unpacklo_epi64(t4, t6);
-        let u5 = _mm256_unpackhi_epi64(t4, t6);
-        let u6 = _mm256_unpacklo_epi64(t5, t7);
-        let u7 = _mm256_unpackhi_epi64(t5, t7);
-        [
-            _mm256_permute2x128_si256::<0x20>(u0, u4),
-            _mm256_permute2x128_si256::<0x20>(u1, u5),
-            _mm256_permute2x128_si256::<0x20>(u2, u6),
-            _mm256_permute2x128_si256::<0x20>(u3, u7),
-            _mm256_permute2x128_si256::<0x31>(u0, u4),
-            _mm256_permute2x128_si256::<0x31>(u1, u5),
-            _mm256_permute2x128_si256::<0x31>(u2, u6),
-            _mm256_permute2x128_si256::<0x31>(u3, u7),
-        ]
+    fn transpose(r: [__m256i; 8]) -> [__m256i; 8] {
+        let mut t = r;
+        for i in 0..4 {
+            t[2 * i] = _mm256_unpacklo_epi32(r[2 * i], r[2 * i + 1]);
+            t[2 * i + 1] = _mm256_unpackhi_epi32(r[2 * i], r[2 * i + 1]);
+        }
+        let mut u = t;
+        for g in 0..2 {
+            let b = 4 * g;
+            u[b] = _mm256_unpacklo_epi64(t[b], t[b + 2]);
+            u[b + 1] = _mm256_unpackhi_epi64(t[b], t[b + 2]);
+            u[b + 2] = _mm256_unpacklo_epi64(t[b + 1], t[b + 3]);
+            u[b + 3] = _mm256_unpackhi_epi64(t[b + 1], t[b + 3]);
+        }
+        let mut out = u;
+        for i in 0..4 {
+            out[i] = _mm256_permute2x128_si256::<0x20>(u[i], u[i + 4]);
+            out[i + 4] = _mm256_permute2x128_si256::<0x31>(u[i], u[i + 4]);
+        }
+        out
     }
 
     #[target_feature(enable = "avx2")]
     pub(super) fn inverse_dct(coefficients: &[i32; BLOCK_COEFFICIENTS], rows: Rows<'_>) {
-        let mut input = [_mm256_setzero_si256(); BLOCK_SIDE];
-        for (vector, line) in input
-            .iter_mut()
-            .zip(coefficients.as_chunks::<BLOCK_SIDE>().0)
-        {
-            *vector = unsafe { _mm256_loadu_si256(line.as_ptr().cast()) };
-        }
+        let lines = coefficients.as_chunks::<BLOCK_SIDE>().0;
+        let input: [__m256i; BLOCK_SIDE] =
+            core::array::from_fn(|i| unsafe { _mm256_loadu_si256(lines[i].as_ptr().cast()) });
         let lower = _mm256_or_si256(
             _mm256_or_si256(input[4], input[5]),
             _mm256_or_si256(input[6], input[7]),
@@ -532,9 +410,11 @@ mod x86 {
             _mm256_or_si256(input[0], input[1]),
             _mm256_or_si256(input[2], input[3]),
         );
-        let right_lanes = _mm256_setr_epi32(0, 0, 0, 0, -1, -1, -1, -1);
         let lower_zero = _mm256_testz_si256(lower, lower) == 1;
-        let right_zero = _mm256_testz_si256(_mm256_or_si256(upper, lower), right_lanes) == 1;
+        let right_zero = _mm256_testz_si256(
+            _mm256_or_si256(upper, lower),
+            _mm256_setr_epi32(0, 0, 0, 0, -1, -1, -1, -1),
+        ) == 1;
         match (lower_zero, right_zero) {
             (false, false) => transform::<false, false>(input, rows),
             (true, false) => transform::<true, false>(input, rows),
@@ -574,8 +454,8 @@ mod x86 {
                 samples[2 * pair + 1],
             ));
             let clamped = _mm256_max_epi16(_mm256_min_epi16(packed, maximum), zero);
-            unsafe { _mm_storeu_si128(top.as_mut_ptr().cast(), _mm256_castsi256_si128(clamped)) };
             unsafe {
+                _mm_storeu_si128(top.as_mut_ptr().cast(), _mm256_castsi256_si128(clamped));
                 _mm_storeu_si128(
                     bottom.as_mut_ptr().cast(),
                     _mm256_extracti128_si256::<1>(clamped),
@@ -590,9 +470,9 @@ mod x86 {
         let mut halves = [0_i64; 2];
         let mut index = 0;
         while index < CONVERSION_PIXELS {
-            let position = chunk * CONVERSION_PIXELS + index;
-            let byte = if position % RGB_BYTES == channel {
-                (position / RGB_BYTES) as u8
+            let pos = chunk * CONVERSION_PIXELS + index;
+            let byte = if pos % RGB_BYTES == channel {
+                (pos / RGB_BYTES) as u8
             } else {
                 SHUFFLE_ZERO
             };
@@ -643,140 +523,110 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2")]
-    fn convert(
-        luma: &[i16; CONVERSION_PIXELS],
-        blue: &[i16; CONVERSION_PIXELS],
-        red: &[i16; CONVERSION_PIXELS],
-        target: &mut [u8; CONVERSION_PIXELS * RGB_BYTES],
-    ) {
+    pub(super) fn ycbcr_to_rgb(luma: &Samples, blue: &Samples, red: &Samples, target: &mut Pixels) {
         let bias = _mm256_set1_epi16(CHROMA_BIAS);
         let ones = _mm256_set1_epi16(1);
-        let y = unsafe { _mm256_loadu_si256(luma.as_ptr().cast()) };
-        let cb = _mm256_sub_epi16(unsafe { _mm256_loadu_si256(blue.as_ptr().cast()) }, bias);
-        let cr = _mm256_sub_epi16(unsafe { _mm256_loadu_si256(red.as_ptr().cast()) }, bias);
         let base_weights = pair(Y_FACTOR, COLOR_ROUNDING);
-        let base = [
-            _mm256_madd_epi16(_mm256_unpacklo_epi16(y, ones), base_weights),
-            _mm256_madd_epi16(_mm256_unpackhi_epi16(y, ones), base_weights),
-        ];
-        let chroma = [_mm256_unpacklo_epi16(cr, cb), _mm256_unpackhi_epi16(cr, cb)];
-        let channels = [
-            channel(base, chroma, pair(CR_FACTOR, 0)),
-            channel(base, chroma, pair(GREEN_CR_FACTOR, GREEN_CB_FACTOR)),
-            channel(base, chroma, pair(0, CB_FACTOR)),
-        ];
-        for (output, masks) in target
-            .as_chunks_mut::<CONVERSION_PIXELS>()
-            .0
-            .iter_mut()
-            .zip(INTERLEAVE_MASKS)
-        {
-            let mut bytes = _mm_setzero_si128();
-            for (channel, mask) in channels.iter().zip(masks) {
-                let shuffled = _mm_shuffle_epi8(*channel, _mm_set_epi64x(mask[1], mask[0]));
-                bytes = _mm_or_si128(bytes, shuffled);
-            }
-            unsafe { _mm_storeu_si128(output.as_mut_ptr().cast(), bytes) };
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(super) fn ycbcr_to_rgb(luma: &Samples, blue: &Samples, red: &Samples, target: &mut Pixels) {
         for (((luma, blue), red), target) in luma.iter().zip(blue).zip(red).zip(target) {
-            convert(luma, blue, red, target);
+            let y = unsafe { _mm256_loadu_si256(luma.as_ptr().cast()) };
+            let cb = _mm256_sub_epi16(unsafe { _mm256_loadu_si256(blue.as_ptr().cast()) }, bias);
+            let cr = _mm256_sub_epi16(unsafe { _mm256_loadu_si256(red.as_ptr().cast()) }, bias);
+            let base = [
+                _mm256_madd_epi16(_mm256_unpacklo_epi16(y, ones), base_weights),
+                _mm256_madd_epi16(_mm256_unpackhi_epi16(y, ones), base_weights),
+            ];
+            let chroma = [_mm256_unpacklo_epi16(cr, cb), _mm256_unpackhi_epi16(cr, cb)];
+            let channels = [
+                channel(base, chroma, pair(CR_FACTOR, 0)),
+                channel(base, chroma, pair(GREEN_CR_FACTOR, GREEN_CB_FACTOR)),
+                channel(base, chroma, pair(0, CB_FACTOR)),
+            ];
+            for (output, masks) in target
+                .as_chunks_mut::<CONVERSION_PIXELS>()
+                .0
+                .iter_mut()
+                .zip(INTERLEAVE_MASKS)
+            {
+                let mut bytes = _mm_setzero_si128();
+                for (ch, mask) in channels.iter().zip(masks) {
+                    bytes = _mm_or_si128(
+                        bytes,
+                        _mm_shuffle_epi8(*ch, _mm_set_epi64x(mask[1], mask[0])),
+                    );
+                }
+                unsafe { _mm_storeu_si128(output.as_mut_ptr().cast(), bytes) };
+            }
         }
     }
 
     #[target_feature(enable = "avx2")]
-    fn odd_part(input: [__m256i; 4], rounding: __m256i) -> [__m256i; 4] {
-        let [t0, t1, t2, t3] = input;
-        let t12 = _mm256_add_epi32(t0, t2);
-        let t13 = _mm256_add_epi32(t1, t3);
-        let z1 = _mm256_add_epi32(
-            times(_mm256_add_epi32(t12, t13), FORWARD_FIX_1_175875602),
-            rounding,
+    fn forward_pass<const FIRST: bool, const SHIFT: i32>(input: [__m256i; 8]) -> [__m256i; 8] {
+        let add = |a, b| _mm256_add_epi32(a, b);
+        let sub = |a, b| _mm256_sub_epi32(a, b);
+        let (t0, t1, t2, t3) = (
+            add(input[0], input[7]),
+            add(input[1], input[6]),
+            add(input[2], input[5]),
+            add(input[3], input[4]),
         );
-        let t12 = _mm256_add_epi32(times(t12, -FORWARD_FIX_0_390180644), z1);
-        let t13 = _mm256_add_epi32(times(t13, -FORWARD_FIX_1_961570560), z1);
-        let z1 = times(_mm256_add_epi32(t0, t3), -FORWARD_FIX_0_899976223);
-        let o0 = _mm256_add_epi32(
-            _mm256_add_epi32(times(t0, FORWARD_FIX_1_501321110), z1),
-            t12,
+        let (t10, t12, t11, t13) = (add(t0, t3), sub(t0, t3), add(t1, t2), sub(t1, t2));
+        let (d0, d1, d2, d3) = (
+            sub(input[0], input[7]),
+            sub(input[1], input[6]),
+            sub(input[2], input[5]),
+            sub(input[3], input[4]),
         );
-        let o3 = _mm256_add_epi32(
-            _mm256_add_epi32(times(t3, FORWARD_FIX_0_298631336), z1),
-            t13,
+        let (od12, od13) = (add(d0, d2), add(d1, d3));
+        let z1 = add(
+            times(add(od12, od13), FORWARD_FIX_1_175875602),
+            _mm256_set1_epi32(FORWARD_ODD_ROUNDING),
         );
-        let z1 = times(_mm256_add_epi32(t1, t2), -FORWARD_FIX_2_562915447);
-        let o1 = _mm256_add_epi32(
-            _mm256_add_epi32(times(t1, FORWARD_FIX_3_072711026), z1),
-            t13,
+        let (od12, od13) = (
+            add(times(od12, -FORWARD_FIX_0_390180644), z1),
+            add(times(od13, -FORWARD_FIX_1_961570560), z1),
         );
-        let o2 = _mm256_add_epi32(
-            _mm256_add_epi32(times(t2, FORWARD_FIX_2_053119869), z1),
-            t12,
-        );
-        [o0, o1, o2, o3]
-    }
-
-    #[target_feature(enable = "avx2")]
-    fn forward_pass<const FIRST: bool>(input: [__m256i; 8]) -> [__m256i; 8] {
-        let t0 = _mm256_add_epi32(input[0], input[7]);
-        let t1 = _mm256_add_epi32(input[1], input[6]);
-        let t2 = _mm256_add_epi32(input[2], input[5]);
-        let t3 = _mm256_add_epi32(input[3], input[4]);
-        let t10 = _mm256_add_epi32(t0, t3);
-        let t12 = _mm256_sub_epi32(t0, t3);
-        let t11 = _mm256_add_epi32(t1, t2);
-        let t13 = _mm256_sub_epi32(t1, t2);
-        let differences = [
-            _mm256_sub_epi32(input[0], input[7]),
-            _mm256_sub_epi32(input[1], input[6]),
-            _mm256_sub_epi32(input[2], input[5]),
-            _mm256_sub_epi32(input[3], input[4]),
+        let z03 = times(add(d0, d3), -FORWARD_FIX_0_899976223);
+        let z12 = times(add(d1, d2), -FORWARD_FIX_2_562915447);
+        let odd = [
+            add(add(times(d0, FORWARD_FIX_1_501321110), z03), od12),
+            add(add(times(d1, FORWARD_FIX_3_072711026), z12), od13),
+            add(add(times(d2, FORWARD_FIX_2_053119869), z12), od12),
+            add(add(times(d3, FORWARD_FIX_0_298631336), z03), od13),
         ];
-        let odd = odd_part(differences, _mm256_set1_epi32(FORWARD_ODD_ROUNDING));
-        let even_product = times(_mm256_add_epi32(t12, t13), FORWARD_FIX_0_541196100);
-        let mut output = [_mm256_setzero_si256(); 8];
-        if FIRST {
-            let sum = _mm256_sub_epi32(
-                _mm256_add_epi32(t10, t11),
-                _mm256_set1_epi32(FORWARD_DC_BIAS),
-            );
-            output[0] = _mm256_slli_epi32::<FORWARD_PASS_BITS>(sum);
-            output[4] = _mm256_slli_epi32::<FORWARD_PASS_BITS>(_mm256_sub_epi32(t10, t11));
-            let z1 = _mm256_add_epi32(even_product, _mm256_set1_epi32(FORWARD_ODD_ROUNDING));
-            output[2] = _mm256_srai_epi32::<FORWARD_FIRST_SHIFT>(_mm256_add_epi32(
-                z1,
-                times(t12, FORWARD_FIX_0_765366865),
-            ));
-            output[6] = _mm256_srai_epi32::<FORWARD_FIRST_SHIFT>(_mm256_sub_epi32(
-                z1,
-                times(t13, FORWARD_FIX_1_847759065),
-            ));
-            output[1] = _mm256_srai_epi32::<FORWARD_FIRST_SHIFT>(odd[0]);
-            output[3] = _mm256_srai_epi32::<FORWARD_FIRST_SHIFT>(odd[1]);
-            output[5] = _mm256_srai_epi32::<FORWARD_FIRST_SHIFT>(odd[2]);
-            output[7] = _mm256_srai_epi32::<FORWARD_FIRST_SHIFT>(odd[3]);
+        let even_round = if FIRST {
+            FORWARD_ODD_ROUNDING
         } else {
-            let t10 = _mm256_add_epi32(t10, _mm256_set1_epi32(FORWARD_SECOND_DC_ROUNDING));
-            output[0] = _mm256_srai_epi32::<FORWARD_PASS_BITS>(_mm256_add_epi32(t10, t11));
-            output[4] = _mm256_srai_epi32::<FORWARD_PASS_BITS>(_mm256_sub_epi32(t10, t11));
-            let z1 = _mm256_add_epi32(even_product, _mm256_set1_epi32(FORWARD_SECOND_ROUNDING));
-            output[2] = _mm256_srai_epi32::<FORWARD_SECOND_SHIFT>(_mm256_add_epi32(
-                z1,
-                times(t12, FORWARD_FIX_0_765366865),
-            ));
-            output[6] = _mm256_srai_epi32::<FORWARD_SECOND_SHIFT>(_mm256_sub_epi32(
-                z1,
-                times(t13, FORWARD_FIX_1_847759065),
-            ));
-            output[1] = _mm256_srai_epi32::<FORWARD_SECOND_SHIFT>(odd[0]);
-            output[3] = _mm256_srai_epi32::<FORWARD_SECOND_SHIFT>(odd[1]);
-            output[5] = _mm256_srai_epi32::<FORWARD_SECOND_SHIFT>(odd[2]);
-            output[7] = _mm256_srai_epi32::<FORWARD_SECOND_SHIFT>(odd[3]);
-        }
-        output
+            FORWARD_SECOND_ROUNDING
+        };
+        let z1 = add(
+            times(add(t12, t13), FORWARD_FIX_0_541196100),
+            _mm256_set1_epi32(even_round),
+        );
+        let (out0, out4) = if FIRST {
+            (
+                _mm256_slli_epi32::<FORWARD_PASS_BITS>(sub(
+                    add(t10, t11),
+                    _mm256_set1_epi32(FORWARD_DC_BIAS),
+                )),
+                _mm256_slli_epi32::<FORWARD_PASS_BITS>(sub(t10, t11)),
+            )
+        } else {
+            let t10 = add(t10, _mm256_set1_epi32(FORWARD_SECOND_DC_ROUNDING));
+            (
+                _mm256_srai_epi32::<FORWARD_PASS_BITS>(add(t10, t11)),
+                _mm256_srai_epi32::<FORWARD_PASS_BITS>(sub(t10, t11)),
+            )
+        };
+        [
+            out0,
+            _mm256_srai_epi32::<SHIFT>(odd[0]),
+            _mm256_srai_epi32::<SHIFT>(add(z1, times(t12, FORWARD_FIX_0_765366865))),
+            _mm256_srai_epi32::<SHIFT>(odd[1]),
+            out4,
+            _mm256_srai_epi32::<SHIFT>(odd[2]),
+            _mm256_srai_epi32::<SHIFT>(sub(z1, times(t13, FORWARD_FIX_1_847759065))),
+            _mm256_srai_epi32::<SHIFT>(odd[3]),
+        ]
     }
 
     #[target_feature(enable = "avx2")]
@@ -785,46 +635,39 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2")]
-    fn quantize(coefficients: __m256i, factors: &[u8; BLOCK_SIDE]) -> __m256i {
-        let sign =
-            _mm256_srli_epi32::<SIGN_TO_DIVISOR_SHIFT>(_mm256_srai_epi32::<31>(coefficients));
-        let divided = _mm256_srai_epi32::<QUANTIZE_SHIFT>(_mm256_add_epi32(coefficients, sign));
-        let value = _mm256_div_ps(
-            _mm256_cvtepi32_ps(divided),
-            _mm256_cvtepi32_ps(widen(factors)),
-        );
-        let whole = _mm256_cvttps_epi32(value);
-        let fraction = _mm256_sub_ps(value, _mm256_cvtepi32_ps(whole));
-        let up = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(
-            fraction,
-            _mm256_set1_ps(QUANTIZE_HALF),
-        ));
-        let down = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LE_OQ>(
-            fraction,
-            _mm256_set1_ps(-QUANTIZE_HALF),
-        ));
-        _mm256_add_epi32(_mm256_sub_epi32(whole, up), down)
-    }
-
-    #[target_feature(enable = "avx2")]
     pub(super) fn forward_dct_quantize(
         samples: &[u8; BLOCK_COEFFICIENTS],
         table: &[u8; BLOCK_COEFFICIENTS],
         output: &mut [i32; BLOCK_COEFFICIENTS],
     ) {
-        let mut rows = [_mm256_setzero_si256(); BLOCK_SIDE];
-        for (vector, line) in rows.iter_mut().zip(samples.as_chunks::<BLOCK_SIDE>().0) {
-            *vector = widen(line);
-        }
-        let first = forward_pass::<true>(transpose(rows));
-        let second = forward_pass::<false>(transpose(first));
-        for ((vector, factors), target) in second
+        let lines = samples.as_chunks::<BLOCK_SIDE>().0;
+        let rows: [__m256i; BLOCK_SIDE] = core::array::from_fn(|i| widen(&lines[i]));
+        let first = forward_pass::<true, FORWARD_FIRST_SHIFT>(transpose(rows));
+        let second = forward_pass::<false, FORWARD_SECOND_SHIFT>(transpose(first));
+        let half = _mm256_set1_ps(QUANTIZE_HALF);
+        let neg_half = _mm256_set1_ps(-QUANTIZE_HALF);
+        for ((coefficients, factors), target) in second
             .into_iter()
             .zip(table.as_chunks::<BLOCK_SIDE>().0)
             .zip(output.as_chunks_mut::<BLOCK_SIDE>().0)
         {
-            let quantized = quantize(vector, factors);
-            unsafe { _mm256_storeu_si256(target.as_mut_ptr().cast(), quantized) };
+            let sign =
+                _mm256_srli_epi32::<SIGN_TO_DIVISOR_SHIFT>(_mm256_srai_epi32::<31>(coefficients));
+            let divided = _mm256_srai_epi32::<QUANTIZE_SHIFT>(_mm256_add_epi32(coefficients, sign));
+            let value = _mm256_div_ps(
+                _mm256_cvtepi32_ps(divided),
+                _mm256_cvtepi32_ps(widen(factors)),
+            );
+            let whole = _mm256_cvttps_epi32(value);
+            let fraction = _mm256_sub_ps(value, _mm256_cvtepi32_ps(whole));
+            let up = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(fraction, half));
+            let down = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LE_OQ>(fraction, neg_half));
+            unsafe {
+                _mm256_storeu_si256(
+                    target.as_mut_ptr().cast(),
+                    _mm256_add_epi32(_mm256_sub_epi32(whole, up), down),
+                )
+            };
         }
     }
 
@@ -832,11 +675,11 @@ mod x86 {
         let mut mask = 0_i64;
         let mut index = 0;
         while index < BLOCK_SIDE {
-            let position = index * RGB_BYTES + channel;
-            let byte = if from_high && position >= CONVERSION_PIXELS {
-                (position - CONVERSION_PIXELS) as u8
-            } else if !from_high && position < CONVERSION_PIXELS {
-                position as u8
+            let pos = index * RGB_BYTES + channel;
+            let byte = if from_high && pos >= CONVERSION_PIXELS {
+                (pos - CONVERSION_PIXELS) as u8
+            } else if !from_high && pos < CONVERSION_PIXELS {
+                pos as u8
             } else {
                 SHUFFLE_ZERO
             };
@@ -876,19 +719,15 @@ mod x86 {
         let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
         for (row, pixels) in rows.iter().enumerate() {
             let (head, tail) = pixels.split_at(CONVERSION_PIXELS);
-            let head: &[u8; CONVERSION_PIXELS] =
-                head.try_into().expect("a row starts with sixteen bytes");
-            let tail: &[u8; BLOCK_SIDE] = tail.try_into().expect("a row ends with eight bytes");
             let low = unsafe { _mm_loadu_si128(head.as_ptr().cast()) };
-            let high = _mm_set_epi64x(0, i64::from_le_bytes(*tail));
-            let mut channels = [_mm256_setzero_si256(); RGB_BYTES];
-            for (channel, masks) in channels.iter_mut().zip(DEINTERLEAVE_MASKS) {
+            let high = _mm_set_epi64x(0, i64::from_le_bytes(tail.try_into().expect("eight bytes")));
+            let channels = DEINTERLEAVE_MASKS.map(|masks| {
                 let bytes = _mm_or_si128(
                     _mm_shuffle_epi8(low, _mm_set_epi64x(0, masks[0])),
                     _mm_shuffle_epi8(high, _mm_set_epi64x(0, masks[1])),
                 );
-                *channel = _mm256_cvtepu8_epi32(bytes);
-            }
+                _mm256_cvtepu8_epi32(bytes)
+            });
             let luma = weighted(channels, [LUMA_RED, LUMA_GREEN, LUMA_BLUE], LUMA_ROUNDING);
             let blue = weighted(
                 channels,
@@ -921,6 +760,7 @@ mod x86 {
 #[cfg(target_arch = "aarch64")]
 mod arm {
     use super::*;
+    use core::arch::aarch64::*;
 
     #[target_feature(enable = "neon")]
     fn butterfly<const SHIFT: i32>(input: [int32x4_t; 8], rounding: int32x4_t) -> [int32x4_t; 8] {
@@ -929,104 +769,88 @@ mod arm {
         let t3 = vaddq_s32(p1, vmulq_n_s32(input[2], FIX_0_765366865));
         let t0 = vshlq_n_s32::<EVEN_SHIFT>(vaddq_s32(input[0], input[4]));
         let t1 = vshlq_n_s32::<EVEN_SHIFT>(vsubq_s32(input[0], input[4]));
-        let x0 = vaddq_s32(vaddq_s32(t0, t3), rounding);
-        let x3 = vaddq_s32(vsubq_s32(t0, t3), rounding);
-        let x1 = vaddq_s32(vaddq_s32(t1, t2), rounding);
-        let x2 = vaddq_s32(vsubq_s32(t1, t2), rounding);
-        let p3 = vaddq_s32(input[7], input[3]);
-        let p4 = vaddq_s32(input[5], input[1]);
-        let p1 = vaddq_s32(input[7], input[1]);
-        let p2 = vaddq_s32(input[5], input[3]);
+        let (x0, x3) = (
+            vaddq_s32(vaddq_s32(t0, t3), rounding),
+            vaddq_s32(vsubq_s32(t0, t3), rounding),
+        );
+        let (x1, x2) = (
+            vaddq_s32(vaddq_s32(t1, t2), rounding),
+            vaddq_s32(vsubq_s32(t1, t2), rounding),
+        );
+        let (p3, p4) = (vaddq_s32(input[7], input[3]), vaddq_s32(input[5], input[1]));
         let p5 = vmulq_n_s32(vaddq_s32(p3, p4), FIX_1_175875602);
-        let t0 = vmulq_n_s32(input[7], FIX_0_298631336);
-        let t1 = vmulq_n_s32(input[5], FIX_2_053119869);
-        let t2 = vmulq_n_s32(input[3], FIX_3_072711026);
-        let t3 = vmulq_n_s32(input[1], FIX_1_501321110);
-        let p1 = vaddq_s32(p5, vmulq_n_s32(p1, -FIX_0_899976223));
-        let p2 = vaddq_s32(p5, vmulq_n_s32(p2, -FIX_2_562915447));
-        let p3 = vmulq_n_s32(p3, -FIX_1_961570560);
-        let p4 = vmulq_n_s32(p4, -FIX_0_390180644);
-        let t3 = vaddq_s32(t3, vaddq_s32(p1, p4));
-        let t2 = vaddq_s32(t2, vaddq_s32(p2, p3));
-        let t1 = vaddq_s32(t1, vaddq_s32(p2, p4));
-        let t0 = vaddq_s32(t0, vaddq_s32(p1, p3));
+        let p1 = vaddq_s32(
+            p5,
+            vmulq_n_s32(vaddq_s32(input[7], input[1]), -FIX_0_899976223),
+        );
+        let p2 = vaddq_s32(
+            p5,
+            vmulq_n_s32(vaddq_s32(input[5], input[3]), -FIX_2_562915447),
+        );
+        let (p3, p4) = (
+            vmulq_n_s32(p3, -FIX_1_961570560),
+            vmulq_n_s32(p4, -FIX_0_390180644),
+        );
+        let t0 = vaddq_s32(vmulq_n_s32(input[7], FIX_0_298631336), vaddq_s32(p1, p3));
+        let t1 = vaddq_s32(vmulq_n_s32(input[5], FIX_2_053119869), vaddq_s32(p2, p4));
+        let t2 = vaddq_s32(vmulq_n_s32(input[3], FIX_3_072711026), vaddq_s32(p2, p3));
+        let t3 = vaddq_s32(vmulq_n_s32(input[1], FIX_1_501321110), vaddq_s32(p1, p4));
         [
-            vshrq_n_s32::<SHIFT>(vaddq_s32(x0, t3)),
-            vshrq_n_s32::<SHIFT>(vaddq_s32(x1, t2)),
-            vshrq_n_s32::<SHIFT>(vaddq_s32(x2, t1)),
-            vshrq_n_s32::<SHIFT>(vaddq_s32(x3, t0)),
-            vshrq_n_s32::<SHIFT>(vsubq_s32(x3, t0)),
-            vshrq_n_s32::<SHIFT>(vsubq_s32(x2, t1)),
-            vshrq_n_s32::<SHIFT>(vsubq_s32(x1, t2)),
-            vshrq_n_s32::<SHIFT>(vsubq_s32(x0, t3)),
+            vaddq_s32(x0, t3),
+            vaddq_s32(x1, t2),
+            vaddq_s32(x2, t1),
+            vaddq_s32(x3, t0),
+            vsubq_s32(x3, t0),
+            vsubq_s32(x2, t1),
+            vsubq_s32(x1, t2),
+            vsubq_s32(x0, t3),
         ]
+        .map(|v| vshrq_n_s32::<SHIFT>(v))
     }
 
     #[target_feature(enable = "neon")]
     fn transpose_quarter(rows: [int32x4_t; 4]) -> [int32x4_t; 4] {
-        let even_top = vreinterpretq_s64_s32(vtrn1q_s32(rows[0], rows[1]));
-        let even_bottom = vreinterpretq_s64_s32(vtrn1q_s32(rows[2], rows[3]));
-        let odd_top = vreinterpretq_s64_s32(vtrn2q_s32(rows[0], rows[1]));
-        let odd_bottom = vreinterpretq_s64_s32(vtrn2q_s32(rows[2], rows[3]));
+        let et = vreinterpretq_s64_s32(vtrn1q_s32(rows[0], rows[1]));
+        let eb = vreinterpretq_s64_s32(vtrn1q_s32(rows[2], rows[3]));
+        let ot = vreinterpretq_s64_s32(vtrn2q_s32(rows[0], rows[1]));
+        let ob = vreinterpretq_s64_s32(vtrn2q_s32(rows[2], rows[3]));
         [
-            vreinterpretq_s32_s64(vzip1q_s64(even_top, even_bottom)),
-            vreinterpretq_s32_s64(vzip1q_s64(odd_top, odd_bottom)),
-            vreinterpretq_s32_s64(vzip2q_s64(even_top, even_bottom)),
-            vreinterpretq_s32_s64(vzip2q_s64(odd_top, odd_bottom)),
+            vreinterpretq_s32_s64(vzip1q_s64(et, eb)),
+            vreinterpretq_s32_s64(vzip1q_s64(ot, ob)),
+            vreinterpretq_s32_s64(vzip2q_s64(et, eb)),
+            vreinterpretq_s32_s64(vzip2q_s64(ot, ob)),
         ]
     }
 
     #[target_feature(enable = "neon")]
     fn transpose(low: [int32x4_t; 8], high: [int32x4_t; 8]) -> ([int32x4_t; 8], [int32x4_t; 8]) {
-        let top_left = transpose_quarter([low[0], low[1], low[2], low[3]]);
-        let bottom_left = transpose_quarter([low[4], low[5], low[6], low[7]]);
-        let top_right = transpose_quarter([high[0], high[1], high[2], high[3]]);
-        let bottom_right = transpose_quarter([high[4], high[5], high[6], high[7]]);
+        let tl = transpose_quarter([low[0], low[1], low[2], low[3]]);
+        let bl = transpose_quarter([low[4], low[5], low[6], low[7]]);
+        let tr = transpose_quarter([high[0], high[1], high[2], high[3]]);
+        let br = transpose_quarter([high[4], high[5], high[6], high[7]]);
         (
-            [
-                top_left[0],
-                top_left[1],
-                top_left[2],
-                top_left[3],
-                top_right[0],
-                top_right[1],
-                top_right[2],
-                top_right[3],
-            ],
-            [
-                bottom_left[0],
-                bottom_left[1],
-                bottom_left[2],
-                bottom_left[3],
-                bottom_right[0],
-                bottom_right[1],
-                bottom_right[2],
-                bottom_right[3],
-            ],
+            [tl[0], tl[1], tl[2], tl[3], tr[0], tr[1], tr[2], tr[3]],
+            [bl[0], bl[1], bl[2], bl[3], br[0], br[1], br[2], br[3]],
         )
     }
 
     #[target_feature(enable = "neon")]
     fn is_zero(values: &[int32x4_t]) -> bool {
-        let mut combined = vdupq_n_s32(0);
-        for value in values {
-            combined = vorrq_s32(combined, *value);
-        }
+        let combined = values
+            .iter()
+            .copied()
+            .fold(vdupq_n_s32(0), |a, b| vorrq_s32(a, b));
         vmaxvq_u32(vreinterpretq_u32_s32(combined)) == 0
     }
 
     #[target_feature(enable = "neon")]
     pub(super) fn inverse_dct(coefficients: &[i32; BLOCK_COEFFICIENTS], rows: Rows<'_>) {
         let lines = coefficients.as_chunks::<4>().0;
-        let mut low = [vdupq_n_s32(0); BLOCK_SIDE];
-        let mut high = [vdupq_n_s32(0); BLOCK_SIDE];
-        for (row, (low, high)) in low.iter_mut().zip(&mut high).enumerate() {
-            *low = unsafe { vld1q_s32(lines[2 * row].as_ptr()) };
-            *high = unsafe { vld1q_s32(lines[2 * row + 1].as_ptr()) };
-        }
-        let lower_zero = is_zero(&low[4..]) && is_zero(&high[4..]);
-        let right_zero = is_zero(&high);
-        match (lower_zero, right_zero) {
+        let low: [int32x4_t; BLOCK_SIDE] =
+            core::array::from_fn(|r| unsafe { vld1q_s32(lines[2 * r].as_ptr()) });
+        let high: [int32x4_t; BLOCK_SIDE] =
+            core::array::from_fn(|r| unsafe { vld1q_s32(lines[2 * r + 1].as_ptr()) });
+        match (is_zero(&low[4..]) && is_zero(&high[4..]), is_zero(&high)) {
             (false, false) => transform::<false, false>(low, high, rows),
             (true, false) => transform::<true, false>(low, high, rows),
             (false, true) => transform::<false, true>(low, high, rows),
@@ -1083,43 +907,46 @@ mod arm {
         let y = unsafe { vld1q_s16(luma.as_ptr()) };
         let cb: int16x8_t = vsubq_s16(unsafe { vld1q_s16(blue.as_ptr()) }, bias);
         let cr: int16x8_t = vsubq_s16(unsafe { vld1q_s16(red.as_ptr()) }, bias);
-        let base_low = vmlal_n_s16(rounding, vget_low_s16(y), Y_FACTOR);
-        let base_high = vmlal_high_n_s16(rounding, y, Y_FACTOR);
-        let red_low = vmlal_n_s16(base_low, vget_low_s16(cr), CR_FACTOR);
-        let red_high = vmlal_high_n_s16(base_high, cr, CR_FACTOR);
-        let green_low = vmlal_n_s16(
-            vmlal_n_s16(base_low, vget_low_s16(cr), GREEN_CR_FACTOR),
-            vget_low_s16(cb),
-            GREEN_CB_FACTOR,
-        );
-        let green_high = vmlal_high_n_s16(
-            vmlal_high_n_s16(base_high, cr, GREEN_CR_FACTOR),
-            cb,
-            GREEN_CB_FACTOR,
-        );
-        let blue_low = vmlal_n_s16(base_low, vget_low_s16(cb), CB_FACTOR);
-        let blue_high = vmlal_high_n_s16(base_high, cb, CB_FACTOR);
+        let bl = vmlal_n_s16(rounding, vget_low_s16(y), Y_FACTOR);
+        let bh = vmlal_high_n_s16(rounding, y, Y_FACTOR);
         [
-            narrow(red_low, red_high),
-            narrow(green_low, green_high),
-            narrow(blue_low, blue_high),
+            narrow(
+                vmlal_n_s16(bl, vget_low_s16(cr), CR_FACTOR),
+                vmlal_high_n_s16(bh, cr, CR_FACTOR),
+            ),
+            narrow(
+                vmlal_n_s16(
+                    vmlal_n_s16(bl, vget_low_s16(cr), GREEN_CR_FACTOR),
+                    vget_low_s16(cb),
+                    GREEN_CB_FACTOR,
+                ),
+                vmlal_high_n_s16(
+                    vmlal_high_n_s16(bh, cr, GREEN_CR_FACTOR),
+                    cb,
+                    GREEN_CB_FACTOR,
+                ),
+            ),
+            narrow(
+                vmlal_n_s16(bl, vget_low_s16(cb), CB_FACTOR),
+                vmlal_high_n_s16(bh, cb, CB_FACTOR),
+            ),
         ]
     }
 
     #[target_feature(enable = "neon")]
     pub(super) fn ycbcr_to_rgb(luma: &Samples, blue: &Samples, red: &Samples, target: &mut Pixels) {
         for (((luma, blue), red), target) in luma.iter().zip(blue).zip(red).zip(target) {
-            let ([luma_low, luma_high], []) = luma.as_chunks::<8>() else {
-                unreachable!("sixteen samples are two halves of eight");
+            let ([ll, lh], []) = luma.as_chunks::<8>() else {
+                unreachable!()
             };
-            let ([blue_low, blue_high], []) = blue.as_chunks::<8>() else {
-                unreachable!("sixteen samples are two halves of eight");
+            let ([bl, bh], []) = blue.as_chunks::<8>() else {
+                unreachable!()
             };
-            let ([red_low, red_high], []) = red.as_chunks::<8>() else {
-                unreachable!("sixteen samples are two halves of eight");
+            let ([rl, rh], []) = red.as_chunks::<8>() else {
+                unreachable!()
             };
-            let low = convert(luma_low, blue_low, red_low);
-            let high = convert(luma_high, blue_high, red_high);
+            let low = convert(ll, bl, rl);
+            let high = convert(lh, bh, rh);
             let pixels = uint8x16x3_t(
                 vcombine_u8(low[0], high[0]),
                 vcombine_u8(low[1], high[1]),
@@ -1130,76 +957,78 @@ mod arm {
     }
 
     #[target_feature(enable = "neon")]
-    fn odd_part(input: [int32x4_t; 4], rounding: int32x4_t) -> [int32x4_t; 4] {
-        let [t0, t1, t2, t3] = input;
-        let t12 = vaddq_s32(t0, t2);
-        let t13 = vaddq_s32(t1, t3);
-        let z1 = vmlaq_n_s32(rounding, vaddq_s32(t12, t13), FORWARD_FIX_1_175875602);
-        let t12 = vmlaq_n_s32(z1, t12, -FORWARD_FIX_0_390180644);
-        let t13 = vmlaq_n_s32(z1, t13, -FORWARD_FIX_1_961570560);
-        let z1 = vmulq_n_s32(vaddq_s32(t0, t3), -FORWARD_FIX_0_899976223);
-        let o0 = vaddq_s32(vmlaq_n_s32(z1, t0, FORWARD_FIX_1_501321110), t12);
-        let o3 = vaddq_s32(vmlaq_n_s32(z1, t3, FORWARD_FIX_0_298631336), t13);
-        let z1 = vmulq_n_s32(vaddq_s32(t1, t2), -FORWARD_FIX_2_562915447);
-        let o1 = vaddq_s32(vmlaq_n_s32(z1, t1, FORWARD_FIX_3_072711026), t13);
-        let o2 = vaddq_s32(vmlaq_n_s32(z1, t2, FORWARD_FIX_2_053119869), t12);
-        [o0, o1, o2, o3]
-    }
-
-    #[target_feature(enable = "neon")]
-    fn forward_pass<const FIRST: bool>(input: [int32x4_t; 8]) -> [int32x4_t; 8] {
-        let t0 = vaddq_s32(input[0], input[7]);
-        let t1 = vaddq_s32(input[1], input[6]);
-        let t2 = vaddq_s32(input[2], input[5]);
-        let t3 = vaddq_s32(input[3], input[4]);
-        let t10 = vaddq_s32(t0, t3);
-        let t12 = vsubq_s32(t0, t3);
-        let t11 = vaddq_s32(t1, t2);
-        let t13 = vsubq_s32(t1, t2);
-        let differences = [
+    fn forward_pass<const FIRST: bool, const SHIFT: i32>(input: [int32x4_t; 8]) -> [int32x4_t; 8] {
+        let (t0, t1, t2, t3) = (
+            vaddq_s32(input[0], input[7]),
+            vaddq_s32(input[1], input[6]),
+            vaddq_s32(input[2], input[5]),
+            vaddq_s32(input[3], input[4]),
+        );
+        let (t10, t12, t11, t13) = (
+            vaddq_s32(t0, t3),
+            vsubq_s32(t0, t3),
+            vaddq_s32(t1, t2),
+            vsubq_s32(t1, t2),
+        );
+        let (d0, d1, d2, d3) = (
             vsubq_s32(input[0], input[7]),
             vsubq_s32(input[1], input[6]),
             vsubq_s32(input[2], input[5]),
             vsubq_s32(input[3], input[4]),
+        );
+        let (od12, od13) = (vaddq_s32(d0, d2), vaddq_s32(d1, d3));
+        let z1 = vmlaq_n_s32(
+            vdupq_n_s32(FORWARD_ODD_ROUNDING),
+            vaddq_s32(od12, od13),
+            FORWARD_FIX_1_175875602,
+        );
+        let (od12, od13) = (
+            vmlaq_n_s32(z1, od12, -FORWARD_FIX_0_390180644),
+            vmlaq_n_s32(z1, od13, -FORWARD_FIX_1_961570560),
+        );
+        let z03 = vmulq_n_s32(vaddq_s32(d0, d3), -FORWARD_FIX_0_899976223);
+        let z12 = vmulq_n_s32(vaddq_s32(d1, d2), -FORWARD_FIX_2_562915447);
+        let odd = [
+            vaddq_s32(vmlaq_n_s32(z03, d0, FORWARD_FIX_1_501321110), od12),
+            vaddq_s32(vmlaq_n_s32(z12, d1, FORWARD_FIX_3_072711026), od13),
+            vaddq_s32(vmlaq_n_s32(z12, d2, FORWARD_FIX_2_053119869), od12),
+            vaddq_s32(vmlaq_n_s32(z03, d3, FORWARD_FIX_0_298631336), od13),
         ];
-        let odd = odd_part(differences, vdupq_n_s32(FORWARD_ODD_ROUNDING));
-        let mut output = [vdupq_n_s32(0); 8];
-        if FIRST {
-            let sum = vsubq_s32(vaddq_s32(t10, t11), vdupq_n_s32(FORWARD_DC_BIAS));
-            output[0] = vshlq_n_s32::<FORWARD_PASS_BITS>(sum);
-            output[4] = vshlq_n_s32::<FORWARD_PASS_BITS>(vsubq_s32(t10, t11));
-            let z1 = vmlaq_n_s32(
-                vdupq_n_s32(FORWARD_ODD_ROUNDING),
-                vaddq_s32(t12, t13),
-                FORWARD_FIX_0_541196100,
-            );
-            output[2] =
-                vshrq_n_s32::<FORWARD_FIRST_SHIFT>(vmlaq_n_s32(z1, t12, FORWARD_FIX_0_765366865));
-            output[6] =
-                vshrq_n_s32::<FORWARD_FIRST_SHIFT>(vmlsq_n_s32(z1, t13, FORWARD_FIX_1_847759065));
-            output[1] = vshrq_n_s32::<FORWARD_FIRST_SHIFT>(odd[0]);
-            output[3] = vshrq_n_s32::<FORWARD_FIRST_SHIFT>(odd[1]);
-            output[5] = vshrq_n_s32::<FORWARD_FIRST_SHIFT>(odd[2]);
-            output[7] = vshrq_n_s32::<FORWARD_FIRST_SHIFT>(odd[3]);
+        let even_round = if FIRST {
+            FORWARD_ODD_ROUNDING
+        } else {
+            FORWARD_SECOND_ROUNDING
+        };
+        let z1 = vmlaq_n_s32(
+            vdupq_n_s32(even_round),
+            vaddq_s32(t12, t13),
+            FORWARD_FIX_0_541196100,
+        );
+        let (out0, out4) = if FIRST {
+            (
+                vshlq_n_s32::<FORWARD_PASS_BITS>(vsubq_s32(
+                    vaddq_s32(t10, t11),
+                    vdupq_n_s32(FORWARD_DC_BIAS),
+                )),
+                vshlq_n_s32::<FORWARD_PASS_BITS>(vsubq_s32(t10, t11)),
+            )
         } else {
             let t10 = vaddq_s32(t10, vdupq_n_s32(FORWARD_SECOND_DC_ROUNDING));
-            output[0] = vshrq_n_s32::<FORWARD_PASS_BITS>(vaddq_s32(t10, t11));
-            output[4] = vshrq_n_s32::<FORWARD_PASS_BITS>(vsubq_s32(t10, t11));
-            let z1 = vmlaq_n_s32(
-                vdupq_n_s32(FORWARD_SECOND_ROUNDING),
-                vaddq_s32(t12, t13),
-                FORWARD_FIX_0_541196100,
-            );
-            output[2] =
-                vshrq_n_s32::<FORWARD_SECOND_SHIFT>(vmlaq_n_s32(z1, t12, FORWARD_FIX_0_765366865));
-            output[6] =
-                vshrq_n_s32::<FORWARD_SECOND_SHIFT>(vmlsq_n_s32(z1, t13, FORWARD_FIX_1_847759065));
-            output[1] = vshrq_n_s32::<FORWARD_SECOND_SHIFT>(odd[0]);
-            output[3] = vshrq_n_s32::<FORWARD_SECOND_SHIFT>(odd[1]);
-            output[5] = vshrq_n_s32::<FORWARD_SECOND_SHIFT>(odd[2]);
-            output[7] = vshrq_n_s32::<FORWARD_SECOND_SHIFT>(odd[3]);
-        }
-        output
+            (
+                vshrq_n_s32::<FORWARD_PASS_BITS>(vaddq_s32(t10, t11)),
+                vshrq_n_s32::<FORWARD_PASS_BITS>(vsubq_s32(t10, t11)),
+            )
+        };
+        [
+            out0,
+            vshrq_n_s32::<SHIFT>(odd[0]),
+            vshrq_n_s32::<SHIFT>(vmlaq_n_s32(z1, t12, FORWARD_FIX_0_765366865)),
+            vshrq_n_s32::<SHIFT>(odd[1]),
+            out4,
+            vshrq_n_s32::<SHIFT>(odd[2]),
+            vshrq_n_s32::<SHIFT>(vmlsq_n_s32(z1, t13, FORWARD_FIX_1_847759065)),
+            vshrq_n_s32::<SHIFT>(odd[3]),
+        ]
     }
 
     #[target_feature(enable = "neon")]
@@ -1230,17 +1059,20 @@ mod arm {
     ) {
         let mut low = [vdupq_n_s32(0); BLOCK_SIDE];
         let mut high = [vdupq_n_s32(0); BLOCK_SIDE];
-        for ((low, high), line) in low
+        for ((l, h), line) in low
             .iter_mut()
             .zip(&mut high)
             .zip(samples.as_chunks::<BLOCK_SIDE>().0)
         {
-            (*low, *high) = widen(line);
+            (*l, *h) = widen(line);
         }
         let (low, high) = transpose(low, high);
-        let (low, high) = transpose(forward_pass::<true>(low), forward_pass::<true>(high));
-        let low = forward_pass::<false>(low);
-        let high = forward_pass::<false>(high);
+        let (low, high) = transpose(
+            forward_pass::<true, FORWARD_FIRST_SHIFT>(low),
+            forward_pass::<true, FORWARD_FIRST_SHIFT>(high),
+        );
+        let low = forward_pass::<false, FORWARD_SECOND_SHIFT>(low);
+        let high = forward_pass::<false, FORWARD_SECOND_SHIFT>(high);
         for (row, (factors, target)) in table
             .as_chunks::<BLOCK_SIDE>()
             .0
@@ -1249,13 +1081,13 @@ mod arm {
             .enumerate()
         {
             let ([left, right], []) = target.as_chunks_mut::<4>() else {
-                unreachable!("eight coefficients are two halves of four");
+                unreachable!()
             };
-            let (factors_low, factors_high) = widen(factors);
-            let quantized_low = quantize(low[row], factors_low);
-            let quantized_high = quantize(high[row], factors_high);
-            unsafe { vst1q_s32(left.as_mut_ptr(), quantized_low) };
-            unsafe { vst1q_s32(right.as_mut_ptr(), quantized_high) };
+            let (fl, fh) = widen(factors);
+            unsafe {
+                vst1q_s32(left.as_mut_ptr(), quantize(low[row], fl));
+                vst1q_s32(right.as_mut_ptr(), quantize(high[row], fh));
+            }
         }
     }
 
@@ -1292,29 +1124,18 @@ mod arm {
             let channels = unsafe { vld3_u8(pixels.as_ptr()) };
             let mut low = [vdupq_n_s32(0); RGB_BYTES];
             let mut high = [vdupq_n_s32(0); RGB_BYTES];
-            for (index, channel) in [channels.0, channels.1, channels.2].into_iter().enumerate() {
-                let words = vreinterpretq_s16_u16(vmovl_u8(channel));
+            for (index, ch) in [channels.0, channels.1, channels.2].into_iter().enumerate() {
+                let words = vreinterpretq_s16_u16(vmovl_u8(ch));
                 low[index] = vmovl_s16(vget_low_s16(words));
                 high[index] = vmovl_high_s16(words);
             }
-            let luma_weights = [LUMA_RED, LUMA_GREEN, LUMA_BLUE];
-            let blue_weights = [-BLUE_RED, -BLUE_GREEN, CHROMA_HALF];
-            let red_weights = [CHROMA_HALF, -RED_GREEN, -RED_BLUE];
-            let values = [
-                narrow_plane(
-                    weighted(low, luma_weights, LUMA_ROUNDING),
-                    weighted(high, luma_weights, LUMA_ROUNDING),
-                ),
-                narrow_plane(
-                    weighted(low, blue_weights, CHROMA_ROUNDING),
-                    weighted(high, blue_weights, CHROMA_ROUNDING),
-                ),
-                narrow_plane(
-                    weighted(low, red_weights, CHROMA_ROUNDING),
-                    weighted(high, red_weights, CHROMA_ROUNDING),
-                ),
+            let weights = [
+                ([LUMA_RED, LUMA_GREEN, LUMA_BLUE], LUMA_ROUNDING),
+                ([-BLUE_RED, -BLUE_GREEN, CHROMA_HALF], CHROMA_ROUNDING),
+                ([CHROMA_HALF, -RED_GREEN, -RED_BLUE], CHROMA_ROUNDING),
             ];
-            for (plane, value) in planes.iter_mut().zip(values) {
+            for (plane, (w, r)) in planes.iter_mut().zip(weights) {
+                let value = narrow_plane(weighted(low, w, r), weighted(high, w, r));
                 plane[row * BLOCK_SIDE..(row + 1) * BLOCK_SIDE].copy_from_slice(&value);
             }
         }

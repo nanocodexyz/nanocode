@@ -1,41 +1,17 @@
-//! Line-by-line Rust port of PyPy cjkcodecs `_codecs_cn.c` stateless codecs.
-
 use super::mappings_cn::{
-    GB2312_DECMAP, GB2312_DECMAP_DATA, GB18030_TO_UNIBMP_RANGES, GB18030EXT_DECMAP,
-    GB18030EXT_DECMAP_DATA, GB18030EXT_ENCMAP, GB18030EXT_ENCMAP_DATA, GBCOMMON_ENCMAP,
-    GBCOMMON_ENCMAP_DATA, GBKEXT_DECMAP, GBKEXT_DECMAP_DATA, MapIndex, NOCHAR, UNIINV,
+    GB2312_DECMAP, GB18030EXT_DECMAP, GB18030EXT_ENCMAP, GBCOMMON_ENCMAP, GBKEXT_DECMAP,
+    gb18030_decode_range, gb18030_encode_range,
 };
 use super::{DecodeOne, EncodeOne};
-
-fn try_map_decode(index: &[MapIndex; 256], data: &[u16], c1: u8, c2: u8) -> Option<u32> {
-    let page = index[c1 as usize];
-    if !page.present || c2 < page.bottom || c2 > page.top {
-        return None;
-    }
-    let value = data[page.offset + usize::from(c2 - page.bottom)];
-    (value != UNIINV).then_some(u32::from(value))
-}
-
-fn try_map_encode(index: &[MapIndex; 256], data: &[u16], c: u32) -> Option<u16> {
-    if c > 0xffff {
-        return None;
-    }
-    let page = index[(c >> 8) as usize];
-    let low = c as u8;
-    if !page.present || low < page.bottom || low > page.top {
-        return None;
-    }
-    let value = data[page.offset + usize::from(low - page.bottom)];
-    (value != NOCHAR).then_some(value)
-}
 
 fn gbk_decode(c1: u8, c2: u8) -> Option<u32> {
     match (c1, c2) {
         (0xa1, 0xaa) => Some(0x2014),
         (0xa8, 0x44) => Some(0x2015),
         (0xa1, 0xa4) => Some(0x00b7),
-        _ => try_map_decode(&GB2312_DECMAP, &GB2312_DECMAP_DATA, c1 ^ 0x80, c2 ^ 0x80)
-            .or_else(|| try_map_decode(&GBKEXT_DECMAP, &GBKEXT_DECMAP_DATA, c1, c2)),
+        _ => GB2312_DECMAP
+            .decode(c1 ^ 0x80, c2 ^ 0x80)
+            .or_else(|| GBKEXT_DECMAP.decode(c1, c2)),
     }
 }
 
@@ -45,7 +21,7 @@ fn gbk_encode(c: u32) -> Option<u16> {
         0x2015 => Some(0xa844),
         0x00b7 => Some(0xa1a4),
         0x30fb => None,
-        _ => try_map_encode(&GBCOMMON_ENCMAP, &GBCOMMON_ENCMAP_DATA, c),
+        _ => GBCOMMON_ENCMAP.encode(c),
     }
 }
 
@@ -73,7 +49,7 @@ pub(super) fn encode_gb2312(c: u32) -> EncodeOne {
     if let Some(output) = ascii(c) {
         return output;
     }
-    let Some(code) = try_map_encode(&GBCOMMON_ENCMAP, &GBCOMMON_ENCMAP_DATA, c) else {
+    let Some(code) = GBCOMMON_ENCMAP.encode(c) else {
         return EncodeOne::Illegal(1);
     };
     if code & 0x8000 != 0 {
@@ -90,13 +66,9 @@ pub(super) fn decode_gb2312(input: &[u8]) -> DecodeOne {
     if input.len() < 2 {
         return DecodeOne::Incomplete;
     }
-    try_map_decode(
-        &GB2312_DECMAP,
-        &GB2312_DECMAP_DATA,
-        c ^ 0x80,
-        input[1] ^ 0x80,
-    )
-    .map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
+    GB2312_DECMAP
+        .decode(c ^ 0x80, input[1] ^ 0x80)
+        .map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
 }
 
 pub(super) fn encode_gbk(c: u32) -> EncodeOne {
@@ -139,18 +111,11 @@ pub(super) fn encode_gb18030(c: u32) -> EncodeOne {
     if c >= 0x10000 {
         return four_bytes(c - 0x10000, 0x90);
     }
-    if let Some(code) =
-        gbk_encode(c).or_else(|| try_map_encode(&GB18030EXT_ENCMAP, &GB18030EXT_ENCMAP_DATA, c))
-    {
+    if let Some(code) = gbk_encode(c).or_else(|| GB18030EXT_ENCMAP.encode(c)) {
         return dbcs(code);
     }
-    for range in &GB18030_TO_UNIBMP_RANGES {
-        if range.first == 0 {
-            break;
-        }
-        if range.first <= c && c <= range.last {
-            return four_bytes(c - range.first + range.base, 0x81);
-        }
+    if let Some(value) = gb18030_encode_range(c) {
+        return four_bytes(value, 0x81);
     }
     EncodeOne::Illegal(1)
 }
@@ -185,14 +150,7 @@ pub(super) fn decode_gb18030(input: &[u8]) -> DecodeOne {
                 + u32::from(third) * 10
                 + u32::from(fourth);
             if sequence < 39420 {
-                let mut range = &GB18030_TO_UNIBMP_RANGES[0];
-                for next in &GB18030_TO_UNIBMP_RANGES[1..] {
-                    if sequence < next.base {
-                        break;
-                    }
-                    range = next;
-                }
-                return DecodeOne::Char(range.first - range.base + sequence, 4);
+                return DecodeOne::Char(gb18030_decode_range(sequence), 4);
             }
         } else if lead >= 15 {
             let value = 0x10000
@@ -207,7 +165,7 @@ pub(super) fn decode_gb18030(input: &[u8]) -> DecodeOne {
     }
 
     gbk_decode(c, c2)
-        .or_else(|| try_map_decode(&GB18030EXT_DECMAP, &GB18030EXT_DECMAP_DATA, c, c2))
+        .or_else(|| GB18030EXT_DECMAP.decode(c, c2))
         .map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
 }
 
@@ -230,7 +188,7 @@ pub(super) fn encode_hz(c: u32, state: &mut [u8; 8]) -> EncodeOne {
         return EncodeOne::Bytes(output, length, 1);
     }
 
-    let Some(code) = try_map_encode(&GBCOMMON_ENCMAP, &GBCOMMON_ENCMAP_DATA, c) else {
+    let Some(code) = GBCOMMON_ENCMAP.encode(c) else {
         return EncodeOne::Illegal(1);
     };
     if code & 0x8000 != 0 {
@@ -278,7 +236,6 @@ pub(super) fn decode_hz(input: &[u8], state: &mut [u8; 8]) -> DecodeOne {
         if c2 == b'{' && state[0] == 0 {
             state[0] = 1;
         } else if c2 == b'\n' && state[0] == 0 {
-            // line continuation
         } else if c2 == b'}' && state[0] == 1 {
             state[0] = 0;
         } else {
@@ -295,6 +252,7 @@ pub(super) fn decode_hz(input: &[u8], state: &mut [u8; 8]) -> DecodeOne {
     if input.len() < 2 {
         return DecodeOne::Incomplete;
     }
-    try_map_decode(&GB2312_DECMAP, &GB2312_DECMAP_DATA, c, input[1])
+    GB2312_DECMAP
+        .decode(c, input[1])
         .map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
 }

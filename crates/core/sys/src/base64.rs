@@ -3,23 +3,12 @@ use std::fmt;
 const PAD: u8 = b'=';
 const INVALID: u8 = 0xff;
 const SEXTET_MASK: u8 = 0x3f;
-const SEXTET_BITS: u32 = 6;
-const GROUP_BYTES: usize = 3;
-const GROUP_CHARACTERS: usize = 4;
 const STANDARD_SYMBOLS: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_SAFE_SYMBOLS: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const STANDARD_DECODE: [u8; 256] = decode_table(STANDARD_SYMBOLS);
 const URL_SAFE_DECODE: [u8; 256] = decode_table(URL_SAFE_SYMBOLS);
-const DECODE_CHUNK_CHARACTERS: usize = 8;
-const DECODE_CHUNK_BYTES: usize = 6;
-const WORD_BYTES: usize = 8;
-const ENCODE_WORDS: usize = 4;
-const ENCODE_WORD_BYTES: usize = 6;
-const ENCODE_WORD_CHARACTERS: usize = 8;
-const ENCODE_READ_BYTES: usize = (ENCODE_WORDS - 1) * ENCODE_WORD_BYTES + WORD_BYTES;
-const ENCODE_WRITE_BYTES: usize = ENCODE_WORDS * ENCODE_WORD_CHARACTERS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alphabet {
@@ -91,14 +80,14 @@ impl fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 pub const fn encoded_length(bytes: usize, padding: bool) -> Option<usize> {
-    let remainder = bytes % GROUP_BYTES;
-    let Some(complete) = (bytes / GROUP_BYTES).checked_mul(GROUP_CHARACTERS) else {
+    let remainder = bytes % 3;
+    let Some(complete) = (bytes / 3).checked_mul(4) else {
         return None;
     };
     if remainder == 0 {
         Some(complete)
     } else if padding {
-        complete.checked_add(GROUP_CHARACTERS)
+        complete.checked_add(4)
     } else {
         complete.checked_add(remainder + 1)
     }
@@ -144,64 +133,58 @@ impl Engine {
 
     fn encode_into(&self, input: &[u8], output: &mut [u8]) -> usize {
         let symbols = self.alphabet.symbols();
-        let consumed = encode_blocks(input, output, self.alphabet);
-        assert_eq!(
-            consumed % GROUP_BYTES,
-            0,
-            "the block encoder takes whole groups"
-        );
-        let mut written = consumed / GROUP_BYTES * GROUP_CHARACTERS;
-        let mut position = consumed;
-        while input.len() - position >= ENCODE_READ_BYTES {
-            let chunk: &[u8; ENCODE_READ_BYTES] = input[position..position + ENCODE_READ_BYTES]
-                .try_into()
-                .expect("a fast chunk");
-            let target: &mut [u8; ENCODE_WRITE_BYTES] = (&mut output
-                [written..written + ENCODE_WRITE_BYTES])
-                .try_into()
-                .expect("a fast target");
-            for part in 0..ENCODE_WORDS {
-                let start = part * ENCODE_WORD_BYTES;
+        #[cfg(target_arch = "x86_64")]
+        let consumed = if std::is_x86_feature_detected!("avx2") {
+            x86::encode(input, output, self.alphabet)
+        } else {
+            0
+        };
+        #[cfg(target_arch = "aarch64")]
+        let consumed = arm::encode(input, output, self.alphabet);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let consumed = 0;
+        assert_eq!(consumed % 3, 0);
+        let mut written = consumed / 3 * 4;
+        let mut pos = consumed;
+        while input.len() - pos >= 26 {
+            for part in 0..4 {
                 let word = u64::from_be_bytes(
-                    chunk[start..start + WORD_BYTES]
+                    input[pos + part * 6..pos + part * 6 + 8]
                         .try_into()
-                        .expect("eight bytes"),
+                        .unwrap(),
                 );
-                for index in 0..ENCODE_WORD_CHARACTERS {
-                    let shift = u64::BITS - SEXTET_BITS * (index as u32 + 1);
-                    target[part * ENCODE_WORD_CHARACTERS + index] =
-                        symbols[(word >> shift) as usize & usize::from(SEXTET_MASK)];
+                for i in 0..8 {
+                    output[written + part * 8 + i] =
+                        symbols[(word >> (58 - 6 * i)) as usize & 0x3f];
                 }
             }
-            position += ENCODE_WORDS * ENCODE_WORD_BYTES;
-            written += ENCODE_WRITE_BYTES;
+            pos += 24;
+            written += 32;
         }
-        let (groups, remainder) = input[position..].as_chunks::<GROUP_BYTES>();
-        let (targets, _) = output[written..].as_chunks_mut::<GROUP_CHARACTERS>();
-        for (group, target) in groups.iter().zip(targets) {
+        let (groups, remainder) = input[pos..].as_chunks::<3>();
+        for (group, target) in groups.iter().zip(output[written..].as_chunks_mut::<4>().0) {
             target[0] = symbols[usize::from(group[0] >> 2)];
             target[1] = symbols[usize::from((group[0] << 4 | group[1] >> 4) & SEXTET_MASK)];
             target[2] = symbols[usize::from((group[1] << 2 | group[2] >> 6) & SEXTET_MASK)];
             target[3] = symbols[usize::from(group[2] & SEXTET_MASK)];
         }
-        written += groups.len() * GROUP_CHARACTERS;
+        written += groups.len() * 4;
         match *remainder {
-            [first] => {
-                output[written] = symbols[usize::from(first >> 2)];
-                output[written + 1] = symbols[usize::from((first << 4) & SEXTET_MASK)];
+            [a] => {
+                output[written] = symbols[usize::from(a >> 2)];
+                output[written + 1] = symbols[usize::from((a << 4) & SEXTET_MASK)];
                 written += 2;
             }
-            [first, second] => {
-                output[written] = symbols[usize::from(first >> 2)];
-                output[written + 1] =
-                    symbols[usize::from((first << 4 | second >> 4) & SEXTET_MASK)];
-                output[written + 2] = symbols[usize::from((second << 2) & SEXTET_MASK)];
+            [a, b] => {
+                output[written] = symbols[usize::from(a >> 2)];
+                output[written + 1] = symbols[usize::from((a << 4 | b >> 4) & SEXTET_MASK)];
+                output[written + 2] = symbols[usize::from((b << 2) & SEXTET_MASK)];
                 written += 3;
             }
             _ => {}
         }
         if self.encode_padding {
-            let padding = (GROUP_CHARACTERS - written % GROUP_CHARACTERS) % GROUP_CHARACTERS;
+            let padding = (4 - written % 4) % 4;
             output[written..written + padding].fill(PAD);
             written += padding;
         }
@@ -221,7 +204,7 @@ impl Engine {
     ) -> Result<(), DecodeError> {
         let input = input.as_ref();
         let table = self.alphabet.decode_table();
-        let remainder = input.len() % GROUP_CHARACTERS;
+        let remainder = input.len() % 4;
         if remainder == 1 {
             let last = input[input.len() - 1];
             if last != PAD && table[usize::from(last)] == INVALID {
@@ -231,8 +214,8 @@ impl Engine {
         let body = input
             .len()
             .saturating_sub(remainder)
-            .saturating_sub(usize::from(remainder == 0) * GROUP_CHARACTERS);
-        let estimate = (input.len() / GROUP_CHARACTERS + usize::from(remainder > 0)) * GROUP_BYTES;
+            .saturating_sub(usize::from(remainder == 0) * 4);
+        let estimate = (input.len() / 4 + usize::from(remainder > 0)) * 3;
         let start = output.len();
         output.resize(
             start
@@ -240,12 +223,11 @@ impl Engine {
                 .expect("a decoded buffer fits in usize"),
             0,
         );
-        let target = &mut output[start..];
-        let body_bytes = body / GROUP_CHARACTERS * GROUP_BYTES;
-        let (body_target, suffix_target) = target.split_at_mut(body_bytes);
-        let result = decode_body(&input[..body], body_target, self.alphabet)
-            .and_then(|()| self.decode_suffix(input, body, suffix_target));
-        match result {
+        let body_bytes = body / 4 * 3;
+        let (body_target, suffix_target) = output[start..].split_at_mut(body_bytes);
+        match decode_body(&input[..body], body_target, self.alphabet)
+            .and_then(|()| self.decode_suffix(input, body, suffix_target))
+        {
             Ok(suffix_bytes) => {
                 output.truncate(start + body_bytes + suffix_bytes);
                 Ok(())
@@ -264,11 +246,9 @@ impl Engine {
         output: &mut [u8],
     ) -> Result<usize, DecodeError> {
         let table = self.alphabet.decode_table();
-        let mut morsel_count = 0;
-        let mut padding_count = 0;
-        let mut first_padding = 0;
-        let mut last_symbol = 0_u8;
-        let mut morsels = [0_u8; GROUP_CHARACTERS];
+        let (mut morsel_count, mut padding_count, mut first_padding, mut last_symbol) =
+            (0, 0, 0, 0_u8);
+        let mut morsels = [0_u8; 4];
         for (offset, &byte) in input[body..].iter().enumerate() {
             if byte == PAD {
                 if offset < 2 {
@@ -296,24 +276,20 @@ impl Engine {
         }
         match self.decode_padding {
             DecodePadding::Indifferent => {}
-            DecodePadding::Canonical => {
-                if (padding_count + morsel_count) % GROUP_CHARACTERS != 0 {
-                    return Err(DecodeError::InvalidPadding);
-                }
+            DecodePadding::Canonical if (padding_count + morsel_count) % 4 != 0 => {
+                return Err(DecodeError::InvalidPadding);
             }
-            DecodePadding::Forbidden => {
-                if padding_count > 0 {
-                    return Err(DecodeError::InvalidPadding);
-                }
+            DecodePadding::Forbidden if padding_count > 0 => {
+                return Err(DecodeError::InvalidPadding);
             }
+            _ => {}
         }
-        let bytes = morsel_count * SEXTET_BITS as usize / u8::BITS as usize;
+        let bytes = morsel_count * 6 / 8;
         let word = (u32::from(morsels[0]) << 26)
             | (u32::from(morsels[1]) << 20)
             | (u32::from(morsels[2]) << 14)
             | (u32::from(morsels[3]) << 8);
-        let mask = u32::MAX >> (bytes * u8::BITS as usize);
-        if !self.decode_trailing_bits && word & mask != 0 {
+        if !self.decode_trailing_bits && word & (u32::MAX >> (bytes * 8)) != 0 {
             return Err(DecodeError::InvalidLastSymbol(
                 body + morsel_count - 1,
                 last_symbol,
@@ -325,263 +301,150 @@ impl Engine {
 }
 
 fn decode_body(input: &[u8], output: &mut [u8], alphabet: Alphabet) -> Result<(), DecodeError> {
-    assert_eq!(
-        input.len() % GROUP_CHARACTERS,
-        0,
-        "the body holds whole quads"
-    );
-    assert_eq!(
-        output.len(),
-        input.len() / GROUP_CHARACTERS * GROUP_BYTES,
-        "the body's output is sized"
-    );
-    let consumed = decode_blocks(input, output, alphabet);
-    assert_eq!(
-        consumed % GROUP_CHARACTERS,
-        0,
-        "the block decoder takes whole quads"
-    );
+    assert!(input.len() % 4 == 0 && output.len() == input.len() / 4 * 3);
+    #[cfg(target_arch = "x86_64")]
+    let consumed = if std::is_x86_feature_detected!("avx2") {
+        x86::decode(input, output, alphabet)
+    } else {
+        0
+    };
+    #[cfg(target_arch = "aarch64")]
+    let consumed = arm::decode(input, output, alphabet);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let consumed = 0;
+    assert_eq!(consumed % 4, 0);
     let table = alphabet.decode_table();
-    let mut position = consumed;
-    let mut written = consumed / GROUP_CHARACTERS * GROUP_BYTES;
-    let (chunks, _) = input[position..].as_chunks::<DECODE_CHUNK_CHARACTERS>();
-    for chunk in chunks {
+    let (mut pos, mut written) = (consumed, consumed / 4 * 3);
+    for chunk in input[pos..].as_chunks::<8>().0 {
         let mut word = 0_u64;
         for (offset, &byte) in chunk.iter().enumerate() {
-            let morsel = table[usize::from(byte)];
-            if morsel == INVALID {
-                return Err(DecodeError::InvalidByte(position + offset, byte));
+            let m = table[usize::from(byte)];
+            if m == INVALID {
+                return Err(DecodeError::InvalidByte(pos + offset, byte));
             }
-            word = word << SEXTET_BITS | u64::from(morsel);
+            word = (word << 6) | u64::from(m);
         }
-        let aligned = word << (u64::BITS - SEXTET_BITS * DECODE_CHUNK_CHARACTERS as u32);
-        output[written..written + DECODE_CHUNK_BYTES]
-            .copy_from_slice(&aligned.to_be_bytes()[..DECODE_CHUNK_BYTES]);
-        position += DECODE_CHUNK_CHARACTERS;
-        written += DECODE_CHUNK_BYTES;
+        output[written..written + 6].copy_from_slice(&(word << 16).to_be_bytes()[..6]);
+        pos += 8;
+        written += 6;
     }
-    if position < input.len() {
+    if pos < input.len() {
         let mut word = 0_u32;
-        for (offset, &byte) in input[position..position + GROUP_CHARACTERS]
-            .iter()
-            .enumerate()
-        {
-            let morsel = table[usize::from(byte)];
-            if morsel == INVALID {
-                return Err(DecodeError::InvalidByte(position + offset, byte));
+        for (offset, &byte) in input[pos..pos + 4].iter().enumerate() {
+            let m = table[usize::from(byte)];
+            if m == INVALID {
+                return Err(DecodeError::InvalidByte(pos + offset, byte));
             }
-            word = word << SEXTET_BITS | u32::from(morsel);
+            word = (word << 6) | u32::from(m);
         }
-        output[written..written + GROUP_BYTES]
-            .copy_from_slice(&(word << u8::BITS).to_be_bytes()[..GROUP_BYTES]);
-        position += GROUP_CHARACTERS;
+        output[written..written + 3].copy_from_slice(&(word << 8).to_be_bytes()[..3]);
+        pos += 4;
     }
-    assert_eq!(position, input.len(), "the body decodes every quad");
+    assert_eq!(pos, input.len());
     Ok(())
-}
-
-const _: () = assert!(sextets_or_invalid(&STANDARD_DECODE) && sextets_or_invalid(&URL_SAFE_DECODE));
-
-const fn sextets_or_invalid(table: &[u8; 256]) -> bool {
-    let mut index = 0;
-    while index < table.len() {
-        if table[index] != INVALID && table[index] > SEXTET_MASK {
-            return false;
-        }
-        index += 1;
-    }
-    true
 }
 
 const fn decode_table(symbols: &[u8; 64]) -> [u8; 256] {
     let mut table = [INVALID; 256];
-    let mut index = 0;
-    while index < symbols.len() {
-        table[symbols[index] as usize] = index as u8;
-        index += 1;
+    let mut i = 0;
+    while i < 64 {
+        table[symbols[i] as usize] = i as u8;
+        i += 1;
     }
     table
 }
 
 #[cfg(target_arch = "x86_64")]
-fn simd() -> bool {
-    std::is_x86_feature_detected!("avx2")
-}
-
-#[cfg(target_arch = "aarch64")]
-const fn simd() -> bool {
-    true
-}
-
-#[cfg(target_arch = "x86_64")]
-fn encode_blocks(input: &[u8], output: &mut [u8], alphabet: Alphabet) -> usize {
-    if simd() {
-        x86::encode(input, output, alphabet)
-    } else {
-        0
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn decode_blocks(input: &[u8], output: &mut [u8], alphabet: Alphabet) -> usize {
-    if simd() {
-        x86::decode(input, output, alphabet)
-    } else {
-        0
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn encode_blocks(input: &[u8], output: &mut [u8], alphabet: Alphabet) -> usize {
-    if simd() {
-        arm::encode(input, output, alphabet)
-    } else {
-        0
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn decode_blocks(input: &[u8], output: &mut [u8], alphabet: Alphabet) -> usize {
-    if simd() {
-        arm::decode(input, output, alphabet)
-    } else {
-        0
-    }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const fn encode_blocks(_input: &[u8], _output: &mut [u8], _alphabet: Alphabet) -> usize {
-    0
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const fn decode_blocks(_input: &[u8], _output: &mut [u8], _alphabet: Alphabet) -> usize {
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
 mod x86 {
+    use super::Alphabet;
     use std::arch::x86_64::*;
 
-    use super::Alphabet;
-
-    const ENCODE_INPUT_BYTES: usize = 24;
-    const ENCODE_READ_BYTES: usize = 28;
-    const ENCODE_OUTPUT_BYTES: usize = 32;
-    const DECODE_INPUT_BYTES: usize = 32;
-    const DECODE_OUTPUT_BYTES: usize = 24;
-    const LANE_BYTES: usize = 16;
-    const UPPER_FIRST: i8 = b'A' as i8;
-    const LOWER_STEP: i8 = (b'a' - b'A') as i8 - 26;
-    const DIGIT_STEP: i8 = (b'0' as i8 - 52) - (b'a' as i8 - 26);
     const DIGIT_OFFSET: i8 = b'0' as i8 - 52;
 
     pub(super) fn encode(input: &[u8], output: &mut [u8], alphabet: Alphabet) -> usize {
-        let readable = if input.len() >= ENCODE_READ_BYTES {
-            (input.len() - ENCODE_READ_BYTES) / ENCODE_INPUT_BYTES + 1
+        let readable = if input.len() >= 28 {
+            (input.len() - 28) / 24 + 1
         } else {
             0
         };
-        let blocks = readable.min(output.len() / ENCODE_OUTPUT_BYTES);
+        let blocks = readable.min(output.len() / 32);
         if blocks == 0 {
             return 0;
         }
-        assert!((blocks - 1) * ENCODE_INPUT_BYTES + ENCODE_READ_BYTES <= input.len());
-        assert!(blocks * ENCODE_OUTPUT_BYTES <= output.len());
-        let symbols = alphabet.symbols();
-        unsafe {
-            encode_avx2(
-                input.as_ptr(),
-                output.as_mut_ptr(),
-                blocks,
-                symbols[62],
-                symbols[63],
-            )
-        };
-        blocks * ENCODE_INPUT_BYTES
+        let s = alphabet.symbols();
+        unsafe { encode_avx2(input.as_ptr(), output.as_mut_ptr(), blocks, s[62], s[63]) };
+        blocks * 24
     }
 
     #[target_feature(enable = "avx2")]
-    unsafe fn encode_avx2(
-        input: *const u8,
-        output: *mut u8,
-        blocks: usize,
-        symbol62: u8,
-        symbol63: u8,
-    ) {
+    unsafe fn encode_avx2(input: *const u8, output: *mut u8, blocks: usize, s62: u8, s63: u8) {
         let spread = _mm256_setr_epi8(
             1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10, 1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7,
             10, 9, 11, 10,
         );
-        let mask_high = _mm256_set1_epi32(0x0fc0_fc00);
-        let multiply_high = _mm256_set1_epi32(0x0400_0040);
-        let mask_low = _mm256_set1_epi32(0x003f_03f0);
-        let multiply_low = _mm256_set1_epi32(0x0100_0010);
-        let above25 = _mm256_set1_epi8(25);
-        let above51 = _mm256_set1_epi8(51);
-        let is62 = _mm256_set1_epi8(62);
-        let is63 = _mm256_set1_epi8(63);
-        let first = _mm256_set1_epi8(UPPER_FIRST);
-        let lower = _mm256_set1_epi8(LOWER_STEP);
-        let digit = _mm256_set1_epi8(DIGIT_STEP);
-        let step62 = _mm256_set1_epi8((symbol62 as i8).wrapping_sub(62).wrapping_sub(DIGIT_OFFSET));
-        let step63 = _mm256_set1_epi8((symbol63 as i8).wrapping_sub(63).wrapping_sub(DIGIT_OFFSET));
+        let (mask_hi, mul_hi) = (
+            _mm256_set1_epi32(0x0fc0_fc00),
+            _mm256_set1_epi32(0x0400_0040),
+        );
+        let (mask_lo, mul_lo) = (
+            _mm256_set1_epi32(0x003f_03f0),
+            _mm256_set1_epi32(0x0100_0010),
+        );
+        let (above25, above51) = (_mm256_set1_epi8(25), _mm256_set1_epi8(51));
+        let (is62, is63) = (_mm256_set1_epi8(62), _mm256_set1_epi8(63));
+        let first = _mm256_set1_epi8(b'A' as i8);
+        let lower = _mm256_set1_epi8((b'a' - b'A') as i8 - 26);
+        let digit = _mm256_set1_epi8(DIGIT_OFFSET - (b'a' as i8 - 26));
+        let step62 = _mm256_set1_epi8((s62 as i8).wrapping_sub(62).wrapping_sub(DIGIT_OFFSET));
+        let step63 = _mm256_set1_epi8((s63 as i8).wrapping_sub(63).wrapping_sub(DIGIT_OFFSET));
         for block in 0..blocks {
-            let source = unsafe { input.add(block * ENCODE_INPUT_BYTES) };
-            let low = unsafe { _mm_loadu_si128(source.cast()) };
-            let high = unsafe { _mm_loadu_si128(source.add(ENCODE_INPUT_BYTES / 2).cast()) };
-            let bytes = _mm256_shuffle_epi8(_mm256_set_m128i(high, low), spread);
-            let upper_sextets =
-                _mm256_mulhi_epu16(_mm256_and_si256(bytes, mask_high), multiply_high);
-            let lower_sextets = _mm256_mullo_epi16(_mm256_and_si256(bytes, mask_low), multiply_low);
-            let sextets = _mm256_or_si256(upper_sextets, lower_sextets);
-            let mut offsets = first;
-            offsets = _mm256_add_epi8(
-                offsets,
+            let src = unsafe { input.add(block * 24) };
+            let bytes = _mm256_shuffle_epi8(
+                _mm256_set_m128i(unsafe { _mm_loadu_si128(src.add(12).cast()) }, unsafe {
+                    _mm_loadu_si128(src.cast())
+                }),
+                spread,
+            );
+            let sextets = _mm256_or_si256(
+                _mm256_mulhi_epu16(_mm256_and_si256(bytes, mask_hi), mul_hi),
+                _mm256_mullo_epi16(_mm256_and_si256(bytes, mask_lo), mul_lo),
+            );
+            let mut off = first;
+            off = _mm256_add_epi8(
+                off,
                 _mm256_and_si256(_mm256_cmpgt_epi8(sextets, above25), lower),
             );
-            offsets = _mm256_add_epi8(
-                offsets,
+            off = _mm256_add_epi8(
+                off,
                 _mm256_and_si256(_mm256_cmpgt_epi8(sextets, above51), digit),
             );
-            offsets = _mm256_add_epi8(
-                offsets,
+            off = _mm256_add_epi8(
+                off,
                 _mm256_and_si256(_mm256_cmpeq_epi8(sextets, is62), step62),
             );
-            offsets = _mm256_add_epi8(
-                offsets,
+            off = _mm256_add_epi8(
+                off,
                 _mm256_and_si256(_mm256_cmpeq_epi8(sextets, is63), step63),
             );
-            let symbols = _mm256_add_epi8(sextets, offsets);
-            unsafe { _mm256_storeu_si256(output.add(block * ENCODE_OUTPUT_BYTES).cast(), symbols) };
+            unsafe {
+                _mm256_storeu_si256(output.add(block * 32).cast(), _mm256_add_epi8(sextets, off))
+            };
         }
     }
 
     pub(super) fn decode(input: &[u8], output: &mut [u8], alphabet: Alphabet) -> usize {
-        let blocks = (input.len() / DECODE_INPUT_BYTES).min(output.len() / DECODE_OUTPUT_BYTES);
+        let blocks = (input.len() / 32).min(output.len() / 24);
         if blocks == 0 {
             return 0;
         }
-        assert!(blocks * DECODE_INPUT_BYTES <= input.len());
-        assert!(blocks * DECODE_OUTPUT_BYTES <= output.len());
-        let symbols = alphabet.symbols();
-        let decoded = unsafe {
-            decode_avx2(
-                input.as_ptr(),
-                output.as_mut_ptr(),
-                blocks,
-                symbols[62],
-                symbols[63],
-            )
-        };
-        assert!(decoded <= blocks);
-        decoded * DECODE_INPUT_BYTES
+        let s = alphabet.symbols();
+        unsafe { decode_avx2(input.as_ptr(), output.as_mut_ptr(), blocks, s[62], s[63]) * 32 }
     }
 
     #[target_feature(enable = "avx2")]
-    fn in_range(characters: __m256i, low: u8, count: u8) -> __m256i {
+    fn in_range(chars: __m256i, low: u8, count: u8) -> __m256i {
         let shifted = _mm256_xor_si256(
-            _mm256_sub_epi8(characters, _mm256_set1_epi8(low as i8)),
+            _mm256_sub_epi8(chars, _mm256_set1_epi8(low as i8)),
             _mm256_set1_epi8(i8::MIN),
         );
         _mm256_cmpgt_epi8(_mm256_set1_epi8(i8::MIN.wrapping_add(count as i8)), shifted)
@@ -592,60 +455,63 @@ mod x86 {
         input: *const u8,
         output: *mut u8,
         blocks: usize,
-        symbol62: u8,
-        symbol63: u8,
+        s62: u8,
+        s63: u8,
     ) -> usize {
-        let character62 = _mm256_set1_epi8(symbol62 as i8);
-        let character63 = _mm256_set1_epi8(symbol63 as i8);
-        let upper_offset = _mm256_set1_epi8(-(b'A' as i8));
-        let lower_offset = _mm256_set1_epi8(26 - b'a' as i8);
-        let digit_offset = _mm256_set1_epi8(-DIGIT_OFFSET);
-        let offset62 = _mm256_set1_epi8(62_i8.wrapping_sub(symbol62 as i8));
-        let offset63 = _mm256_set1_epi8(63_i8.wrapping_sub(symbol63 as i8));
-        let merge_pairs = _mm256_set1_epi32(0x0140_0140);
-        let merge_quads = _mm256_set1_epi32(0x0001_1000);
+        let (c62, c63) = (_mm256_set1_epi8(s62 as i8), _mm256_set1_epi8(s63 as i8));
+        let (u_off, l_off, d_off) = (
+            _mm256_set1_epi8(-(b'A' as i8)),
+            _mm256_set1_epi8(26 - b'a' as i8),
+            _mm256_set1_epi8(-DIGIT_OFFSET),
+        );
+        let (o62, o63) = (
+            _mm256_set1_epi8(62_i8.wrapping_sub(s62 as i8)),
+            _mm256_set1_epi8(63_i8.wrapping_sub(s63 as i8)),
+        );
+        let (merge_pairs, merge_quads) = (
+            _mm256_set1_epi32(0x0140_0140),
+            _mm256_set1_epi32(0x0001_1000),
+        );
         let pack = _mm256_setr_epi8(
             2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1, 2, 1, 0, 6, 5, 4, 10, 9, 8, 14,
             13, 12, -1, -1, -1, -1,
         );
         let gather = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 3, 7);
         for block in 0..blocks {
-            let characters =
-                unsafe { _mm256_loadu_si256(input.add(block * DECODE_INPUT_BYTES).cast()) };
-            let upper = in_range(characters, b'A', 26);
-            let lower = in_range(characters, b'a', 26);
-            let digit = in_range(characters, b'0', 10);
-            let is62 = _mm256_cmpeq_epi8(characters, character62);
-            let is63 = _mm256_cmpeq_epi8(characters, character63);
-            let letters = _mm256_or_si256(upper, lower);
-            let others = _mm256_or_si256(digit, _mm256_or_si256(is62, is63));
-            if _mm256_movemask_epi8(_mm256_or_si256(letters, others)) != -1 {
+            let chars = unsafe { _mm256_loadu_si256(input.add(block * 32).cast()) };
+            let (upper, lower, digit) = (
+                in_range(chars, b'A', 26),
+                in_range(chars, b'a', 26),
+                in_range(chars, b'0', 10),
+            );
+            let (is62, is63) = (_mm256_cmpeq_epi8(chars, c62), _mm256_cmpeq_epi8(chars, c63));
+            let valid = _mm256_or_si256(
+                _mm256_or_si256(upper, lower),
+                _mm256_or_si256(digit, _mm256_or_si256(is62, is63)),
+            );
+            if _mm256_movemask_epi8(valid) != -1 {
                 return block;
             }
-            let letter_offsets = _mm256_or_si256(
-                _mm256_and_si256(upper, upper_offset),
-                _mm256_and_si256(lower, lower_offset),
-            );
-            let other_offsets = _mm256_or_si256(
-                _mm256_and_si256(digit, digit_offset),
+            let off = _mm256_or_si256(
                 _mm256_or_si256(
-                    _mm256_and_si256(is62, offset62),
-                    _mm256_and_si256(is63, offset63),
+                    _mm256_and_si256(upper, u_off),
+                    _mm256_and_si256(lower, l_off),
+                ),
+                _mm256_or_si256(
+                    _mm256_and_si256(digit, d_off),
+                    _mm256_or_si256(_mm256_and_si256(is62, o62), _mm256_and_si256(is63, o63)),
                 ),
             );
-            let sextets =
-                _mm256_add_epi8(characters, _mm256_or_si256(letter_offsets, other_offsets));
-            let pairs = _mm256_maddubs_epi16(sextets, merge_pairs);
-            let quads = _mm256_madd_epi16(pairs, merge_quads);
-            let packed = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(quads, pack), gather);
-            let target = unsafe { output.add(block * DECODE_OUTPUT_BYTES) };
-            unsafe { _mm_storeu_si128(target.cast(), _mm256_castsi256_si128(packed)) };
+            let pairs = _mm256_maddubs_epi16(_mm256_add_epi8(chars, off), merge_pairs);
+            let packed = _mm256_permutevar8x32_epi32(
+                _mm256_shuffle_epi8(_mm256_madd_epi16(pairs, merge_quads), pack),
+                gather,
+            );
+            let target = unsafe { output.add(block * 24) };
             unsafe {
-                _mm_storel_epi64(
-                    target.add(LANE_BYTES).cast(),
-                    _mm256_extracti128_si256::<1>(packed),
-                )
-            };
+                _mm_storeu_si128(target.cast(), _mm256_castsi256_si128(packed));
+                _mm_storel_epi64(target.add(16).cast(), _mm256_extracti128_si256::<1>(packed));
+            }
         }
         blocks
     }
@@ -653,24 +519,14 @@ mod x86 {
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
+    use super::{Alphabet, SEXTET_MASK};
     use std::arch::aarch64::*;
 
-    use super::{Alphabet, SEXTET_MASK};
-
-    const ENCODE_INPUT_BYTES: usize = 48;
-    const ENCODE_OUTPUT_BYTES: usize = 64;
-    const DECODE_INPUT_BYTES: usize = 64;
-    const DECODE_OUTPUT_BYTES: usize = 48;
-    const TABLE_HALF: usize = 64;
-    const HIGH_BIT: u8 = 0x80;
-
     pub(super) fn encode(input: &[u8], output: &mut [u8], alphabet: Alphabet) -> usize {
-        let blocks = (input.len() / ENCODE_INPUT_BYTES).min(output.len() / ENCODE_OUTPUT_BYTES);
+        let blocks = (input.len() / 48).min(output.len() / 64);
         if blocks == 0 {
             return 0;
         }
-        assert!(blocks * ENCODE_INPUT_BYTES <= input.len());
-        assert!(blocks * ENCODE_OUTPUT_BYTES <= output.len());
         unsafe {
             encode_neon(
                 input.as_ptr(),
@@ -679,7 +535,7 @@ mod arm {
                 alphabet.symbols(),
             )
         };
-        blocks * ENCODE_INPUT_BYTES
+        blocks * 48
     }
 
     #[target_feature(enable = "neon")]
@@ -687,53 +543,36 @@ mod arm {
         let table = unsafe { vld1q_u8_x4(symbols.as_ptr()) };
         let mask = vdupq_n_u8(SEXTET_MASK);
         for block in 0..blocks {
-            let bytes = unsafe { vld3q_u8(input.add(block * ENCODE_INPUT_BYTES)) };
-            let first = vshrq_n_u8::<2>(bytes.0);
-            let second = vandq_u8(
-                vorrq_u8(vshlq_n_u8::<4>(bytes.0), vshrq_n_u8::<4>(bytes.1)),
-                mask,
+            let b = unsafe { vld3q_u8(input.add(block * 48)) };
+            let out = uint8x16x4_t(
+                vqtbl4q_u8(table, vshrq_n_u8::<2>(b.0)),
+                vqtbl4q_u8(
+                    table,
+                    vandq_u8(vorrq_u8(vshlq_n_u8::<4>(b.0), vshrq_n_u8::<4>(b.1)), mask),
+                ),
+                vqtbl4q_u8(
+                    table,
+                    vandq_u8(vorrq_u8(vshlq_n_u8::<2>(b.1), vshrq_n_u8::<6>(b.2)), mask),
+                ),
+                vqtbl4q_u8(table, vandq_u8(b.2, mask)),
             );
-            let third = vandq_u8(
-                vorrq_u8(vshlq_n_u8::<2>(bytes.1), vshrq_n_u8::<6>(bytes.2)),
-                mask,
-            );
-            let fourth = vandq_u8(bytes.2, mask);
-            let symbols = uint8x16x4_t(
-                vqtbl4q_u8(table, first),
-                vqtbl4q_u8(table, second),
-                vqtbl4q_u8(table, third),
-                vqtbl4q_u8(table, fourth),
-            );
-            unsafe { vst4q_u8(output.add(block * ENCODE_OUTPUT_BYTES), symbols) };
+            unsafe { vst4q_u8(output.add(block * 64), out) };
         }
     }
 
     pub(super) fn decode(input: &[u8], output: &mut [u8], alphabet: Alphabet) -> usize {
-        let blocks = (input.len() / DECODE_INPUT_BYTES).min(output.len() / DECODE_OUTPUT_BYTES);
+        let blocks = (input.len() / 64).min(output.len() / 48);
         if blocks == 0 {
             return 0;
         }
-        assert!(blocks * DECODE_INPUT_BYTES <= input.len());
-        assert!(blocks * DECODE_OUTPUT_BYTES <= output.len());
-        let table = alphabet.decode_table();
-        let decoded = unsafe { decode_neon(input.as_ptr(), output.as_mut_ptr(), blocks, table) };
-        assert!(decoded <= blocks);
-        decoded * DECODE_INPUT_BYTES
-    }
-
-    #[target_feature(enable = "neon")]
-    fn translate(
-        characters: uint8x16_t,
-        low: uint8x16x4_t,
-        high: uint8x16x4_t,
-        offset: uint8x16_t,
-    ) -> (uint8x16_t, uint8x16_t) {
-        let values = vqtbx4q_u8(
-            vqtbl4q_u8(low, characters),
-            high,
-            vsubq_u8(characters, offset),
-        );
-        (values, vorrq_u8(values, characters))
+        unsafe {
+            decode_neon(
+                input.as_ptr(),
+                output.as_mut_ptr(),
+                blocks,
+                alphabet.decode_table(),
+            ) * 64
+        }
     }
 
     #[target_feature(enable = "neon")]
@@ -744,27 +583,29 @@ mod arm {
         table: &[u8; 256],
     ) -> usize {
         let low = unsafe { vld1q_u8_x4(table.as_ptr()) };
-        let high = unsafe { vld1q_u8_x4(table.as_ptr().add(TABLE_HALF)) };
-        let offset = vdupq_n_u8(TABLE_HALF as u8);
+        let high = unsafe { vld1q_u8_x4(table.as_ptr().add(64)) };
+        let offset = vdupq_n_u8(64);
+        let translate = |c: uint8x16_t| {
+            let v = vqtbx4q_u8(vqtbl4q_u8(low, c), high, vsubq_u8(c, offset));
+            (v, vorrq_u8(v, c))
+        };
         for block in 0..blocks {
-            let characters = unsafe { vld4q_u8(input.add(block * DECODE_INPUT_BYTES)) };
-            let (first, first_check) = translate(characters.0, low, high, offset);
-            let (second, second_check) = translate(characters.1, low, high, offset);
-            let (third, third_check) = translate(characters.2, low, high, offset);
-            let (fourth, fourth_check) = translate(characters.3, low, high, offset);
-            let check = vorrq_u8(
-                vorrq_u8(first_check, second_check),
-                vorrq_u8(third_check, fourth_check),
+            let c = unsafe { vld4q_u8(input.add(block * 64)) };
+            let ((f, fc), (s, sc), (t, tc), (u, uc)) = (
+                translate(c.0),
+                translate(c.1),
+                translate(c.2),
+                translate(c.3),
             );
-            if vmaxvq_u8(check) >= HIGH_BIT {
+            if vmaxvq_u8(vorrq_u8(vorrq_u8(fc, sc), vorrq_u8(tc, uc))) >= 0x80 {
                 return block;
             }
             let bytes = uint8x16x3_t(
-                vorrq_u8(vshlq_n_u8::<2>(first), vshrq_n_u8::<4>(second)),
-                vorrq_u8(vshlq_n_u8::<4>(second), vshrq_n_u8::<2>(third)),
-                vorrq_u8(vshlq_n_u8::<6>(third), fourth),
+                vorrq_u8(vshlq_n_u8::<2>(f), vshrq_n_u8::<4>(s)),
+                vorrq_u8(vshlq_n_u8::<4>(s), vshrq_n_u8::<2>(t)),
+                vorrq_u8(vshlq_n_u8::<6>(t), u),
             );
-            unsafe { vst3q_u8(output.add(block * DECODE_OUTPUT_BYTES), bytes) };
+            unsafe { vst3q_u8(output.add(block * 48), bytes) };
         }
         blocks
     }
