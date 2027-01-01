@@ -26,10 +26,13 @@ fn has_block(pend: &history::History, word: &str, f: fn(&CB) -> bool) -> bool {
 }
 
 fn prompt_texts(prompt: &[Message]) -> impl Iterator<Item = &str> {
-    prompt.iter().flat_map(|m| &m.content).filter_map(|b| match b {
-        CB::Text { text, .. } => Some(text.as_str()),
-        _ => None,
-    })
+    prompt
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            CB::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
 }
 
 fn warn_call(st: &State, index: u32, err: Option<&NanocodeError>, msg: &str) {
@@ -87,7 +90,8 @@ impl<'a> RoundCtx<'a> {
 
     fn subagent_type(&self) -> Option<String> {
         let r = self.st.subagent_type_resolver.as_ref();
-        r.and_then(|f| f(&self.st.session_id)).or_else(|| self.st.subagent_type.clone())
+        r.and_then(|f| f(&self.st.session_id))
+            .or_else(|| self.st.subagent_type.clone())
     }
 
     fn refresh_cache_ttl(&mut self) {
@@ -107,7 +111,8 @@ impl<'a> RoundCtx<'a> {
     }
 
     fn emit_notice(&self, index: u32, role: Role, text: &str) {
-        let ev = json!({"after_model_call_index": index.saturating_add(1), "role": role, "text": text});
+        let ev =
+            json!({"after_model_call_index": index.saturating_add(1), "role": role, "text": text});
         self.st.emit(&self.req.events, EK::ContextNotice, ev);
     }
 
@@ -123,7 +128,9 @@ impl<'a> RoundCtx<'a> {
     async fn defer(&mut self) -> Result<()> {
         self.st.retain_pending(&mut self.cur, &self.pend);
         self.cur.usage = self.usage.clone();
-        self.st.defer_cursor(&mut self.cur, self.conv, self.journal).await
+        self.st
+            .defer_cursor(&mut self.cur, self.conv, self.journal)
+            .await
     }
 
     async fn step(&mut self, index: u32, sync: bool) -> Result<()> {
@@ -142,9 +149,16 @@ impl<'a> RoundCtx<'a> {
         Ok(None)
     }
 
-    async fn run_hook(&mut self, id: &str, ev: Ev, flush: bool) -> Result<crate::ClaudeLifecycleOutcome> {
+    async fn run_hook(
+        &mut self,
+        id: &str,
+        ev: Ev,
+        flush: bool,
+    ) -> Result<crate::ClaudeLifecycleOutcome> {
         if flush {
-            self.st.flush_for_lifecycle(&ev, &mut self.cur, self.conv, self.journal).await?;
+            self.st
+                .flush_for_lifecycle(&ev, &mut self.cur, self.conv, self.journal)
+                .await?;
         }
         let out = self.st.lifecycle(&self.cur, self.cancel, id, ev).await?;
         State::hook_context(self.conv, &out);
@@ -154,7 +168,10 @@ impl<'a> RoundCtx<'a> {
     async fn compact_step(&mut self, index: u32, mode: CM<'_>, step: &str) -> Result<()> {
         self.st.flush_journal(self.journal).await?;
         let args = (&mut *self.conv, self.cancel, mode);
-        let u = self.st.compact_in_turn(&self.req.events, index, args, &self.cur, step).await?;
+        let u = self
+            .st
+            .compact_in_turn(&self.req.events, index, args, &self.cur, step)
+            .await?;
         add_usage(self.usage, &u);
         Ok(())
     }
@@ -162,7 +179,9 @@ impl<'a> RoundCtx<'a> {
     async fn resume_steered(&mut self, index: u32) -> Result<Option<TurnResult>> {
         self.cur.index = index + 1;
         self.cur.output_continuations = 0;
-        self.st.consume_steering(self.req, &mut self.cur, &mut self.pend, false).await?;
+        self.st
+            .consume_steering(self.req, &mut self.cur, &mut self.pend, false)
+            .await?;
         self.conv.previous_message_id = self.prev_id.clone();
         self.conv.summary.clear();
         self.conv.advance_boundary();
@@ -170,7 +189,11 @@ impl<'a> RoundCtx<'a> {
         Ok(None)
     }
 
-    async fn recover_server_notice(&mut self, notice: String, container: Option<String>) -> Result<()> {
+    async fn recover_server_notice(
+        &mut self,
+        notice: String,
+        container: Option<String>,
+    ) -> Result<()> {
         self.st.load_all(&[&self.pend, &self.conv.messages]).await?;
         self.st.recover_server_turn(self.conv, &mut self.pend).await;
         self.conv.recovery_notices.push(notice.clone());
@@ -183,7 +206,8 @@ impl<'a> RoundCtx<'a> {
         self.conv.advance_boundary();
         let sys = self.cur.template.system.as_ref();
         let packed = self.conv.packed_messages();
-        self.conv.active_context_tokens = turn::packed_tokens(sys, &self.cur.template.tools, &packed);
+        self.conv.active_context_tokens =
+            turn::packed_tokens(sys, &self.cur.template.tools, &packed);
         Ok(())
     }
 
@@ -199,7 +223,9 @@ impl<'a> RoundCtx<'a> {
                     agent_type,
                 },
                 None => {
-                    let fresh = !self.conv.lifecycle_started && self.conv.messages.is_empty() && self.conv.summary.is_empty();
+                    let fresh = !self.conv.lifecycle_started
+                        && self.conv.messages.is_empty()
+                        && self.conv.summary.is_empty();
                     Ev::SessionStart {
                         source: if fresh { "startup" } else { "resume" }.into(),
                     }
@@ -210,25 +236,35 @@ impl<'a> RoundCtx<'a> {
                 prompt.insert(0, Message::text(Role::User, c));
             }
             self.conv.lifecycle_started = true;
-            let id = self.cur.operation.clone().unwrap_or_else(|| self.cur.lifecycle_turn_id.clone());
+            let id = self
+                .cur
+                .operation
+                .clone()
+                .unwrap_or_else(|| self.cur.lifecycle_turn_id.clone());
             s.lifecycle_opened.set(Some(id));
         }
         let ev = Ev::UserPromptSubmit { prompt: submitted };
         let out = self.run_hook("user-prompt-submit", ev, true).await?;
         if let Dec::Block(r) | Dec::Stop(r) = out.decision {
-            return Err(unsupported(&format!("UserPromptSubmit hook blocked prompt: {r}")));
+            return Err(unsupported(&format!(
+                "UserPromptSubmit hook blocked prompt: {r}"
+            )));
         }
         for c in out.additional_context {
             prompt.push(Message::text(Role::User, c));
         }
         s.finalize_server_turn(self.conv).await;
-        let incoming = prompt_texts(&prompt).map(estimate_text_tokens).fold(0u64, u64::saturating_add);
+        let incoming = prompt_texts(&prompt)
+            .map(estimate_text_tokens)
+            .fold(0u64, u64::saturating_add);
         if self.conv.allows_auto_compaction()
             && (!self.conv.messages.is_empty() || !self.conv.summary.is_empty())
             && self.conv.active_context_tokens.saturating_add(incoming) >= self.cur.threshold
         {
-            s.stage_cursor(&mut self.cur, self.conv, self.journal).await?;
-            self.compact_step(0, CM::Automatic, "prepare-compact").await?;
+            s.stage_cursor(&mut self.cur, self.conv, self.journal)
+                .await?;
+            self.compact_step(0, CM::Automatic, "prepare-compact")
+                .await?;
         }
         let mut notices = s.context_notices(self.conv);
         notices.extend(s.developer_notices.update(|q| {
@@ -242,21 +278,34 @@ impl<'a> RoundCtx<'a> {
             });
             picked
         }));
-        let wrapped = notices
-            .into_iter()
-            .map(|t| Message::text(Role::User, format!("{DEVELOPER_NOTICE_OPEN}{t}{DEVELOPER_NOTICE_CLOSE}")));
+        let wrapped = notices.into_iter().map(|t| {
+            Message::text(
+                Role::User,
+                format!("{DEVELOPER_NOTICE_OPEN}{t}{DEVELOPER_NOTICE_CLOSE}"),
+            )
+        });
         prompt.splice(0..0, wrapped);
         if !self.conv.summary.is_empty() {
             s.load_all(&[&self.conv.messages]).await?;
         }
-        self.pend = self.conv.packed_into(s.round_lists.take().unwrap_or_default());
+        self.pend = self
+            .conv
+            .packed_into(s.round_lists.take().unwrap_or_default());
         if self.cur.template.effort_updates {
             let pinned = match self.conv.effort_pin {
                 EffortPin::Pinned(p) => p,
-                EffortPin::Unpinned => self.cur.template.output_config.as_ref().and_then(|c| c.effort),
+                EffortPin::Unpinned => self
+                    .cur
+                    .template
+                    .output_config
+                    .as_ref()
+                    .and_then(|c| c.effort),
             };
             self.conv.effort_pin = EffortPin::Pinned(pinned);
-            let eff = s.output_config_in_effect_history(&self.pend).and_then(|c| c.effort).or(pinned);
+            let eff = s
+                .output_config_in_effect_history(&self.pend)
+                .and_then(|c| c.effort)
+                .or(pinned);
             if let Some(e) = s.effort()
                 && eff != Some(e)
             {
@@ -266,7 +315,11 @@ impl<'a> RoundCtx<'a> {
         let is_first_user = !self.pend.iter().any(|m| m.role() == Role::User);
         let first = s.upstream_context && is_first_user;
         if is_first_user && let Some(m) = prompt.last_mut() {
-            let st = if first { s.git_status().await } else { s.explicit_git_status() };
+            let st = if first {
+                s.git_status().await
+            } else {
+                s.explicit_git_status()
+            };
             if let Some(st) = st {
                 m.content.insert(0, CB::text(st));
             }
@@ -275,7 +328,8 @@ impl<'a> RoundCtx<'a> {
             && let Some(m) = prompt.last_mut()
         {
             if s.rounds.fold_finish {
-                m.content.push(CB::text(dl::folded_finish_notice_with(s.finish_checks())));
+                m.content
+                    .push(CB::text(dl::folded_finish_notice_with(s.finish_checks())));
             }
             for (on, txt) in [
                 (s.rounds.brief_final, dl::BRIEF_FINAL),
@@ -287,14 +341,18 @@ impl<'a> RoundCtx<'a> {
                 }
             }
         }
-        self.pend.extend(prompt.into_iter().map(HistoryMessage::from));
+        self.pend
+            .extend(prompt.into_iter().map(HistoryMessage::from));
         if first {
-            let e = env::upstream_environment(&s.workspace(), &s.model(), s.rounds.codesign, s.hand());
+            let e =
+                env::upstream_environment(&s.workspace(), &s.model(), s.rounds.codesign, s.hand());
             self.pend.push(msg_text(Role::System, e));
         } else if s.upstream_context && env::total_tokens_reminder(&s.model(), s.rounds.codesign) {
             self.conv.tokens_anchor = self.conv.active_context_tokens;
-            self.pend
-                .push(msg_text(Role::System, format!("<total_tokens>{TOKEN_BUDGET} tokens left</total_tokens>")));
+            self.pend.push(msg_text(
+                Role::System,
+                format!("<total_tokens>{TOKEN_BUDGET} tokens left</total_tokens>"),
+            ));
         }
         self.pend.extend(s.tool_changes(&self.pend));
         self.cur.prepared = true;
@@ -312,7 +370,8 @@ impl<'a> RoundCtx<'a> {
     ) -> Result<bool> {
         let exhausted = response.stop_reason == Some(SR::ModelContextWindowExceeded);
         let out_exhausted = response.stop_reason == Some(SR::MaxTokens);
-        let thinking_only = out_exhausted && !view.content.is_empty() && view.content.iter().all(is_thinking);
+        let thinking_only =
+            out_exhausted && !view.content.is_empty() && view.content.iter().all(is_thinking);
         if out_exhausted
             && !crate::openai_responses::is_openai_model(&self.cur.template.model)
             && !mutated(M::MaxTokensKeepsThinking)
@@ -332,7 +391,9 @@ impl<'a> RoundCtx<'a> {
         if self.st.server_turn_start(&self.pend).is_some() {
             self.conv.messages = std::mem::take(&mut self.pend);
             self.conv.summary.clear();
-            return Err(provider_error("server turn ended without a complete server-tool result; outcome unknown"));
+            return Err(provider_error(
+                "server turn ended without a complete server-tool result; outcome unknown",
+            ));
         }
         if out_exhausted {
             self.check_cancel()?;
@@ -340,8 +401,9 @@ impl<'a> RoundCtx<'a> {
                 .then_some(THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION)
                 .unwrap_or(OUTPUT_LIMIT_CONTINUATION);
             let empty_cut = response.usage.output_tokens <= 1;
-            let omitted =
-                empty_cut && self.st.omit_media_on_empty_cut && (images::omit_images(&mut self.pend) | images::omit_documents(&mut self.pend));
+            let omitted = empty_cut
+                && self.st.omit_media_on_empty_cut
+                && (images::omit_images(&mut self.pend) | images::omit_documents(&mut self.pend));
             if !omitted {
                 if self.cur.output_continuations >= self.st.output_continuations {
                     return Err(provider_error(format!(
@@ -365,8 +427,12 @@ impl<'a> RoundCtx<'a> {
                 return Err(provider_error("context window exhausted after recovery"));
             }
             self.cur.context_recovery_attempted = true;
-            self.compact_step(index, CM::ContextRecovery, &format!("context-recovery-{index}"))
-                .await?;
+            self.compact_step(
+                index,
+                CM::ContextRecovery,
+                &format!("context-recovery-{index}"),
+            )
+            .await?;
             self.conv.messages.push(msg_text(
                 Role::User,
                 "Continue the current task from the interrupted response. The context window was exhausted. Do not repeat completed tool actions.",
@@ -376,8 +442,16 @@ impl<'a> RoundCtx<'a> {
             self.step(index, false).await?;
             return Ok(true);
         }
-        let no_text = !view.content.iter().any(|b| matches!(b, CB::Text { text, .. } if !text.trim().is_empty()));
-        if response.stop_reason == Some(SR::EndTurn) && !has_tool_calls && !has_server_effects && !self.cur.thinking_only_nudged && no_text {
+        let no_text = !view
+            .content
+            .iter()
+            .any(|b| matches!(b, CB::Text { text, .. } if !text.trim().is_empty()));
+        if response.stop_reason == Some(SR::EndTurn)
+            && !has_tool_calls
+            && !has_server_effects
+            && !self.cur.thinking_only_nudged
+            && no_text
+        {
             self.check_cancel()?;
             self.cur.thinking_only_nudged = true;
             if view.content.is_empty() {
@@ -388,7 +462,10 @@ impl<'a> RoundCtx<'a> {
             return Ok(true);
         }
         if has_tool_calls || response.stop_reason != Some(SR::EndTurn) {
-            return Err(provider_error(format!("unsupported Claude stop reason: {:?}", response.stop_reason)));
+            return Err(provider_error(format!(
+                "unsupported Claude stop reason: {:?}",
+                response.stop_reason
+            )));
         }
         Ok(false)
     }
@@ -404,14 +481,18 @@ impl<'a> RoundCtx<'a> {
         let s = self.st;
         self.check_cancel()?;
         let mut resumed = false;
-        while let Some(held) = super::async_tools::hold(s, &mut self.cur, &self.req.events, self.cancel).await {
+        while let Some(held) =
+            super::async_tools::hold(s, &mut self.cur, &self.req.events, self.cancel).await
+        {
             self.check_cancel()?;
             if let super::async_tools::Held::Late(late) = held {
                 self.pend.push(Message::tool_results(vec![late]).into());
                 resumed = true;
             }
             let mut steered = Vec::new();
-            let boundary = index.saturating_add(1).saturating_add(self.cur.model_step_offset);
+            let boundary = index
+                .saturating_add(1)
+                .saturating_add(self.cur.model_step_offset);
             s.steers_between(self.req, boundary, &mut steered).await?;
             for st in steered {
                 State::read_steers(&mut self.cur, &mut self.pend, st);
@@ -427,7 +508,10 @@ impl<'a> RoundCtx<'a> {
             self.step(index, true).await?;
             return Ok(None);
         }
-        let fresh_left = s.rounds.finish_retries.is_some_and(|r| self.cur.fresh_attempts < r.get());
+        let fresh_left = s
+            .rounds
+            .finish_retries
+            .is_some_and(|r| self.cur.fresh_attempts < r.get());
         if self.is_headless_root()
             && self.cur.finish_checked
             && fresh_left
@@ -447,22 +531,26 @@ impl<'a> RoundCtx<'a> {
                 let old = superseded.into_iter().filter(|m| !summary_message(m));
                 self.conv.compacted.extend(old);
             }
-            self.pend.extend(brief.into_iter().map(HistoryMessage::from));
+            self.pend
+                .extend(brief.into_iter().map(HistoryMessage::from));
             self.pend.extend(s.tool_changes(&self.pend));
             if self.cur.tool_search {
                 let refs = s.discovered_tools(&self.pend);
-                s.discovered.update(|d| d.retain(|n| refs.contains(n.as_str())));
+                s.discovered
+                    .update(|d| d.retain(|n| refs.contains(n.as_str())));
             }
             s.load_all(&[&self.pend]).await?;
             self.conv.messages.clone_from(&self.pend);
             if !s.archives_compacted() {
-                self.conv.admitted_tool_ids = self.conv.admitted_tool_ids.listed(&self.conv.messages);
+                self.conv.admitted_tool_ids =
+                    self.conv.admitted_tool_ids.listed(&self.conv.messages);
             }
             self.conv.summary.clear();
             self.conv.previous_message_id = None;
             self.prev_id = None;
             let sys = self.cur.template.system.as_ref();
-            self.conv.active_context_tokens = turn::packed_tokens(sys, &s.available_tools(), &self.pend);
+            self.conv.active_context_tokens =
+                turn::packed_tokens(sys, &s.available_tools(), &self.pend);
             self.cur.fresh_attempts = self.cur.fresh_attempts.saturating_add(1);
             self.cur.finish_checked = false;
             self.cur.output_continuations = 0;
@@ -472,15 +560,22 @@ impl<'a> RoundCtx<'a> {
         let rem = s.deadline.as_ref();
         let can_check = self.is_headless_root()
             && !self.cur.finish_checked
-            && ((!rem.is_some_and(crate::deadline::Reminders::last_passed) && (!s.rounds.fold_finish || rem.is_some_and(|d| !d.first_passed())))
-                || s.rounds.late_finish_check.is_some_and(|min| rem.is_some_and(|d| d.left() >= min)));
+            && ((!rem.is_some_and(crate::deadline::Reminders::last_passed)
+                && (!s.rounds.fold_finish || rem.is_some_and(|d| !d.first_passed())))
+                || s.rounds
+                    .late_finish_check
+                    .is_some_and(|min| rem.is_some_and(|d| d.left() >= min)));
         if can_check {
             let held_steered = s.hold_turn(&self.req.key, self.cancel).await?;
             self.refresh_cache_ttl();
             if held_steered {
                 return self.resume_steered(index).await;
             }
-            if s.finish_check && s.rounds.finish_check_min_requests.is_none_or(|m| index.saturating_add(1) >= m.get()) {
+            if s.finish_check
+                && s.rounds
+                    .finish_check_min_requests
+                    .is_none_or(|m| index.saturating_add(1) >= m.get())
+            {
                 self.cur.finish_checked = true;
                 let notice = if fresh_left {
                     dl::fresh_finish_notice_with(rem, s.rounds.brief_finish, s.finish_checks())
@@ -490,7 +585,10 @@ impl<'a> RoundCtx<'a> {
                 return self.nudge(index, &notice).await;
             }
         }
-        if self.is_headless_root() && !self.cur.persistence_nudged && s.rounds.persistence_nudge.matches(&text) {
+        if self.is_headless_root()
+            && !self.cur.persistence_nudged
+            && s.rounds.persistence_nudge.matches(&text)
+        {
             self.cur.persistence_nudged = true;
             return self.nudge(index, dl::PERSISTENCE_NUDGE).await;
         }
@@ -510,14 +608,19 @@ impl<'a> RoundCtx<'a> {
                 last_assistant_message: text.clone(),
             },
         };
-        let out = self.run_hook(&format!("stop-{index}"), stop_ev, false).await?;
+        let out = self
+            .run_hook(&format!("stop-{index}"), stop_ev, false)
+            .await?;
         if let Dec::Block(r) = out.decision {
             if self.cur.stop_hook_active {
                 return Err(unsupported(&format!(
                     "Stop hook blocked again after one continuation: {r}; completed assistant content retained"
                 )));
             }
-            self.pend.push(msg_text(Role::User, format!("Host Stop hook requests continuation: {r}")));
+            self.pend.push(msg_text(
+                Role::User,
+                format!("Host Stop hook requests continuation: {r}"),
+            ));
             self.cur.stop_hook_active = true;
             self.cur.output_continuations = 0;
             self.step(index, false).await?;
@@ -543,7 +646,11 @@ impl<'a> RoundCtx<'a> {
         self.conv.messages.refill(&self.pend);
         s.round_lists.put(std::mem::take(&mut self.pend));
         let cp = std::mem::take(&mut self.cur.pending);
-        s.cursor_lists.put(if cp.len() > 1024 { Default::default() } else { cp });
+        s.cursor_lists.put(if cp.len() > 1024 {
+            Default::default()
+        } else {
+            cp
+        });
         self.conv.previous_message_id = self.prev_id.take();
         self.conv.summary.clear();
         self.conv.pending_continuation = false;
@@ -551,14 +658,27 @@ impl<'a> RoundCtx<'a> {
             self.conv.advance_boundary();
         }
         self.conv.active_context_tokens = usage_tokens(&response.usage);
-        let res = TurnResult::from_backend(self.req.request_id.clone(), text, Some(turn_usage(self.usage)), None);
+        let res = TurnResult::from_backend(
+            self.req.request_id.clone(),
+            text,
+            Some(turn_usage(self.usage)),
+            None,
+        );
         Ok(Some(res))
     }
 
     #[inline(never)]
-    fn try_recover_refusal(&mut self, index: u32, err: &NanocodeError, flags: &mut [bool; 6]) -> bool {
+    fn try_recover_refusal(
+        &mut self,
+        index: u32,
+        err: &NanocodeError,
+        flags: &mut [bool; 6],
+    ) -> bool {
         let s = self.st;
-        let hit = if !flags[0] && unsigned_thinking(err) && has_block(&self.pend, "thinking", is_thinking) {
+        let hit = if !flags[0]
+            && unsigned_thinking(err)
+            && has_block(&self.pend, "thinking", is_thinking)
+        {
             warn_call(
                 s,
                 index,
@@ -568,7 +688,10 @@ impl<'a> RoundCtx<'a> {
             history::strip_thinking(&mut self.pend);
             history::strip_thinking(&mut self.conv.messages);
             0
-        } else if !flags[1] && refused_thinking_binding(err) && strip_thinking_binding(&mut self.cur.template.thinking) {
+        } else if !flags[1]
+            && refused_thinking_binding(err)
+            && strip_thinking_binding(&mut self.cur.template.thinking)
+        {
             warn_call(
                 s,
                 index,
@@ -579,7 +702,9 @@ impl<'a> RoundCtx<'a> {
         } else if !flags[2]
             && refused_summary(err)
             && err.to_string().contains("compaction")
-            && has_block(&self.pend, "compaction", |b| matches!(b, CB::Compaction { .. }))
+            && has_block(&self.pend, "compaction", |b| {
+                matches!(b, CB::Compaction { .. })
+            })
         {
             warn_call(
                 s,
@@ -591,7 +716,10 @@ impl<'a> RoundCtx<'a> {
             plain_summaries(&mut self.pend);
             plain_summaries(&mut self.conv.messages);
             2
-        } else if !flags[3] && refused_tool_changes(err) && has_block(&self.pend, "tool_", tool_change) {
+        } else if !flags[3]
+            && refused_tool_changes(err)
+            && has_block(&self.pend, "tool_", tool_change)
+        {
             warn_call(
                 s,
                 index,
@@ -609,12 +737,18 @@ impl<'a> RoundCtx<'a> {
                 .tools
                 .iter()
                 .filter_map(|t| match t {
-                    ClaudeToolSpec::Client(d) if !s.tools.iter().any(|f| f.name == d.name) => Some(d.name.clone()),
+                    ClaudeToolSpec::Client(d) if !s.tools.iter().any(|f| f.name == d.name) => {
+                        Some(d.name.clone())
+                    }
                     _ => None,
                 })
                 .collect();
             3
-        } else if !flags[5] && refused_pdf(err) && !mutated(M::RefusedPdfRecoverySkipped) && images::omit_refused_pdfs(&mut self.pend) {
+        } else if !flags[5]
+            && refused_pdf(err)
+            && !mutated(M::RefusedPdfRecoverySkipped)
+            && images::omit_refused_pdfs(&mut self.pend)
+        {
             images::omit_refused_pdfs(&mut self.conv.messages);
             s.kept_prefix.set(None);
             s.sent_prefix.update(super::SentPrefix::clear);
@@ -627,7 +761,12 @@ impl<'a> RoundCtx<'a> {
     }
 
     #[inline(never)]
-    async fn call_model(&mut self, index: u32, step: &str, preempt: &mut Option<watch::Receiver<u64>>) -> Result<Option<ResponseOutcome>> {
+    async fn call_model(
+        &mut self,
+        index: u32,
+        step: &str,
+        preempt: &mut Option<watch::Receiver<u64>>,
+    ) -> Result<Option<ResponseOutcome>> {
         let s = self.st;
         let mut flags = [false; 6];
         let mut attempted_scope = String::new();
@@ -635,7 +774,8 @@ impl<'a> RoundCtx<'a> {
             if let Some((_, m)) = self.cur.unresolved.as_ref().filter(|(at, _)| *at == index) {
                 let mut message = m.clone();
                 if message.usage.estimated_cost.is_none() {
-                    message.usage.estimated_cost = s.estimate_cost(Some(&self.cur.template), &message.usage);
+                    message.usage.estimated_cost =
+                        s.estimate_cost(Some(&self.cur.template), &message.usage);
                 }
                 break Ok(ResponseOutcome {
                     message,
@@ -654,7 +794,12 @@ impl<'a> RoundCtx<'a> {
             s.sync_facts(op, tp, carried, &self.pend, self.conv).await?;
             s.pin_facts().await?;
             let effect = self.cur.effect(s, step);
-            let scope: Vec<_> = flags.iter().zip(RETRY_SCOPES).filter(|(r, _)| **r).map(|(_, n)| n).collect();
+            let scope: Vec<_> = flags
+                .iter()
+                .zip(RETRY_SCOPES)
+                .filter(|(r, _)| **r)
+                .map(|(_, n)| n)
+                .collect();
             let scope = scope.join("-");
             attempted_scope.clone_from(&scope);
             for check in &s.tools_ready {
@@ -664,7 +809,11 @@ impl<'a> RoundCtx<'a> {
                 events: &self.req.events,
                 threshold: self.cur.threshold,
             };
-            let effect = if scope.is_empty() { effect } else { effect.map(|e| e.scoped(&scope)) };
+            let effect = if scope.is_empty() {
+                effect
+            } else {
+                effect.map(|e| e.scoped(&scope))
+            };
             let rc = ResponseContext {
                 origin: self.cur.host_context(s),
                 disable_tools: false,
@@ -679,13 +828,21 @@ impl<'a> RoundCtx<'a> {
                 preempt: preempt.as_mut(),
                 stamp: Some(self.pend.wire_stamp()),
             };
-            let res = s.response(&self.pend, None, self.cancel, Some(call_ev), index, rc).await;
+            let res = s
+                .response(&self.pend, None, self.cancel, Some(call_ev), index, rc)
+                .await;
             if res.is_err() {
                 s.load_all(&[&self.pend, &self.conv.messages]).await?;
             }
             match res {
-                Err(f) if f.recovery.is_none() && self.try_recover_refusal(index, &f.error, &mut flags) => {}
-                Err(f) if !self.cur.context_recovery_attempted && f.recovery.is_none() && request_too_large(&f.error) => {
+                Err(f)
+                    if f.recovery.is_none()
+                        && self.try_recover_refusal(index, &f.error, &mut flags) => {}
+                Err(f)
+                    if !self.cur.context_recovery_attempted
+                        && f.recovery.is_none()
+                        && request_too_large(&f.error) =>
+                {
                     warn_call(
                         s,
                         index,
@@ -695,7 +852,12 @@ impl<'a> RoundCtx<'a> {
                     self.cur.context_recovery_attempted = true;
                     self.conv.messages.clone_from(&self.pend);
                     self.conv.pending_continuation = false;
-                    self.compact_step(index, CM::ContextRecovery, &format!("size-recovery-{index}")).await?;
+                    self.compact_step(
+                        index,
+                        CM::ContextRecovery,
+                        &format!("size-recovery-{index}"),
+                    )
+                    .await?;
                     s.load_all(&[&self.conv.messages]).await?;
                     self.pend = self.conv.packed_messages();
                     self.prev_id = self.conv.previous_message_id.clone();
@@ -710,7 +872,12 @@ impl<'a> RoundCtx<'a> {
                 self.cur.context_recovery_attempted = false;
                 Ok(Some(r))
             }
-            Err(f) if preempt.is_some() && f.recovery.is_none() && matches!(f.error, NanocodeError::TurnCancelled) && !self.cancel.is_cancelled() => {
+            Err(f)
+                if preempt.is_some()
+                    && f.recovery.is_none()
+                    && matches!(f.error, NanocodeError::TurnCancelled)
+                    && !self.cancel.is_cancelled() =>
+            {
                 nanocode_trace::debug!(
                     target: "nanocode_claude",
                     session_id = %s.session_id,
@@ -723,7 +890,8 @@ impl<'a> RoundCtx<'a> {
                     } else {
                         effect.scoped(&attempted_scope)
                     };
-                    let comp = eff.completion(&json!({"refused": "a steer preempted this model call"}))?;
+                    let comp =
+                        eff.completion(&json!({"refused": "a steer preempted this model call"}))?;
                     self.journal.complete(comp);
                 }
                 if self.cur.model_step_offset == 0 {
@@ -736,7 +904,10 @@ impl<'a> RoundCtx<'a> {
             Err(f) => {
                 if let Some(r) = f.recovery {
                     self.recover_server_notice(r.notice(), r.container).await?;
-                } else if matches!(f.error, NanocodeError::TurnCancelled) && !self.cancel.stopped() && !s.life.closing() {
+                } else if matches!(f.error, NanocodeError::TurnCancelled)
+                    && !self.cancel.stopped()
+                    && !s.life.closing()
+                {
                     self.pend.push(msg_text(Role::User, INTERRUPTED_BY_USER));
                     self.conv.messages = std::mem::take(&mut self.pend);
                     self.conv.summary.clear();
@@ -747,13 +918,19 @@ impl<'a> RoundCtx<'a> {
         }
     }
 
-    async fn handle_refusal(&mut self, index: u32, response: &crate::MessageResponse, assistant: &HistoryMessage) -> Result<bool> {
+    async fn handle_refusal(
+        &mut self,
+        index: u32,
+        response: &crate::MessageResponse,
+        assistant: &HistoryMessage,
+    ) -> Result<bool> {
         let s = self.st;
         if response.stop_reason != Some(SR::Refusal) {
             return Ok(false);
         }
         if s.refusal_fallback_scope != RefusalFallbackScope::Off
-            && let Some(fallback) = refusal_fallback(&self.cur.template.model, response.stop_details.as_ref())
+            && let Some(fallback) =
+                refusal_fallback(&self.cur.template.model, response.stop_details.as_ref())
         {
             self.check_cancel()?;
             nanocode_trace::warn!(
@@ -831,7 +1008,11 @@ impl<'a> RoundCtx<'a> {
         response: &crate::MessageResponse,
         view: &'b Message,
         discovered: &HashSet<String>,
-    ) -> Result<(Vec<(&'b String, &'b String, bool, Option<Handler>)>, String, Vec<Value>)> {
+    ) -> Result<(
+        Vec<(&'b String, &'b String, bool, Option<Handler>)>,
+        String,
+        Vec<Value>,
+    )> {
         let s = self.st;
         let tags = &["server_tool_use", "tool_search_tool_result"];
         let searched = if s.mentions_any(&self.pend, tags) {
@@ -844,7 +1025,10 @@ impl<'a> RoundCtx<'a> {
             Vec::new()
         };
         let wp_on = self.cur.wire_profile.as_ref().is_some_and(|p| p.enabled);
-        let blocks = searched.iter().flat_map(|m| &m.content).chain(&view.content);
+        let blocks = searched
+            .iter()
+            .flat_map(|m| &m.content)
+            .chain(&view.content);
         let srv_disc = server_discovered_tools(blocks, &self.cur.template.tools, wp_on);
         let admitted = effective_admitted_tools(&self.cur.template.tools, &self.pend);
         let (dyn_cat, dyn_cells) = s.dynamic_cells();
@@ -875,9 +1059,12 @@ impl<'a> RoundCtx<'a> {
             return Err(provider_error("response role is not assistant"));
         }
         if response.stop_reason == Some(SR::Refusal) {
-            return Err(provider_error("provider refused the request (stop_reason=refusal); turn stopped"));
+            return Err(provider_error(
+                "provider refused the request (stop_reason=refusal); turn stopped",
+            ));
         }
-        let (mut calls, mut seen, mut text, mut cites) = (Vec::new(), HashSet::new(), String::new(), Vec::new());
+        let (mut calls, mut seen, mut text, mut cites) =
+            (Vec::new(), HashSet::new(), String::new(), Vec::new());
         for block in &view.content {
             match block {
                 CB::Text { text: part, extra } => {
@@ -888,7 +1075,9 @@ impl<'a> RoundCtx<'a> {
                 }
                 CB::ToolUse { id, name, .. } => {
                     if !matches!(response.stop_reason, Some(SR::ToolUse | SR::MaxTokens)) {
-                        return Err(provider_error("tool_use block without tool_use stop reason"));
+                        return Err(provider_error(
+                            "tool_use block without tool_use stop reason",
+                        ));
                     }
                     if id.is_empty() || !seen.insert(id.as_str()) {
                         return Err(provider_error("duplicate or empty Claude tool_use id"));
@@ -902,24 +1091,40 @@ impl<'a> RoundCtx<'a> {
                             .then(|| s.tools.iter().find(|t| t.name == *name))
                             .flatten()
                     });
-                    if def.is_some_and(|t| t.defer_loading) && !discovered.contains(name) && !srv_disc.contains(name.as_str()) {
+                    if def.is_some_and(|t| t.defer_loading)
+                        && !discovered.contains(name)
+                        && !srv_disc.contains(name.as_str())
+                    {
                         return Err(provider_error("Claude used deferred tool before discovery"));
                     }
                     let is_dyn = self.cur.dynamic_tool_names.contains(name);
-                    let allowed =
-                        (def.is_some() || super::async_tools::is_wait(s, name)) && (!s.code_only || matches!(name.as_str(), "exec" | "wait"));
+                    let allowed = (def.is_some() || super::async_tools::is_wait(s, name))
+                        && (!s.code_only || matches!(name.as_str(), "exec" | "wait"));
                     let handler = allowed
-                        .then(|| if is_dyn { dyn_handlers.get(name) } else { s.handlers.get(name) })
+                        .then(|| {
+                            if is_dyn {
+                                dyn_handlers.get(name)
+                            } else {
+                                s.handlers.get(name)
+                            }
+                        })
                         .flatten()
                         .cloned();
-                    let cell = handler.is_some() && if is_dyn { dyn_cells.contains(name) } else { s.cells.contains(name) };
+                    let cell = handler.is_some()
+                        && if is_dyn {
+                            dyn_cells.contains(name)
+                        } else {
+                            s.cells.contains(name)
+                        };
                     calls.push((id, name, cell, handler));
                 }
                 CB::Image { .. } | CB::Document { .. } | CB::ToolResult { .. } => {
                     return Err(provider_error("assistant emitted user-only content"));
                 }
                 CB::Compaction { .. } => {
-                    return Err(provider_error("assistant emitted a compaction block outside a compaction request"));
+                    return Err(provider_error(
+                        "assistant emitted a compaction block outside a compaction request",
+                    ));
                 }
                 CB::ToolAddition { .. } | CB::ToolRemoval { .. } => {
                     return Err(provider_error("assistant emitted a tool change"));
@@ -944,7 +1149,9 @@ impl<'a> RoundCtx<'a> {
         let mut call_inputs: Vec<_> = inputs.into_iter().map(Some).collect();
         let mut results = vec![None; tool_calls.len()];
         let mut interrupted = false;
-        let steer_boundary = index.saturating_add(1).saturating_add(self.cur.model_step_offset);
+        let steer_boundary = index
+            .saturating_add(1)
+            .saturating_add(self.cur.model_step_offset);
         let mut read_between = Vec::new();
         let names = tool_calls.iter().map(|(_, n, ..)| n.as_str());
         let batches = tool_batches(names, self.cur.parallel, &s.parallel_safe_tools);
@@ -955,18 +1162,25 @@ impl<'a> RoundCtx<'a> {
                 break;
             }
             if number > 0 && !replaying {
-                s.steers_between(req, steer_boundary, &mut read_between).await?;
+                s.steers_between(req, steer_boundary, &mut read_between)
+                    .await?;
             }
             let timing = if has_policy {
                 ResultTiming::of_batch(batch.len())
             } else {
                 ResultTiming::Now
             };
-            let mut writes = if has_policy { self.journal.take() } else { Vec::new() };
+            let mut writes = if has_policy {
+                self.journal.take()
+            } else {
+                Vec::new()
+            };
             let mut calls = nanocode_sync::InOrder::new();
             for pos in batch {
                 let (id, name, cell, handler) = &tool_calls[pos];
-                let input = call_inputs[pos].take().expect("a tool input is dispatched once");
+                let input = call_inputs[pos]
+                    .take()
+                    .expect("a tool input is dispatched once");
                 let (cur, w) = (&self.cur, std::mem::take(&mut writes));
                 calls.push(async move {
                     let out = if !has_policy && cancel.is_cancelled() {
@@ -974,7 +1188,10 @@ impl<'a> RoundCtx<'a> {
                     } else {
                         let c = (id.as_str(), name.as_str(), input, *cell);
                         let h = handler.as_ref();
-                        Some(s.durable_tool((cur, cancel), c, h, &req.events, (w, timing)).await)
+                        Some(
+                            s.durable_tool((cur, cancel), c, h, &req.events, (w, timing))
+                                .await,
+                        )
                     };
                     (pos, out)
                 });
@@ -1030,8 +1247,18 @@ impl<'a> RoundCtx<'a> {
         super::async_tools::expand(&mut results);
         if s.rounds.escalation.is_some() && !self.conv.escalated && !skips {
             for r in &results {
-                let inc = matches!(r, CB::ToolResult { is_error: Some(true), .. });
-                self.conv.tool_error_streak = if inc { self.conv.tool_error_streak.saturating_add(1) } else { 0 };
+                let inc = matches!(
+                    r,
+                    CB::ToolResult {
+                        is_error: Some(true),
+                        ..
+                    }
+                );
+                self.conv.tool_error_streak = if inc {
+                    self.conv.tool_error_streak.saturating_add(1)
+                } else {
+                    0
+                };
             }
         }
         let appended_start = self.pend.len();
@@ -1042,14 +1269,22 @@ impl<'a> RoundCtx<'a> {
         let mut parts = Vec::new();
         if s.upstream_context {
             parts.extend(s.round_notices.iter().flat_map(|n| n()));
-            parts.extend(s.working_directory.as_ref().and_then(env::WorkingDirectory::update));
+            parts.extend(
+                s.working_directory
+                    .as_ref()
+                    .and_then(env::WorkingDirectory::update),
+            );
             if env::total_tokens_reminder(&s.model(), s.rounds.codesign) {
                 let used = usage_tokens(&response.usage).saturating_sub(self.conv.tokens_anchor);
                 let left = TOKEN_BUDGET.saturating_sub(used);
                 parts.push(format!("<total_tokens>{left} tokens left</total_tokens>"));
             }
         }
-        parts.extend(s.deadline.as_ref().and_then(crate::deadline::Reminders::notice));
+        parts.extend(
+            s.deadline
+                .as_ref()
+                .and_then(crate::deadline::Reminders::notice),
+        );
         if !parts.is_empty() {
             let msg = parts.join("\n\n");
             self.emit_notice(index, Role::System, &msg);
@@ -1074,7 +1309,9 @@ impl<'a> RoundCtx<'a> {
             && !self.conv.escalated
             && !skips
             && self.is_root()
-            && esc.trigger.due(self.conv.tool_error_streak, self.conv.active_context_tokens)
+            && esc
+                .trigger
+                .due(self.conv.tool_error_streak, self.conv.active_context_tokens)
         {
             nanocode_trace::info!(
                 target: "nanocode_claude",
@@ -1108,7 +1345,8 @@ impl<'a> RoundCtx<'a> {
         self.cur.usage = self.usage.clone();
         if matches!(response.stop_reason, Some(SR::ToolUse | SR::MaxTokens)) {
             self.cur.output_continuations = 0;
-            s.defer_cursor(&mut self.cur, self.conv, self.journal).await?;
+            s.defer_cursor(&mut self.cur, self.conv, self.journal)
+                .await?;
             return Ok(true);
         }
         Ok(false)
@@ -1123,30 +1361,43 @@ impl<'a> RoundCtx<'a> {
         let (mut pause_turns, mut empty_pause_turns) = (0u32, 0u32);
         for index in self.cur.index..u32::MAX {
             let replaying = self.cur.recovered_code_index == Some(index);
-            let no_unres = self.cur.unresolved.as_ref().is_none_or(|(at, _)| *at != index);
+            let no_unres = self
+                .cur
+                .unresolved
+                .as_ref()
+                .is_none_or(|(at, _)| *at != index);
             let compact_ready = index > 0
                 && (no_unres || mutated(M::CompactionBeforeReplay))
                 && self.conv.allows_auto_compaction()
                 && !self.conv.messages.is_empty()
                 && self.conv.active_context_tokens >= self.cur.threshold;
-            let rec_compact = replaying && compact_ready && !mutated(M::CompactionSkippedOnResume) && s.compaction_started(&self.cur, index).await?;
+            let rec_compact = replaying
+                && compact_ready
+                && !mutated(M::CompactionSkippedOnResume)
+                && s.compaction_started(&self.cur, index).await?;
             let compact_due = compact_ready && (!replaying || rec_compact);
             let steer_early = mutated(M::CompactionAcknowledgesSteerEarly);
-            if (!compact_due || (steer_early && !rec_compact)) && s.consume_steering(req, &mut self.cur, &mut self.pend, replaying).await? {
+            if (!compact_due || (steer_early && !rec_compact))
+                && s.consume_steering(req, &mut self.cur, &mut self.pend, replaying)
+                    .await?
+            {
                 s.retain_pending(&mut self.cur, &self.pend);
                 if !replaying && !compact_due {
-                    s.defer_cursor(&mut self.cur, self.conv, self.journal).await?;
+                    s.defer_cursor(&mut self.cur, self.conv, self.journal)
+                        .await?;
                 }
             }
             if cancel.is_cancelled() && s.policy.is_none() {
                 return Err(NanocodeError::TurnCancelled);
             }
             if compact_due {
-                self.compact_step(index, CM::Automatic, &format!("compact-{index}")).await?;
+                self.compact_step(index, CM::Automatic, &format!("compact-{index}"))
+                    .await?;
                 s.load_all(&[&self.conv.messages]).await?;
                 self.pend = self.conv.packed_messages();
                 let steer_start = self.pend.len();
-                s.consume_steering(req, &mut self.cur, &mut self.pend, false).await?;
+                s.consume_steering(req, &mut self.cur, &mut self.pend, false)
+                    .await?;
                 if mutated(M::CompactionDropsSteer) {
                     self.pend.vec_mut().truncate(steer_start);
                 }
@@ -1154,7 +1405,9 @@ impl<'a> RoundCtx<'a> {
                 self.prev_id = self.conv.previous_message_id.clone();
                 self.defer().await?;
             }
-            if (s.rounds.low_effort_rounds || s.rounds.result_effort.is_some()) && self.cur.template.effort_updates {
+            if (s.rounds.low_effort_rounds || s.rounds.result_effort.is_some())
+                && self.cur.template.effort_updates
+            {
                 round_effort(s, &mut self.pend, &self.cur.template);
             }
             let discovered = s.discovered_tools(&self.pend);
@@ -1182,8 +1435,14 @@ impl<'a> RoundCtx<'a> {
                 continue;
             };
             let op = self.cur.operation.as_deref().unwrap_or_default();
-            let (d, a, t1, t2) = (r.duration_ns, r.attempt, r.time_to_first_event_ns, r.time_to_first_output_ns);
-            s.fact_model(op, &r.message, r.record.as_ref(), r.replayed, d, a, t1, t2).await?;
+            let (d, a, t1, t2) = (
+                r.duration_ns,
+                r.attempt,
+                r.time_to_first_event_ns,
+                r.time_to_first_output_ns,
+            );
+            s.fact_model(op, &r.message, r.record.as_ref(), r.replayed, d, a, t1, t2)
+                .await?;
             if !r.replayed && self.cur.recovered_code_index == Some(index) {
                 self.cur.recovered_code_index = None;
             }
@@ -1204,16 +1463,19 @@ impl<'a> RoundCtx<'a> {
             let rec = match r.record {
                 Some(rec) => rec,
                 None => {
-                    let json = nanocode_agent_core::events::exact_json(&assistant).map_err(provider_error)?;
+                    let json = nanocode_agent_core::events::exact_json(&assistant)
+                        .map_err(provider_error)?;
                     let shed = super::history::shed_inputs(&json, &mut assistant);
                     let rec = crate::durability_rt::EncodedPayload::from_json(Arc::from(json));
                     if shed {
-                        super::history::restore_inputs(&rec, &mut assistant).map_err(provider_error)?;
+                        super::history::restore_inputs(&rec, &mut assistant)
+                            .map_err(provider_error)?;
                     }
                     rec
                 }
             };
-            let (assistant, view, inputs) = HistoryMessage::recorded_view(assistant, rec, s.memory_budget.is_some());
+            let (assistant, view, inputs) =
+                HistoryMessage::recorded_view(assistant, rec, s.memory_budget.is_some());
             s.publish_side_view(&self.pend, Some(&assistant));
             if self.cur.model_step_offset == 0 {
                 self.cur.model_step_offset = 1;
@@ -1237,7 +1499,11 @@ impl<'a> RoundCtx<'a> {
             self.prev_id = Some(response.id.clone());
             self.record_usage(&response.usage);
             let se = view.content.iter().any(is_server_effect);
-            let (tool_calls, text, citations) = match self.validate_response(&response, &view, &discovered) {
+            let (tool_calls, text, citations) = match self.validate_response(
+                &response,
+                &view,
+                &discovered,
+            ) {
                 Ok(v) => {
                     assert_eq!(v.0.len(), inputs.len(), "every tool call has its input");
                     v
@@ -1245,8 +1511,10 @@ impl<'a> RoundCtx<'a> {
                 Err(error) => {
                     if se || s.server_turn_start(&self.pend).is_some() {
                         const LIMIT: usize = 64 * 1024;
-                        const TRUNC: &str = "\n[provider content truncated; omitted effects remain unknown]";
-                        let mut ev = serde_json::to_string(&assistant.view().content).expect("content blocks serialize");
+                        const TRUNC: &str =
+                            "\n[provider content truncated; omitted effects remain unknown]";
+                        let mut ev = serde_json::to_string(&assistant.view().content)
+                            .expect("content blocks serialize");
                         if ev.len() > LIMIT {
                             ev.truncate(ev.floor_char_boundary(LIMIT - TRUNC.len()));
                             ev.push_str(TRUNC);
@@ -1271,9 +1539,13 @@ impl<'a> RoundCtx<'a> {
             }
             let mut snap = s.boundary_snapshot(self.conv, Some(&self.pend)).await?;
             snap.conversation.summary.clear();
-            self.conv.admitted_tool_ids.extend(tool_calls.iter().map(|(id, ..)| (*id).clone()));
+            self.conv
+                .admitted_tool_ids
+                .extend(tool_calls.iter().map(|(id, ..)| (*id).clone()));
             s.publish_boundary(snap);
-            let (results, read_between, interrupted) = self.dispatch_tools(index, replaying, &tool_calls, inputs).await?;
+            let (results, read_between, interrupted) = self
+                .dispatch_tools(index, replaying, &tool_calls, inputs)
+                .await?;
             let tc = !tool_calls.is_empty();
             if response.stop_reason != Some(SR::MaxTokens) || tc {
                 drop_cut_thinking(&mut self.pend);
@@ -1281,7 +1553,14 @@ impl<'a> RoundCtx<'a> {
             self.pend.push(assistant.clone());
             if tc {
                 let ids: Vec<_> = tool_calls.iter().map(|(id, ..)| id.to_string()).collect();
-                let f = self.finish_tool_round(index, &response, results, read_between, &ids, (skips, interrupted));
+                let f = self.finish_tool_round(
+                    index,
+                    &response,
+                    results,
+                    read_between,
+                    &ids,
+                    (skips, interrupted),
+                );
                 if f.await? {
                     (pause_turns, empty_pause_turns) = (0, 0);
                     continue;
@@ -1290,7 +1569,11 @@ impl<'a> RoundCtx<'a> {
             if response.stop_reason == Some(SR::PauseTurn) {
                 pause_turns = pause_turns.saturating_add(1);
                 let empty = response.usage.output_tokens == 0 && view.content.is_empty();
-                empty_pause_turns = if empty { empty_pause_turns.saturating_add(1) } else { 0 };
+                empty_pause_turns = if empty {
+                    empty_pause_turns.saturating_add(1)
+                } else {
+                    0
+                };
                 if empty_pause_turns >= 3 || pause_turns >= 16 {
                     return Err(provider_error(format!(
                         "Claude pause_turn loop exceeded limit ({pause_turns} total, {empty_pause_turns} empty)"
@@ -1339,10 +1622,19 @@ pub(super) fn run_rounds<'a>(
             .await?
             .ok_or(NanocodeError::TurnStopped)?;
         let rid = request.request_id.as_deref();
-        let cursor = Box::pin(state.cursor(conversation, rid, speed, Some(&request.prompt), dev_ids, journal)).await?;
+        let cursor = Box::pin(state.cursor(
+            conversation,
+            rid,
+            speed,
+            Some(&request.prompt),
+            dev_ids,
+            journal,
+        ))
+        .await?;
         if let (Some(policy), Some(operation)) = (&state.policy, &cursor.operation) {
             let (owner, policy, op) = (state.shared(), Arc::clone(policy), operation.clone());
-            let (carried, steers, idx) = (request.carried_steers.clone(), cursor.steers, cursor.index);
+            let (carried, steers, idx) =
+                (request.carried_steers.clone(), cursor.steers, cursor.index);
             state
                 .steering()
                 .run(move |turns| {
@@ -1350,10 +1642,12 @@ pub(super) fn run_rounds<'a>(
                         let turn = turns.get_mut(&key).ok_or(NanocodeError::TurnStopped)?;
                         for s in policy.retained_steers(op.clone()).await? {
                             turn.next_index = turn.next_index.max(s.index);
-                            if s.index <= steers || turn.pending.iter().any(|p| p.index == s.index) {
+                            if s.index <= steers || turn.pending.iter().any(|p| p.index == s.index)
+                            {
                                 continue;
                             }
-                            let p = serde_json::from_str(&s.input_json).map_err(durable::recovery_error)?;
+                            let p = serde_json::from_str(&s.input_json)
+                                .map_err(durable::recovery_error)?;
                             let p = crate::prompt::freeze(p, turn.images, &owner.images).await?;
                             turn.pending.push_back(PendingSteer {
                                 prompt: p,
@@ -1374,7 +1668,10 @@ pub(super) fn run_rounds<'a>(
                 .await??;
         }
         if cursor.prepared && conversation.lifecycle_started {
-            let id = cursor.operation.clone().unwrap_or_else(|| cursor.lifecycle_turn_id.clone());
+            let id = cursor
+                .operation
+                .clone()
+                .unwrap_or_else(|| cursor.lifecycle_turn_id.clone());
             state.lifecycle_opened.set(Some(id));
         }
         *usage = cursor.usage.clone();
@@ -1407,7 +1704,11 @@ fn round_effort(st: &State, pend: &mut history::History, tpl: &MessagesRequest) 
             .thinking()
             .find_map(thinking_effort)
             .unwrap_or(cfg)
-    } else if let Some(e) = st.rounds.result_effort.filter(|_| input.is_some_and(|at| result_round(pend, at))) {
+    } else if let Some(e) = st
+        .rounds
+        .result_effort
+        .filter(|_| input.is_some_and(|at| result_round(pend, at)))
+    {
         e
     } else {
         cfg
@@ -1443,12 +1744,21 @@ fn result_text(content: &ToolResultContent) -> Option<String> {
         ToolResultContent::Text(t) => Some(t.clone()),
         ToolResultContent::Blocks(bs) => bs
             .iter()
-            .map(|b| (b["type"].as_str() == Some("text")).then(|| b["text"].as_str()).flatten())
+            .map(|b| {
+                (b["type"].as_str() == Some("text"))
+                    .then(|| b["text"].as_str())
+                    .flatten()
+            })
             .collect(),
     }
 }
 
-fn all_code_results(blocks: &[CB], before: &[HistoryMessage], no_err: bool, pred: impl Fn(&str) -> bool) -> bool {
+fn all_code_results(
+    blocks: &[CB],
+    before: &[HistoryMessage],
+    no_err: bool,
+    pred: impl Fn(&str) -> bool,
+) -> bool {
     !blocks.is_empty()
         && blocks.iter().all(|b| {
             let CB::ToolResult {
@@ -1460,7 +1770,9 @@ fn all_code_results(blocks: &[CB], before: &[HistoryMessage], no_err: bool, pred
             else {
                 return false;
             };
-            (!no_err || *is_error != Some(true)) && code_call(tool_use_id, before) && result_text(content).is_some_and(|t| pred(&t))
+            (!no_err || *is_error != Some(true))
+                && code_call(tool_use_id, before)
+                && result_text(content).is_some_and(|t| pred(&t))
         })
 }
 
@@ -1479,7 +1791,9 @@ fn quiet_round(pend: &[HistoryMessage], at: usize) -> bool {
             let prev = t.lines().next().and_then(|st| {
                 before.iter().rev().find_map(|m| {
                     m.view().content.iter().rev().find_map(|b| match b {
-                        CB::ToolResult { content, .. } => result_text(content).filter(|e| e.lines().next() == Some(st)),
+                        CB::ToolResult { content, .. } => {
+                            result_text(content).filter(|e| e.lines().next() == Some(st))
+                        }
                         _ => None,
                     })
                 })
@@ -1489,7 +1803,10 @@ fn quiet_round(pend: &[HistoryMessage], at: usize) -> bool {
     }
 }
 
-fn effective_admitted_tools(tpl_tools: &[ClaudeToolSpec], pend: &[HistoryMessage]) -> HashMap<String, ToolDefinition> {
+fn effective_admitted_tools(
+    tpl_tools: &[ClaudeToolSpec],
+    pend: &[HistoryMessage],
+) -> HashMap<String, ToolDefinition> {
     let mut admitted = HashMap::new();
     let put = |map: &mut HashMap<String, ToolDefinition>, mut def: ToolDefinition| {
         def.cache_control = None;
@@ -1503,7 +1820,9 @@ fn effective_admitted_tools(tpl_tools: &[ClaudeToolSpec], pend: &[HistoryMessage
     for m in pend.iter().filter(|m| m.role() == Role::System) {
         for b in &m.view().content {
             if let CB::ToolAddition { tool, .. } = b
-                && let Some(d) = tool.get("definition").and_then(|v| serde_json::from_value(v.clone()).ok())
+                && let Some(d) = tool
+                    .get("definition")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
             {
                 put(&mut admitted, d);
             } else if let CB::ToolRemoval { tool, .. } = b

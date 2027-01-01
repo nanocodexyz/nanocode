@@ -6,9 +6,10 @@ use crate::{
     login::{browse, browse_if, browser_notice, opens_browser},
 };
 use nanocode::antigravity::{
-    Auth, AuthMethod, Client, DEFAULT_MODEL, Endpoint, GoogleAuth, GoogleConfig, PLAN_CALLBACK_PATH, PLAN_LOGIN_COMMAND, PlanClient, PlanLogin,
-    PlanStore, Probe, Project, Projects, RetryPolicy, Route, SUBSCRIPTION_REDIRECT_URI, Saved, Store, SubscriptionLogin, SubscriptionStore,
-    VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE,
+    Auth, AuthMethod, Client, DEFAULT_MODEL, Endpoint, GoogleAuth, GoogleConfig,
+    PLAN_CALLBACK_PATH, PLAN_LOGIN_COMMAND, PlanClient, PlanLogin, PlanStore, Probe, Project,
+    Projects, RetryPolicy, Route, SUBSCRIPTION_REDIRECT_URI, Saved, Store, SubscriptionLogin,
+    SubscriptionStore, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE,
 };
 use nanocode_executor::{TcpListener, TcpStream};
 use nanocode_http::Method;
@@ -29,8 +30,7 @@ const COUNT_TOKENS_BODY: &str = r#"{"contents":[{"role":"user","parts":[{"text":
 const GENERATE_BODY: &str = r#"{"contents":[{"role":"user","parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":1}}"#;
 const API_KEY_HELP: &str = "To use a Gemini API key instead, create one at https://aistudio.google.com/apikey and run GEMINI_API_KEY=... nanocode -m gemini-4-neon (gemini-4-neon needs a paid-tier key: enable billing for the key's project in AI Studio).";
 const SUBSCRIPTION_WARNING: &str = "Warning: Google consumer subscription access through third-party clients is unsupported and can restrict Antigravity or Gemini CLI access for your account. Continue only if you accept that risk. This is not Vertex AI billing setup.";
-const SIGNED_IN_HTML: &str =
-    "<!doctype html><title>nanocode</title><p>Signed in to the Google AI plan. You can close this tab and return to nanocode.</p>";
+const SIGNED_IN_HTML: &str = "<!doctype html><title>nanocode</title><p>Signed in to the Google AI plan. You can close this tab and return to nanocode.</p>";
 const FAILED_HTML: &str = "<!doctype html><title>nanocode</title><p>The Google AI plan sign-in failed. Return to nanocode for the reason.</p>";
 pub(crate) enum Report {
     Terminal,
@@ -67,7 +67,9 @@ pub(crate) fn login_config(mut config: GoogleConfig) -> GoogleConfig {
     ];
     config.method = Some(if lookup("AGY_LLM_GATEWAY_URL").is_some() {
         AuthMethod::Gateway
-    } else if lookup("GOOGLE_GENAI_USE_VERTEXAI").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes")) {
+    } else if lookup("GOOGLE_GENAI_USE_VERTEXAI")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+    {
         if config.project.is_none() && lookup("GOOGLE_CLOUD_PROJECT").is_none() && key.is_some() {
             AuthMethod::VertexExpress
         } else {
@@ -75,7 +77,10 @@ pub(crate) fn login_config(mut config: GoogleConfig) -> GoogleConfig {
         }
     } else if key.is_some() {
         AuthMethod::ApiKey
-    } else if config.project.is_some() || config.location.is_some() || vertex_env.iter().any(|n| lookup(n).is_some()) {
+    } else if config.project.is_some()
+        || config.location.is_some()
+        || vertex_env.iter().any(|n| lookup(n).is_some())
+    {
         AuthMethod::Vertex
     } else {
         AuthMethod::Antigravity
@@ -87,7 +92,9 @@ pub(crate) async fn login(args: LoginArgs) -> Result<()> {
     match config.method {
         Some(AuthMethod::GoogleAiPlan) => {
             plan_login(&mut Report::Terminal, opens_browser(args.no_browser)).await?;
-            eprintln!("Signed in to the Google AI plan. Run: nanocode -m {DEFAULT_MODEL} --google-auth google-ai-plan");
+            eprintln!(
+                "Signed in to the Google AI plan. Run: nanocode -m {DEFAULT_MODEL} --google-auth google-ai-plan"
+            );
         }
         Some(AuthMethod::Antigravity) => {
             subscription_login(&mut Report::Terminal, opens_browser(args.no_browser)).await?;
@@ -114,7 +121,12 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
     } = args.command;
     let config = g.config();
     let model = model.unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-    if no_browser && !matches!(config.method, Some(AuthMethod::Antigravity | AuthMethod::GoogleAiPlan)) {
+    if no_browser
+        && !matches!(
+            config.method,
+            Some(AuthMethod::Antigravity | AuthMethod::GoogleAiPlan)
+        )
+    {
         return Err("--no-browser requires --google-auth antigravity or google-ai-plan".into());
     }
     if is_check {
@@ -171,12 +183,22 @@ async fn adc_login(gcloud: Option<&Path>, report: &mut Report) -> Result<()> {
     };
     report.say(format!("Running {cmd} ..."));
     if let Report::Notices { events, codes } = report {
-        let codes = codes.take().ok_or("the Google sign-in has no way to take a verification code")?;
+        let codes = codes
+            .take()
+            .ok_or("the Google sign-in has no way to take a verification code")?;
         let events = events.clone();
-        return nanocode_platform::spawn_blocking(move || piped_adc_login(&gcloud, args, &events, codes)).await?;
+        return nanocode_platform::spawn_blocking(move || {
+            piped_adc_login(&gcloud, args, &events, codes)
+        })
+        .await?;
     }
-    let status = nanocode_platform::spawn_blocking(move || Command::new(gcloud).args(args).status()).await??;
-    status.success().then_some(()).ok_or_else(|| format!("{cmd} failed ({status})").into())
+    let status =
+        nanocode_platform::spawn_blocking(move || Command::new(gcloud).args(args).status())
+            .await??;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| format!("{cmd} failed ({status})").into())
 }
 fn piped_adc_login(
     gcloud: &Path,
@@ -190,12 +212,17 @@ fn piped_adc_login(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+    let (Some(mut stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
         return Err(format!("{GCLOUD} started without its pipes").into());
     };
     let read = |pipe: Box<dyn std::io::Read + Send>| {
         let (mut console, mut errors) = (false, Vec::new());
-        for line in std::io::BufReader::new(pipe).lines().map_while(std::result::Result::ok) {
+        for line in std::io::BufReader::new(pipe)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
             let line = line.trim();
             if line.starts_with("Go to the following link") {
                 console = true;
@@ -220,7 +247,10 @@ fn piped_adc_login(
     let (status, errors) = std::thread::scope(move |s| {
         s.spawn(move || {
             while let Some(code) = codes.blocking_recv() {
-                if writeln!(stdin, "{}", code.trim()).and_then(|()| stdin.flush()).is_err() {
+                if writeln!(stdin, "{}", code.trim())
+                    .and_then(|()| stdin.flush())
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -245,12 +275,20 @@ fn piped_adc_login(
     )
     .into())
 }
-async fn credentials(sender: &Arc<dyn nanocode_http::layer::Sender>, gcloud: Option<&Path>, report: &mut Report) -> Result<GoogleAuth> {
+async fn credentials(
+    sender: &Arc<dyn nanocode_http::layer::Sender>,
+    gcloud: Option<&Path>,
+    report: &mut Report,
+) -> Result<GoogleAuth> {
     let found = GoogleAuth::discover(&lookup, Arc::clone(sender)).await;
     let failure = match &found {
         Ok(auth) => match auth.token().await {
             Ok(_) => return Ok(found.unwrap()),
-            Err(e) => format!("the {} credentials from {} could not get a token: {e}", auth.kind().name(), auth.origin()),
+            Err(e) => format!(
+                "the {} credentials from {} could not get a token: {e}",
+                auth.kind().name(),
+                auth.origin()
+            ),
         },
         Err(e) => format!("no Application Default Credentials: {e}"),
     };
@@ -259,11 +297,20 @@ async fn credentials(sender: &Arc<dyn nanocode_http::layer::Sender>, gcloud: Opt
         return Err(failure.into());
     }
     adc_login(gcloud, report).await?;
-    let auth = GoogleAuth::discover(&lookup, Arc::clone(sender)).await.map_err(|e| e.to_string())?;
+    let auth = GoogleAuth::discover(&lookup, Arc::clone(sender))
+        .await
+        .map_err(|e| e.to_string())?;
     auth.token().await.map_err(|e| e.to_string())?;
     Ok(auth)
 }
-async fn remember(store: &Store, auth: &GoogleAuth, project: &str, location: &str, model: &str, report: &Report) {
+async fn remember(
+    store: &Store,
+    auth: &GoogleAuth,
+    project: &str,
+    location: &str,
+    model: &str,
+    report: &Report,
+) {
     let saved = Saved {
         project: project.to_owned(),
         location: location.to_owned(),
@@ -274,7 +321,11 @@ async fn remember(store: &Store, auth: &GoogleAuth, project: &str, location: &st
         Err(e) => report.say(format!("Could not save the choice: {e}")),
     }
 }
-pub(crate) async fn google(config: &GoogleConfig, model: &str, report: &mut Report) -> Result<String> {
+pub(crate) async fn google(
+    config: &GoogleConfig,
+    model: &str,
+    report: &mut Report,
+) -> Result<String> {
     match config.method {
         Some(AuthMethod::Antigravity) => {
             return subscription_login(report, opens_browser(false)).await;
@@ -285,7 +336,11 @@ pub(crate) async fn google(config: &GoogleConfig, model: &str, report: &mut Repo
         }
         _ => {}
     }
-    let gcloud = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(GCLOUD)).find(|c| c.is_file()));
+    let gcloud = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join(GCLOUD))
+            .find(|c| c.is_file())
+    });
     match &gcloud {
         Some(path) => report.say(format!("gcloud: {}", path.display())),
         None => report.say("gcloud: not found on PATH"),
@@ -294,7 +349,11 @@ pub(crate) async fn google(config: &GoogleConfig, model: &str, report: &mut Repo
     let auth = credentials(&sender, gcloud.as_deref(), report).await;
     report.release_codes();
     let auth = auth?;
-    report.say(format!("Credentials: {} from {}", auth.kind().name(), auth.origin()));
+    report.say(format!(
+        "Credentials: {} from {}",
+        auth.kind().name(),
+        auth.origin()
+    ));
     let location = config
         .location
         .clone()
@@ -305,7 +364,10 @@ pub(crate) async fn google(config: &GoogleConfig, model: &str, report: &mut Repo
     let preferred = auth.project_source(config.project.as_deref(), &lookup);
     let mut probed = Vec::new();
     if let Some((project, source)) = &preferred {
-        report.say(format!("Probing {project} (from {}) with {model} in {location} ...", source.name()));
+        report.say(format!(
+            "Probing {project} (from {}) with {model} in {location} ...",
+            source.name()
+        ));
         let probe = projects.probe(project, &location, model).await;
         report.say(format!("  {project}: {}", probe.describe()));
         if probe.is_ready() {
@@ -336,7 +398,11 @@ pub(crate) async fn google(config: &GoogleConfig, model: &str, report: &mut Repo
         remember(&store, &auth, &chosen.id, &location, model, report).await;
         return Ok(chosen.id);
     }
-    let disabled: Vec<String> = probed.iter().filter(|(_, p)| *p == Probe::Disabled).map(|(p, _)| p.id.clone()).collect();
+    let disabled: Vec<String> = probed
+        .iter()
+        .filter(|(_, p)| *p == Probe::Disabled)
+        .map(|(p, _)| p.id.clone())
+        .collect();
     if disabled.is_empty() {
         return Err(format!("No project you can reach has Vertex AI ready, and none only needs {VERTEX_SERVICE} enabled (see the list above: fix billing or permissions in one, or pass --google-project). {API_KEY_HELP}").into());
     }
@@ -347,10 +413,13 @@ pub(crate) async fn google(config: &GoogleConfig, model: &str, report: &mut Repo
     for (i, p) in disabled.iter().enumerate() {
         eprintln!("  {}. {p}", i + 1);
     }
-    let choice = ask(format!("Enable it in which project? [1-{}, Enter to skip]", disabled.len()))
-        .await
-        .and_then(|a| a.parse::<usize>().ok()?.checked_sub(1))
-        .and_then(|i| disabled.get(i).cloned());
+    let choice = ask(format!(
+        "Enable it in which project? [1-{}, Enter to skip]",
+        disabled.len()
+    ))
+    .await
+    .and_then(|a| a.parse::<usize>().ok()?.checked_sub(1))
+    .and_then(|i| disabled.get(i).cloned());
     let Some(project) = choice else {
         return Err(format!("Nothing enabled. Enable it yourself with: gcloud services enable {VERTEX_SERVICE} --project PROJECT, then rerun nanocode setup google. {API_KEY_HELP}").into());
     };
@@ -364,7 +433,9 @@ pub(crate) async fn google(config: &GoogleConfig, model: &str, report: &mut Repo
     }
     eprintln!("Enabling {VERTEX_SERVICE} in {project} ...");
     projects.enable(&project).await?;
-    eprintln!("Enabled. Waiting until 3 calls in a row succeed (Google can take a few minutes) ...");
+    eprintln!(
+        "Enabled. Waiting until 3 calls in a row succeed (Google can take a few minutes) ..."
+    );
     let mut streak = 0;
     for attempt in 0..60 {
         if attempt > 0 {
@@ -374,7 +445,10 @@ pub(crate) async fn google(config: &GoogleConfig, model: &str, report: &mut Repo
             Ok(()) => streak += 1,
             Err(e) => {
                 streak = 0;
-                eprintln!("  not ready yet: {}", e.to_string().lines().next().unwrap_or_default());
+                eprintln!(
+                    "  not ready yet: {}",
+                    e.to_string().lines().next().unwrap_or_default()
+                );
             }
         }
         if streak >= 3 {
@@ -414,10 +488,19 @@ async fn check(config: &GoogleConfig, model: &str) -> Result<()> {
     let client = Client::new(endpoint, sender).with_retry(RetryPolicy::NONE);
     let started = nanocode_platform::now();
     let (op, res) = if matches!(method, AuthMethod::Antigravity | AuthMethod::GoogleAiPlan) {
-        ("generateContent", client.generate(model, GENERATE_BODY).await.map(|_| ()))
+        (
+            "generateContent",
+            client.generate(model, GENERATE_BODY).await.map(|_| ()),
+        )
     } else {
         let path = client.endpoint().model_path(model, "countTokens");
-        ("countTokens", client.json(Method::POST, &path, COUNT_TOKENS_BODY).await.map(|_| ()))
+        (
+            "countTokens",
+            client
+                .json(Method::POST, &path, COUNT_TOKENS_BODY)
+                .await
+                .map(|_| ()),
+        )
     };
     match res {
         Ok(()) => {
@@ -433,7 +516,11 @@ async fn check(config: &GoogleConfig, model: &str) -> Result<()> {
 async fn subscription_login(report: &mut Report, open_browser: bool) -> Result<String> {
     report.say(SUBSCRIPTION_WARNING);
     let login = SubscriptionLogin::new(SUBSCRIPTION_REDIRECT_URI.to_owned())?;
-    report.say(browse_if("Antigravity subscription sign-in", &login.authorization_url()?, open_browser));
+    report.say(browse_if(
+        "Antigravity subscription sign-in",
+        &login.authorization_url()?,
+        open_browser,
+    ));
     let cb: Result<String> = match report {
         Report::Notices { codes, events } => {
             let Some((_, waiting)) = codes.as_mut() else {
@@ -456,7 +543,9 @@ async fn subscription_login(report: &mut Report, open_browser: bool) -> Result<S
     report.release_codes();
     let creds = login.exchange(&cb?, Client::native_sender()?).await?;
     let project = creds.project.clone();
-    SubscriptionStore::locate(None, &lookup)?.save(&creds).await?;
+    SubscriptionStore::locate(None, &lookup)?
+        .save(&creds)
+        .await?;
     report.say("Saved Antigravity subscription credentials separately from Google Cloud Application Default Credentials.");
     Ok(project)
 }
@@ -471,7 +560,11 @@ async fn plan_login(report: &mut Report, open_browser: bool) -> Result<String> {
         .port();
     let origin = format!("http://127.0.0.1:{port}");
     let login = PlanLogin::new(client, format!("{origin}{PLAN_CALLBACK_PATH}"))?;
-    report.say(browse_if("the Google AI plan sign-in", &login.authorization_url()?, open_browser));
+    report.say(browse_if(
+        "the Google AI plan sign-in",
+        &login.authorization_url()?,
+        open_browser,
+    ));
     let timeout = format!("the Google AI plan sign-in timed out; run {PLAN_LOGIN_COMMAND} again");
     let browser = async {
         plan_callback(&listener)
@@ -509,7 +602,16 @@ async fn plan_login(report: &mut Report, open_browser: bool) -> Result<String> {
     let (stream, callback) = received?;
     let res = login.exchange(&callback, Client::native_sender()?).await;
     if let Some(mut stream) = stream {
-        plan_reply(&mut stream, 200, if res.is_ok() { SIGNED_IN_HTML } else { FAILED_HTML }).await;
+        plan_reply(
+            &mut stream,
+            200,
+            if res.is_ok() {
+                SIGNED_IN_HTML
+            } else {
+                FAILED_HTML
+            },
+        )
+        .await;
     }
     let creds = res?;
     PlanStore::locate(None, &lookup)?.save(&creds).await?;

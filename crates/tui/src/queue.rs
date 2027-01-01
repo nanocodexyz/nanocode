@@ -61,7 +61,9 @@ impl Queue {
         Some(removed)
     }
     pub fn drain_kind(&mut self, kind: QueueKind) -> Vec<QueuedPrompt> {
-        let (drained, kept) = std::mem::take(&mut self.items).into_iter().partition(|i| i.kind == kind);
+        let (drained, kept) = std::mem::take(&mut self.items)
+            .into_iter()
+            .partition(|i| i.kind == kind);
         self.items = kept;
         self.clamp_selection();
         drained
@@ -89,18 +91,25 @@ impl Queue {
     }
     pub const fn select_next(&mut self) -> bool {
         let Some(i) = self.selected else { return false };
-        self.selected = if i + 1 < self.items.len() { Some(i + 1) } else { None };
+        self.selected = if i + 1 < self.items.len() {
+            Some(i + 1)
+        } else {
+            None
+        };
         true
     }
     pub const fn clear_selection(&mut self) {
         self.selected = None;
     }
     fn clamp_selection(&mut self) {
-        self.selected = self.selected.and_then(|i| self.items.len().checked_sub(1).map(|m| i.min(m)));
+        self.selected = self
+            .selected
+            .and_then(|i| self.items.len().checked_sub(1).map(|m| i.min(m)));
     }
     #[must_use]
     pub fn lines(&self, width: u16, theme: &Theme) -> Vec<Line<'static>> {
-        let _span = nanocode_trace::info_span!("tui.queue.layout", width, items = self.items.len()).entered();
+        let _span = nanocode_trace::info_span!("tui.queue.layout", width, items = self.items.len())
+            .entered();
         self.items
             .iter()
             .enumerate()
@@ -112,14 +121,22 @@ impl Queue {
                     (QueueKind::FollowUp, _) => ("queued", theme.muted()),
                 };
                 let (mark, st) = if self.selected == Some(i) {
-                    ("› ", Style::default().fg(theme.text()).add_modifier(Modifier::BOLD))
+                    (
+                        "› ",
+                        Style::default()
+                            .fg(theme.text())
+                            .add_modifier(Modifier::BOLD),
+                    )
                 } else {
                     ("↳ ", Style::default().fg(theme.muted()))
                 };
                 let pre = format!("{mark}{label}: ");
                 let avail = usize::from(width).saturating_sub(unicode::width(&pre));
                 let txt = unicode::ellipsize(&sanitize_terminal_text_inline(&item.text), avail);
-                Line::from(vec![Span::styled(pre, Style::default().fg(color)), Span::styled(txt, st)])
+                Line::from(vec![
+                    Span::styled(pre, Style::default().fg(color)),
+                    Span::styled(txt, st),
+                ])
             })
             .collect()
     }

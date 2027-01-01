@@ -21,7 +21,10 @@ impl ExecutionEnvironment {
     }
 
     #[must_use]
-    pub fn dated(timezone: impl Into<Arc<str>>, current_date: impl Fn() -> String + Send + Sync + 'static) -> Self {
+    pub fn dated(
+        timezone: impl Into<Arc<str>>,
+        current_date: impl Fn() -> String + Send + Sync + 'static,
+    ) -> Self {
         Self {
             current_date: Arc::new(current_date),
             timezone: timezone.into(),
@@ -135,14 +138,20 @@ impl ContextSource {
                 return Ok(requested.unwrap_or(".").to_owned());
             }
             let requested = PathBuf::from(requested.unwrap_or("."));
-            let resolved = std::fs::canonicalize(&requested).map_err(|source| crate::NanocodeError::ResolveWorkspace { path: requested, source })?;
+            let resolved = std::fs::canonicalize(&requested).map_err(|source| {
+                crate::NanocodeError::ResolveWorkspace {
+                    path: requested,
+                    source,
+                }
+            })?;
             if !resolved.is_dir() {
                 return Err(crate::NanocodeError::WorkspaceNotDirectory { path: resolved });
             }
-            resolved
-                .into_os_string()
-                .into_string()
-                .map_err(|path| crate::NanocodeError::WorkspaceNotUtf8 { path: PathBuf::from(path) })
+            resolved.into_os_string().into_string().map_err(|path| {
+                crate::NanocodeError::WorkspaceNotUtf8 {
+                    path: PathBuf::from(path),
+                }
+            })
         }
     }
 
@@ -150,11 +159,18 @@ impl ContextSource {
         #[cfg(target_family = "wasm")]
         {
             let _ = workspace;
-            self.execution_environment.as_ref()?.project_instructions.as_deref().map(str::to_owned)
+            self.execution_environment
+                .as_ref()?
+                .project_instructions
+                .as_deref()
+                .map(str::to_owned)
         }
         #[cfg(not(target_family = "wasm"))]
         if let Some(environment) = &self.execution_environment {
-            nanocode_home::combine_instructions(self.global_instructions.as_deref(), environment.project_instructions.as_deref())
+            nanocode_home::combine_instructions(
+                self.global_instructions.as_deref(),
+                environment.project_instructions.as_deref(),
+            )
         } else {
             load_instructions(Path::new(workspace), self.global_instructions.as_deref())
         }

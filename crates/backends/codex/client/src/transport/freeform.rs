@@ -19,7 +19,10 @@ pub(crate) fn grammar_hint(syntax: &str, definition: &str) -> String {
     format!("Input grammar ({syntax}): {definition}")
 }
 
-pub(crate) fn custom_description(description: Option<&str>, format: Option<(&str, &str)>) -> String {
+pub(crate) fn custom_description(
+    description: Option<&str>,
+    format: Option<(&str, &str)>,
+) -> String {
     let mut lines = Vec::with_capacity(3);
     if let Some(d) = description.filter(|d| !d.is_empty()) {
         lines.push(d.to_owned());
@@ -33,11 +36,13 @@ pub(crate) fn custom_description(description: Option<&str>, format: Option<(&str
 
 pub(crate) fn function_item(item: &ResponseItem) -> Option<ResponseItem> {
     match item {
-        ResponseItem::AdditionalTools { id, role, tools } if tools.iter().any(declares_custom) => Some(ResponseItem::AdditionalTools {
-            id: id.clone(),
-            role: *role,
-            tools: tools.iter().map(function_tool).collect(),
-        }),
+        ResponseItem::AdditionalTools { id, role, tools } if tools.iter().any(declares_custom) => {
+            Some(ResponseItem::AdditionalTools {
+                id: id.clone(),
+                role: *role,
+                tools: tools.iter().map(function_tool).collect(),
+            })
+        }
         ResponseItem::CustomToolCall {
             id,
             status,
@@ -60,7 +65,8 @@ pub(crate) fn function_item(item: &ResponseItem) -> Option<ResponseItem> {
             caller: caller.clone(),
             status: *status,
             created_by: created_by.clone(),
-            internal_chat_message_metadata_passthrough: internal_chat_message_metadata_passthrough.clone(),
+            internal_chat_message_metadata_passthrough: internal_chat_message_metadata_passthrough
+                .clone(),
         }),
         ResponseItem::CustomToolCallOutput {
             id,
@@ -78,7 +84,8 @@ pub(crate) fn function_item(item: &ResponseItem) -> Option<ResponseItem> {
             caller: caller.clone(),
             status: *status,
             created_by: created_by.clone(),
-            internal_chat_message_metadata_passthrough: internal_chat_message_metadata_passthrough.clone(),
+            internal_chat_message_metadata_passthrough: internal_chat_message_metadata_passthrough
+                .clone(),
         }),
         _ => None,
     }
@@ -102,14 +109,22 @@ fn function_tool(tool: &ToolDefinition) -> ToolDefinition {
             format,
         } => ToolDefinition::Function {
             name: name.clone(),
-            description: custom_description(Some(description), Some((&format.syntax, &format.definition))).into(),
+            description: custom_description(
+                Some(description),
+                Some((&format.syntax, &format.definition)),
+            )
+            .into(),
             strict: false,
             defer_loading: *defer_loading,
             asynchronous: *asynchronous,
             parameters: input_parameters().into(),
             output_schema: None,
         },
-        ToolDefinition::Namespace { name, description, tools } => ToolDefinition::Namespace {
+        ToolDefinition::Namespace {
+            name,
+            description,
+            tools,
+        } => ToolDefinition::Namespace {
             name: name.clone(),
             description: description.clone(),
             tools: tools.iter().map(function_tool).collect(),
@@ -139,12 +154,20 @@ enum InputScan {
 
 impl FreeformCalls {
     pub(crate) fn new<'a>(items: impl IntoIterator<Item = &'a ResponseItem>) -> Self {
-        fn collect(tools: &mut HashSet<(Option<String>, String)>, namespace: Option<&str>, tool: &ToolDefinition) {
+        fn collect(
+            tools: &mut HashSet<(Option<String>, String)>,
+            namespace: Option<&str>,
+            tool: &ToolDefinition,
+        ) {
             match tool {
                 ToolDefinition::Custom { name, .. } => {
                     tools.insert((namespace.map(str::to_owned), name.to_string()));
                 }
-                ToolDefinition::Namespace { name, tools: children, .. } => {
+                ToolDefinition::Namespace {
+                    name,
+                    tools: children,
+                    ..
+                } => {
                     for child in children {
                         collect(tools, Some(name), child);
                     }
@@ -154,13 +177,19 @@ impl FreeformCalls {
         }
         let mut tools = HashSet::new();
         for item in items {
-            if let ResponseItem::AdditionalTools { tools: declared, .. } = item {
+            if let ResponseItem::AdditionalTools {
+                tools: declared, ..
+            } = item
+            {
                 for tool in declared {
                     collect(&mut tools, None, tool);
                 }
             }
         }
-        Self { tools, calls: Vec::new() }
+        Self {
+            tools,
+            calls: Vec::new(),
+        }
     }
 
     pub(crate) fn rewrite(&mut self, text: &str) -> Option<String> {
@@ -182,7 +211,11 @@ impl FreeformCalls {
                     arguments: String::new(),
                     input: InputScan::Seeking,
                 };
-                let input = call.push(item.get("arguments").and_then(Value::as_str).unwrap_or_default());
+                let input = call.push(
+                    item.get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
                 custom_call(item, input);
                 self.calls.push(call);
             }
@@ -199,7 +232,10 @@ impl FreeformCalls {
                 let delta = call.push(event.get("delta").and_then(Value::as_str)?);
                 let call_id = call.call_id.clone();
                 let obj = event.as_object_mut()?;
-                obj.insert("type".to_owned(), json!("response.custom_tool_call_input.delta"));
+                obj.insert(
+                    "type".to_owned(),
+                    json!("response.custom_tool_call_input.delta"),
+                );
                 obj.insert("call_id".to_owned(), call_id);
                 obj.insert("delta".to_owned(), Value::String(delta));
             }
@@ -208,16 +244,25 @@ impl FreeformCalls {
                 let call_id = call.call_id.clone();
                 let input = final_input(event.get("arguments").and_then(Value::as_str)?)?;
                 let obj = event.as_object_mut()?;
-                obj.insert("type".to_owned(), json!("response.custom_tool_call_input.done"));
+                obj.insert(
+                    "type".to_owned(),
+                    json!("response.custom_tool_call_input.done"),
+                );
                 obj.insert("call_id".to_owned(), call_id);
                 obj.remove("arguments");
                 obj.insert("input".to_owned(), Value::String(input));
             }
             "response.completed" => {
                 let mut changed = false;
-                for item in event.pointer_mut("/response/output").and_then(Value::as_array_mut)? {
+                for item in event
+                    .pointer_mut("/response/output")
+                    .and_then(Value::as_array_mut)?
+                {
                     if self.declared(item)
-                        && let Some(input) = item.get("arguments").and_then(Value::as_str).and_then(final_input)
+                        && let Some(input) = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .and_then(final_input)
                     {
                         custom_call(item, input);
                         changed = true;
@@ -234,19 +279,28 @@ impl FreeformCalls {
 
     fn declared(&self, item: &Value) -> bool {
         item.get("type").and_then(Value::as_str) == Some("function_call")
-            && item.get("name").and_then(Value::as_str).is_some_and(|name| {
-                self.tools
-                    .contains(&(item.get("namespace").and_then(Value::as_str).map(str::to_owned), name.to_owned()))
-            })
+            && item
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| {
+                    self.tools.contains(&(
+                        item.get("namespace")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        name.to_owned(),
+                    ))
+                })
     }
 
     fn streamed(&mut self, event: &Value) -> Option<&mut StreamedCall> {
         let item_id = event.get("item_id").and_then(Value::as_str);
         let output_index = event.get("output_index").and_then(Value::as_u64);
-        self.calls.iter_mut().find(|call| match (item_id, call.item_id.as_deref()) {
-            (Some(item_id), Some(id)) => item_id == id,
-            _ => output_index.is_some() && output_index == call.output_index,
-        })
+        self.calls
+            .iter_mut()
+            .find(|call| match (item_id, call.item_id.as_deref()) {
+                (Some(item_id), Some(id)) => item_id == id,
+                _ => output_index.is_some() && output_index == call.output_index,
+            })
     }
 }
 
@@ -288,7 +342,11 @@ impl StreamedCall {
 
 fn input_start(arguments: &str) -> Option<usize> {
     let key = arguments.find("\"input\"")? + "\"input\"".len();
-    let rest = arguments[key..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let rest = arguments[key..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
     Some(arguments.len() - rest.len())
 }
 
@@ -296,7 +354,11 @@ fn escape(text: &str) -> Option<(String, usize)> {
     let len = match text.as_bytes().get(1)? {
         b'u' => {
             let unit = u16::from_str_radix(text.get(2..6)?, 16).ok()?;
-            if (0xD800..0xDC00).contains(&unit) { 12 } else { 6 }
+            if (0xD800..0xDC00).contains(&unit) {
+                12
+            } else {
+                6
+            }
         }
         _ => 2,
     };
@@ -313,7 +375,8 @@ pub(crate) fn final_input(arguments: &str) -> Option<String> {
         Ok(_) => None,
         Err(_) => {
             let trimmed = arguments.trim_start();
-            (!trimmed.is_empty() && !trimmed.starts_with(['{', '[', '"'])).then(|| arguments.to_owned())
+            (!trimmed.is_empty() && !trimmed.starts_with(['{', '[', '"']))
+                .then(|| arguments.to_owned())
         }
     }
 }

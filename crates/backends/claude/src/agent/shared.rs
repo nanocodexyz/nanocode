@@ -35,8 +35,12 @@ pub(super) fn bridge_shared(tool: Arc<dyn Tool>) -> Result<(ToolDefinition, Hand
                 .with_instruction_revision(inv.instruction_revision);
             let res = tool.execute(ToolInput::Function(raw), ctx).await;
             let out = res.map_err(err)?.into_wire().map_err(err)?;
-            let dec = |v: Option<Box<RawValue>>| v.map(|x| serde_json::from_str(x.get())).transpose();
-            let (meta, structured) = (dec(out.metadata).map_err(err)?, dec(out.structured_result).map_err(err)?);
+            let dec =
+                |v: Option<Box<RawValue>>| v.map(|x| serde_json::from_str(x.get())).transpose();
+            let (meta, structured) = (
+                dec(out.metadata).map_err(err)?,
+                dec(out.structured_result).map_err(err)?,
+            );
             Ok(reply(out.output, out.success, meta, structured))
         })
     });

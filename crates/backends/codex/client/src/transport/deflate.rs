@@ -31,7 +31,9 @@ pub(crate) fn negotiated(headers: &HeaderMap) -> bool {
 pub(crate) fn deflate(message: &[u8]) -> io::Result<Vec<u8>> {
     let mut compressed = miniz::compress_sync_flush(message, LEVEL, Format::Raw);
     if !compressed.ends_with(&MESSAGE_TAIL) {
-        return Err(io::Error::other("deflate sync flush did not end with an empty stored block"));
+        return Err(io::Error::other(
+            "deflate sync flush did not end with an empty stored block",
+        ));
     }
     compressed.truncate(compressed.len() - MESSAGE_TAIL.len());
     Ok(compressed)
@@ -76,7 +78,8 @@ impl<S> InflateStream<S> {
         loop {
             match self.mode {
                 Mode::Handshake => {
-                    let Some(end) = self.input[at..].windows(4).position(|w| w == b"\r\n\r\n") else {
+                    let Some(end) = self.input[at..].windows(4).position(|w| w == b"\r\n\r\n")
+                    else {
                         break;
                     };
                     let header = &self.input[at..at + end + 4];
@@ -88,7 +91,11 @@ impl<S> InflateStream<S> {
                         == Some("101");
                     self.output.extend_from_slice(header);
                     at += header.len();
-                    self.mode = if upgraded { Mode::Frames } else { Mode::Passthrough };
+                    self.mode = if upgraded {
+                        Mode::Frames
+                    } else {
+                        Mode::Passthrough
+                    };
                 }
                 Mode::Passthrough => {
                     self.output.extend_from_slice(&self.input[at..]);
@@ -96,7 +103,9 @@ impl<S> InflateStream<S> {
                     break;
                 }
                 Mode::Frames => {
-                    let Some((fin, rsv1, opcode, masked, length, payload_len)) = parse_frame(&self.input[at..])? else {
+                    let Some((fin, rsv1, opcode, masked, length, payload_len)) =
+                        parse_frame(&self.input[at..])?
+                    else {
                         break;
                     };
                     let frame = at..at + length;
@@ -140,7 +149,8 @@ impl<S> InflateStream<S> {
             }
             Err(_) => {
                 self.output.push(127);
-                self.output.extend_from_slice(&(message.len() as u64).to_be_bytes());
+                self.output
+                    .extend_from_slice(&(message.len() as u64).to_be_bytes());
             }
         }
         self.output.extend_from_slice(&message);
@@ -160,17 +170,25 @@ impl<S> InflateStream<S> {
             let written = message.len();
             let (read, produced) = (self.inflater.total_in(), self.inflater.total_out());
             message.resize(message.capacity(), 0);
-            let status = self.inflater.inflate(&input[offset..], &mut message[written..], InflateFlush::SyncFlush);
-            let produced = usize::try_from(self.inflater.total_out() - produced).map_err(|_| invalid_data("inflated output overflow"))?;
+            let status = self.inflater.inflate(
+                &input[offset..],
+                &mut message[written..],
+                InflateFlush::SyncFlush,
+            );
+            let produced = usize::try_from(self.inflater.total_out() - produced)
+                .map_err(|_| invalid_data("inflated output overflow"))?;
             message.truncate(written + produced);
             let status = status.map_err(|_| invalid_data("deflate decompression error"))?;
-            let consumed = usize::try_from(self.inflater.total_in() - read).map_err(|_| invalid_data("inflated input overflow"))?;
+            let consumed = usize::try_from(self.inflater.total_in() - read)
+                .map_err(|_| invalid_data("inflated input overflow"))?;
             offset += consumed;
             if status == InflateStatus::StreamEnd {
                 self.inflater = raw_inflater();
                 return Ok(message);
             }
-            if offset == input.len() && (message.len() < message.capacity() || message.len() == written) {
+            if offset == input.len()
+                && (message.len() < message.capacity() || message.len() == written)
+            {
                 return Ok(message);
             }
             if consumed == 0 && message.len() == written {
@@ -211,18 +229,30 @@ fn parse_frame(bytes: &[u8]) -> io::Result<Option<(bool, bool, u8, bool, usize, 
     if masked {
         header_len += 4;
     }
-    let payload = usize::try_from(payload).map_err(|_| invalid_data("WebSocket frame is too large"))?;
+    let payload =
+        usize::try_from(payload).map_err(|_| invalid_data("WebSocket frame is too large"))?;
     let length = header_len
         .checked_add(payload)
         .ok_or_else(|| invalid_data("WebSocket frame is too large"))?;
     if bytes.len() < length {
         return Ok(None);
     }
-    Ok(Some((first & 0x80 != 0, first & 0x40 != 0, first & 0x0f, masked, length, payload)))
+    Ok(Some((
+        first & 0x80 != 0,
+        first & 0x40 != 0,
+        first & 0x0f,
+        masked,
+        length,
+        payload,
+    )))
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for InflateStream<S> {
-    fn poll_read(self: Pin<&mut Self>, context: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
             if this.output_start < this.output.len() {
@@ -258,11 +288,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for InflateStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for InflateStream<S> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
     }
 
-    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
     }
 

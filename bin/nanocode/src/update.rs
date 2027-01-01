@@ -43,7 +43,10 @@ pub fn notify(tx: UnboundedSender<AppEvent>) {
         };
         drop(tx.send(AppEvent::Notice(
             NoticeLevel::Warning,
-            format!("nanocode {} is available (this is {VERSION}).{action} Release: {}", u.version, u.page),
+            format!(
+                "nanocode {} is available (this is {VERSION}).{action} Release: {}",
+                u.version, u.page
+            ),
         )));
     });
 }
@@ -58,7 +61,13 @@ pub async fn update() -> Result<()> {
         .await?
         .ok_or("this nanocode was not installed by the nanocode installer; update it the way it was installed")?;
     let script = nanocode_platform::timeout(REQUEST_TIMEOUT, async {
-        client()?.get(&u.installer).send().await?.error_for_status()?.text().await
+        client()?
+            .get(&u.installer)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await
     })
     .await??;
     let mut cmd = std::process::Command::new("sh");
@@ -69,10 +78,13 @@ pub async fn update() -> Result<()> {
         .env("NANOCODE_NO_MODIFY_PATH", "1");
     eprintln!("nanocode: updating {VERSION} to {}", u.version);
     let status = nanocode_platform::spawn_blocking(move || cmd.status()).await??;
-    status
-        .success()
-        .then_some(())
-        .ok_or_else(|| format!("the {VERSION} to {} installer exited with {status}", u.version).into())
+    status.success().then_some(()).ok_or_else(|| {
+        format!(
+            "the {VERSION} to {} installer exited with {status}",
+            u.version
+        )
+        .into()
+    })
 }
 fn install_dir() -> Option<PathBuf> {
     let mut dir = std::env::current_exe().ok()?.canonicalize().ok()?;
@@ -96,9 +108,17 @@ async fn newer() -> Result<Option<Update>> {
         .error_for_status()?
         .json()
         .await?;
-    let version = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
-    let latest = numbers(version).ok_or_else(|| format!("the latest release tag {} is not vX.Y.Z", release.tag_name))?;
-    let current = numbers(VERSION).ok_or(concat!("this build's version ", env!("CARGO_PKG_VERSION"), " is not X.Y.Z"))?;
+    let version = release
+        .tag_name
+        .strip_prefix('v')
+        .unwrap_or(&release.tag_name);
+    let latest = numbers(version)
+        .ok_or_else(|| format!("the latest release tag {} is not vX.Y.Z", release.tag_name))?;
+    let current = numbers(VERSION).ok_or(concat!(
+        "this build's version ",
+        env!("CARGO_PKG_VERSION"),
+        " is not X.Y.Z"
+    ))?;
     if latest <= current {
         return Ok(None);
     }

@@ -8,7 +8,11 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
         "[model]",
         "choose a model, thinking and speed for a new thread · /model tempo/ browses paid models · /default saves the selection",
     ),
-    ("/harness", "[codex|claude]", "run the thread on the Codex or Claude harness"),
+    (
+        "/harness",
+        "[codex|claude]",
+        "run the thread on the Codex or Claude harness",
+    ),
     (
         "/thinking",
         "[none|low|medium|high|xhigh|max|ultra]",
@@ -35,7 +39,11 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
         "open the side pane: a forked side thread that never interrupts the turn; /btw agent|stop #id for its subagents",
     ),
     ("/resume", "", "resume a saved session"),
-    ("/sessions", "", "list this workspace's saved sessions to resume one"),
+    (
+        "/sessions",
+        "",
+        "list this workspace's saved sessions to resume one",
+    ),
     (
         "/login",
         "[codex|claude|google|antigravity|google-ai-plan|vertex|tempo|opencode]",
@@ -57,24 +65,56 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
         "answer an MPP service that asks for an email pass; alone declines",
     ),
     ("/new", "", "start a new session"),
-    ("/reset", "", "start a new session and stop running shell commands"),
-    ("/rename", "[title]", "name this session; alone names it from its latest messages"),
+    (
+        "/reset",
+        "",
+        "start a new session and stop running shell commands",
+    ),
+    (
+        "/rename",
+        "[title]",
+        "name this session; alone names it from its latest messages",
+    ),
     (
         "/fork",
         "",
         "start a new session from before a chosen prompt, with that prompt in the composer",
     ),
-    ("/agents", "[all]", "toggle the tree of active subagents; all lists finished ones too"),
+    (
+        "/agents",
+        "[all]",
+        "toggle the tree of active subagents; all lists finished ones too",
+    ),
     ("/compact", "", "compact the conversation context"),
-    ("/context", "", "token usage for the last turn and the session"),
-    ("/usage", "", "token usage for the last turn and the session"),
+    (
+        "/context",
+        "",
+        "token usage for the last turn and the session",
+    ),
+    (
+        "/usage",
+        "",
+        "token usage for the last turn and the session",
+    ),
     ("/copy", "", "copy the last reply to the clipboard"),
-    ("/mcp", "[list]", "list the MCP servers configured in mcp.json"),
+    (
+        "/mcp",
+        "[list]",
+        "list the MCP servers configured in mcp.json",
+    ),
     ("/theme", "[auto|dark|light]", "choose the theme"),
     ("/skills", "", "insert a skill from this workspace"),
-    ("/image", "[path]", "attach an image file; alone attaches the clipboard image"),
+    (
+        "/image",
+        "[path]",
+        "attach an image file; alone attaches the clipboard image",
+    ),
     ("/img", "[path]", "attach an image file (alias of /image)"),
-    ("/images", "[clear]", "list pending images, or remove them with clear"),
+    (
+        "/images",
+        "[clear]",
+        "list pending images, or remove them with clear",
+    ),
     ("/paste", "", "attach an image from the clipboard"),
     ("/detach", "", "remove pending image attachments"),
     (
@@ -83,7 +123,11 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
         "save the selected harness, model, thinking and tier for new launches; show displays the saved settings",
     ),
     ("/session", "", "show session, model and tool details"),
-    ("/status", "", "show the session id, model, harness, workspace and tools"),
+    (
+        "/status",
+        "",
+        "show the session id, model, harness, workspace and tools",
+    ),
     (
         "/stats",
         "",
@@ -100,7 +144,11 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
         "[on|off]",
         "turn the bell or notification for finished turns on or off; alone toggles it",
     ),
-    ("/id", "", "show the session id and copy it to the clipboard"),
+    (
+        "/id",
+        "",
+        "show the session id and copy it to the clipboard",
+    ),
     (
         "/hands",
         "[list|connect <url>|listen <address>|select [name]|disconnect <name>|stop-listening]",
@@ -112,15 +160,39 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
         "",
         "toggle one line per reasoning step and tool call for this session; failures keep their output",
     ),
-    ("/mouse", "", "toggle mouse capture for native text selection"),
-    ("/vim", "[on|off]", "toggle vim modal editing in the composer"),
-    ("/help", "", "browse every command; type to filter by name, description or section"),
+    (
+        "/mouse",
+        "",
+        "toggle mouse capture for native text selection",
+    ),
+    (
+        "/vim",
+        "[on|off]",
+        "toggle vim modal editing in the composer",
+    ),
+    (
+        "/help",
+        "",
+        "browse every command; type to filter by name, description or section",
+    ),
     ("/keys", "", "show key bindings"),
     ("/clear", "", "start a new session"),
-    ("/collapse", "", "send the side pane's conversation to its thread and close it"),
+    (
+        "/collapse",
+        "",
+        "send the side pane's conversation to its thread and close it",
+    ),
     ("/split", "", "open the side thread in a new terminal pane"),
-    ("/close", "", "close the side pane without touching the thread"),
-    ("/zoom", "", "toggle the focused pane between split and full width"),
+    (
+        "/close",
+        "",
+        "close the side pane without touching the thread",
+    ),
+    (
+        "/zoom",
+        "",
+        "toggle the focused pane between split and full width",
+    ),
     (
         "/agent",
         "[#id|role]",
@@ -230,7 +302,9 @@ impl RunnerCommand {
                 address: m.address("address").expect("address is required"),
                 token: m.text("token"),
             },
-            "select" => RunnerAction::Select { name: m.text("name") },
+            "select" => RunnerAction::Select {
+                name: m.text("name"),
+            },
             "disconnect" => RunnerAction::Disconnect {
                 name: m.text("name").expect("name is required"),
             },
@@ -260,14 +334,27 @@ pub enum Popup {
         about: &'static str,
     },
 }
-fn listed(extra: Option<(&'static str, &'static str)>) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
-    COMMANDS.iter().copied().chain(extra.map(|(cmd, about)| (cmd, "", about)))
+fn listed(
+    extra: Option<(&'static str, &'static str)>,
+) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    COMMANDS
+        .iter()
+        .copied()
+        .chain(extra.map(|(cmd, about)| (cmd, "", about)))
 }
 fn names(command: &'static str) -> impl Iterator<Item = &'static str> {
-    std::iter::once(command).chain(ALIASES.iter().filter(move |(_, t)| *t == command).map(|(a, _)| *a))
+    std::iter::once(command).chain(
+        ALIASES
+            .iter()
+            .filter(move |(_, t)| *t == command)
+            .map(|(a, _)| *a),
+    )
 }
 fn canonical(name: &str) -> &str {
-    ALIASES.iter().find(|(a, _)| *a == name).map_or(name, |(_, cmd)| cmd)
+    ALIASES
+        .iter()
+        .find(|(a, _)| *a == name)
+        .map_or(name, |(_, cmd)| cmd)
 }
 fn ranked<'a, T>(query: &str, items: impl IntoIterator<Item = (Vec<Field<'a>>, T)>) -> Vec<T> {
     let mut ranked: Vec<_> = items
@@ -278,11 +365,21 @@ fn ranked<'a, T>(query: &str, items: impl IntoIterator<Item = (Vec<Field<'a>>, T
     ranked.into_iter().map(|(_, item)| item).collect()
 }
 pub fn needs_argument(text: &str) -> bool {
-    COMMANDS.iter().any(|(c, u, _)| *c == text && !u.is_empty() && !u.starts_with('['))
+    COMMANDS
+        .iter()
+        .any(|(c, u, _)| *c == text && !u.is_empty() && !u.starts_with('['))
 }
 pub fn closest(name: &str, extra: Option<(&'static str, &'static str)>) -> Option<&'static str> {
-    let close = fuzzy::nearest(&format!("/{name}"), listed(extra).flat_map(|(c, _, _)| names(c)))?;
-    Some(listed(extra).map(|(c, _, _)| c).find(|c| *c == canonical(close)).unwrap_or(close))
+    let close = fuzzy::nearest(
+        &format!("/{name}"),
+        listed(extra).flat_map(|(c, _, _)| names(c)),
+    )?;
+    Some(
+        listed(extra)
+            .map(|(c, _, _)| c)
+            .find(|c| *c == canonical(close))
+            .unwrap_or(close),
+    )
 }
 impl App {
     pub(crate) fn command_popup(&self) -> Option<Popup> {
@@ -294,7 +391,9 @@ impl App {
         let Some((name, _)) = text.split_once(' ') else {
             let candidates: Vec<_> = ranked(
                 text,
-                listed(extra).map(|(command, _, about)| (names(command).map(Field::Name).collect(), (command, about))),
+                listed(extra).map(|(command, _, about)| {
+                    (names(command).map(Field::Name).collect(), (command, about))
+                }),
             )
             .into_iter()
             .map(|(command, about)| Candidate {
@@ -308,17 +407,28 @@ impl App {
                 candidates,
             });
         };
-        match self.agent_argument_candidates(text).or_else(|| self.argument_candidates(text, extra)) {
+        match self
+            .agent_argument_candidates(text)
+            .or_else(|| self.argument_candidates(text, extra))
+        {
             Some(candidates) => Some(Popup::Choices {
                 selected: self.chosen(&candidates),
                 candidates,
             }),
             None => listed(extra)
                 .find(|(cmd, usage, _)| *cmd == canonical(name) && !usage.is_empty())
-                .map(|(command, usage, about)| Popup::Usage { command, usage, about }),
+                .map(|(command, usage, about)| Popup::Usage {
+                    command,
+                    usage,
+                    about,
+                }),
         }
     }
-    fn argument_candidates(&self, text: &str, extra: Option<(&'static str, &'static str)>) -> Option<Vec<Candidate>> {
+    fn argument_candidates(
+        &self,
+        text: &str,
+        extra: Option<(&'static str, &'static str)>,
+    ) -> Option<Vec<Candidate>> {
         let (name, partial) = text.split_once(' ')?;
         if partial.contains(' ') {
             return None;
@@ -329,27 +439,39 @@ impl App {
             "/model" => crate::models::completions(&self.host.config.clients, partial),
             "/thinking" | "/effort" => cap
                 .thinking()
-                .map(|t| (t.as_str().to_owned(), if t == self.thinking { "current" } else { "" }.to_owned()))
+                .map(|t| {
+                    (
+                        t.as_str().to_owned(),
+                        if t == self.thinking { "current" } else { "" }.to_owned(),
+                    )
+                })
                 .collect(),
             "/fast" => cap
                 .service_tiers()
-                .map(|t| (t.as_str().to_owned(), if t == self.tier { "current" } else { "" }.to_owned()))
-                .collect(),
-            "/harness" | "/theme" | "/login" | "/provider" | "/agents" | "/hands" | "/default" | "/ultrafast" | "/images" | "/sound"
-            | "/statusline" | "/mcp" | "/vim" => listed(extra)
-                .find(|(c, _, _)| *c == cmd)
-                .map(|(_, usage, _)| {
-                    usage
-                        .trim()
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .split('|')
-                        .filter_map(|alt| alt.split_whitespace().next())
-                        .filter(|w| !w.starts_with(['[', '<', '#']))
-                        .map(|w| (w.to_owned(), String::new()))
-                        .collect()
+                .map(|t| {
+                    (
+                        t.as_str().to_owned(),
+                        if t == self.tier { "current" } else { "" }.to_owned(),
+                    )
                 })
-                .unwrap_or_default(),
+                .collect(),
+            "/harness" | "/theme" | "/login" | "/provider" | "/agents" | "/hands" | "/default"
+            | "/ultrafast" | "/images" | "/sound" | "/statusline" | "/mcp" | "/vim" => {
+                listed(extra)
+                    .find(|(c, _, _)| *c == cmd)
+                    .map(|(_, usage, _)| {
+                        usage
+                            .trim()
+                            .trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .split('|')
+                            .filter_map(|alt| alt.split_whitespace().next())
+                            .filter(|w| !w.starts_with(['[', '<', '#']))
+                            .map(|w| (w.to_owned(), String::new()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
             _ => Vec::new(),
         };
         let candidates = ranked(
@@ -375,7 +497,10 @@ impl App {
         });
     }
     fn chosen(&self, candidates: &[Candidate]) -> Option<usize> {
-        let choice = self.command_choice.as_ref().filter(|c| c.text == self.composer.text())?;
+        let choice = self
+            .command_choice
+            .as_ref()
+            .filter(|c| c.text == self.composer.text())?;
         candidates.iter().position(|c| c.label == choice.label)
     }
 }

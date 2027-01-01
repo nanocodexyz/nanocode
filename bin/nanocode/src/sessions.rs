@@ -20,7 +20,9 @@ impl Drop for SessionPicker {
 }
 impl SessionPicker {
     pub(crate) fn session_id(&self, index: usize) -> Option<&str> {
-        self.sessions.get(index).map(|s| s.record.session_id.as_str())
+        self.sessions
+            .get(index)
+            .map(|s| s.record.session_id.as_str())
     }
     pub(crate) async fn refresh_live(&mut self, picker: &mut Picker) -> bool {
         let Some(lookup) = &mut self.lookup else {
@@ -70,7 +72,10 @@ pub fn title(session: &SessionSummary) -> String {
         .map_or_else(|| "(no prompt yet)".into(), str::to_owned)
 }
 pub fn model(record: &nanocode::durability::SessionRecord) -> String {
-    match (crate::host::Route::of(record.provider.as_deref()), &record.provider) {
+    match (
+        crate::host::Route::of(record.provider.as_deref()),
+        &record.provider,
+    ) {
         (Ok(route), _) => route.label(&record.model),
         (Err(_), Some(provider)) => format!("{provider}/{}", record.model),
         (Err(_), None) => record.model.to_string(),
@@ -95,12 +100,17 @@ pub fn picker(sessions: Vec<SessionSummary>) -> (SessionPicker, Picker) {
     (SessionPicker { sessions, lookup }, picker)
 }
 pub fn replay(transcript: &mut Transcript, history: Vec<TranscriptItem>) {
-    let _span = nanocode_trace::info_span!(target: "nanocode", "nc.session.replay", items = history.len()).entered();
+    let _span =
+        nanocode_trace::info_span!(target: "nanocode", "nc.session.replay", items = history.len())
+            .entered();
     let mut mapper = crate::events::EventMapper::default();
     for item in history {
         match item {
             TranscriptItem::User(text) if text.trim_start().starts_with("<turn_aborted>") => {
-                transcript.push(CellKind::Notice(NoticeLevel::Warning, "turn interrupted".to_owned()));
+                transcript.push(CellKind::Notice(
+                    NoticeLevel::Warning,
+                    "turn interrupted".to_owned(),
+                ));
             }
             TranscriptItem::User(text) => match crate::events::background_notices(&text) {
                 Some(notices) => {
@@ -109,7 +119,9 @@ pub fn replay(transcript: &mut Transcript, history: Vec<TranscriptItem>) {
                     }
                 }
                 None => {
-                    transcript.push(CellKind::User(crate::side::prompt_display(&text).to_owned()));
+                    transcript.push(CellKind::User(
+                        crate::side::prompt_display(&text).to_owned(),
+                    ));
                 }
             },
             TranscriptItem::Assistant(text) => {
@@ -125,9 +137,19 @@ pub fn replay(transcript: &mut Transcript, history: Vec<TranscriptItem>) {
                 arguments,
                 parent_call_id,
             } => {
-                mapper.replay_tool_call(transcript, &call_id, &name, &arguments, parent_call_id.as_deref());
+                mapper.replay_tool_call(
+                    transcript,
+                    &call_id,
+                    &name,
+                    &arguments,
+                    parent_call_id.as_deref(),
+                );
             }
-            TranscriptItem::ToolResult { call_id, output, outcome } => {
+            TranscriptItem::ToolResult {
+                call_id,
+                output,
+                outcome,
+            } => {
                 mapper.replay_tool_result(
                     transcript,
                     &call_id,
@@ -140,5 +162,8 @@ pub fn replay(transcript: &mut Transcript, history: Vec<TranscriptItem>) {
     transcript.finish_running_tools(ToolStatus::Completed);
 }
 pub const fn user_facing(origin: nanocode::Origin) -> bool {
-    matches!(origin, nanocode::Origin::Root | nanocode::Origin::Fork | nanocode::Origin::Branch)
+    matches!(
+        origin,
+        nanocode::Origin::Root | nanocode::Origin::Fork | nanocode::Origin::Branch
+    )
 }

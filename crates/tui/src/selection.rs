@@ -13,12 +13,17 @@ pub(crate) struct Selection {
 }
 impl Selection {
     pub(crate) fn begin(regions: &[Rect], anchor: Position, screen: Buffer) -> Option<Self> {
-        regions.iter().rev().copied().find(|r| r.contains(anchor)).map(|region| Self {
-            region,
-            anchor,
-            pointer: None,
-            screen,
-        })
+        regions
+            .iter()
+            .rev()
+            .copied()
+            .find(|r| r.contains(anchor))
+            .map(|region| Self {
+                region,
+                anchor,
+                pointer: None,
+                screen,
+            })
     }
     pub(crate) fn extend(&mut self, pointer: Position) -> bool {
         let previous = self.head();
@@ -83,7 +88,13 @@ impl Selection {
             } else {
                 (head, anchor)
             };
-            (s.y..=e.y).map(move |y| (y, if y == s.y { s.x } else { r.left() }, if y == e.y { e.x } else { r.right() - 1 }))
+            (s.y..=e.y).map(move |y| {
+                (
+                    y,
+                    if y == s.y { s.x } else { r.left() },
+                    if y == e.y { e.x } else { r.right() - 1 },
+                )
+            })
         })
     }
 }

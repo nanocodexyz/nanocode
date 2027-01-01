@@ -121,7 +121,13 @@ pub async fn run(args: &SessionArgs, count: u64, piped: Option<String>) -> Resul
     for (index, label) in labels.iter().enumerate() {
         let (sender, run) = (
             sender.clone(),
-            attempt(root.clone(), root.join(label), label.clone(), deadline, stopping.clone()),
+            attempt(
+                root.clone(),
+                root.join(label),
+                label.clone(),
+                deadline,
+                stopping.clone(),
+            ),
         );
         nanocode_platform::spawn_task(async move { drop(sender.send((index, run.await))) });
     }
@@ -131,7 +137,11 @@ pub async fn run(args: &SessionArgs, count: u64, piped: Option<String>) -> Resul
     while let Some((index, done)) = arrivals.next().await {
         let done = done?;
         let label = &labels[index];
-        eprintln!("nanocode: attempt {label} {} after {:.1?}", done.exit.describe(), done.elapsed);
+        eprintln!(
+            "nanocode: attempt {label} {} after {:.1?}",
+            done.exit.describe(),
+            done.elapsed
+        );
         if pick == AttemptPickArg::SelfCheck && passed.is_none() {
             match last_tagged(&done.answer, "check:") {
                 Some(command) => {
@@ -145,7 +155,8 @@ pub async fn run(args: &SessionArgs, count: u64, piped: Option<String>) -> Resul
                         exit.describe(),
                         elapsed
                     );
-                    if exit.succeeded() && found.is_some_and(|c| c.total > 0 && c.passed == c.total) {
+                    if exit.succeeded() && found.is_some_and(|c| c.total > 0 && c.passed == c.total)
+                    {
                         passed = Some(index);
                         drop(stop_tx.send(Some(label.clone())));
                     }
@@ -159,8 +170,14 @@ pub async fn run(args: &SessionArgs, count: u64, piped: Option<String>) -> Resul
         .into_iter()
         .map(|done| done.ok_or("an attempt ended without reporting how it finished"))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    eprintln!("nanocode: {count} attempts finished in {:.1?}", started.elapsed());
-    let kept = format!("nothing was applied; the attempts stay in {}", root.display());
+    eprintln!(
+        "nanocode: {count} attempts finished in {:.1?}",
+        started.elapsed()
+    );
+    let kept = format!(
+        "nothing was applied; the attempts stay in {}",
+        root.display()
+    );
     let chosen = match pick {
         AttemptPickArg::Verifier => {
             let answers: Vec<String> = finished.iter().map(|d| d.answer.clone()).collect();
@@ -179,13 +196,28 @@ pub async fn run(args: &SessionArgs, count: u64, piped: Option<String>) -> Resul
                     );
                     chosen
                 }
-                None => verify(&original, &root, &labels, &finished, piped.as_deref(), deadline, &kept).await?,
+                None => {
+                    verify(
+                        &original,
+                        &root,
+                        &labels,
+                        &finished,
+                        piped.as_deref(),
+                        deadline,
+                        &kept,
+                    )
+                    .await?
+                }
             }
         }
         AttemptPickArg::SelfCheck => {
-            let index = passed.ok_or_else(|| format!("no attempt's check command passed every check it counted; {kept}"))?;
+            let index = passed.ok_or_else(|| {
+                format!("no attempt's check command passed every check it counted; {kept}")
+            })?;
             let chosen = u64::try_from(index + 1)?;
-            eprintln!("nanocode: self-check picked attempt {chosen}, whose check command passed every check it counted");
+            eprintln!(
+                "nanocode: self-check picked attempt {chosen}, whose check command passed every check it counted"
+            );
             chosen
         }
     };
@@ -253,15 +285,34 @@ async fn verify(
     })
     .await?;
     let (_stop, stopping) = watch::channel(None);
-    let verdict = attempt(root.to_owned(), root.to_owned(), "verifier".to_owned(), deadline, stopping).await?;
+    let verdict = attempt(
+        root.to_owned(),
+        root.to_owned(),
+        "verifier".to_owned(),
+        deadline,
+        stopping,
+    )
+    .await?;
     if !verdict.exit.succeeded() {
-        return Err(format!("the verifier {} ({}/verifier.err); {kept}", verdict.exit.describe(), root.display()).into());
+        return Err(format!(
+            "the verifier {} ({}/verifier.err); {kept}",
+            verdict.exit.describe(),
+            root.display()
+        )
+        .into());
     }
     let chosen = last_tagged(&verdict.answer, "chosen:")
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|n| (1..=count).contains(n))
-        .ok_or_else(|| format!("the verifier's reply ends with no chosen attempt between 1 and {count}; {kept}"))?;
-    eprintln!("nanocode: the verifier chose attempt {chosen} after {:.1?}", verdict.elapsed);
+        .ok_or_else(|| {
+            format!(
+                "the verifier's reply ends with no chosen attempt between 1 and {count}; {kept}"
+            )
+        })?;
+    eprintln!(
+        "nanocode: the verifier chose attempt {chosen} after {:.1?}",
+        verdict.elapsed
+    );
     Ok(u64::try_from(chosen)?)
 }
 fn outputs(root: &Path, answers: &[String]) -> io::Result<Vec<Option<Output>>> {
@@ -279,7 +330,11 @@ fn outputs(root: &Path, answers: &[String]) -> io::Result<Vec<Option<Output>>> {
             .written
             .iter()
             .chain(&first.removed)
-            .filter(|path| changed.iter().all(|(_, _, f)| f.written.contains(path) || f.removed.contains(path)))
+            .filter(|path| {
+                changed
+                    .iter()
+                    .all(|(_, _, f)| f.written.contains(path) || f.removed.contains(path))
+            })
             .cloned()
             .collect()
     });
@@ -346,7 +401,10 @@ fn counts(output: &str) -> Option<Counts> {
         {
             return (passed <= total).then_some(Counts { passed, total });
         }
-        let words: Vec<&str> = line.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let words: Vec<&str> = line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
         let (mut passed, mut failed, mut found) = (0u64, 0u64, false);
         for pair in words.windows(2) {
             let Ok(number) = pair[0].parse::<u64>() else {
@@ -365,7 +423,11 @@ fn counts(output: &str) -> Option<Counts> {
         })
     })
 }
-async fn run_child(mut command: Command, deadline: Option<Duration>, stopping: watch::Receiver<Option<String>>) -> Result<(Exit, Duration)> {
+async fn run_child(
+    mut command: Command,
+    deadline: Option<Duration>,
+    stopping: watch::Receiver<Option<String>>,
+) -> Result<(Exit, Duration)> {
     let started = Instant::now();
     let mut child = command.spawn()?;
     let exit = nanocode_sync::select! {
@@ -377,7 +439,12 @@ async fn run_child(mut command: Command, deadline: Option<Duration>, stopping: w
     };
     Ok((exit, started.elapsed()))
 }
-async fn check(root: &Path, label: &str, command: &str, deadline: Option<Duration>) -> Result<(Exit, Duration, Option<Counts>)> {
+async fn check(
+    root: &Path,
+    label: &str,
+    command: &str,
+    deadline: Option<Duration>,
+) -> Result<(Exit, Duration, Option<Counts>)> {
     let output = root.join(format!("{label}.check"));
     let (stdout, stderr) = blocking({
         let output = output.clone();
@@ -410,13 +477,27 @@ fn forwarded() -> Vec<OsString> {
     let mut kept = Vec::new();
     while let Some(argument) = given.next() {
         let text = argument.to_string_lossy();
-        if ["--attempts", "--attempt-timeout", "--attempt-pick", "--cd", "-C"].contains(&text.as_ref()) {
+        if [
+            "--attempts",
+            "--attempt-timeout",
+            "--attempt-pick",
+            "--cd",
+            "-C",
+        ]
+        .contains(&text.as_ref())
+        {
             given.next();
             continue;
         }
-        if ["--attempts=", "--attempt-timeout=", "--attempt-pick=", "--cd=", "-C"]
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
+        if [
+            "--attempts=",
+            "--attempt-timeout=",
+            "--attempt-pick=",
+            "--cd=",
+            "-C",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
         {
             continue;
         }
@@ -424,7 +505,9 @@ fn forwarded() -> Vec<OsString> {
     }
     kept
 }
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> Result<T> {
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T> {
     Ok(nanocode_platform::spawn_blocking(work).await??)
 }
 async fn attempt(
@@ -460,7 +543,11 @@ async fn attempt(
         .stderr(stderr);
     let (exit, elapsed) = run_child(cmd, deadline, stopping).await?;
     let answer = blocking(move || fs::read_to_string(output)).await?;
-    Ok(Finished { answer, elapsed, exit })
+    Ok(Finished {
+        answer,
+        elapsed,
+        exit,
+    })
 }
 #[cfg(target_os = "linux")]
 fn is_esrch(error: &io::Error) -> bool {
@@ -478,9 +565,14 @@ async fn stop(child: &mut Child) -> Result<()> {
     if let Some(id) = child.id() {
         let id = i32::try_from(id)?;
         for process in blocking(move || stopped_tree(id)).await? {
-            if let Err(error) = nanocode_platform::unix::signal_group(process, nanocode_sys::libc::SIGKILL) {
+            if let Err(error) =
+                nanocode_platform::unix::signal_group(process, nanocode_sys::libc::SIGKILL)
+            {
                 if is_esrch(&error) {
-                    ignore_esrch(nanocode_platform::unix::signal_process(process, nanocode_sys::libc::SIGKILL))?;
+                    ignore_esrch(nanocode_platform::unix::signal_process(
+                        process,
+                        nanocode_sys::libc::SIGKILL,
+                    ))?;
                 } else {
                     return Err(error.into());
                 }
@@ -510,7 +602,10 @@ fn stopped_tree(id: i32) -> io::Result<Vec<i32>> {
             return Ok(found);
         }
         for process in spawned {
-            ignore_esrch(nanocode_platform::unix::signal_process(process, nanocode_sys::libc::SIGSTOP))?;
+            ignore_esrch(nanocode_platform::unix::signal_process(
+                process,
+                nanocode_sys::libc::SIGSTOP,
+            ))?;
             found.push(process);
         }
     }
@@ -607,11 +702,17 @@ fn entries(root: &Path) -> io::Result<Entries> {
     Ok(found)
 }
 fn changes(from_root: &Path, from: &Entries, to_root: &Path, to: &Entries) -> io::Result<Changes> {
-    let removed = from.keys().filter(|p| !to.contains_key(*p)).cloned().collect();
+    let removed = from
+        .keys()
+        .filter(|p| !to.contains_key(*p))
+        .cloned()
+        .collect();
     let mut written = Vec::new();
     for (path, entry) in to {
         let same = match (from.get(path), entry) {
-            (Some(old), Entry::File(..)) if old == entry => fs::read(from_root.join(path))? == fs::read(to_root.join(path))?,
+            (Some(old), Entry::File(..)) if old == entry => {
+                fs::read(from_root.join(path))? == fs::read(to_root.join(path))?
+            }
             (Some(old), _) => old == entry,
             (None, _) => false,
         };
@@ -634,7 +735,13 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     }
     fs::set_permissions(to, fs::metadata(from)?.permissions())
 }
-fn apply(winner_root: &Path, winner: &Entries, original_root: &Path, before: &Entries, changes: &Changes) -> io::Result<()> {
+fn apply(
+    winner_root: &Path,
+    winner: &Entries,
+    original_root: &Path,
+    before: &Entries,
+    changes: &Changes,
+) -> io::Result<()> {
     let mut gone: Vec<&PathBuf> = Vec::new();
     for path in &changes.removed {
         if gone.iter().any(|removed| path.starts_with(removed)) {

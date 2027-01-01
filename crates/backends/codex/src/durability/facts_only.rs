@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use nanocode_agent_core::{NanocodeError, Result as AgentResult, SteerReceiptStatus, backend::ChildJournal};
+use nanocode_agent_core::{
+    NanocodeError, Result as AgentResult, SteerReceiptStatus, backend::ChildJournal,
+};
 use nanocode_durability::{
     DurableOwner, DurableSession, EncodedPayload, Error, SharedStore, StepRecovery, agent_error,
     facts::{COMPLETION_REQUEST_PREFIX, Fact, FactLog, Input, InputKind, MOVED, PENDING_AFTER},
@@ -16,7 +18,10 @@ use crate::{
         responses::ResponseHistory,
         tower::{CodeCall, qualified_tool_name},
     },
-    execution::{ExecutionAdmission, ExecutionContinuation, ExecutionPolicy, ExecutionStepAdmission, InitialSettings},
+    execution::{
+        ExecutionAdmission, ExecutionContinuation, ExecutionPolicy, ExecutionStepAdmission,
+        InitialSettings,
+    },
     session::SessionSnapshot,
     sim::{Mutation, mutated},
 };
@@ -74,12 +79,23 @@ pub(super) fn unset() -> AgentResult<EncodedPayload> {
 }
 
 fn steer_kind(id: String) -> InputKind {
-    InputKind::Steer { message_id: Some(id) }
+    InputKind::Steer {
+        message_id: Some(id),
+    }
 }
 
-fn pick_str<'a>(m: Mutation, primary: Option<&'a str>, fallback: Option<&'a str>, default: &'a str) -> &'a str {
+fn pick_str<'a>(
+    m: Mutation,
+    primary: Option<&'a str>,
+    fallback: Option<&'a str>,
+    default: &'a str,
+) -> &'a str {
     (!mutated(m))
-        .then(|| primary.filter(|v| !v.is_empty()).or_else(|| fallback.filter(|v| !v.is_empty())))
+        .then(|| {
+            primary
+                .filter(|v| !v.is_empty())
+                .or_else(|| fallback.filter(|v| !v.is_empty()))
+        })
         .flatten()
         .unwrap_or(default)
 }
@@ -90,7 +106,10 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Resumed> {
         return Ok(Resumed::default());
     }
     let open = fold.open_turn().map(str::to_owned);
-    let (history, continuation, round) = match fold.open_round().filter(|_| open.is_some() && !mutated(Mutation::FactsRoundUnreplayed)) {
+    let (history, continuation, round) = match fold
+        .open_round()
+        .filter(|_| open.is_some() && !mutated(Mutation::FactsRoundUnreplayed))
+    {
         Some(r) => {
             let model = serde_json::json!({
                 "response": {
@@ -100,7 +119,11 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Resumed> {
                 "attempt": 0, "connection_generation": 0, "server_reasoning_included": false, "duration_ns": 0,
             })
             .to_string();
-            (r.history, r.continuation, Some((model, r.steps.into_iter().collect())))
+            (
+                r.history,
+                r.continuation,
+                Some((model, r.steps.into_iter().collect())),
+            )
         }
         None => (history, fold.continuation(), None),
     };
@@ -133,9 +156,16 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Resumed> {
             let t = rendered?;
             let raw_model = t.model();
             let parsed_model = crate::client::Model::known(raw_model)
-                .or_else(|| raw_model.rsplit_once('/').and_then(|(_, s)| crate::client::Model::known(s)))
+                .or_else(|| {
+                    raw_model
+                        .rsplit_once('/')
+                        .and_then(|(_, s)| crate::client::Model::known(s))
+                })
                 .or_else(|| raw_model.parse::<crate::client::Model>().ok())?;
-            let thinking = t.reasoning_effort().parse::<crate::client::Thinking>().ok()?;
+            let thinking = t
+                .reasoning_effort()
+                .parse::<crate::client::Thinking>()
+                .ok()?;
             let service_tier = match t.service_tier() {
                 Some("priority") => match fold.settings().map(|s| s.service_tier) {
                     Some(tier @ (ServiceTier::Fast | ServiceTier::Priority)) => tier,
@@ -167,17 +197,24 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Resumed> {
                 fold.client_authored().clone(),
                 fold.settings(),
                 fold.reasoning().cloned().unwrap_or_default(),
-                fold.context_tokens().filter(|_| !mutated(Mutation::FactsUsageUnrestored)),
+                fold.context_tokens()
+                    .filter(|_| !mutated(Mutation::FactsUsageUnrestored)),
             )
             .continuing(continuation.filter(|_| !mutated(Mutation::ContinuationUnrestored)))
             .with_continuation_policy(continuation_policy)
-            .with_force_compaction(fold.force_compaction() && !mutated(Mutation::FactsOverflowUnrestored)),
+            .with_force_compaction(
+                fold.force_compaction() && !mutated(Mutation::FactsOverflowUnrestored),
+            ),
         ),
-        settings: fold.settings().filter(|_| !mutated(Mutation::SettingsUnrestored)),
+        settings: fold
+            .settings()
+            .filter(|_| !mutated(Mutation::SettingsUnrestored)),
         prompt_cache_retention: rendered.and_then(|t| t.prompt_cache_retention()),
         prompt_cache_ttl: rendered.and_then(|t| t.prompt_cache_ttl()),
         open,
-        logical_turn: fold.logical_turn().map_or((0, None), |(t, o)| (t, o.map(str::to_owned))),
+        logical_turn: fold
+            .logical_turn()
+            .map_or((0, None), |(t, o)| (t, o.map(str::to_owned))),
         round,
         steers: fold.pending_steers(),
     })
@@ -236,17 +273,29 @@ pub(crate) async fn open_child(
     let state = DurableSession::open_shared_described(store, child, None, record)
         .await
         .map_err(agent_error)?;
-    let log = state.facts().ok_or_else(|| invalid("spawned a child on a store that keeps no facts"))?;
+    let log = state
+        .facts()
+        .ok_or_else(|| invalid("spawned a child on a store that keeps no facts"))?;
     Ok((
         opened(&state, log, explicit_prompt_cache_key, initial_facts).await?,
         state.child_journal(),
     ))
 }
 
-pub(super) async fn keep_only_facts<F>(mut builder: CodexBuilder<F>, state: &DurableSession, log: Arc<dyn FactLog>) -> AgentResult<CodexBuilder<F>> {
+pub(super) async fn keep_only_facts<F>(
+    mut builder: CodexBuilder<F>,
+    state: &DurableSession,
+    log: Arc<dyn FactLog>,
+) -> AgentResult<CodexBuilder<F>> {
     let state_id = state.state_id().to_owned();
     let key = builder.explicit_prompt_cache_key().map(str::to_owned);
-    builder = with_default_session_id(builder.child_journal(state.child_journal()).inlined_images(), &state_id).default_prompt_cache_key(state_id);
+    builder = with_default_session_id(
+        builder
+            .child_journal(state.child_journal())
+            .inlined_images(),
+        &state_id,
+    )
+    .default_prompt_cache_key(state_id);
     let opened = opened(state, log, key, InitialFacts::Template).await?;
     if !builder.prompt_cache_retention_explicit
         && let Some(r) = opened.prompt_cache_retention
@@ -269,29 +318,51 @@ pub(super) async fn keep_only_facts<F>(mut builder: CodexBuilder<F>, state: &Dur
 
 impl FactsExecution {
     pub(super) fn facts(&self) -> &CodexFacts {
-        self.journal.facts.as_ref().expect("facts-only policy holds facts")
+        self.journal
+            .facts
+            .as_ref()
+            .expect("facts-only policy holds facts")
     }
 
-    pub(super) async fn commit_initial(&self, snapshot: Option<SessionSnapshot>, settings: InitialSettings) -> AgentResult<()> {
+    pub(super) async fn commit_initial(
+        &self,
+        snapshot: Option<SessionSnapshot>,
+        settings: InitialSettings,
+    ) -> AgentResult<()> {
         let facts = self.facts();
         if facts.read(|fold| fold.template().is_some()).await? {
             return Ok(());
         }
-        if matches!(self.initial_facts, InitialFacts::InheritedHistory) && !mutated(Mutation::FactsForkSeedSkipped) {
-            return facts.seed_fork(snapshot.ok_or_else(|| invalid("forked without a checkpoint"))?).await;
+        if matches!(self.initial_facts, InitialFacts::InheritedHistory)
+            && !mutated(Mutation::FactsForkSeedSkipped)
+        {
+            return facts
+                .seed_fork(snapshot.ok_or_else(|| invalid("forked without a checkpoint"))?)
+                .await;
         }
         let mut tpl = serde_json::Map::new();
         tpl.insert("model".into(), Value::from(settings.model.as_str()));
-        tpl.insert("service_tier".into(), Value::from(settings.service_tier.as_str()));
+        tpl.insert(
+            "service_tier".into(),
+            Value::from(settings.service_tier.as_str()),
+        );
         if let Some(key) = self.explicit_prompt_cache_key.as_deref() {
             tpl.insert("prompt_cache_key".into(), Value::from(key));
         }
         let decision = CodexDecision::Template {
-            request: serde_json::value::to_raw_value(&tpl).map_err(|e| invalid(&format!("holds a request template that does not encode: {e}")))?,
+            request: serde_json::value::to_raw_value(&tpl).map_err(|e| {
+                invalid(&format!(
+                    "holds a request template that does not encode: {e}"
+                ))
+            })?,
             tool_output_tokens: crate::model::run::spawned_tool_output_tokens(settings.model),
         };
         facts
-            .commit(crate::model::run::facts::decided_by(true, &self.journal.state_id, decision)?)
+            .commit(crate::model::run::facts::decided_by(
+                true,
+                &self.journal.state_id,
+                decision,
+            )?)
             .await
             .map(drop)
     }
@@ -329,7 +400,8 @@ impl FactsExecution {
     }
 
     fn resumes(&self, op: &str) -> bool {
-        !mutated(Mutation::FactsResumeExecutes) && self.open.load_full().is_some_and(|open| *open == op)
+        !mutated(Mutation::FactsResumeExecutes)
+            && self.open.load_full().is_some_and(|open| *open == op)
     }
 
     pub(super) fn continuation(&self, op: &str) -> Option<ExecutionContinuation> {
@@ -343,7 +415,13 @@ impl FactsExecution {
         })
     }
 
-    pub(super) async fn begin_step(&self, op: String, step: String, kind: String, json: String) -> AgentResult<ExecutionStepAdmission> {
+    pub(super) async fn begin_step(
+        &self,
+        op: String,
+        step: String,
+        kind: String,
+        json: String,
+    ) -> AgentResult<ExecutionStepAdmission> {
         match kind.as_str() {
             "model_call" => {
                 let admission = match self.facts().take_replay() {
@@ -354,11 +432,20 @@ impl FactsExecution {
                     }
                 };
                 let o = &self.journal.owner;
-                o.admit_step(op.clone(), Vec::new(), step.clone(), kind, unset()?, StepRecovery::Rerun)
-                    .await
-                    .map_err(agent_error)?;
+                o.admit_step(
+                    op.clone(),
+                    Vec::new(),
+                    step.clone(),
+                    kind,
+                    unset()?,
+                    StepRecovery::Rerun,
+                )
+                .await
+                .map_err(agent_error)?;
                 if matches!(admission, ExecutionStepAdmission::Replay(_)) {
-                    o.complete_step(op, step, &Value::Null).await.map_err(agent_error)?;
+                    o.complete_step(op, step, &Value::Null)
+                        .await
+                        .map_err(agent_error)?;
                 }
                 Ok(admission)
             }
@@ -371,7 +458,8 @@ impl FactsExecution {
         let Some(round) = self.round.load_full() else {
             return Ok(ExecutionStepAdmission::Execute);
         };
-        let call: CodeCall = serde_json::from_str(json).map_err(|e| invalid(&format!("began a tool step it cannot read: {e}")))?;
+        let call: CodeCall = serde_json::from_str(json)
+            .map_err(|e| invalid(&format!("began a tool step it cannot read: {e}")))?;
         Ok(match round.get(&call.call_id) {
             Some(RoundStep::Settled { items, success }) => ExecutionStepAdmission::Replay(
                 serde_json::json!({
@@ -384,12 +472,15 @@ impl FactsExecution {
             ),
             Some(RoundStep::Intended)
                 if self.facts().reconciles()
-                    && !(call.namespace.is_none() && nanocode_gates::cells::replayed(&call.name))
+                    && !(call.namespace.is_none()
+                        && nanocode_gates::cells::replayed(&call.name))
                     && !mutated(Mutation::UndispatchedUnknown) =>
             {
                 ExecutionStepAdmission::Execute
             }
-            Some(RoundStep::Intended) if !mutated(Mutation::FactsRedispatches) => ExecutionStepAdmission::Interrupted,
+            Some(RoundStep::Intended) if !mutated(Mutation::FactsRedispatches) => {
+                ExecutionStepAdmission::Interrupted
+            }
             _ => ExecutionStepAdmission::Execute,
         })
     }
@@ -425,10 +516,19 @@ async fn held_steer(facts: &CodexFacts, id: &str) -> AgentResult<Option<Held>> {
     if folded.is_some() {
         return Ok(folded);
     }
-    Ok(facts.holds(steer_kind(id.to_owned())).await?.then_some(Held::Seen))
+    Ok(facts
+        .holds(steer_kind(id.to_owned()))
+        .await?
+        .then_some(Held::Seen))
 }
 
-async fn commit_steer_fact(facts: &CodexFacts, turn: String, id: String, json: String, after: Option<u32>) -> AgentResult<()> {
+async fn commit_steer_fact(
+    facts: &CodexFacts,
+    turn: String,
+    id: String,
+    json: String,
+    after: Option<u32>,
+) -> AgentResult<()> {
     let meta = match after {
         Some(a) => serde_json::json!({ PENDING_AFTER: a, MOVED: true }).to_string(),
         None => Value::Null.to_string(),
@@ -449,16 +549,29 @@ async fn commit_steer_fact(facts: &CodexFacts, turn: String, id: String, json: S
 }
 
 const fn unheld(status: SteerReceiptStatus) -> bool {
-    matches!(status, SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown)
+    matches!(
+        status,
+        SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown
+    )
 }
 
-pub(super) async fn steer_receipt(owner: &DurableOwner, facts: &CodexFacts, id: String, json: String) -> AgentResult<SteerReceiptStatus> {
-    let journal = owner.steer_receipt(id.clone(), &raw(json.clone())?).await.map_err(agent_error)?;
+pub(super) async fn steer_receipt(
+    owner: &DurableOwner,
+    facts: &CodexFacts,
+    id: String,
+    json: String,
+) -> AgentResult<SteerReceiptStatus> {
+    let journal = owner
+        .steer_receipt(id.clone(), &raw(json.clone())?)
+        .await
+        .map_err(agent_error)?;
     if !unheld(journal) {
         return Ok(journal);
     }
     Ok(match held_steer(facts, &id).await? {
-        Some(Held::Placed(h) | Held::Unplaced(h)) if same_steer(&h, &json) => SteerReceiptStatus::Accepted,
+        Some(Held::Placed(h) | Held::Unplaced(h)) if same_steer(&h, &json) => {
+            SteerReceiptStatus::Accepted
+        }
         Some(Held::Seen) => SteerReceiptStatus::Accepted,
         Some(_) => SteerReceiptStatus::Different,
         None => SteerReceiptStatus::Absent,
@@ -484,7 +597,10 @@ pub(super) async fn carry_steers(
             _ => {}
         }
         let input = raw(json)?;
-        let journal = owner.steer_receipt(id.clone(), &input).await.map_err(agent_error)?;
+        let journal = owner
+            .steer_receipt(id.clone(), &input)
+            .await
+            .map_err(agent_error)?;
         let slot = if !unheld(journal) {
             owner
                 .carry_steers(op.clone(), &[(id, input.clone(), input)])
@@ -493,22 +609,35 @@ pub(super) async fn carry_steers(
                 .pop()
                 .flatten()
         } else {
-            owner.accept_steer_at(op.clone(), 0, &input, Some(id)).await.map_err(agent_error)?
+            owner
+                .accept_steer_at(op.clone(), 0, &input, Some(id))
+                .await
+                .map_err(agent_error)?
         };
         carried.push(slot);
     }
     Ok(carried)
 }
 
-pub(super) async fn bind_steer(owner: &DurableOwner, facts: &CodexFacts, op: String, idx: u32, call_idx: u32) -> AgentResult<()> {
+pub(super) async fn bind_steer(
+    owner: &DurableOwner,
+    facts: &CodexFacts,
+    op: String,
+    idx: u32,
+    call_idx: u32,
+) -> AgentResult<()> {
     let steer = owner
         .retained_steers(op.clone())
         .await
         .map_err(agent_error)?
         .into_iter()
         .find(|s| s.index == idx);
-    owner.bind_steer(op.clone(), idx, call_idx).await.map_err(agent_error)?;
-    let Some((id, input)) = steer.and_then(|s| s.state.message_id.map(|id| (id, s.state.input))) else {
+    owner
+        .bind_steer(op.clone(), idx, call_idx)
+        .await
+        .map_err(agent_error)?;
+    let Some((id, input)) = steer.and_then(|s| s.state.message_id.map(|id| (id, s.state.input)))
+    else {
         return Ok(());
     };
     let bound = if !facts.reconciles() || id.starts_with(COMPLETION_REQUEST_PREFIX) {
@@ -519,10 +648,23 @@ pub(super) async fn bind_steer(owner: &DurableOwner, facts: &CodexFacts, op: Str
     if mutated(Mutation::FactsSteerUnwritten) || bound {
         return Ok(());
     }
-    commit_steer_fact(facts, op, id, input.json().map_err(agent_error)?.to_owned(), None).await
+    commit_steer_fact(
+        facts,
+        op,
+        id,
+        input.json().map_err(agent_error)?.to_owned(),
+        None,
+    )
+    .await
 }
 
-pub(super) async fn write_steer(facts: &CodexFacts, turn: String, id: String, json: String, after: u32) -> AgentResult<()> {
+pub(super) async fn write_steer(
+    facts: &CodexFacts,
+    turn: String,
+    id: String,
+    json: String,
+    after: u32,
+) -> AgentResult<()> {
     if id.starts_with(COMPLETION_REQUEST_PREFIX) || held_steer(facts, &id).await?.is_some() {
         return Ok(());
     }

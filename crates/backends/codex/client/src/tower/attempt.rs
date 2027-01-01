@@ -14,7 +14,8 @@ use nanocode_sync::mpsc;
 use serde::Serialize;
 
 use crate::client::{
-    AgentEventKind, EventError, EventSink, Model, ModelConfig, ReasoningMode, ResponseEvent, ResponseItem, ResponsesTransport, Thinking,
+    AgentEventKind, EventError, EventSink, Model, ModelConfig, ReasoningMode, ResponseEvent,
+    ResponseItem, ResponsesTransport, Thinking,
     pricing::ServiceTier,
     responses::{Continuation, RequestProfile, ResponseHistory, ResponsesInput, WarmupResponse},
     session::state::RequestHistory,
@@ -39,7 +40,9 @@ impl SessionTransport {
     }
 
     fn activate_https_fallback(&self) -> bool {
-        self.0.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 }
 
@@ -74,7 +77,11 @@ pub(crate) struct ResponsesObserver {
 }
 
 impl ResponsesObserver {
-    pub(crate) fn emit<P: Serialize>(&self, kind: AgentEventKind, payload: P) -> Result<(), EventError> {
+    pub(crate) fn emit<P: Serialize>(
+        &self,
+        kind: AgentEventKind,
+        payload: P,
+    ) -> Result<(), EventError> {
         self.events.emit(kind, payload)
     }
 
@@ -139,11 +146,17 @@ impl TransportStats {
         let a = self.snapshot();
         TransportStatsDelta {
             connection_attempts: a.connection_attempts.saturating_sub(b.connection_attempts),
-            websocket_reconnects: a.websocket_reconnects.saturating_sub(b.websocket_reconnects),
+            websocket_reconnects: a
+                .websocket_reconnects
+                .saturating_sub(b.websocket_reconnects),
             response_attempts: a.response_attempts.saturating_sub(b.response_attempts),
             response_retries: a.response_retries.saturating_sub(b.response_retries),
-            connection_duration_ns: a.connection_duration_ns.saturating_sub(b.connection_duration_ns),
-            retry_backoff_duration_ns: a.retry_backoff_duration_ns.saturating_sub(b.retry_backoff_duration_ns),
+            connection_duration_ns: a
+                .connection_duration_ns
+                .saturating_sub(b.connection_duration_ns),
+            retry_backoff_duration_ns: a
+                .retry_backoff_duration_ns
+                .saturating_sub(b.retry_backoff_duration_ns),
         }
     }
 }
@@ -211,7 +224,13 @@ impl ResponsesAttempt {
         self
     }
 
-    fn with_history(mut self, call_index: u32, history: &RequestHistory, tail: Option<ResponseItem>, max_attempts: u32) -> Self {
+    fn with_history(
+        mut self,
+        call_index: u32,
+        history: &RequestHistory,
+        tail: Option<ResponseItem>,
+        max_attempts: u32,
+    ) -> Self {
         self.call_index = Some(call_index);
         self.full_history = history.full.clone();
         self.incremental_start = history.incremental_start;
@@ -229,7 +248,9 @@ impl ResponsesAttempt {
     }
 
     pub(crate) fn traces_input(&self) -> bool {
-        self.input_trace.as_ref().is_some_and(|t| !t.traced.load(Ordering::Relaxed))
+        self.input_trace
+            .as_ref()
+            .is_some_and(|t| !t.traced.load(Ordering::Relaxed))
     }
 
     pub(crate) fn trace_input(&self, encoded: Option<&str>) {
@@ -243,7 +264,9 @@ impl ResponsesAttempt {
             encoded.map(Cow::Borrowed)
         } else {
             let sent = self.profile.prefix().len() + self.incremental_start;
-            serde_json::to_string(&self.canonical_input().after(sent)).ok().map(Cow::Owned)
+            serde_json::to_string(&self.canonical_input().after(sent))
+                .ok()
+                .map(Cow::Owned)
         };
         if let Some(input) = input {
             trace.span.record("model.input.bytes", input.len());
@@ -259,22 +282,31 @@ impl ResponsesAttempt {
     }
 
     pub(crate) fn canonical_input(&self) -> ResponsesInput<'_> {
-        if matches!(self.kind, ResponsesAttemptKind::Warmup | ResponsesAttemptKind::Connect) {
+        if matches!(
+            self.kind,
+            ResponsesAttemptKind::Warmup | ResponsesAttemptKind::Connect
+        ) {
             return ResponsesInput::new(self.profile.prefix(), &[], None);
         }
-        ResponsesInput::history(self.profile.prefix(), &self.full_history, self.tail.as_ref())
+        ResponsesInput::history(
+            self.profile.prefix(),
+            &self.full_history,
+            self.tail.as_ref(),
+        )
     }
 
     pub(crate) fn continuation(&self) -> Option<Continuation<'_>> {
-        self.previous_response_id().map(|previous_response_id| Continuation {
-            previous_response_id,
-            sent: self.profile.prefix().len() + self.incremental_start,
-        })
+        self.previous_response_id()
+            .map(|previous_response_id| Continuation {
+                previous_response_id,
+                sent: self.profile.prefix().len() + self.incremental_start,
+            })
     }
 
     pub(crate) fn input(&self) -> ResponsesInput<'_> {
         let canonical = self.canonical_input();
-        self.continuation().map_or(canonical, |c| canonical.after(c.sent))
+        self.continuation()
+            .map_or(canonical, |c| canonical.after(c.sent))
     }
 
     pub(crate) fn freeform_calls(&self, config: &ModelConfig) -> Option<FreeformCalls> {
@@ -290,7 +322,8 @@ impl ResponsesAttempt {
 
     #[must_use]
     pub const fn is_local_compaction(&self) -> bool {
-        matches!(self.kind, ResponsesAttemptKind::Compaction) && !matches!(self.tail, Some(ResponseItem::CompactionTrigger {}))
+        matches!(self.kind, ResponsesAttemptKind::Compaction)
+            && !matches!(self.tail, Some(ResponseItem::CompactionTrigger {}))
     }
 
     #[must_use]
@@ -350,18 +383,27 @@ impl ResponsesAttempt {
     }
 
     pub(crate) const fn replay_mode(&self) -> &'static str {
-        if self.is_full_replay() { "full_history" } else { "incremental" }
+        if self.is_full_replay() {
+            "full_history"
+        } else {
+            "incremental"
+        }
     }
 
     pub(crate) fn may_retry(&self, patient: bool, delay: Duration) -> bool {
-        self.attempt < self.max_attempts && (!patient || self.first_attempt_at.elapsed() + delay <= retry::PATIENCE)
+        self.attempt < self.max_attempts
+            && (!patient || self.first_attempt_at.elapsed() + delay <= retry::PATIENCE)
     }
 
     pub(crate) fn patient_delay(&self, delay: Duration) -> Duration {
         if self.attempt == 1 && !mutated(Mutation::FirstRetryPatientFloor) {
             return delay;
         }
-        retry::patient_delay(delay, self.first_attempt_at.elapsed(), self.max_attempts.saturating_sub(self.attempt))
+        retry::patient_delay(
+            delay,
+            self.first_attempt_at.elapsed(),
+            self.max_attempts.saturating_sub(self.attempt),
+        )
     }
 
     pub(crate) fn prepare_retry(&mut self, patient: bool, delay: Duration) -> bool {
@@ -532,7 +574,10 @@ impl ResponsesAttemptFactory {
     }
 
     pub fn for_logical_turn(&self, logical_turn: u64) -> Self {
-        self.with_profile((*self.profile).clone().with_logical_turn(logical_turn), logical_turn)
+        self.with_profile(
+            (*self.profile).clone().with_logical_turn(logical_turn),
+            logical_turn,
+        )
     }
 
     #[must_use]
@@ -549,13 +594,23 @@ impl ResponsesAttemptFactory {
         reasoning_mode: ReasoningMode,
         store_responses: bool,
     ) -> Self {
-        let profile = (*self.profile)
-            .clone()
-            .with_request_content(prompt_cache_key, prefix, model_id_prefix, reasoning_mode, store_responses);
+        let profile = (*self.profile).clone().with_request_content(
+            prompt_cache_key,
+            prefix,
+            model_id_prefix,
+            reasoning_mode,
+            store_responses,
+        );
         self.with_profile(profile, self.logical_turn)
     }
 
-    fn build(&self, kind: ResponsesAttemptKind, model: Model, thinking: Thinking, service_tier: impl Into<ServiceTier>) -> ResponsesAttempt {
+    fn build(
+        &self,
+        kind: ResponsesAttemptKind,
+        model: Model,
+        thinking: Thinking,
+        service_tier: impl Into<ServiceTier>,
+    ) -> ResponsesAttempt {
         ResponsesAttempt {
             kind,
             call_index: None,
@@ -583,12 +638,22 @@ impl ResponsesAttemptFactory {
     }
 
     #[must_use]
-    pub fn warmup(&self, model: Model, thinking: Thinking, service_tier: impl Into<ServiceTier>) -> ResponsesAttempt {
+    pub fn warmup(
+        &self,
+        model: Model,
+        thinking: Thinking,
+        service_tier: impl Into<ServiceTier>,
+    ) -> ResponsesAttempt {
         self.build(ResponsesAttemptKind::Warmup, model, thinking, service_tier)
     }
 
     #[must_use]
-    pub fn connect(&self, model: Model, thinking: Thinking, service_tier: impl Into<ServiceTier>) -> ResponsesAttempt {
+    pub fn connect(
+        &self,
+        model: Model,
+        thinking: Thinking,
+        service_tier: impl Into<ServiceTier>,
+    ) -> ResponsesAttempt {
         self.build(ResponsesAttemptKind::Connect, model, thinking, service_tier)
     }
 
@@ -601,12 +666,13 @@ impl ResponsesAttemptFactory {
         thinking: Thinking,
         service_tier: impl Into<ServiceTier>,
     ) -> ResponsesAttempt {
-        self.build(ResponsesAttemptKind::Generation, model, thinking, service_tier).with_history(
-            call_index,
-            history,
-            None,
-            RESPONSE_MAX_ATTEMPTS.get(),
+        self.build(
+            ResponsesAttemptKind::Generation,
+            model,
+            thinking,
+            service_tier,
         )
+        .with_history(call_index, history, None, RESPONSE_MAX_ATTEMPTS.get())
     }
 
     #[must_use]
@@ -619,11 +685,12 @@ impl ResponsesAttemptFactory {
         thinking: Thinking,
         service_tier: impl Into<ServiceTier>,
     ) -> ResponsesAttempt {
-        self.build(ResponsesAttemptKind::Compaction, model, thinking, service_tier).with_history(
-            call_index,
-            history,
-            Some(trigger),
-            COMPACTION_MAX_ATTEMPTS,
+        self.build(
+            ResponsesAttemptKind::Compaction,
+            model,
+            thinking,
+            service_tier,
         )
+        .with_history(call_index, history, Some(trigger), COMPACTION_MAX_ATTEMPTS)
     }
 }

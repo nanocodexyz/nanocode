@@ -66,7 +66,8 @@ impl RpcError {
         } else {
             RESOURCE_NOT_FOUND
         };
-        Self::new(code, format!("session not found: {session_id}")).with_data(serde_json::json!({ "sessionId": session_id }))
+        Self::new(code, format!("session not found: {session_id}"))
+            .with_data(serde_json::json!({ "sessionId": session_id }))
     }
 }
 #[derive(Clone, Debug, Serialize)]
@@ -92,7 +93,9 @@ impl RpcResponse {
     pub fn err(id: Option<&RequestId>, error: RpcError) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION,
-            id: id.and_then(|v| serde_json::to_value(v).ok()).unwrap_or(Value::Null),
+            id: id
+                .and_then(|v| serde_json::to_value(v).ok())
+                .unwrap_or(Value::Null),
             result: None,
             error: Some(error),
         }
@@ -116,9 +119,19 @@ impl RpcNotification {
 }
 #[derive(Debug)]
 pub enum InboundMessage {
-    Request { id: RequestId, method: String, params: Value },
-    Notification { method: String, params: Value },
-    Invalid { id: Option<RequestId>, error: RpcError },
+    Request {
+        id: RequestId,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Invalid {
+        id: Option<RequestId>,
+        error: RpcError,
+    },
 }
 #[must_use]
 pub fn parse_inbound(line: &str) -> InboundMessage {
@@ -153,7 +166,10 @@ pub fn parse_inbound(line: &str) -> InboundMessage {
             error: RpcError::invalid_request("missing string method field"),
         };
     };
-    let params = object.get("params").cloned().unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let params = object
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     match id {
         Some(id) => InboundMessage::Request {
             id,
@@ -168,12 +184,13 @@ pub fn parse_inbound(line: &str) -> InboundMessage {
 }
 fn parse_request_id(value: &Value) -> Result<RequestId, RpcError> {
     match value {
-        Value::Number(n) => n
-            .as_i64()
-            .map(RequestId::Number)
-            .ok_or_else(|| RpcError::invalid_request("request id must be a 64-bit integer or string")),
+        Value::Number(n) => n.as_i64().map(RequestId::Number).ok_or_else(|| {
+            RpcError::invalid_request("request id must be a 64-bit integer or string")
+        }),
         Value::String(text) => Ok(RequestId::String(text.clone())),
-        _ => Err(RpcError::invalid_request("request id must be an integer or string")),
+        _ => Err(RpcError::invalid_request(
+            "request id must be an integer or string",
+        )),
     }
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -191,7 +208,11 @@ pub struct ClientCapabilities {
 impl ClientCapabilities {
     #[must_use]
     pub fn supports_terminal_output(&self) -> bool {
-        self.meta.as_ref().and_then(|m| m.get("terminal_output")).and_then(Value::as_bool) == Some(true)
+        self.meta
+            .as_ref()
+            .and_then(|m| m.get("terminal_output"))
+            .and_then(Value::as_bool)
+            == Some(true)
     }
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -306,23 +327,37 @@ struct RawMcpServer {
     #[serde(default)]
     headers: Option<Vec<HttpHeader>>,
 }
-fn require_field(val: Option<String>, kind: &str, name: &str, field: &str) -> Result<String, RpcError> {
-    let v = val.ok_or_else(|| RpcError::invalid_params(format!("{kind} MCP server {name} requires {field}")))?;
+fn require_field(
+    val: Option<String>,
+    kind: &str,
+    name: &str,
+    field: &str,
+) -> Result<String, RpcError> {
+    let v = val.ok_or_else(|| {
+        RpcError::invalid_params(format!("{kind} MCP server {name} requires {field}"))
+    })?;
     if v.trim().is_empty() {
-        return Err(RpcError::invalid_params(format!("{kind} MCP server {name} {field} must not be empty")));
+        return Err(RpcError::invalid_params(format!(
+            "{kind} MCP server {name} {field} must not be empty"
+        )));
     }
     Ok(v)
 }
 pub fn parse_mcp_servers(raw: &[Value]) -> Result<Vec<McpServerConfig>, RpcError> {
     let (mut parsed, mut names) = (Vec::with_capacity(raw.len()), BTreeSet::new());
     for entry in raw {
-        let s: RawMcpServer =
-            serde_json::from_value(entry.clone()).map_err(|e| RpcError::invalid_params(format!("invalid mcpServers entry: {e}")))?;
+        let s: RawMcpServer = serde_json::from_value(entry.clone())
+            .map_err(|e| RpcError::invalid_params(format!("invalid mcpServers entry: {e}")))?;
         if s.name.trim().is_empty() {
-            return Err(RpcError::invalid_params("mcpServers entry name must not be empty"));
+            return Err(RpcError::invalid_params(
+                "mcpServers entry name must not be empty",
+            ));
         }
         if !names.insert(s.name.clone()) {
-            return Err(RpcError::invalid_params(format!("duplicate MCP server name: {}", s.name)));
+            return Err(RpcError::invalid_params(format!(
+                "duplicate MCP server name: {}",
+                s.name
+            )));
         }
         let cfg = match s.kind.as_deref().unwrap_or("stdio") {
             "stdio" => McpServerConfig::Stdio {
@@ -342,7 +377,9 @@ pub fn parse_mcp_servers(raw: &[Value]) -> Result<Vec<McpServerConfig>, RpcError
                 headers: s.headers.unwrap_or_default(),
             },
             other => {
-                return Err(RpcError::invalid_params(format!("unsupported MCP server transport: {other}")));
+                return Err(RpcError::invalid_params(format!(
+                    "unsupported MCP server transport: {other}"
+                )));
             }
         };
         parsed.push(cfg);
@@ -367,14 +404,16 @@ struct RawInitialConfigOption {
     kind: Option<String>,
     value: Value,
 }
-pub fn parse_initial_config_options(raw: Option<&[Value]>) -> Result<Vec<InitialConfigOption>, RpcError> {
+pub fn parse_initial_config_options(
+    raw: Option<&[Value]>,
+) -> Result<Vec<InitialConfigOption>, RpcError> {
     let Some(entries) = raw else {
         return Ok(Vec::new());
     };
     let (mut parsed, mut seen) = (Vec::with_capacity(entries.len()), BTreeSet::new());
     for entry in entries {
-        let item: RawInitialConfigOption =
-            serde_json::from_value(entry.clone()).map_err(|e| RpcError::invalid_params(format!("invalid configOptions entry: {e}")))?;
+        let item: RawInitialConfigOption = serde_json::from_value(entry.clone())
+            .map_err(|e| RpcError::invalid_params(format!("invalid configOptions entry: {e}")))?;
         if item.config_id.trim().is_empty() {
             return Err(RpcError::invalid_params("configId must not be empty"));
         }
@@ -391,12 +430,17 @@ pub fn parse_initial_config_options(raw: Option<&[Value]>) -> Result<Vec<Initial
     }
     Ok(parsed)
 }
-pub fn parse_config_value(kind: Option<&str>, value: &Value) -> Result<ConfigOptionValue, RpcError> {
+pub fn parse_config_value(
+    kind: Option<&str>,
+    value: &Value,
+) -> Result<ConfigOptionValue, RpcError> {
     match kind {
         Some("boolean") => value
             .as_bool()
             .map(ConfigOptionValue::Boolean)
-            .ok_or_else(|| RpcError::invalid_params("boolean config option requires boolean value")),
+            .ok_or_else(|| {
+                RpcError::invalid_params("boolean config option requires boolean value")
+            }),
         _ => value
             .as_str()
             .map(|t| ConfigOptionValue::Select(t.to_owned()))

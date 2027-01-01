@@ -100,7 +100,8 @@ impl FileFinder {
         } else {
             query.to_lowercase()
         };
-        let narrowed = !self.normalized_query.is_empty() && normalized.starts_with(&self.normalized_query);
+        let narrowed =
+            !self.normalized_query.is_empty() && normalized.starts_with(&self.normalized_query);
         query.clone_into(&mut self.query);
         self.normalized_query = normalized;
         let q = self.normalized_query.clone();
@@ -116,7 +117,10 @@ impl FileFinder {
     }
     #[must_use]
     pub fn selected_choice(&self) -> Option<usize> {
-        self.matches.get(self.selected).copied().filter(|&i| i < self.choice_count)
+        self.matches
+            .get(self.selected)
+            .copied()
+            .filter(|&i| i < self.choice_count)
     }
     pub const fn select_next(&mut self) {
         if !self.matches.is_empty() {
@@ -142,7 +146,12 @@ impl FileFinder {
         (text, e.name_start as usize)
     }
     fn refresh(&mut self, query: &str, narrowed: bool) {
-        let _span = nanocode_trace::info_span!("tui.finder.filter", files = self.files.len(), query.bytes = self.query.len()).entered();
+        let _span = nanocode_trace::info_span!(
+            "tui.finder.filter",
+            files = self.files.len(),
+            query.bytes = self.query.len()
+        )
+        .entered();
         if query.is_empty() {
             self.folder_entries.clear();
             self.matches.clear();
@@ -241,25 +250,40 @@ impl FileFinder {
                 let folder = path.strip_suffix('/');
                 let trimmed = folder.unwrap_or(path);
                 let (dir, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
-                let name = if folder.is_some() { format!("{name}/") } else { name.to_owned() };
+                let name = if folder.is_some() {
+                    format!("{name}/")
+                } else {
+                    name.to_owned()
+                };
                 let selected = position == self.selected;
                 let name_style = if selected {
-                    Style::default().fg(theme.accent()).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme.accent())
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.text())
                 };
                 let mut spans = vec![
-                    Span::styled(if selected { "› " } else { "  " }, Style::default().fg(theme.accent())),
+                    Span::styled(
+                        if selected { "› " } else { "  " },
+                        Style::default().fg(theme.accent()),
+                    ),
                     Span::styled(name, name_style),
                 ];
                 if !dir.is_empty() {
-                    spans.push(Span::styled(format!("  {dir}/"), Style::default().fg(theme.muted())));
+                    spans.push(Span::styled(
+                        format!("  {dir}/"),
+                        Style::default().fg(theme.muted()),
+                    ));
                 }
                 Line::from(spans)
             })
             .collect();
         if lines.is_empty() {
-            lines.push(Line::styled("  no matching files", Style::default().fg(theme.muted())));
+            lines.push(Line::styled(
+                "  no matching files",
+                Style::default().fg(theme.muted()),
+            ));
         }
         lines
     }
@@ -296,14 +320,19 @@ fn score(path: &str, name_start: usize, query: &str) -> Option<i64> {
         } else {
             path[pos..].find(ch)?
         } + pos;
-        total += 1
-            + if prev == Some(found.wrapping_sub(1)) && found > 0 { 5 } else { 0 }
-            + if found >= name_start { 3 } else { 0 }
-            + if found == name_start || found > 0 && matches!(bytes[found - 1], b'/' | b'_' | b'-' | b'.') {
-                4
+        total +=
+            1 + if prev == Some(found.wrapping_sub(1)) && found > 0 {
+                5
             } else {
                 0
-            };
+            } + if found >= name_start { 3 } else { 0 }
+                + if found == name_start
+                    || found > 0 && matches!(bytes[found - 1], b'/' | b'_' | b'-' | b'.')
+                {
+                    4
+                } else {
+                    0
+                };
         prev = Some(found);
         pos = found + ch.len_utf8();
     }

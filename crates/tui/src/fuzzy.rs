@@ -29,7 +29,10 @@ pub fn find(query: &str, fields: &[Field<'_>]) -> Option<Match> {
     assert!(!fields.is_empty());
     let query: Vec<_> = query.trim().chars().collect();
     if query.is_empty() {
-        return Some(Match { tier: Tier::Exact, field: 0 });
+        return Some(Match {
+            tier: Tier::Exact,
+            field: 0,
+        });
     }
     let fields: Vec<_> = fields
         .iter()
@@ -59,7 +62,9 @@ fn edits(left: &[char], right: &[char]) -> usize {
     for (row, &l) in left.iter().enumerate() {
         curr[0] = row + 1;
         for (col, &r) in right.iter().enumerate() {
-            curr[col + 1] = (prev[col + 1] + 1).min(curr[col] + 1).min(prev[col] + usize::from(l != r));
+            curr[col + 1] = (prev[col + 1] + 1)
+                .min(curr[col] + 1)
+                .min(prev[col] + usize::from(l != r));
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -69,7 +74,11 @@ fn whole(query: &[char], fields: &[(bool, Vec<char>)]) -> Option<Match> {
     let mut best: Option<Match> = None;
     for (field, (is_name, text)) in fields.iter().enumerate() {
         let tier = if *is_name && starts_with(text, query) {
-            if text.len() == query.len() { Tier::Exact } else { Tier::Prefix }
+            if text.len() == query.len() {
+                Tier::Exact
+            } else {
+                Tier::Prefix
+            }
         } else if contains(text, query) {
             Tier::Substring
         } else {
@@ -106,12 +115,18 @@ fn words(query: &[char], fields: &[(bool, Vec<char>)]) -> Option<Match> {
                     !whole_query && contains(text, word)
                 }
             })
-            .map(|field| Match { tier: Tier::Words, field })
+            .map(|field| Match {
+                tier: Tier::Words,
+                field,
+            })
             .or_else(|| {
                 fields
                     .iter()
                     .position(|(is_name, text)| *is_name && word_start_subseq(text, &letters))
-                    .map(|field| Match { tier: Tier::Fuzzy, field })
+                    .map(|field| Match {
+                        tier: Tier::Fuzzy,
+                        field,
+                    })
             })?;
         if matched.tier == Tier::Fuzzy {
             found.tier = Tier::Fuzzy;
@@ -153,7 +168,9 @@ fn contains_run(text: &[char], letters: &[char]) -> bool {
 fn word_start_subseq(text: &[char], letters: &[char]) -> bool {
     let Some(anchor) = (0..text.len()).find(|&p| {
         word_char(text[p])
-            && (p == 0 || !word_char(text[p - 1]) || text[p - 1].is_ascii_digit() != text[p].is_ascii_digit())
+            && (p == 0
+                || !word_char(text[p - 1])
+                || text[p - 1].is_ascii_digit() != text[p].is_ascii_digit())
             && same(text[p], letters[0])
     }) else {
         return false;

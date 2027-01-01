@@ -1,7 +1,11 @@
 use super::*;
 use crate::session::Session;
 
-pub(super) fn append_developer_notice<'a>(state: &'a State, text: String, prefix: Option<&'a str>) -> AgentFuture<'a, Result<Option<Snapshot>>> {
+pub(super) fn append_developer_notice<'a>(
+    state: &'a State,
+    text: String,
+    prefix: Option<&'a str>,
+) -> AgentFuture<'a, Result<Option<Snapshot>>> {
     let prefix = prefix.map(str::to_owned);
     Box::pin(async move {
         loop {
@@ -17,7 +21,11 @@ pub(super) fn append_developer_notice<'a>(state: &'a State, text: String, prefix
         }
     })
 }
-async fn admit(state: Arc<State>, text: String, prefix: Option<String>) -> Result<Option<Option<Snapshot>>> {
+async fn admit(
+    state: Arc<State>,
+    text: String,
+    prefix: Option<String>,
+) -> Result<Option<Option<Snapshot>>> {
     loop {
         let seen = state.session.get().map_or(0, Session::revision);
         if state.life.stopped() {
@@ -34,13 +42,19 @@ async fn admit(state: Arc<State>, text: String, prefix: Option<String>) -> Resul
         let notice = (nanocode_platform::uuid_v7().to_string(), text.clone());
         snapshot.developer_notices.push(notice.clone());
         let (owner, sup) = (Arc::clone(&state), prefix.clone());
-        let job = move || Box::pin(persist(owner, snapshot, notice, sup)) as crate::session::Work<_>;
+        let job =
+            move || Box::pin(persist(owner, snapshot, notice, sup)) as crate::session::Work<_>;
         if let Some(noticed) = state.session().persist_at(seen, job).await? {
             return noticed;
         }
     }
 }
-async fn persist(state: Arc<State>, snapshot: Snapshot, notice: (String, String), sup: Option<String>) -> Result<Option<Option<Snapshot>>> {
+async fn persist(
+    state: Arc<State>,
+    snapshot: Snapshot,
+    notice: (String, String),
+    sup: Option<String>,
+) -> Result<Option<Option<Snapshot>>> {
     if let Some(policy) = &state.policy {
         let op = state
             .steering()

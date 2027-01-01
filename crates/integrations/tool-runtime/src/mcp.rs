@@ -16,7 +16,10 @@ impl Mcp {
     pub fn handle(&self) -> McpHandle {
         self.0.handle()
     }
-    pub(crate) async fn prepared_snapshot(&self, max_timeout: Duration) -> Result<Vec<PreparedMcpTool>, String> {
+    pub(crate) async fn prepared_snapshot(
+        &self,
+        max_timeout: Duration,
+    ) -> Result<Vec<PreparedMcpTool>, String> {
         self.0.prepared_snapshot(max_timeout).await
     }
 }
@@ -73,7 +76,12 @@ impl DynamicToolProvider for Mcp {
     fn supports_parallel_tool_calls(&self, name: &str) -> bool {
         self.0.supports_parallel_tool_calls(name)
     }
-    fn execute<'a, 'b, 'c, 'r>(&'a self, name: &'b str, input: Value, context: ToolContext<'c>) -> BoxFuture<'r, Option<ToolOutput>>
+    fn execute<'a, 'b, 'c, 'r>(
+        &'a self,
+        name: &'b str,
+        input: Value,
+        context: ToolContext<'c>,
+    ) -> BoxFuture<'r, Option<ToolOutput>>
     where
         'a: 'r,
         'b: 'r,
@@ -85,7 +93,12 @@ impl DynamicToolProvider for Mcp {
     fn resumes(&self, name: &str) -> bool {
         self.0.resumes(name)
     }
-    fn recover<'a, 'b, 'c, 'r>(&'a self, name: &'b str, input: Value, context: ToolContext<'c>) -> BoxFuture<'r, Option<ToolOutput>>
+    fn recover<'a, 'b, 'c, 'r>(
+        &'a self,
+        name: &'b str,
+        input: Value,
+        context: ToolContext<'c>,
+    ) -> BoxFuture<'r, Option<ToolOutput>>
     where
         'a: 'r,
         'b: 'r,

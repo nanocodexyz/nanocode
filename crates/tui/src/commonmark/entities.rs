@@ -20,7 +20,10 @@ pub(super) fn entity(name: &[u8]) -> Option<&'static str> {
             Ordering::Less => low = mid + 1,
             Ordering::Greater => high = mid,
             Ordering::Equal => {
-                return Some(str::from_utf8(&record[1 + key_len..]).expect("entity table contains valid utf-8"));
+                return Some(
+                    str::from_utf8(&record[1 + key_len..])
+                        .expect("entity table contains valid utf-8"),
+                );
             }
         }
     }

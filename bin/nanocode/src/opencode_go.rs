@@ -1,5 +1,6 @@
 use crate::custom_endpoint::{
-    bearer_header, codex_selection, env, fetch_json, listed_offers, save_env_key, saved, saved_path, spawn_listing, wait_listing,
+    bearer_header, codex_selection, env, fetch_json, listed_offers, save_env_key, saved,
+    saved_path, spawn_listing, wait_listing,
 };
 use nanocode::{ClaudeModel, HarnessFamily, ModelSelection, claude::ClaudeClient};
 use nanocode_http::types::header::{AUTHORIZATION, HeaderMap};
@@ -44,10 +45,12 @@ impl OpenCodeGo {
         }
     }
     pub(crate) fn chat(&self) -> nanocode::codex::OpenAiBuilder {
-        nanocode::OpenAi::builder(self.auth()).chat_gateway(nanocode::codex::transport::ChatGateway::opencode_go())
+        nanocode::OpenAi::builder(self.auth())
+            .chat_gateway(nanocode::codex::transport::ChatGateway::opencode_go())
     }
     pub(crate) fn responses(&self) -> nanocode::codex::OpenAiBuilder {
-        nanocode::OpenAi::builder(self.auth()).responses_gateway(nanocode::codex::transport::ResponsesGateway::opencode_go())
+        nanocode::OpenAi::builder(self.auth())
+            .responses_gateway(nanocode::codex::transport::ResponsesGateway::opencode_go())
     }
     pub(crate) fn claude(&self) -> Result<ClaudeClient, String> {
         let http = ClaudeClient::http_client();
@@ -55,11 +58,18 @@ impl OpenCodeGo {
             Credential::Key(key) => {
                 let mut headers = HeaderMap::new();
                 headers.insert(AUTHORIZATION, bearer_header(key, KEY)?);
-                Ok(ClaudeClient::with_auth_headers(http, MESSAGES_URL.to_owned(), headers))
+                Ok(ClaudeClient::with_auth_headers(
+                    http,
+                    MESSAGES_URL.to_owned(),
+                    headers,
+                ))
             }
-            Credential::Login(console) => {
-                Ok(ClaudeClient::with_auth_headers(http, MESSAGES_URL.to_owned(), HeaderMap::new()).with_http_layer(console.bearer_layer()))
-            }
+            Credential::Login(console) => Ok(ClaudeClient::with_auth_headers(
+                http,
+                MESSAGES_URL.to_owned(),
+                HeaderMap::new(),
+            )
+            .with_http_layer(console.bearer_layer())),
         }
     }
     pub(crate) async fn load(&self) -> Result<(), String> {
@@ -82,7 +92,11 @@ impl OpenCodeGo {
         let offer = offers.iter().find(|o| o.id == id).ok_or_else(|| {
             format!(
                 "OpenCode Go serves no agent model {id:?}; it serves {}",
-                offers.iter().map(|o| o.id.as_str()).collect::<Vec<_>>().join(", ")
+                offers
+                    .iter()
+                    .map(|o| o.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )
         })?;
         Ok(Self::selection(offer))
@@ -139,7 +153,10 @@ pub fn apply(clients: crate::host::ModelClients) -> Result<crate::host::ModelCli
         bearer_header(key, KEY)?;
     }
     let listing = spawn_listing("nanocode-opencode-go", "OpenCode Go models", list)?;
-    Ok(clients.opencode_go(OpenCodeGo { credential, listing }))
+    Ok(clients.opencode_go(OpenCodeGo {
+        credential,
+        listing,
+    }))
 }
 fn list() -> Result<Vec<Offer>, String> {
     #[derive(serde::Deserialize)]

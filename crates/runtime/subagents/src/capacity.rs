@@ -98,7 +98,9 @@ impl Capacity {
     }
 
     fn turn(&self) -> TurnCapacity {
-        TurnCapacity { capacity: self.clone() }
+        TurnCapacity {
+            capacity: self.clone(),
+        }
     }
 
     pub(super) fn reserve(&self) -> std::io::Result<TurnCapacity> {
@@ -139,7 +141,9 @@ impl Capacity {
         let state = Arc::clone(&self.state);
         self.waiting.send(move |queue| {
             state.update(|state| state.limit = limit);
-            while !(queue.resident.is_empty() && queue.spawns.is_empty()) && state.modify(|state| state.take(1)).is_ok() {
+            while !(queue.resident.is_empty() && queue.spawns.is_empty())
+                && state.modify(|state| state.take(1)).is_ok()
+            {
                 hand_over(&state, queue);
             }
         });
@@ -162,7 +166,11 @@ fn hand_over(state: &Atom<CapacityState>, queue: &mut Waiting) {
     if overdrawn {
         return;
     }
-    while let Some(waiter) = queue.resident.pop_front().or_else(|| queue.spawns.pop_front()) {
+    while let Some(waiter) = queue
+        .resident
+        .pop_front()
+        .or_else(|| queue.spawns.pop_front())
+    {
         if waiter.send(()).is_ok() {
             return;
         }

@@ -98,7 +98,9 @@ impl TurnControl {
 
     pub async fn steer_with_id(&self, id: String, prompt: impl Into<Prompt>) -> Result<()> {
         if id.is_empty() {
-            return Err(NanocodeError::InvalidRequest("steer identity must not be empty".into()));
+            return Err(NanocodeError::InvalidRequest(
+                "steer identity must not be empty".into(),
+            ));
         }
         let prompt = prompt.into();
         prompt.validate().map_err(steer_validation_error)?;
@@ -164,7 +166,10 @@ impl TurnResult {
     #[must_use]
     pub fn usage_record(&self) -> Option<crate::UsageRecord> {
         let usage = self.usage.as_ref()?;
-        Some(crate::UsageRecord::new(self.checkpoint()?.model().model, usage))
+        Some(crate::UsageRecord::new(
+            self.checkpoint()?.model().model,
+            usage,
+        ))
     }
 
     #[must_use]
@@ -197,7 +202,12 @@ impl TurnResult {
 
     #[doc(hidden)]
     #[must_use]
-    pub const fn from_backend(request_id: Option<String>, final_message: String, usage: Option<TurnUsage>, boundary: Option<TurnBoundary>) -> Self {
+    pub const fn from_backend(
+        request_id: Option<String>,
+        final_message: String,
+        usage: Option<TurnUsage>,
+        boundary: Option<TurnBoundary>,
+    ) -> Self {
         Self {
             request_id,
             turn_id: None,
@@ -410,8 +420,14 @@ impl SpawnOptions {
     }
 
     pub fn validate_harness(&self) -> Result<()> {
-        if self.harness.as_ref().is_some_and(|family| family.as_str().trim().is_empty()) {
-            return Err(NanocodeError::InvalidRequest("backend identity must not be empty".into()));
+        if self
+            .harness
+            .as_ref()
+            .is_some_and(|family| family.as_str().trim().is_empty())
+        {
+            return Err(NanocodeError::InvalidRequest(
+                "backend identity must not be empty".into(),
+            ));
         }
         if let Some(model) = &self.harness_model {
             model.validate()?;
@@ -419,10 +435,14 @@ impl SpawnOptions {
         if let (Some(family), Some(model)) = (self.harness.clone(), self.harness_model.clone())
             && family != model.family()
         {
-            return Err(NanocodeError::InvalidRequest("model does not belong to selected harness".into()));
+            return Err(NanocodeError::InvalidRequest(
+                "model does not belong to selected harness".into(),
+            ));
         }
         if let (Some(model), Some(thinking)) = (self.harness_model.as_ref(), self.thinking) {
-            model.capabilities(crate::ModelTransport::Native).check_thinking(thinking)?;
+            model
+                .capabilities(crate::ModelTransport::Native)
+                .check_thinking(thinking)?;
         }
         Ok(())
     }
@@ -438,11 +458,17 @@ impl SpawnOptions {
             }
         });
         if model.family() != family {
-            return Err(NanocodeError::InvalidRequest("model does not belong to selected harness".into()));
+            return Err(NanocodeError::InvalidRequest(
+                "model does not belong to selected harness".into(),
+            ));
         }
-        let thinking = self
-            .thinking
-            .unwrap_or_else(|| if model == parent { parent_thinking } else { model.default_thinking() });
+        let thinking = self.thinking.unwrap_or_else(|| {
+            if model == parent {
+                parent_thinking
+            } else {
+                model.default_thinking()
+            }
+        });
         let resolved = self.harness(family).harness_model(model).thinking(thinking);
         resolved.validate_harness()?;
         Ok(resolved)

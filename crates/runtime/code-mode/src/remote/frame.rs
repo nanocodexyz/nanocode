@@ -79,7 +79,10 @@ fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D:
                     update: update.ok_or_else(|| de::Error::missing_field("update"))?,
                 }
             } else {
-                RemoteFrame::DetachedComplete { session_id, origin_call_id }
+                RemoteFrame::DetachedComplete {
+                    session_id,
+                    origin_call_id,
+                }
             }
         }
         "callback_result" => decode!(CallbackResult => CallbackResult {

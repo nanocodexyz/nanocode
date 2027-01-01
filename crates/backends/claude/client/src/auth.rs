@@ -7,18 +7,24 @@ use nanocode_sync::{Atom, SingleFlight, SwapOption};
 
 use crate::{ClaudeAuthFuture, ClaudeAuthProvider, ClaudeAuthUnavailable};
 
-const STALE_REFRESH: &str = "the refreshed Claude access token is already expired or within its refresh margin";
+const STALE_REFRESH: &str =
+    "the refreshed Claude access token is already expired or within its refresh margin";
 const UNIFIED_RESET: &str = "anthropic-ratelimit-unified-reset";
 
 pub(crate) fn api_key_headers(key: &str) -> Result<HeaderMap, ClaudeAuthUnavailable> {
-    let mut value = HeaderValue::from_str(key).map_err(|_| ClaudeAuthUnavailable::new("the Claude API key is not a valid HTTP header value"))?;
+    let mut value = HeaderValue::from_str(key).map_err(|_| {
+        ClaudeAuthUnavailable::new("the Claude API key is not a valid HTTP header value")
+    })?;
     value.set_sensitive(true);
     let mut headers = HeaderMap::new();
     headers.insert("x-api-key", value);
     Ok(headers)
 }
 pub(crate) fn credential(headers: &HeaderMap) -> Option<&HeaderValue> {
-    headers.get(AUTHORIZATION).or_else(|| headers.get("x-api-key")).filter(|v| !v.is_empty())
+    headers
+        .get(AUTHORIZATION)
+        .or_else(|| headers.get("x-api-key"))
+        .filter(|v| !v.is_empty())
 }
 pub(crate) fn throttle_wait(response: &HeaderMap) -> Option<Duration> {
     let reset = response
@@ -38,17 +44,31 @@ pub struct ClaudeAccessToken {
     expires_at: SystemTime,
 }
 impl ClaudeAccessToken {
-    pub fn new(token: impl AsRef<str>, expires_at: SystemTime) -> Result<Self, ClaudeAuthUnavailable> {
+    pub fn new(
+        token: impl AsRef<str>,
+        expires_at: SystemTime,
+    ) -> Result<Self, ClaudeAuthUnavailable> {
         let token = token.as_ref();
-        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)) {
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+        {
             return Err(ClaudeAuthUnavailable::new(
                 "the Claude access token is empty or contains characters outside the OAuth token alphabet",
             ));
         }
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| ClaudeAuthUnavailable::new("the Claude access token is not a valid HTTP header value"))?;
+        let mut authorization =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                ClaudeAuthUnavailable::new(
+                    "the Claude access token is not a valid HTTP header value",
+                )
+            })?;
         authorization.set_sensitive(true);
-        Ok(Self { authorization, expires_at })
+        Ok(Self {
+            authorization,
+            expires_at,
+        })
     }
     pub(crate) fn usable(&self, refresh_margin: Duration) -> bool {
         self.expires_at
@@ -65,7 +85,10 @@ impl ClaudeAccessToken {
 pub trait ClaudeTokenSource: Send + Sync {
     fn refresh(&self) -> ClaudeAuthFuture<'_, Result<ClaudeAccessToken, ClaudeAuthUnavailable>>;
 
-    fn refresh_rejected<'a>(&'a self, _rejected: &'a HeaderValue) -> ClaudeAuthFuture<'a, Result<Option<ClaudeAccessToken>, ClaudeAuthUnavailable>> {
+    fn refresh_rejected<'a>(
+        &'a self,
+        _rejected: &'a HeaderValue,
+    ) -> ClaudeAuthFuture<'a, Result<Option<ClaudeAccessToken>, ClaudeAuthUnavailable>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -84,8 +107,15 @@ impl RefreshingClaudeAuth {
             refreshing: SingleFlight::default(),
         }
     }
-    async fn run_refresh(&self, rejected: Option<HeaderValue>) -> Result<(), ClaudeAuthUnavailable> {
-        let (source, cache, margin) = (Arc::clone(&self.source), Arc::clone(&self.token), self.refresh_margin);
+    async fn run_refresh(
+        &self,
+        rejected: Option<HeaderValue>,
+    ) -> Result<(), ClaudeAuthUnavailable> {
+        let (source, cache, margin) = (
+            Arc::clone(&self.source),
+            Arc::clone(&self.token),
+            self.refresh_margin,
+        );
         self.refreshing
             .run(|| async move {
                 let next = match &rejected {
@@ -109,14 +139,22 @@ impl ClaudeAuthProvider for RefreshingClaudeAuth {
     fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>> {
         Box::pin(async move {
             loop {
-                if let Some(token) = self.token.load().as_ref().filter(|t| t.usable(self.refresh_margin)) {
+                if let Some(token) = self
+                    .token
+                    .load()
+                    .as_ref()
+                    .filter(|t| t.usable(self.refresh_margin))
+                {
                     return Ok(token.headers());
                 }
                 self.run_refresh(None).await?;
             }
         })
     }
-    fn recover_unauthorized<'a>(&'a self, rejected: &'a HeaderMap) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+    fn recover_unauthorized<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async move {
             let rejected = rejected.get(AUTHORIZATION).cloned();
             self.token.rcu(|cached| match cached {
@@ -150,7 +188,10 @@ pub struct ClaudeAuthOrKey {
     fell: Option<Fell>,
 }
 impl ClaudeAuthOrKey {
-    pub fn new(first: Arc<dyn ClaudeAuthProvider>, key: Option<&str>) -> Result<Self, ClaudeAuthUnavailable> {
+    pub fn new(
+        first: Arc<dyn ClaudeAuthProvider>,
+        key: Option<&str>,
+    ) -> Result<Self, ClaudeAuthUnavailable> {
         Ok(Self {
             first,
             key: key.map(api_key_headers).transpose()?,
@@ -165,7 +206,10 @@ impl ClaudeAuthOrKey {
         self
     }
     #[must_use]
-    pub fn on_fall(mut self, fell: impl Fn(&ClaudeAuthUnavailable, ClaudeFall) + Send + Sync + 'static) -> Self {
+    pub fn on_fall(
+        mut self,
+        fell: impl Fn(&ClaudeAuthUnavailable, ClaudeFall) + Send + Sync + 'static,
+    ) -> Self {
         self.fell = Some(Arc::new(fell));
         self
     }
@@ -179,7 +223,9 @@ impl ClaudeAuthOrKey {
     fn fall(&self, error: &ClaudeAuthUnavailable) -> Option<HeaderMap> {
         let key = self.key.clone();
         let switched = key.is_some() && {
-            let until = self.back_after.map(|after| nanocode_platform::system_time() + after);
+            let until = self
+                .back_after
+                .map(|after| nanocode_platform::system_time() + after);
             self.signing.update(|s| {
                 let switched = !Self::on_key(*s);
                 *s = Signing::Key(until);
@@ -212,7 +258,10 @@ impl ClaudeAuthProvider for ClaudeAuthOrKey {
             }
         })
     }
-    fn recover_unauthorized<'a>(&'a self, rejected: &'a HeaderMap) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+    fn recover_unauthorized<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async move {
             if rejected.contains_key("x-api-key") {
                 return Ok(false);
@@ -248,16 +297,24 @@ impl Credential for Member {
     fn fingerprint(issued: &HeaderMap) -> Result<&[u8], ClaudeAuthUnavailable> {
         credential(issued)
             .map(HeaderValue::as_bytes)
-            .ok_or_else(|| ClaudeAuthUnavailable::new("a pooled credential issued no credential header"))
+            .ok_or_else(|| {
+                ClaudeAuthUnavailable::new("a pooled credential issued no credential header")
+            })
     }
-    fn recover_unauthorized<'a>(&'a self, rejected: &'a HeaderMap) -> CredentialFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+    fn recover_unauthorized<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+    ) -> CredentialFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         self.0.recover_unauthorized(rejected)
     }
 }
 pub struct ClaudeAuthPool(Pool<Member>);
 
 impl ClaudeAuthPool {
-    pub fn new(members: Vec<Arc<dyn ClaudeAuthProvider>>, cooldown: Duration) -> Result<Self, ClaudeAuthUnavailable> {
+    pub fn new(
+        members: Vec<Arc<dyn ClaudeAuthProvider>>,
+        cooldown: Duration,
+    ) -> Result<Self, ClaudeAuthUnavailable> {
         Pool::new(members.into_iter().map(Member).collect(), cooldown)
             .map(Self)
             .map_err(|e| ClaudeAuthUnavailable::new(e.to_string()))
@@ -277,9 +334,17 @@ impl ClaudeAuthPool {
 }
 impl ClaudeAuthProvider for ClaudeAuthPool {
     fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>> {
-        Box::pin(async move { self.0.issue().await.map_err(|e| ClaudeAuthUnavailable::new(e.to_string())) })
+        Box::pin(async move {
+            self.0
+                .issue()
+                .await
+                .map_err(|e| ClaudeAuthUnavailable::new(e.to_string()))
+        })
     }
-    fn recover_unauthorized<'a>(&'a self, rejected: &'a HeaderMap) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+    fn recover_unauthorized<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(self.0.recover_unauthorized(rejected))
     }
     fn recover_throttled<'a>(

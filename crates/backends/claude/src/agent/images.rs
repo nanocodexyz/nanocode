@@ -65,7 +65,9 @@ pub(super) async fn prepare_tool_images_tracking(
                 match prepare_base64(raw.as_str().unwrap_or_default(), res).await {
                     Ok((data, mt)) => {
                         let url = format!("data:{mt};base64,{data}");
-                        b["source"] = if let Some(blob) = images.store(&url).await.map_err(agent_store_error)? {
+                        b["source"] = if let Some(blob) =
+                            images.store(&url).await.map_err(agent_store_error)?
+                        {
                             if let Some(sz) = blob_sizes {
                                 sz.update(|m| m.insert(blob.clone(), data.len()));
                             }
@@ -97,7 +99,11 @@ fn sources<'a>(msg: &'a CrateMessage, kind: &'a str) -> impl Iterator<Item = &'a
         ContentBlock::ToolResult {
             content: ToolResultContent::Blocks(b),
             ..
-        } => b.iter().filter(|x| x["type"] == kind).map(|x| &x["source"]).collect(),
+        } => b
+            .iter()
+            .filter(|x| x["type"] == kind)
+            .map(|x| &x["source"])
+            .collect(),
         _ => Vec::new(),
     })
 }
@@ -105,7 +111,9 @@ pub(super) fn message_images(message: &CrateMessage) -> usize {
     sources(message, "image").count()
 }
 fn image_total(m: &HistoryMessage) -> usize {
-    m.mentions("image").then(|| sources(&m.view(), "image").count()).unwrap_or(0)
+    m.mentions("image")
+        .then(|| sources(&m.view(), "image").count())
+        .unwrap_or(0)
 }
 fn source_bytes(s: &Value, blobs: Option<&HashMap<String, usize>>) -> usize {
     match s["type"].as_str() {
@@ -113,7 +121,10 @@ fn source_bytes(s: &Value, blobs: Option<&HashMap<String, usize>>) -> usize {
         Some("url") => {
             let u = s["url"].as_str().unwrap_or_default();
             let use_blob = !mutated(BlobImageSizeUsesUrlLen) && BlobUrl::is_blob_url(u);
-            use_blob.then(|| blobs.and_then(|m| m.get(u)).copied()).flatten().unwrap_or(u.len())
+            use_blob
+                .then(|| blobs.and_then(|m| m.get(u)).copied())
+                .flatten()
+                .unwrap_or(u.len())
         }
         _ => 0,
     }
@@ -140,7 +151,8 @@ pub(super) async fn hydrate_blob_sizes(
         return Ok(());
     }
     let urls = blob_urls(messages);
-    let missing: Vec<_> = blob_sizes.read(|k| urls.into_iter().filter(|u| !k.contains_key(u)).collect());
+    let missing: Vec<_> =
+        blob_sizes.read(|k| urls.into_iter().filter(|u| !k.contains_key(u)).collect());
     if missing.is_empty() {
         return Ok(());
     }
@@ -199,11 +211,17 @@ fn rewrite(m: &mut HistoryMessage, k: &str, mut f: impl FnMut(&Value) -> Option<
     true
 }
 fn omit(ms: &mut [HistoryMessage], k: &str, sel: impl Fn(&Value) -> bool, note: &str) -> bool {
-    ms.iter_mut()
-        .fold(false, |hit, m| rewrite(m, k, |s| sel(s).then(|| Rewrite::Omit(note.to_owned()))) | hit)
+    ms.iter_mut().fold(false, |hit, m| {
+        rewrite(m, k, |s| sel(s).then(|| Rewrite::Omit(note.to_owned()))) | hit
+    })
 }
 pub(super) fn omit_images(messages: &mut [HistoryMessage]) -> bool {
-    omit(messages, "image", |_| true, "[image omitted after the provider rejected its data]")
+    omit(
+        messages,
+        "image",
+        |_| true,
+        "[image omitted after the provider rejected its data]",
+    )
 }
 pub(super) fn omit_documents(messages: &mut [HistoryMessage]) -> bool {
     omit(
@@ -214,7 +232,12 @@ pub(super) fn omit_documents(messages: &mut [HistoryMessage]) -> bool {
     )
 }
 pub(super) fn omit_refused_pdfs(messages: &mut [HistoryMessage]) -> bool {
-    let pdf = |s: &Value| s["media_type"] == "application/pdf" || s["url"].as_str().is_some_and(|u| u.starts_with("data:application/pdf;"));
+    let pdf = |s: &Value| {
+        s["media_type"] == "application/pdf"
+            || s["url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("data:application/pdf;"))
+    };
     omit(
         messages,
         "document",
@@ -228,12 +251,18 @@ pub fn evict_images_for_sim(messages: Vec<ClientMessage>) -> ([Option<usize>; 2]
     (kept, total)
 }
 #[doc(hidden)]
-pub fn evict_images_counts_for_sim(messages: Vec<ClientMessage>) -> ([Option<usize>; 2], usize, usize) {
+pub fn evict_images_counts_for_sim(
+    messages: Vec<ClientMessage>,
+) -> ([Option<usize>; 2], usize, usize) {
     let h: History = messages.into_iter().map(HistoryMessage::from).collect();
     let (_, kept, total, evicted) = evict_images_cached(ImageWindow::WORKERS_AI, h, None);
     (kept, total, evicted)
 }
-pub(super) fn evict_images_cached(w: ImageWindow, msgs: History, cache: Option<&WireCache>) -> (History, [Option<usize>; 2], usize, usize) {
+pub(super) fn evict_images_cached(
+    w: ImageWindow,
+    msgs: History,
+    cache: Option<&WireCache>,
+) -> (History, [Option<usize>; 2], usize, usize) {
     evict_images_cached_with(w, msgs, cache, None)
 }
 pub(super) fn evict_images_cached_with(
@@ -249,7 +278,9 @@ pub(super) fn evict_images_cached_with(
         let sz: Vec<_> = if m.image_count(image_total) == 0 {
             Vec::new()
         } else {
-            sources(&m.view(), "image").map(|s| source_bytes(s, blobs)).collect()
+            sources(&m.view(), "image")
+                .map(|s| source_bytes(s, blobs))
+                .collect()
         };
         c.push_sizes(m.wire_id(), &sz);
     }
@@ -282,7 +313,10 @@ pub(super) fn evict_images_cached_with(
     }
     (msgs, kept, total, evicted)
 }
-pub(super) async fn inline_images(images: &ImageHistory, messages: &[HistoryMessage]) -> StdResult<Option<Vec<HistoryMessage>>, NanocodeError> {
+pub(super) async fn inline_images(
+    images: &ImageHistory,
+    messages: &[HistoryMessage],
+) -> StdResult<Option<Vec<HistoryMessage>>, NanocodeError> {
     let urls = blob_urls(messages);
     if urls.is_empty() {
         return Ok(None);
@@ -293,7 +327,9 @@ pub(super) async fn inline_images(images: &ImageHistory, messages: &[HistoryMess
     }
     let mut out = messages.to_vec();
     for m in &mut out {
-        rewrite(m, "image", |s| s["url"].as_str().and_then(|u| loaded.get(u)).cloned());
+        rewrite(m, "image", |s| {
+            s["url"].as_str().and_then(|u| loaded.get(u)).cloned()
+        });
     }
     Ok(Some(out))
 }
@@ -311,7 +347,9 @@ pub async fn check_missing_blob_for_sim() -> StdResult<(), String> {
     };
     let blk = b.first().ok_or("missing tool result block")?;
     if blk["type"] != "text" || blk["text"] != IMAGE_UNPROCESSABLE {
-        return Err(format!("expected IMAGE_UNPROCESSABLE text block, got {blk}"));
+        return Err(format!(
+            "expected IMAGE_UNPROCESSABLE text block, got {blk}"
+        ));
     }
     let img = ContentBlock::Image {
         source: src,
@@ -324,7 +362,9 @@ pub async fn check_missing_blob_for_sim() -> StdResult<(), String> {
         .ok_or("inline_images returned None for missing blob")?;
     match out[0].view().message().content.first() {
         Some(ContentBlock::Text { text, .. }) if text == IMAGE_UNPROCESSABLE => Ok(()),
-        Some(ContentBlock::Text { text, .. }) => Err(format!("expected IMAGE_UNPROCESSABLE, got {text}")),
+        Some(ContentBlock::Text { text, .. }) => {
+            Err(format!("expected IMAGE_UNPROCESSABLE, got {text}"))
+        }
         _ => Err("expected inline_images to emit Text block for missing blob".into()),
     }
 }

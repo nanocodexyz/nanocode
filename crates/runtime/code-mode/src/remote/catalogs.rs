@@ -21,14 +21,24 @@ fn error(issue: impl ToString) -> CodeModeHostError {
     CodeModeHostError::new(issue.to_string())
 }
 fn digest(text: &str) -> String {
-    nanocode_digest::blake3(text.as_bytes()).to_hex().to_string()
+    nanocode_digest::blake3(text.as_bytes())
+        .to_hex()
+        .to_string()
 }
 pub fn catalog_digest(definitions: &[ToolDefinition]) -> Result<String, CodeModeHostError> {
-    serde_json::to_string(&Definitions(definitions)).map(|text| digest(&text)).map_err(error)
+    serde_json::to_string(&Definitions(definitions))
+        .map(|text| digest(&text))
+        .map_err(error)
 }
-pub fn bodiless_catalog(frame: &RemoteFrame, catalog_hash: &str, max_frame_bytes: usize) -> Result<String, CodeModeHostError> {
+pub fn bodiless_catalog(
+    frame: &RemoteFrame,
+    catalog_hash: &str,
+    max_frame_bytes: usize,
+) -> Result<String, CodeModeHostError> {
     let mut value = serde_json::to_value(frame).map_err(error)?;
-    let fields = value.as_object_mut().ok_or_else(|| error("a catalog frame is an object"))?;
+    let fields = value
+        .as_object_mut()
+        .ok_or_else(|| error("a catalog frame is an object"))?;
     fields.remove(DEFINITIONS);
     fields.insert(CATALOG_HASH.into(), Value::String(catalog_hash.into()));
     let text = value.to_string();
@@ -86,26 +96,34 @@ impl RemoteCatalogs {
         let lease = match fields.remove(DEFINITIONS) {
             Some(raw) => {
                 let hash = digest(raw.get());
-                offered.filter(|o| o.catalog_hash == hash).or_else(|| self.lease(&hash)).map_or_else(
-                    || {
-                        Ok(CatalogLease {
-                            definitions: self.keep(&hash, serde_json::from_str(raw.get()).map_err(error)?),
-                            catalog_hash: hash,
-                        })
-                    },
-                    Ok,
-                )?
+                offered
+                    .filter(|o| o.catalog_hash == hash)
+                    .or_else(|| self.lease(&hash))
+                    .map_or_else(
+                        || {
+                            Ok(CatalogLease {
+                                definitions: self
+                                    .keep(&hash, serde_json::from_str(raw.get()).map_err(error)?),
+                                catalog_hash: hash,
+                            })
+                        },
+                        Ok,
+                    )?
             }
             None => {
                 let hash: String = claimed
                     .ok_or_else(|| error("missing field `definitions`"))
                     .and_then(|raw| serde_json::from_str(raw.get()).map_err(error))?;
-                offered
-                    .filter(|o| o.catalog_hash == hash)
-                    .ok_or_else(|| error(format!("catalog {hash} came without definitions the brain did not offer to hold")))?
+                offered.filter(|o| o.catalog_hash == hash).ok_or_else(|| {
+                    error(format!(
+                        "catalog {hash} came without definitions the brain did not offer to hold"
+                    ))
+                })?
             }
         };
-        let kind = fields.remove(TYPE).ok_or_else(|| error("missing field `type`"))?;
+        let kind = fields
+            .remove(TYPE)
+            .ok_or_else(|| error("missing field `type`"))?;
         let mut rest = format!(r#"{{"{TYPE}":{},"{DEFINITIONS}":[]"#, kind.get());
         for (name, value) in fields {
             rest.push(',');
@@ -114,7 +132,8 @@ impl RemoteCatalogs {
             rest.push_str(value.get());
         }
         rest.push('}');
-        let mut catalog = RemoteCatalog::try_from(serde_json::from_str::<RemoteFrame>(&rest).map_err(error)?)?;
+        let mut catalog =
+            RemoteCatalog::try_from(serde_json::from_str::<RemoteFrame>(&rest).map_err(error)?)?;
         catalog.definitions = Vec::clone(&lease.definitions);
         Ok((catalog, lease))
     }

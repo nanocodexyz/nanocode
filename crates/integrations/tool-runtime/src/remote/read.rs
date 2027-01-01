@@ -36,7 +36,12 @@ fn parse_chunk<E>(
     }
     let output = &outcome["output"];
     if output["success"] != true {
-        return Err(ReadError::Unreadable(output["output"].as_str().unwrap_or("Hand read refused").into()));
+        return Err(ReadError::Unreadable(
+            output["output"]
+                .as_str()
+                .unwrap_or("Hand read refused")
+                .into(),
+        ));
     }
     let piece = &output["structured_result"];
     if piece["exists"] == false {
@@ -46,9 +51,13 @@ fn parse_chunk<E>(
         };
     }
     if piece["link"].is_string() {
-        return Err(ReadError::Unreadable("symbolic links are not followed".into()));
+        return Err(ReadError::Unreadable(
+            "symbolic links are not followed".into(),
+        ));
     }
-    let size = piece["size"].as_u64().ok_or(ReadError::Changed("missing size"))?;
+    let size = piece["size"]
+        .as_u64()
+        .ok_or(ReadError::Changed("missing size"))?;
     if size > limit {
         return Err(ReadError::Unreadable("file too large".into()));
     }
@@ -67,13 +76,20 @@ fn parse_chunk<E>(
     }
     Ok(Some((size, data)))
 }
-pub async fn read_whole<E, F, Fut>(path: &str, chunk: u64, limit: u64, mut read: F) -> Result<Option<Vec<u8>>, ReadError<E>>
+pub async fn read_whole<E, F, Fut>(
+    path: &str,
+    chunk: u64,
+    limit: u64,
+    mut read: F,
+) -> Result<Option<Vec<u8>>, ReadError<E>>
 where
     F: FnMut(Value) -> Fut,
     Fut: Future<Output = Result<Value, E>>,
 {
     let mut version = None;
-    let first = read(json!({"path": path, "offset": 0, "length": chunk})).await.map_err(ReadError::Call)?;
+    let first = read(json!({"path": path, "offset": 0, "length": chunk}))
+        .await
+        .map_err(ReadError::Call)?;
     let Some((size, first_data)) = parse_chunk(first, 0, limit, &mut version)? else {
         return Ok(None);
     };
@@ -83,7 +99,8 @@ where
     if first_data.len() as u64 == size {
         return Ok(Some(first_data));
     }
-    let total = usize::try_from(size).map_err(|_| ReadError::Unreadable("file too large".into()))?;
+    let total =
+        usize::try_from(size).map_err(|_| ReadError::Unreadable("file too large".into()))?;
     let mut bytes = Vec::with_capacity(total);
     bytes.extend_from_slice(&first_data);
     let stride = first_data.len() as u64;
@@ -91,14 +108,17 @@ where
     let mut inflight = InOrder::new();
     let enqueue = |inflight: &mut InOrder<Fut>, next: &mut u64, target: u64, read: &mut F| {
         while *next < target && inflight.len() < MAX_INFLIGHT_CHUNKS {
-            inflight.push(read(json!({"path": path, "offset": *next, "length": chunk.min(target - *next)})));
+            inflight.push(read(
+                json!({"path": path, "offset": *next, "length": chunk.min(target - *next)}),
+            ));
             *next = next.saturating_add(stride);
         }
     };
     enqueue(&mut inflight, &mut next_offset, size, &mut read);
     while let Some(result) = inflight.next().await {
         let outcome = result.map_err(ReadError::Call)?;
-        let Some((chunk_size, data)) = parse_chunk(outcome, bytes.len(), limit, &mut version)? else {
+        let Some((chunk_size, data)) = parse_chunk(outcome, bytes.len(), limit, &mut version)?
+        else {
             return Err(ReadError::Changed("file removed while reading"));
         };
         bytes.extend_from_slice(&data);

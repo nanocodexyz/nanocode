@@ -45,7 +45,10 @@ pub struct ProxyAuth {
 impl ProxyAuth {
     #[must_use]
     pub fn basic(&self) -> String {
-        format!("Basic {}", STANDARD.encode(format!("{}:{}", self.username, self.password)))
+        format!(
+            "Basic {}",
+            STANDARD.encode(format!("{}:{}", self.username, self.password))
+        )
     }
 }
 
@@ -65,7 +68,9 @@ impl Proxy {
         } else {
             format!("http://{value}")
         };
-        let uri: crate::types::Uri = full.parse().map_err(|_| invalid_input(format!("invalid proxy URL {full:?}")))?;
+        let uri: crate::types::Uri = full
+            .parse()
+            .map_err(|_| invalid_input(format!("invalid proxy URL {full:?}")))?;
         let scheme = match uri.scheme_str() {
             Some("http") => ProxyScheme::Http,
             Some("https") => ProxyScheme::Https,
@@ -73,19 +78,32 @@ impl Proxy {
             Some("socks5h") => ProxyScheme::Socks5h,
             _ => return Err(invalid_input("unsupported proxy URL scheme")),
         };
-        let authority = uri.authority().ok_or_else(|| invalid_input("proxy URL has no authority"))?.as_str();
-        let (userinfo, host_port) = authority.rsplit_once('@').map_or((None, authority), |(u, hp)| (Some(u), hp));
+        let authority = uri
+            .authority()
+            .ok_or_else(|| invalid_input("proxy URL has no authority"))?
+            .as_str();
+        let (userinfo, host_port) = authority
+            .rsplit_once('@')
+            .map_or((None, authority), |(u, hp)| (Some(u), hp));
         let host_uri: crate::types::Uri = format!("http://{host_port}")
             .parse()
             .map_err(|_| invalid_input("proxy URL has an invalid host"))?;
-        let host = host_uri.host().ok_or_else(|| invalid_input("proxy URL has no host"))?.to_owned();
+        let host = host_uri
+            .host()
+            .ok_or_else(|| invalid_input("proxy URL has no host"))?
+            .to_owned();
         let port = host_uri.port_u16().unwrap_or(match scheme {
             ProxyScheme::Http => 80,
             ProxyScheme::Https => 443,
             ProxyScheme::Socks5 | ProxyScheme::Socks5h => 1080,
         });
         let auth = userinfo.map(parse_userinfo).transpose()?;
-        Ok(Self { scheme, host, port, auth })
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            auth,
+        })
     }
 
     #[must_use]
@@ -111,7 +129,9 @@ impl Proxy {
 
 #[must_use]
 pub fn env_first(keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|k| env::var(k).ok()).filter(|v| !v.is_empty())
+    keys.iter()
+        .find_map(|k| env::var(k).ok())
+        .filter(|v| !v.is_empty())
 }
 
 #[must_use]
@@ -125,31 +145,36 @@ pub fn bypasses_proxy(host: &str, port: u16) -> bool {
     }
     let host = normalize_host(host);
     let address = host.parse::<IpAddr>().ok();
-    no_proxy.split(',').map(str::trim).filter(|t| !t.is_empty()).any(|token| {
-        if let Some(addr) = address
-            && let Some(matched) = cidr_contains(token, addr)
-        {
-            return matched;
-        }
-        let (token_host, token_port) = split_host_port(token);
-        if token_port.is_some_and(|p| p != port) {
-            return false;
-        }
-        let th = normalize_host(token_host);
-        let th = th.strip_prefix("*.").unwrap_or(th);
-        let th = th.strip_prefix('.').unwrap_or(th);
-        host.eq_ignore_ascii_case(th)
-            || host
-                .len()
-                .checked_sub(th.len() + 1)
-                .is_some_and(|s| host.as_bytes()[s] == b'.' && host[s + 1..].eq_ignore_ascii_case(th))
-    })
+    no_proxy
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .any(|token| {
+            if let Some(addr) = address
+                && let Some(matched) = cidr_contains(token, addr)
+            {
+                return matched;
+            }
+            let (token_host, token_port) = split_host_port(token);
+            if token_port.is_some_and(|p| p != port) {
+                return false;
+            }
+            let th = normalize_host(token_host);
+            let th = th.strip_prefix("*.").unwrap_or(th);
+            let th = th.strip_prefix('.').unwrap_or(th);
+            host.eq_ignore_ascii_case(th)
+                || host.len().checked_sub(th.len() + 1).is_some_and(|s| {
+                    host.as_bytes()[s] == b'.' && host[s + 1..].eq_ignore_ascii_case(th)
+                })
+        })
 }
 
 fn cidr_contains(token: &str, address: IpAddr) -> Option<bool> {
     let (network, prefix) = token.split_once('/').unwrap_or((token, ""));
     let (net, addr, width) = match (normalize_host(network).parse::<IpAddr>().ok()?, address) {
-        (IpAddr::V4(n), IpAddr::V4(a)) => (u128::from(n.to_bits()), u128::from(a.to_bits()), u32::BITS),
+        (IpAddr::V4(n), IpAddr::V4(a)) => {
+            (u128::from(n.to_bits()), u128::from(a.to_bits()), u32::BITS)
+        }
         (IpAddr::V6(n), IpAddr::V6(a)) => (n.to_bits(), a.to_bits(), u128::BITS),
         _ => return Some(false),
     };
@@ -165,7 +190,9 @@ fn cidr_contains(token: &str, address: IpAddr) -> Option<bool> {
 fn split_host_port(token: &str) -> (&str, Option<u16>) {
     if token.starts_with('[') {
         if let Some(close) = token.find(']') {
-            let port = token[close + 1..].strip_prefix(':').and_then(|p| p.parse().ok());
+            let port = token[close + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok());
             return (&token[..=close], port);
         }
         return (token, None);
@@ -179,7 +206,9 @@ fn split_host_port(token: &str) -> (&str, Option<u16>) {
 
 #[must_use]
 pub fn normalize_host(host: &str) -> &str {
-    host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host)
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 fn parse_userinfo(userinfo: &str) -> io::Result<ProxyAuth> {
@@ -196,8 +225,12 @@ fn percent_decode(value: &str) -> io::Result<String> {
     let mut bytes = value.bytes();
     while let Some(byte) = bytes.next() {
         if byte == b'%' {
-            let hi = char::from(bytes.next().ok_or_else(bad)?).to_digit(16).ok_or_else(bad)? as u8;
-            let lo = char::from(bytes.next().ok_or_else(bad)?).to_digit(16).ok_or_else(bad)? as u8;
+            let hi = char::from(bytes.next().ok_or_else(bad)?)
+                .to_digit(16)
+                .ok_or_else(bad)? as u8;
+            let lo = char::from(bytes.next().ok_or_else(bad)?)
+                .to_digit(16)
+                .ok_or_else(bad)? as u8;
             output.push((hi << 4) | lo);
         } else {
             output.push(byte);
@@ -214,8 +247,12 @@ pub async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
     user_agent: Option<&str>,
 ) -> io::Result<()> {
     match proxy.scheme {
-        ProxyScheme::Http | ProxyScheme::Https => http_connect(stream, host, port, proxy.auth.as_ref(), user_agent).await,
-        ProxyScheme::Socks5 | ProxyScheme::Socks5h => socks5_connect(stream, host, port, proxy.auth.as_ref()).await,
+        ProxyScheme::Http | ProxyScheme::Https => {
+            http_connect(stream, host, port, proxy.auth.as_ref(), user_agent).await
+        }
+        ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
+            socks5_connect(stream, host, port, proxy.auth.as_ref()).await
+        }
     }
 }
 
@@ -264,8 +301,17 @@ async fn http_connect<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, host: &str, port: u16, auth: Option<&ProxyAuth>) -> io::Result<()> {
-    let greeting: &[u8] = if auth.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] };
+async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    host: &str,
+    port: u16,
+    auth: Option<&ProxyAuth>,
+) -> io::Result<()> {
+    let greeting: &[u8] = if auth.is_some() {
+        &[5, 2, 0, 2]
+    } else {
+        &[5, 1, 0]
+    };
     stream.write_all(greeting).await?;
     stream.flush().await?;
     let mut choice = [0; 2];
@@ -278,8 +324,10 @@ async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, host:
         2 => {
             let auth = auth.ok_or_else(|| invalid_input("SOCKS5 proxy requested credentials"))?;
             let (user, pass) = (auth.username.as_bytes(), auth.password.as_bytes());
-            let ulen = u8::try_from(user.len()).map_err(|_| invalid_input("SOCKS5 proxy username is too long"))?;
-            let plen = u8::try_from(pass.len()).map_err(|_| invalid_input("SOCKS5 proxy password is too long"))?;
+            let ulen = u8::try_from(user.len())
+                .map_err(|_| invalid_input("SOCKS5 proxy username is too long"))?;
+            let plen = u8::try_from(pass.len())
+                .map_err(|_| invalid_input("SOCKS5 proxy password is too long"))?;
             let mut req = Vec::with_capacity(3 + user.len() + pass.len());
             req.extend_from_slice(&[1, ulen]);
             req.extend_from_slice(user);
@@ -297,7 +345,8 @@ async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, host:
         _ => return Err(invalid_input("SOCKS5 proxy selected an unsupported method")),
     }
     let host = host.as_bytes();
-    let hlen = u8::try_from(host.len()).map_err(|_| invalid_input("SOCKS5 destination host is too long"))?;
+    let hlen = u8::try_from(host.len())
+        .map_err(|_| invalid_input("SOCKS5 destination host is too long"))?;
     let mut req = Vec::with_capacity(7 + host.len());
     req.extend_from_slice(&[5, 1, 0, 3, hlen]);
     req.extend_from_slice(host);
@@ -318,7 +367,9 @@ async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, host:
         3 => usize::from(stream.read_u8().await?),
         4 => 16,
         _ => {
-            return Err(invalid_input("SOCKS5 proxy returned an invalid address type"));
+            return Err(invalid_input(
+                "SOCKS5 proxy returned an invalid address type",
+            ));
         }
     };
     let mut remainder = vec![0; address_bytes + 2];
@@ -331,7 +382,9 @@ pub async fn tcp(host: &str, port: u16, resolved: &[SocketAddr]) -> io::Result<T
         let literal = normalize_host(host);
         match literal.parse::<IpAddr>() {
             Ok(address) => vec![SocketAddr::new(address, port)],
-            Err(_) => nanocode_executor::lookup_host((literal, port)).await?.collect(),
+            Err(_) => nanocode_executor::lookup_host((literal, port))
+                .await?
+                .collect(),
         }
     } else {
         resolved.to_vec()
@@ -378,7 +431,12 @@ where
             next_attempt = nanocode_platform::now() + CONNECTION_ATTEMPT_DELAY;
         }
     }
-    Err(last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, "all connection attempts failed")))
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "all connection attempts failed",
+        )
+    }))
 }
 
 fn interleave(addresses: Vec<SocketAddr>) -> VecDeque<SocketAddr> {
@@ -438,29 +496,42 @@ pub(crate) struct Handshake<'a> {
     pub roots: Option<&'a Configs>,
 }
 
-pub async fn tls<S: AsyncRead + AsyncWrite + Unpin>(stream: S, host: &str, alpn: Alpn) -> io::Result<ClientStream<S>> {
+pub async fn tls<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    host: &str,
+    alpn: Alpn,
+) -> io::Result<ClientStream<S>> {
     handshake(stream, host, Handshake { alpn, roots: None }).await
 }
 
-async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: S, host: &str, handshake: Handshake<'_>) -> io::Result<ClientStream<S>> {
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    host: &str,
+    handshake: Handshake<'_>,
+) -> io::Result<ClientStream<S>> {
     let config = match (handshake.roots, handshake.alpn) {
         (None, Alpn::None) => nanocode_tls::native_client_config().await?,
         (None, Alpn::Http1) => http1_config().await?,
         (Some(roots), Alpn::None) => Arc::clone(&roots.base),
         (Some(roots), Alpn::Http1) => Arc::clone(&roots.http1),
     };
-    let name = ServerName::try_from(normalize_host(host).to_owned()).map_err(|_| invalid_input(format!("invalid TLS server name {host:?}")))?;
-    nanocode_tls::connect(config, name, stream).await.map_err(|error| {
-        let rejected = error
-            .get_ref()
-            .and_then(|i| i.downcast_ref::<nanocode_tls::rustls::Error>())
-            .is_some_and(|tls| matches!(tls, nanocode_tls::rustls::Error::InvalidCertificate(_)));
-        if rejected {
-            io::Error::new(io::ErrorKind::InvalidData, UntrustedCertificate(error))
-        } else {
-            error
-        }
-    })
+    let name = ServerName::try_from(normalize_host(host).to_owned())
+        .map_err(|_| invalid_input(format!("invalid TLS server name {host:?}")))?;
+    nanocode_tls::connect(config, name, stream)
+        .await
+        .map_err(|error| {
+            let rejected = error
+                .get_ref()
+                .and_then(|i| i.downcast_ref::<nanocode_tls::rustls::Error>())
+                .is_some_and(|tls| {
+                    matches!(tls, nanocode_tls::rustls::Error::InvalidCertificate(_))
+                });
+            if rejected {
+                io::Error::new(io::ErrorKind::InvalidData, UntrustedCertificate(error))
+            } else {
+                error
+            }
+        })
 }
 
 #[derive(Debug)]
@@ -503,7 +574,16 @@ pub async fn stream(
     user_agent: Option<&str>,
     alpn: Alpn,
 ) -> io::Result<Box<dyn Duplex>> {
-    stream_with(host, port, secure, proxy, resolved, user_agent, Handshake { alpn, roots: None }).await
+    stream_with(
+        host,
+        port,
+        secure,
+        proxy,
+        resolved,
+        user_agent,
+        Handshake { alpn, roots: None },
+    )
+    .await
 }
 
 pub(crate) async fn stream_with(
@@ -562,7 +642,12 @@ pub(crate) struct Identity {
 
 impl Identity {
     pub fn from_pem(certificate_pem: &[u8], key_pem: &[u8]) -> io::Result<Self> {
-        let bad = |d: String| io::Error::new(io::ErrorKind::InvalidData, format!("invalid client identity: {d}"));
+        let bad = |d: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid client identity: {d}"),
+            )
+        };
         let certificates = CertificateDer::pem_slice_iter(certificate_pem)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| bad(e.to_string()))?;
@@ -629,7 +714,9 @@ impl RootsBuilder {
             return if self.built_in {
                 Ok(None)
             } else {
-                Err(invalid_input("built-in TLS roots are disabled and no root certificates are configured"))
+                Err(invalid_input(
+                    "built-in TLS roots are disabled and no root certificates are configured",
+                ))
             };
         }
         Ok(Some(Arc::new(Roots {
@@ -679,7 +766,10 @@ impl Roots {
             let native = nanocode_platform::trust::load_native_certificates();
             let (added, _) = store.add_parsable_certificates(native.certificates);
             if added == 0 {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "no usable native TLS trust roots"));
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no usable native TLS trust roots",
+                ));
             }
         }
         for file in &self.files {
@@ -687,13 +777,16 @@ impl Roots {
         }
         store.roots.extend(self.anchors.roots.iter().cloned());
         if store.is_empty() {
-            return Err(invalid_input("built-in TLS roots are disabled and no root certificates are configured"));
+            return Err(invalid_input(
+                "built-in TLS roots are disabled and no root certificates are configured",
+            ));
         }
         let builder = ClientConfig::builder().with_root_certificates(store);
         match &self.identity {
             None => Ok(builder.with_no_client_auth()),
             Some(id) => {
-                let key = PrivateKeyDer::from_pem_slice(&id.key_pem).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                let key = PrivateKeyDer::from_pem_slice(&id.key_pem)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 builder
                     .with_client_auth_cert(id.certificates.clone(), key)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
@@ -703,15 +796,30 @@ impl Roots {
 }
 
 fn add_pem_file(store: &mut RootCertStore, path: &Path) -> io::Result<()> {
-    let pem = std::fs::read(path).map_err(|e| io::Error::new(e.kind(), format!("cannot read root certificate file '{}': {e}", path.display())))?;
+    let pem = std::fs::read(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "cannot read root certificate file '{}': {e}",
+                path.display()
+            ),
+        )
+    })?;
     add_pem(store, &pem, &format!("'{}'", path.display()))
 }
 
 fn add_pem(store: &mut RootCertStore, pem: &[u8], source: &str) -> io::Result<()> {
-    let bad = |d: String| io::Error::new(io::ErrorKind::InvalidData, format!("invalid root certificates in {source}: {d}"));
+    let bad = |d: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid root certificates in {source}: {d}"),
+        )
+    };
     let mut added = 0_usize;
     for cert in CertificateDer::pem_slice_iter(pem) {
-        store.add(cert.map_err(|e| bad(e.to_string()))?).map_err(|e| bad(e.to_string()))?;
+        store
+            .add(cert.map_err(|e| bad(e.to_string()))?)
+            .map_err(|e| bad(e.to_string()))?;
         added += 1;
     }
     if added == 0 {

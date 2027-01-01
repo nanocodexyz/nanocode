@@ -68,7 +68,11 @@ impl<S> ResponsesClient<S> {
 pub trait Policy<Request, Response, Error> {
     type Future: Future<Output = ()>;
 
-    fn retry(&mut self, request: &mut Request, result: &mut Result<Response, Error>) -> Option<Self::Future>;
+    fn retry(
+        &mut self,
+        request: &mut Request,
+        result: &mut Result<Response, Error>,
+    ) -> Option<Self::Future>;
     fn clone_request(&mut self, request: &Request) -> Option<Request>;
 }
 
@@ -169,7 +173,10 @@ where
                 }
                 RetryState::Retrying => {
                     ready!(this.retry.service.poll_ready(context))?;
-                    let request = this.request.take().expect("a retry keeps the cloned request");
+                    let request = this
+                        .request
+                        .take()
+                        .expect("a retry keeps the cloned request");
                     this.request = this.retry.policy.clone_request(&request);
                     this.state = RetryState::Called(this.retry.service.call(request));
                 }

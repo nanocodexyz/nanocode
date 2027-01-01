@@ -39,7 +39,9 @@ impl SubagentRoster {
                 true
             }
             AgentUpdate::Status { id, status } | AgentUpdate::Completion { id, status, .. } => {
-                let Some(node) = self.agent_mut(*id) else { return false };
+                let Some(node) = self.agent_mut(*id) else {
+                    return false;
+                };
                 if node.status == *status || matches!(node.status, AgentStatus::Closed) {
                     return false;
                 }

@@ -73,7 +73,10 @@ impl fmt::Debug for Header<'_> {
     }
 }
 
-pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
+pub const EMPTY_HEADER: Header<'static> = Header {
+    name: "",
+    value: b"",
+};
 
 struct Bytes<'a> {
     slice: &'a [u8],
@@ -83,7 +86,11 @@ struct Bytes<'a> {
 
 impl<'a> Bytes<'a> {
     const fn new(slice: &'a [u8]) -> Self {
-        Self { slice, start: 0, at: 0 }
+        Self {
+            slice,
+            start: 0,
+            at: 0,
+        }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -97,7 +104,10 @@ impl<'a> Bytes<'a> {
     }
 
     fn slice_skip(&mut self, skip: usize) -> &'a [u8] {
-        assert!(self.at - self.start >= skip, "a slice skips only what it read");
+        assert!(
+            self.at - self.start >= skip,
+            "a slice skips only what it read"
+        );
         let marked = &self.slice[self.start..self.at - skip];
         self.start = self.at;
         marked
@@ -280,7 +290,9 @@ fn parse_uri<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     if bytes.at == start || next!(bytes) != b' ' {
         return Err(Error::Token);
     }
-    str::from_utf8(bytes.slice_skip(1)).map(Status::Complete).map_err(|_| Error::Token)
+    str::from_utf8(bytes.slice_skip(1))
+        .map(Status::Complete)
+        .map_err(|_| Error::Token)
 }
 
 fn parse_code(bytes: &mut Bytes<'_>) -> Result<u16> {
@@ -309,7 +321,11 @@ fn parse_reason<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
             _ => return Err(Error::Status),
         };
         let reason = bytes.slice_skip(skip);
-        return Ok(Status::Complete(if seen_obs_text { "" } else { token_str(reason) }));
+        return Ok(Status::Complete(if seen_obs_text {
+            ""
+        } else {
+            token_str(reason)
+        }));
     }
 }
 
@@ -339,7 +355,10 @@ fn parse_headers<'a>(bytes: &mut Bytes<'a>, headers: &mut [Header<'a>]) -> Resul
             .iter()
             .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
             .map_or(value, |last| &value[..=last]);
-        *slot = Header { name, value: visible };
+        *slot = Header {
+            name,
+            value: visible,
+        };
         count += 1;
     }
 }

@@ -1,7 +1,9 @@
 use super::telemetry::CallTiming;
 use crate::{CacheTtl, StopReason, ToolResultContent};
 use nanocode_agent_core::events::{ModelCallContextWindow, RunFailure};
-use nanocode_agent_core::{CostStatus, EstimatedUsdCost, TurnUsage, hedge::HedgeOutcome, input::PromptInput};
+use nanocode_agent_core::{
+    CostStatus, EstimatedUsdCost, TurnUsage, hedge::HedgeOutcome, input::PromptInput,
+};
 use nanocode_types::{events::ModelCallBilling, preview};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -139,7 +141,13 @@ pub(super) struct ToolCall<'a> {
     pub(super) original_bytes: Option<usize>,
 }
 impl<'a> ToolCall<'a> {
-    pub(super) fn nested(call_id: &'a str, tool: &'a str, input: Option<&'a Value>, model_call_index: u32, parent: &'a Value) -> Self {
+    pub(super) fn nested(
+        call_id: &'a str,
+        tool: &'a str,
+        input: Option<&'a Value>,
+        model_call_index: u32,
+        parent: &'a Value,
+    ) -> Self {
         let (arguments, original_bytes) = match input.map(|v| (v, preview::shortened(v))) {
             Some((_, Some((s, n)))) => (Cow::Owned(s), Some(n)),
             Some((v, None)) => (Cow::Borrowed(v), None),
@@ -169,8 +177,12 @@ fn sf<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
 }
 fn redact_url(url: &str) -> Option<(String, usize)> {
     let (h, r) = url.split_at_checked(5)?;
-    let w = h.eq_ignore_ascii_case("data:").then(|| r.as_bytes().windows(8))?;
-    let at = w.into_iter().position(|x| x.eq_ignore_ascii_case(b";base64,"))?;
+    let w = h
+        .eq_ignore_ascii_case("data:")
+        .then(|| r.as_bytes().windows(8))?;
+    let at = w
+        .into_iter()
+        .position(|x| x.eq_ignore_ascii_case(b";base64,"))?;
     let (m, n) = (&r[..at], r.len() - at - 8);
     (n > 256).then(|| (format!("data:{m};base64,[omitted base64: {n} bytes]"), n))
 }
@@ -287,7 +299,11 @@ impl<'a> ToolResult<'a> {
             truncated: (original_bytes.is_some() || code_truncated).then_some(true),
             original_bytes,
             result,
-            structured_result: if large { Cow::Owned(image_ref(sr)) } else { or_null(s) },
+            structured_result: if large {
+                Cow::Owned(image_ref(sr))
+            } else {
+                or_null(s)
+            },
             structured_result_truncated: large.then_some(true),
             structured_result_bytes: large.then_some(len),
             metadata: event_metadata(meta),
@@ -303,19 +319,28 @@ pub(super) struct NestedToolResult<'a>(Value, #[serde(skip)] std::marker::Phanto
 impl<'a> NestedToolResult<'a> {
     pub(super) fn new(call_id: &'a str, tool: &'a str, call: &'a Value, parent: &'a Value) -> Self {
         let (sr, out) = (call.get("structured_result"), call.get("output"));
-        let (referenced, host_trunc) = (call["output_from_structured"] == true, call["event_truncated"] == true);
+        let (referenced, host_trunc) = (
+            call["output_from_structured"] == true,
+            call["event_truncated"] == true,
+        );
         let dup = referenced
             || sr.is_some_and(|v| {
-                out.and_then(Value::as_str)
-                    .is_some_and(|t| t.len() == elen(Some(v)) && serde_json::from_str::<Value>(t).ok().as_ref() == Some(v))
+                out.and_then(Value::as_str).is_some_and(|t| {
+                    t.len() == elen(Some(v))
+                        && serde_json::from_str::<Value>(t).ok().as_ref() == Some(v)
+                })
             });
         let s_sr = sr.map(san);
         let s_out = match &s_sr {
-            Some(v) if referenced || (dup && matches!(v, Cow::Owned(_))) => Some(Cow::Owned(v.to_string().into())),
+            Some(v) if referenced || (dup && matches!(v, Cow::Owned(_))) => {
+                Some(Cow::Owned(v.to_string().into()))
+            }
             _ => out.map(san),
         };
         let s_meta = call.get("metadata").map(san);
-        let size = elen(s_out.as_deref()) + usize::from(!dup) * elen(s_sr.as_deref()) + elen(s_meta.as_deref());
+        let size = elen(s_out.as_deref())
+            + usize::from(!dup) * elen(s_sr.as_deref())
+            + elen(s_meta.as_deref());
         let whole = host_trunc || size <= preview::RESULT_BYTES;
         let text = if whole {
             or_null(s_out)
@@ -329,7 +354,11 @@ impl<'a> NestedToolResult<'a> {
         };
         let meta = s_meta.filter(|m| whole || elen(Some(m)) <= preview::METADATA_BYTES);
         let status = ["failed", "completed"][usize::from(call["success"] == true)];
-        let sr_val = if whole { or_null(s_sr) } else { Cow::Owned(image_ref(sr)) };
+        let sr_val = if whole {
+            or_null(s_sr)
+        } else {
+            Cow::Owned(image_ref(sr))
+        };
         let mut obj = json!({
             "result": {"text": text}, "structured_result": sr_val, "metadata": meta,
             "call_id": call_id, "tool": tool, "status": status,
@@ -337,7 +366,10 @@ impl<'a> NestedToolResult<'a> {
             "parent_call_id": parent,
         });
         if host_trunc || !whole {
-            let orig = call.get("event_original_bytes").cloned().unwrap_or(Value::Null);
+            let orig = call
+                .get("event_original_bytes")
+                .cloned()
+                .unwrap_or(Value::Null);
             obj["truncated"] = Value::Bool(true);
             obj["original_bytes"] = if host_trunc { orig } else { Value::from(size) };
         }

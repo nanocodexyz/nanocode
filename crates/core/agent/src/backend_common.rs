@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use nanocode_agent_types::usage::{CostStatus, EstimatedUsdCost, ReportedTurnUsage, ServiceTier, TurnUsage};
+use nanocode_agent_types::usage::{
+    CostStatus, EstimatedUsdCost, ReportedTurnUsage, ServiceTier, TurnUsage,
+};
 use nanocode_types::events::{ModelCallBilling, ModelCallCost};
 
 #[derive(Debug, Default)]
@@ -35,7 +37,11 @@ impl ToolCallDeltaBuffer {
     }
 
     pub fn push_delta(&mut self, index: u32, arguments: &str) {
-        self.slots.entry(index).or_default().arguments.push_str(arguments);
+        self.slots
+            .entry(index)
+            .or_default()
+            .arguments
+            .push_str(arguments);
     }
 
     pub fn finish_all(&mut self) -> Vec<CompletedToolCall> {
@@ -81,7 +87,15 @@ impl UsageAccumulator {
         }
     }
 
-    pub fn add(&mut self, input: u64, cached_input: u64, cache_write: u64, output: u64, reasoning: u64, total: u64) {
+    pub fn add(
+        &mut self,
+        input: u64,
+        cached_input: u64,
+        cache_write: u64,
+        output: u64,
+        reasoning: u64,
+        total: u64,
+    ) {
         self.input_tokens = self.input_tokens.saturating_add(input);
         self.cached_input_tokens = self.cached_input_tokens.saturating_add(cached_input);
         self.cache_write_input_tokens = self.cache_write_input_tokens.saturating_add(cache_write);
@@ -110,7 +124,11 @@ impl UsageAccumulator {
         }
     }
 
-    pub fn into_estimated_billing(self, nano_usd: u64, service_tier: ServiceTier) -> ModelCallBilling {
+    pub fn into_estimated_billing(
+        self,
+        nano_usd: u64,
+        service_tier: ServiceTier,
+    ) -> ModelCallBilling {
         ModelCallBilling {
             service_tier,
             cost: ModelCallCost::EstimatedFromUsage(nano_usd),
@@ -118,7 +136,10 @@ impl UsageAccumulator {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.total_tokens == 0 && self.input_tokens == 0 && self.output_tokens == 0 && self.reasoning_output_tokens == 0
+        self.total_tokens == 0
+            && self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.reasoning_output_tokens == 0
     }
 }
 
@@ -191,7 +212,9 @@ impl TurnLifecycle {
     }
 
     pub fn begin_stop(&self) -> bool {
-        self.0.compare_exchange(OPEN, STOPPING, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        self.0
+            .compare_exchange(OPEN, STOPPING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     pub fn close(&self) -> bool {

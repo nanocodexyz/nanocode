@@ -63,17 +63,32 @@ pub fn prompt_for(text: &str, attachments: &[PathBuf]) -> Prompt {
         return Prompt::new(text);
     }
     Prompt::content(
-        std::iter::once(UserInput::Text { text: text.to_owned() }).chain(attachments.iter().map(|path| UserInput::LocalImage {
+        std::iter::once(UserInput::Text {
+            text: text.to_owned(),
+        })
+        .chain(attachments.iter().map(|path| UserInput::LocalImage {
             path: path.clone(),
             detail: None,
         })),
     )
 }
-pub(crate) async fn attach_rex_prompt(prompt: Prompt, tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>) -> Prompt {
-    crate::rex_mentions::attach_prompt(prompt, &|level, text| drop(tx.send(AppEvent::Notice(level, text)))).await
+pub(crate) async fn attach_rex_prompt(
+    prompt: Prompt,
+    tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>,
+) -> Prompt {
+    crate::rex_mentions::attach_prompt(prompt, &|level, text| {
+        drop(tx.send(AppEvent::Notice(level, text)))
+    })
+    .await
 }
-pub(crate) async fn attach_rex_text(mut text: String, tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>) -> String {
-    crate::rex_mentions::attach_text(&mut text, &|level, text| drop(tx.send(AppEvent::Notice(level, text)))).await;
+pub(crate) async fn attach_rex_text(
+    mut text: String,
+    tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>,
+) -> String {
+    crate::rex_mentions::attach_text(&mut text, &|level, text| {
+        drop(tx.send(AppEvent::Notice(level, text)))
+    })
+    .await;
     text
 }
 pub fn image_path(text: &str, workspace: &Path) -> Option<PathBuf> {
@@ -82,7 +97,11 @@ pub fn image_path(text: &str, workspace: &Path) -> Option<PathBuf> {
         return None;
     }
     let path = PathBuf::from(trimmed.replace("\\ ", " "));
-    let path = if path.is_absolute() { path } else { workspace.join(path) };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        workspace.join(path)
+    };
     let ext = path.extension()?.to_str()?.to_lowercase();
     (IMAGE_EXTENSIONS.contains(&ext.as_str()) && path.is_file()).then_some(path)
 }
@@ -116,11 +135,15 @@ fn workspace_files(workspace: &Path) -> Result<Vec<String>, String> {
         .output()
         .map_err(|error| format!("could not run git ls-files: {error}"))?;
     if output.status.success() && !output.stdout.is_empty() {
-        return Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_owned).collect());
+        return Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect());
     }
     let (mut files, mut pending) = (Vec::new(), vec![workspace.to_path_buf()]);
     while let Some(dir) = pending.pop() {
-        let entries = std::fs::read_dir(&dir).map_err(|e| format!("could not read {}: {e}", dir.display()))?;
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("could not read {}: {e}", dir.display()))?;
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
@@ -161,13 +184,17 @@ fn clipboard_image(path: &Path) -> Result<(), String> {
     {
         let attempts: [(&str, &[&str]); 2] = [
             ("wl-paste", &["--type", "image/png"]),
-            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]),
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "image/png", "-o"],
+            ),
         ];
         let mut errors = Vec::new();
         for (program, args) in attempts {
             match std::process::Command::new(program).args(args).output() {
                 Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-                    return std::fs::write(path, out.stdout).map_err(|e| format!("could not write {}: {e}", path.display()));
+                    return std::fs::write(path, out.stdout)
+                        .map_err(|e| format!("could not write {}: {e}", path.display()));
                 }
                 Ok(_) => errors.push(format!("{program} found no image")),
                 Err(error) => errors.push(format!("{program}: {error}")),
@@ -188,9 +215,12 @@ impl App {
     }
     pub(crate) fn update_finder(&mut self) {
         let _span = self.action_span("update_finder");
-        let Some((mention, start, query)) = [Mention::File, Mention::Skill]
-            .into_iter()
-            .find_map(|m| self.composer.mention(m.sigil()).map(|(start, q)| (m, start, q.to_owned())))
+        let Some((mention, start, query)) =
+            [Mention::File, Mention::Skill].into_iter().find_map(|m| {
+                self.composer
+                    .mention(m.sigil())
+                    .map(|(start, q)| (m, start, q.to_owned()))
+            })
         else {
             self.finder = None;
             self.finder_dismissed = None;
@@ -215,7 +245,10 @@ impl App {
                     start,
                     mention,
                     finder: match &self.finder_panes {
-                        FinderPanes::Listed(panes) => FileFinder::with_choices(files.clone(), panes.iter().map(|p| p.choice().to_owned()).collect()),
+                        FinderPanes::Listed(panes) => FileFinder::with_choices(
+                            files.clone(),
+                            panes.iter().map(|p| p.choice().to_owned()).collect(),
+                        ),
                         _ => FileFinder::new(files.clone()),
                     },
                 });
@@ -243,7 +276,9 @@ impl App {
         self.finder_panes = FinderPanes::Loading;
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
-            drop(tx.send(AppEvent::RexPanes(crate::rex_mentions::list(&current).await)));
+            drop(tx.send(AppEvent::RexPanes(
+                crate::rex_mentions::list(&current).await,
+            )));
         });
     }
     pub(crate) fn rex_panes_loaded(&mut self, result: Result<Vec<Pane>, crate::rex::Error>) {
@@ -255,7 +290,11 @@ impl App {
                 FinderPanes::Listed(Vec::new())
             }
         };
-        if self.finder.as_ref().is_some_and(|f| f.mention == Mention::File) {
+        if self
+            .finder
+            .as_ref()
+            .is_some_and(|f| f.mention == Mention::File)
+        {
             self.finder = None;
         }
         self.update_finder();
@@ -325,18 +364,21 @@ impl App {
             && let FinderPanes::Listed(panes) = &self.finder_panes
             && let Some(pane) = finder.finder.selected_choice().and_then(|i| panes.get(i))
         {
-            self.composer.replace_before_cursor(finder.start, &format!("{} ", pane.token()));
+            self.composer
+                .replace_before_cursor(finder.start, &format!("{} ", pane.token()));
             self.reset_rex_finder();
             return true;
         }
         let sigil = finder.mention.sigil();
         if open && finder.mention == Mention::File && selected.ends_with('/') {
-            self.composer.replace_before_cursor(finder.start, &format!("{sigil}{selected}"));
+            self.composer
+                .replace_before_cursor(finder.start, &format!("{sigil}{selected}"));
             finder.finder.set_query(&selected);
             self.finder = Some(finder);
             return true;
         }
-        self.composer.replace_before_cursor(finder.start, &format!("{sigil}{selected} "));
+        self.composer
+            .replace_before_cursor(finder.start, &format!("{sigil}{selected} "));
         self.reset_rex_finder();
         true
     }
@@ -464,7 +506,9 @@ impl App {
             ),
             Ok((code, true)) => (
                 ToolStatus::Failed,
-                Some(format!("output past {SHELL_OUTPUT_BYTES} bytes not shown\nexit {code}")),
+                Some(format!(
+                    "output past {SHELL_OUTPUT_BYTES} bytes not shown\nexit {code}"
+                )),
             ),
             Ok((code, false)) => (ToolStatus::Failed, Some(format!("exit {code}"))),
             Err(error) => (ToolStatus::Failed, Some(error)),
@@ -499,7 +543,11 @@ impl App {
             (ThemeMode::Light, "light palette"),
         ]
         .into_iter()
-        .map(|(mode, detail)| PickerItem::choice(theme_name(mode)).detail(detail).current(mode == current))
+        .map(|(mode, detail)| {
+            PickerItem::choice(theme_name(mode))
+                .detail(detail)
+                .current(mode == current)
+        })
         .collect();
         self.overlay = Some(Overlay::Picker(
             PickerPurpose::Theme,
@@ -513,7 +561,10 @@ impl App {
             "dark" => ThemeMode::Dark,
             "light" => ThemeMode::Light,
             other => {
-                self.notice(NoticeLevel::Error, format!("unknown theme {other:?}; use auto, dark or light"));
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("unknown theme {other:?}; use auto, dark or light"),
+                );
                 return;
             }
         };
@@ -528,13 +579,19 @@ impl App {
         } else {
             &mut self.transcript
         };
-        let reply = (0..transcript.len()).rev().find_map(|i| match transcript.get(i) {
-            Some(CellKind::Assistant(text)) => Some(text.clone()),
-            Some(CellKind::Btw { answer, done: true, .. }) => Some(answer.clone()),
-            _ => None,
-        });
+        let reply = (0..transcript.len())
+            .rev()
+            .find_map(|i| match transcript.get(i) {
+                Some(CellKind::Assistant(text)) => Some(text.clone()),
+                Some(CellKind::Btw {
+                    answer, done: true, ..
+                }) => Some(answer.clone()),
+                _ => None,
+            });
         match reply {
-            Some(text) => self.pending_copy = Some((text, "copied the last reply to the clipboard")),
+            Some(text) => {
+                self.pending_copy = Some((text, "copied the last reply to the clipboard"))
+            }
             None => self.flash("no assistant reply to copy"),
         }
     }

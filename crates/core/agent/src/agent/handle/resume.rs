@@ -1,13 +1,23 @@
 use super::*;
 
 #[inline(never)]
-pub(super) fn resume_turn<'a>(this: &'a Agent, id: String, input: serde_json::Value) -> HandleFuture<'a, Result<()>> {
+pub(super) fn resume_turn<'a>(
+    this: &'a Agent,
+    id: String,
+    input: serde_json::Value,
+) -> HandleFuture<'a, Result<()>> {
     Box::pin(async move {
         let prompt = this.backend.decode_durable_prompt(input)?;
         let claim = this.claim_request(&id).await;
         let key = claim.admitted.key;
         let durable = match &this.turns {
-            Some(_) if super::super::backend::sim::mutated(super::super::backend::sim::Mutation::ResumedUnhooked) => None,
+            Some(_)
+                if super::super::backend::sim::mutated(
+                    super::super::backend::sim::Mutation::ResumedUnhooked,
+                ) =>
+            {
+                None
+            }
             Some(turns) => match super::begun(turns, &id, &prompt, false).await? {
                 super::Begun::Run(turns, id) => Some((turns, id)),
                 super::Begun::AlreadyFinished(_) => return Ok(()),
@@ -33,7 +43,9 @@ pub(super) fn resume_turn<'a>(this: &'a Agent, id: String, input: serde_json::Va
             Err(error) => return Err(super::refused(durable.as_ref(), &this.requests, error).await),
         };
         if let Some((turns, id)) = &durable
-            && !super::super::backend::sim::mutated(super::super::backend::sim::Mutation::ResumedBeforeClose)
+            && !super::super::backend::sim::mutated(
+                super::super::backend::sim::Mutation::ResumedBeforeClose,
+            )
         {
             let (turns, id) = (Arc::clone(turns), id.clone());
             return super::tracked(
@@ -55,7 +67,10 @@ pub(super) fn resume_turn<'a>(this: &'a Agent, id: String, input: serde_json::Va
 }
 
 #[inline(never)]
-pub(super) fn resume_interrupted<'a>(this: &'a Agent, request_id: Option<&'a str>) -> HandleFuture<'a, Result<(bool, Option<ResumptionClaim<'a>>)>> {
+pub(super) fn resume_interrupted<'a>(
+    this: &'a Agent,
+    request_id: Option<&'a str>,
+) -> HandleFuture<'a, Result<(bool, Option<ResumptionClaim<'a>>)>> {
     Box::pin(async move {
         loop {
             let Some(resumption) = this.interrupted.turns.load_full() else {
@@ -65,16 +80,23 @@ pub(super) fn resume_interrupted<'a>(this: &'a Agent, request_id: Option<&'a str
                 resumption.done.wait().await;
                 continue;
             }
-            let interrupted = request_id.is_some_and(|id| resumption.turns.iter().any(|(turn, _)| turn == id));
+            let interrupted =
+                request_id.is_some_and(|id| resumption.turns.iter().any(|(turn, _)| turn == id));
             let mut claim = ResumptionClaim {
                 interrupted: &this.interrupted,
                 resumption,
                 resumed: 0,
                 remaining: None,
             };
-            let (result, remaining) = this.resume_turns(&claim.resumption.turns, request_id, &mut claim.resumed).await;
+            let (result, remaining) = this
+                .resume_turns(&claim.resumption.turns, request_id, &mut claim.resumed)
+                .await;
             claim.remaining = Some(remaining);
-            let held = (interrupted && !super::super::backend::sim::mutated(super::super::backend::sim::Mutation::ResumedOrderLost)).then_some(claim);
+            let held = (interrupted
+                && !super::super::backend::sim::mutated(
+                    super::super::backend::sim::Mutation::ResumedOrderLost,
+                ))
+            .then_some(claim);
             return result.map(|()| (interrupted, held));
         }
     })
@@ -88,14 +110,17 @@ pub(super) fn resume_turns<'a>(
     progress: &'a mut usize,
 ) -> HandleFuture<'a, (Result<()>, Vec<InterruptedTurn>)> {
     Box::pin(async move {
-        let (resumed, mut kept) = match request_id.and_then(|id| turns.iter().position(|(turn, _)| turn == id)) {
-            Some(position) => (&turns[..position], turns[position + 1..].to_vec()),
-            None => (turns, Vec::new()),
-        };
+        let (resumed, mut kept) =
+            match request_id.and_then(|id| turns.iter().position(|(turn, _)| turn == id)) {
+                Some(position) => (&turns[..position], turns[position + 1..].to_vec()),
+                None => (turns, Vec::new()),
+            };
         for (index, (id, input)) in resumed.iter().enumerate() {
             match this.resume_turn(id.clone(), input.clone()).await {
                 Ok(()) => {}
-                Err(error) if error.execution_policy_disposition() == Some(crate::ExecutionPolicyDisposition::Retry) => {}
+                Err(error)
+                    if error.execution_policy_disposition()
+                        == Some(crate::ExecutionPolicyDisposition::Retry) => {}
                 Err(error) => {
                     let mut remaining = resumed[index..].to_vec();
                     remaining.append(&mut kept);
@@ -109,11 +134,18 @@ pub(super) fn resume_turns<'a>(
 }
 
 #[inline(never)]
-pub(super) fn claim_seed<'a>(this: &'a Agent, prompt: Prompt) -> HandleFuture<'a, Result<(Prompt, Option<SeedClaim>)>> {
+pub(super) fn claim_seed<'a>(
+    this: &'a Agent,
+    prompt: Prompt,
+) -> HandleFuture<'a, Result<(Prompt, Option<SeedClaim>)>> {
     Box::pin(async move {
         let pending = {
             let state = this.seed.load();
-            if state.in_flight { None } else { state.transcript.clone() }
+            if state.in_flight {
+                None
+            } else {
+                state.transcript.clone()
+            }
         };
         let Some(seed) = pending else {
             return Ok((prompt, None));
@@ -127,14 +159,22 @@ pub(super) fn claim_seed<'a>(this: &'a Agent, prompt: Prompt) -> HandleFuture<'a
         this.seed.rcu(|state| {
             claimed = !committed && !state.in_flight && state.transcript.is_some();
             SeedState {
-                transcript: if committed { None } else { state.transcript.clone() },
+                transcript: if committed {
+                    None
+                } else {
+                    state.transcript.clone()
+                },
                 in_flight: state.in_flight || claimed,
             }
         });
         if !claimed {
             return Ok((prompt, None));
         }
-        let transcript = seed.iter().cloned().chain(prompt.transcript().iter().cloned()).collect::<Vec<_>>();
+        let transcript = seed
+            .iter()
+            .cloned()
+            .chain(prompt.transcript().iter().cloned())
+            .collect::<Vec<_>>();
         Ok((
             prompt.with_transcript(transcript),
             Some(SeedClaim {
@@ -156,7 +196,9 @@ pub(super) fn claim_request<'a>(this: &'a Agent, id: &'a str) -> HandleFuture<'a
             });
             let previous = this.requests.active.rcu(|requests| {
                 let mut requests = std::collections::HashMap::clone(requests);
-                requests.entry(id.to_owned()).or_insert_with(|| Arc::clone(&admitted));
+                requests
+                    .entry(id.to_owned())
+                    .or_insert_with(|| Arc::clone(&admitted));
                 requests
             });
             match previous.get(id) {
@@ -174,10 +216,15 @@ pub(super) fn claim_request<'a>(this: &'a Agent, id: &'a str) -> HandleFuture<'a
 }
 
 #[inline(never)]
-pub(super) fn admit<'a>(this: &'a Agent, id: Option<&'a str>) -> HandleFuture<'a, Result<Admission<'a>>> {
+pub(super) fn admit<'a>(
+    this: &'a Agent,
+    id: Option<&'a str>,
+) -> HandleFuture<'a, Result<Admission<'a>>> {
     Box::pin(async move {
         if id.is_some_and(|id| id.trim().is_empty()) {
-            return Err(NanocodeError::InvalidRequest("request ID must not be empty".to_owned()));
+            return Err(NanocodeError::InvalidRequest(
+                "request ID must not be empty".to_owned(),
+            ));
         }
         let (interrupted, resuming) = this.resume_interrupted(id).await?;
         let Some(id) = id else {
@@ -227,9 +274,13 @@ pub(super) fn restore_runtime<'a>(
     Box::pin(async move {
         this.native.ensure_available(this.clone()).await?;
         let restored = if let Some(factory) = &this.factory {
-            factory.restore(this.clone(), checkpoint, host_context).await
+            factory
+                .restore(this.clone(), checkpoint, host_context)
+                .await
         } else if checkpoint.family() == this.harness_family() {
-            this.native.restore(this.clone(), checkpoint, host_context).await
+            this.native
+                .restore(this.clone(), checkpoint, host_context)
+                .await
         } else {
             return Err(NanocodeError::UnsupportedCapability {
                 capability: "cross_family_restore",

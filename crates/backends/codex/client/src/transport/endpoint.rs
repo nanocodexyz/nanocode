@@ -28,12 +28,20 @@ impl EndpointError {
         match self {
             Self::NotAbsolute => "the endpoint must be an absolute http or https URL with a host",
             Self::Scheme => "the endpoint must use http or https",
-            Self::Credentials => "the endpoint must not embed credentials; set the API key in the environment",
+            Self::Credentials => {
+                "the endpoint must not embed credentials; set the API key in the environment"
+            }
             Self::Query => "the endpoint must not contain a query string",
             Self::Fragment => "the endpoint must not contain a fragment",
-            Self::FormatMismatch(ApiFormat::OpenAiChat) => "an openai-chat endpoint must not end with /responses or /messages",
-            Self::FormatMismatch(ApiFormat::OpenAiResponses) => "an openai-responses endpoint must not end with /chat/completions or /messages",
-            Self::FormatMismatch(ApiFormat::Anthropic) => "an anthropic endpoint must not end with /chat/completions or /responses",
+            Self::FormatMismatch(ApiFormat::OpenAiChat) => {
+                "an openai-chat endpoint must not end with /responses or /messages"
+            }
+            Self::FormatMismatch(ApiFormat::OpenAiResponses) => {
+                "an openai-responses endpoint must not end with /chat/completions or /messages"
+            }
+            Self::FormatMismatch(ApiFormat::Anthropic) => {
+                "an anthropic endpoint must not end with /chat/completions or /responses"
+            }
         }
     }
 }
@@ -106,7 +114,11 @@ impl ApiFormat {
         match Self::ALL.into_iter().find(|fmt| path.ends_with(fmt.leaf())) {
             Some(fmt) if fmt == self => Ok(format!("{origin}{path}")),
             Some(_) => Err(EndpointError::FormatMismatch(self)),
-            None => Ok(format!("{origin}{path}{}{}", self.version(path), self.leaf())),
+            None => Ok(format!(
+                "{origin}{path}{}{}",
+                self.version(path),
+                self.leaf()
+            )),
         }
     }
 
@@ -143,7 +155,10 @@ pub fn models_endpoint(url: &str) -> Result<String, EndpointError> {
         .into_iter()
         .find_map(|fmt| path.strip_suffix(fmt.leaf()))
         .unwrap_or(path);
-    Ok(format!("{origin}{path}{}{MODELS}", ApiFormat::OpenAiChat.version(path)))
+    Ok(format!(
+        "{origin}{path}{}{MODELS}",
+        ApiFormat::OpenAiChat.version(path)
+    ))
 }
 
 pub(crate) fn is_custom(url: &str) -> bool {
@@ -153,7 +168,10 @@ pub(crate) fn is_custom(url: &str) -> bool {
 pub(crate) fn responses_url(api_base_url: &str) -> String {
     let base = api_base_url.trim_end_matches('/');
     let leaf = ApiFormat::OpenAiResponses.leaf();
-    if base.strip_suffix(leaf).is_some_and(|parent| !parent.ends_with('/')) {
+    if base
+        .strip_suffix(leaf)
+        .is_some_and(|parent| !parent.ends_with('/'))
+    {
         base.to_owned()
     } else {
         format!("{base}{leaf}")

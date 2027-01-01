@@ -126,7 +126,9 @@ impl<'a> Line<'a> {
     }
     pub(crate) fn styled_graphemes(&self, base: Style) -> impl Iterator<Item = (&str, Style)> {
         let style = base.patch(self.style);
-        self.spans.iter().flat_map(move |span| span.styled_graphemes(style))
+        self.spans
+            .iter()
+            .flat_map(move |span| span.styled_graphemes(style))
     }
     pub fn iter(&self) -> std::slice::Iter<'_, Span<'a>> {
         self.spans.iter()
@@ -169,7 +171,11 @@ fn render_spans(spans: &[Span<'_>], mut area: Rect, buffer: &mut Buffer, mut ski
             (Cow::Borrowed(span), span_width, 0)
         } else {
             let (content, width) = truncate_start(&span.content, available);
-            (Cow::Owned(Span::styled(content, span.style)), width, saturating_u16(available - width))
+            (
+                Cow::Owned(Span::styled(content, span.style)),
+                width,
+                saturating_u16(available - width),
+            )
         };
         area = area.indent_x(offset);
         if area.is_empty() {
@@ -218,7 +224,10 @@ impl<'a> From<Cow<'a, str>> for Line<'a> {
 }
 impl<'a> From<Vec<Span<'a>>> for Line<'a> {
     fn from(spans: Vec<Span<'a>>) -> Self {
-        Self { spans, ..Self::default() }
+        Self {
+            spans,
+            ..Self::default()
+        }
     }
 }
 impl<'a> From<Span<'a>> for Line<'a> {
@@ -280,6 +289,9 @@ impl<'a> From<Line<'a>> for Text<'a> {
 }
 impl<'a> From<Vec<Line<'a>>> for Text<'a> {
     fn from(lines: Vec<Line<'a>>) -> Self {
-        Self { lines, ..Self::default() }
+        Self {
+            lines,
+            ..Self::default()
+        }
     }
 }

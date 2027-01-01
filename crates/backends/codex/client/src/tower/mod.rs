@@ -7,10 +7,13 @@ pub(crate) mod stream;
 
 #[doc(inline)]
 pub use crate::client::openai::{
-    CallerServiceFactory, LayeredServiceFactory, ResponsesServiceConfig, ResponsesServiceFactory, StandardServiceFactory,
+    CallerServiceFactory, LayeredServiceFactory, ResponsesServiceConfig, ResponsesServiceFactory,
+    StandardServiceFactory,
 };
 #[doc(inline)]
-pub use attempt::{ResponsesAttempt, ResponsesAttemptKind, ResponsesOutput, ResponsesServiceResponse};
+pub use attempt::{
+    ResponsesAttempt, ResponsesAttemptKind, ResponsesOutput, ResponsesServiceResponse,
+};
 #[doc(inline)]
 pub use call::{BoxError, Layer, Policy, ResponsesClient, Retry, Retrying, Service, ready};
 #[doc(inline)]
@@ -18,4 +21,7 @@ pub use middleware::{DefaultResponsesService, ResponsesRetryPolicy, STREAM_MAX_R
 #[doc(inline)]
 pub use service_error::ResponsesServiceError;
 #[doc(inline)]
-pub use stream::{CodeCall, CodeCallKind, CompactionOutput, GenerationOutput, ResponsePipelineStats, ResponseTiming, qualified_tool_name};
+pub use stream::{
+    CodeCall, CodeCallKind, CompactionOutput, GenerationOutput, ResponsePipelineStats,
+    ResponseTiming, qualified_tool_name,
+};

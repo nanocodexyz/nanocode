@@ -1,6 +1,9 @@
 use crate::{
     NanocodeError, Result,
-    session::{Capabilities, ForkRequest, Lineage, Persistence, SessionCheckpoint, SessionInfo, TurnBoundary},
+    session::{
+        Capabilities, ForkRequest, Lineage, Persistence, SessionCheckpoint, SessionInfo,
+        TurnBoundary,
+    },
     usage::TurnUsage,
 };
 use nanocode_sync::Stream;
@@ -28,4 +31,7 @@ pub use backend::{BuilderBackend, SteerReceiptStatus};
 pub use handle::{Agent, AgentHandle, WeakAgent, created, created_batch};
 pub use owned::{AgentOwner, adopt};
 pub use session_context::AgentSessionContext;
-pub use turn::{PromptRequest, PromptRoute, SessionTitle, SideAnswer, SpawnOptions, Turn, TurnControl, TurnResult};
+pub use turn::{
+    PromptRequest, PromptRoute, SessionTitle, SideAnswer, SpawnOptions, Turn, TurnControl,
+    TurnResult,
+};

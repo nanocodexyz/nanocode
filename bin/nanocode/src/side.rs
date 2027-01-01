@@ -1,5 +1,8 @@
 use crate::{
-    app::{App, AppEvent, BtwUpdate, ESCAPE_INTERRUPT_WINDOW, PendingTurn, QUIT_CONFIRMATION, Redraw, new_transcript},
+    app::{
+        App, AppEvent, BtwUpdate, ESCAPE_INTERRUPT_WINDOW, PendingTurn, QUIT_CONFIRMATION, Redraw,
+        new_transcript,
+    },
     events::EventMapper,
     focus::{Scope, SubagentView},
 };
@@ -31,14 +34,19 @@ const COLLAPSE_INSTRUCTION: &str = "The user finished a /btw side conversation f
 const EARLIER: &str = "Earlier questions and answers in this side conversation, for context:";
 pub const SIDE_AGENT: &str = "btw:";
 const SIDE_COMMANDS: [&str; 16] = [
-    "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "quiet", "mouse", "help", "keys", "quit", "exit", "reload", "restart",
+    "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "quiet", "mouse", "help",
+    "keys", "quit", "exit", "reload", "restart",
 ];
 pub fn prompt_display(text: &str) -> &str {
     if let Some(q) = text.strip_prefix(BTW_BOUNDARY) {
         return q;
     }
     match text.split_once("\n\n") {
-        Some((display, rest)) if display.starts_with(COLLAPSED) && rest.starts_with(COLLAPSE_INSTRUCTION) => display,
+        Some((display, rest))
+            if display.starts_with(COLLAPSED) && rest.starts_with(COLLAPSE_INSTRUCTION) =>
+        {
+            display
+        }
         _ => text,
     }
 }
@@ -170,7 +178,13 @@ impl Panes {
 fn conversation(exchanges: &[(bool, String)]) -> String {
     exchanges
         .iter()
-        .map(|(user, text)| format!("{}:\n{}\n\n", if *user { "User" } else { "Assistant" }, text.trim()))
+        .map(|(user, text)| {
+            format!(
+                "{}:\n{}\n\n",
+                if *user { "User" } else { "Assistant" },
+                text.trim()
+            )
+        })
         .collect()
 }
 fn collapse_prompt(exchanges: &[(bool, String)]) -> String {
@@ -198,10 +212,14 @@ impl App {
         self.quiet = !self.quiet;
         let q = self.quiet;
         self.transcript.set_quiet(q);
-        self.views.values_mut().for_each(|v| v.transcript.set_quiet(q));
+        self.views
+            .values_mut()
+            .for_each(|v| v.transcript.set_quiet(q));
         if let Some(pane) = self.panes.side.as_mut() {
             pane.transcript.set_quiet(q);
-            pane.views.values_mut().for_each(|v| v.transcript.set_quiet(q));
+            pane.views
+                .values_mut()
+                .for_each(|v| v.transcript.set_quiet(q));
         }
         self.flash(if q {
             "quiet: one line per reasoning step and tool call · ctrl+o expands · /quiet restores"
@@ -282,7 +300,12 @@ impl App {
         let id = self.panes.next;
         let owner = self.focus;
         let label = match owner {
-            Some(child) => format!("#{child} {}", self.views.get(&child).map_or("subagent", |v| v.role.as_str())),
+            Some(child) => format!(
+                "#{child} {}",
+                self.views
+                    .get(&child)
+                    .map_or("subagent", |v| v.role.as_str())
+            ),
             None => "main thread".to_owned(),
         };
         let mut transcript = new_transcript(self.quiet);
@@ -453,7 +476,10 @@ impl App {
         nanocode_platform::spawn_joined(&mut self.submissions, async move {
             let send = |update| drop(tx.send(AppEvent::Side { pane: id, update }));
             let prompt = crate::extras::attach_rex_prompt(turn.prompt, &tx).await;
-            match agent.prompt(PromptRequest::new(prompt).request_id(turn.id)).await {
+            match agent
+                .prompt(PromptRequest::new(prompt).request_id(turn.id))
+                .await
+            {
                 Ok(turn) => {
                     let ack = agent.acknowledge().await;
                     send(SideUpdate::Started(turn.control()));
@@ -503,7 +529,11 @@ impl App {
             let prompt = crate::extras::attach_rex_text(prompt, &tx).await;
             let answer = match (owner, root, control) {
                 (None, Some(agent), _) => agent.side_question(prompt).await,
-                (Some(child), Some(agent), Some(control)) => control.side_question(agent.session_id(), child, prompt).await,
+                (Some(child), Some(agent), Some(control)) => {
+                    control
+                        .side_question(agent.session_id(), child, prompt)
+                        .await
+                }
                 _ => return send(BtwUpdate::Failed("no session to ask".to_owned())),
             };
             match answer {
@@ -517,7 +547,10 @@ impl App {
         side.asking = Some((id, task.abort_handle()));
     }
     pub(crate) fn side_owns(&self, id: u64, owner: Option<AgentId>) -> bool {
-        self.panes.side.as_ref().is_some_and(|s| s.owner == owner && s.asks.contains(&id))
+        self.panes
+            .side
+            .as_ref()
+            .is_some_and(|s| s.owner == owner && s.asks.contains(&id))
     }
     pub(crate) fn side_transcript_mut(&mut self) -> Option<&mut Transcript> {
         self.panes.side.as_mut().map(|s| &mut s.transcript)
@@ -529,7 +562,11 @@ impl App {
         if !side.asks.remove(&id) {
             return;
         }
-        if side.asking.as_ref().is_some_and(|(asking, _)| *asking == id) {
+        if side
+            .asking
+            .as_ref()
+            .is_some_and(|(asking, _)| *asking == id)
+        {
             side.asking = None;
         }
         side.busy = false;
@@ -543,7 +580,10 @@ impl App {
         self.side_next();
     }
     pub(crate) fn side_update(&mut self, pane: u64, update: SideUpdate) -> Redraw {
-        let native = self.agent.as_ref().is_some_and(|a| a.capabilities().side_question);
+        let native = self
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.capabilities().side_question);
         let shown = self.panes.active || !self.panes.zoomed;
         let Some(side) = self.panes.side.as_mut().filter(|s| s.id == pane) else {
             if let SideUpdate::Forked(agent) = update {
@@ -552,7 +592,11 @@ impl App {
             return Redraw::None;
         };
         match update {
-            SideUpdate::Restored { agent, pending, history } => {
+            SideUpdate::Restored {
+                agent,
+                pending,
+                history,
+            } => {
                 side.transcript.clear();
                 crate::sessions::replay(&mut side.transcript, history);
                 side.mode = Mode::Fork(agent);
@@ -580,7 +624,10 @@ impl App {
                     )
                 } else {
                     side.waiting.clear();
-                    (NoticeLevel::Error, format!("could not fork the main thread: {error}"))
+                    (
+                        NoticeLevel::Error,
+                        format!("could not fork the main thread: {error}"),
+                    )
                 };
                 side.transcript.push(CellKind::Notice(level, msg));
                 side.mode = Mode::Questions;
@@ -595,7 +642,12 @@ impl App {
                 {
                     side.exchanges.push((false, text.to_owned()));
                 }
-                if !side.mapper.apply(&mut side.transcript, &event, None).changed || !shown {
+                if !side
+                    .mapper
+                    .apply(&mut side.transcript, &event, None)
+                    .changed
+                    || !shown
+                {
                     return Redraw::None;
                 }
             }
@@ -610,7 +662,8 @@ impl App {
                     Err(error) => {
                         side.transcript.finish_running_tools(ToolStatus::Failed);
                         if !side.mapper.reported() {
-                            side.transcript.push(CellKind::Notice(NoticeLevel::Error, error));
+                            side.transcript
+                                .push(CellKind::Notice(NoticeLevel::Error, error));
                         }
                     }
                 }
@@ -621,8 +674,10 @@ impl App {
                 side.busy = false;
                 side.since = None;
                 side.exchanges.pop();
-                side.transcript
-                    .push(CellKind::Notice(NoticeLevel::Error, format!("side prompt failed: {error}")));
+                side.transcript.push(CellKind::Notice(
+                    NoticeLevel::Error,
+                    format!("side prompt failed: {error}"),
+                ));
                 self.side_next();
             }
         }
@@ -699,7 +754,10 @@ impl App {
     }
     pub(crate) fn side_ctrl_c(&mut self) {
         let _span = self.action_span("side_ctrl_c");
-        if self.side_armed(QUIT_CONFIRMATION, "press ctrl+c again to close the side pane") {
+        if self.side_armed(
+            QUIT_CONFIRMATION,
+            "press ctrl+c again to close the side pane",
+        ) {
             self.close_side();
         }
     }

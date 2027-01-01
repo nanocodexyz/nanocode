@@ -14,7 +14,10 @@ const VISIBLE_ON_BLANK: Modifier = Modifier::REVERSED
 #[derive(Clone, Debug)]
 enum Symbol {
     Unset,
-    Inline { bytes: [u8; SYMBOL_INLINE_BYTES], length: u8 },
+    Inline {
+        bytes: [u8; SYMBOL_INLINE_BYTES],
+        length: u8,
+    },
     Heap(Box<Box<str>>),
 }
 impl Symbol {
@@ -23,7 +26,10 @@ impl Symbol {
         if length <= SYMBOL_INLINE_BYTES {
             let mut bytes = [0; SYMBOL_INLINE_BYTES];
             bytes[..length].copy_from_slice(text.as_bytes());
-            Self::Inline { bytes, length: length as u8 }
+            Self::Inline {
+                bytes,
+                length: length as u8,
+            }
         } else {
             Self::Heap(Box::new(text.into()))
         }
@@ -51,7 +57,8 @@ impl Symbol {
     fn as_str(&self) -> &str {
         match self {
             Self::Unset => BLANK,
-            Self::Inline { bytes, length } => std::str::from_utf8(&bytes[..usize::from(*length)]).expect("inline symbols hold valid utf-8"),
+            Self::Inline { bytes, length } => std::str::from_utf8(&bytes[..usize::from(*length)])
+                .expect("inline symbols hold valid utf-8"),
             Self::Heap(text) => text,
         }
     }
@@ -119,7 +126,10 @@ impl Default for Cell {
 }
 impl PartialEq for Cell {
     fn eq(&self, other: &Self) -> bool {
-        self.symbol.same(&other.symbol) && self.fg == other.fg && self.bg == other.bg && self.modifier == other.modifier
+        self.symbol.same(&other.symbol)
+            && self.fg == other.fg
+            && self.bg == other.bg
+            && self.modifier == other.modifier
     }
 }
 impl Eq for Cell {}
@@ -128,7 +138,10 @@ pub fn symbol_width(symbol: &str) -> u16 {
     if symbol.len() == 1 {
         return 1;
     }
-    let sound_marks = symbol.chars().filter(|&ch| matches!(ch, '\u{FF9E}' | '\u{FF9F}')).count();
+    let sound_marks = symbol
+        .chars()
+        .filter(|&ch| matches!(ch, '\u{FF9E}' | '\u{FF9F}'))
+        .count();
     (crate::unicode::width(symbol) as u16).saturating_add(sound_marks as u16)
 }
 pub(crate) fn next_grapheme(text: &str) -> &str {
@@ -136,7 +149,9 @@ pub(crate) fn next_grapheme(text: &str) -> &str {
     if bytes.len() == 1 || (bytes[0].is_ascii() && bytes[1].is_ascii() && bytes[..2] != *b"\r\n") {
         return &text[..1];
     }
-    crate::unicode::graphemes(text).next().expect("a non-empty string has a first grapheme")
+    crate::unicode::graphemes(text)
+        .next()
+        .expect("a non-empty string has a first grapheme")
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Buffer {
@@ -169,13 +184,24 @@ impl Buffer {
     }
     #[must_use]
     pub fn index_of(&self, x: u16, y: u16) -> usize {
-        self.index(Position { x, y })
-            .unwrap_or_else(|| panic!("index outside of buffer: the area is {:?} but index is ({x}, {y})", self.area))
+        self.index(Position { x, y }).unwrap_or_else(|| {
+            panic!(
+                "index outside of buffer: the area is {:?} but index is ({x}, {y})",
+                self.area
+            )
+        })
     }
     pub fn set_string(&mut self, x: u16, y: u16, text: impl AsRef<str>, style: impl Into<Style>) {
         self.set_stringn(x, y, text, usize::MAX, style);
     }
-    pub fn set_stringn(&mut self, mut x: u16, y: u16, text: impl AsRef<str>, width_max: usize, style: impl Into<Style>) -> (u16, u16) {
+    pub fn set_stringn(
+        &mut self,
+        mut x: u16,
+        y: u16,
+        text: impl AsRef<str>,
+        width_max: usize,
+        style: impl Into<Style>,
+    ) -> (u16, u16) {
         let width_max = width_max.min(usize::from(u16::MAX)) as u16;
         let mut remaining = self.area.right().saturating_sub(x).min(width_max);
         let style = style.into();
@@ -214,7 +240,13 @@ impl Buffer {
             if remaining == 0 {
                 break;
             }
-            let (next, _) = self.set_stringn(x, y, span.content.as_ref(), usize::from(remaining), line.style.patch(span.style));
+            let (next, _) = self.set_stringn(
+                x,
+                y,
+                span.content.as_ref(),
+                usize::from(remaining),
+                line.style.patch(span.style),
+            );
             remaining = remaining.saturating_sub(next.saturating_sub(x));
             x = next;
         }
@@ -256,7 +288,11 @@ impl Buffer {
         BufferDiff::new(self, next, 0..next.content.len().min(self.content.len()))
     }
     #[must_use]
-    pub fn diff_range<'next>(&self, next: &'next Self, cells: Range<usize>) -> BufferDiff<'_, 'next> {
+    pub fn diff_range<'next>(
+        &self,
+        next: &'next Self,
+        cells: Range<usize>,
+    ) -> BufferDiff<'_, 'next> {
         BufferDiff::new(self, next, cells)
     }
     #[must_use]
@@ -285,9 +321,18 @@ impl<P: Into<Position>> IndexMut<P> for Buffer {
         &mut self.content[index]
     }
 }
-pub(crate) fn render_symbol<'a>(buffer: &'a mut Buffer, position: Position, symbol: &str, append: bool) -> &'a mut Cell {
+pub(crate) fn render_symbol<'a>(
+    buffer: &'a mut Buffer,
+    position: Position,
+    symbol: &str,
+    append: bool,
+) -> &'a mut Cell {
     let cell = &mut buffer[position];
-    if append { cell.append_symbol(symbol) } else { cell.set_symbol(symbol) }
+    if append {
+        cell.append_symbol(symbol)
+    } else {
+        cell.set_symbol(symbol)
+    }
 }
 #[derive(Debug)]
 struct DiffCursor<'previous, 'next> {
@@ -300,7 +345,10 @@ struct DiffCursor<'previous, 'next> {
 }
 const fn position_of(area: Rect, index: usize) -> (u16, u16) {
     let width = area.width as usize;
-    ((index % width + area.x as usize) as u16, (index / width + area.y as usize) as u16)
+    (
+        (index % width + area.x as usize) as u16,
+        (index / width + area.y as usize) as u16,
+    )
 }
 impl<'next> Iterator for DiffCursor<'_, 'next> {
     type Item = (u16, u16, &'next Cell);
@@ -311,7 +359,9 @@ impl<'next> Iterator for DiffCursor<'_, 'next> {
                 let index = *next;
                 *next += usize::from(self.next[index].cell_width().max(1));
                 *end = (*end).max(*next).min(length);
-                let prev_bytes = self.previous.map_or(BLANK.as_bytes(), |p| p[index].symbol_bytes());
+                let prev_bytes = self
+                    .previous
+                    .map_or(BLANK.as_bytes(), |p| p[index].symbol_bytes());
                 if *force || prev_bytes != self.next[index].symbol_bytes() {
                     let (x, y) = position_of(self.area, index);
                     return Some((x, y, &self.next[index]));
@@ -337,7 +387,9 @@ impl<'next> Iterator for DiffCursor<'_, 'next> {
                 self.trailing = Some((index + 1, (index + width).min(length), false));
             } else if width > 1 {
                 self.position += width - 1;
-            } else if self.previous.is_some() && prev_width > width && (previous.bg != Color::Reset || previous.modifier.intersects(VISIBLE_ON_BLANK))
+            } else if self.previous.is_some()
+                && prev_width > width
+                && (previous.bg != Color::Reset || previous.modifier.intersects(VISIBLE_ON_BLANK))
             {
                 self.trailing = Some((index + 1, index + prev_width, true));
             }
@@ -353,7 +405,10 @@ impl<'previous, 'next> BufferDiff<'previous, 'next> {
     fn new(previous: &'previous Buffer, next: &'next Buffer, cells: Range<usize>) -> Self {
         assert_eq!(previous.area.x, next.area.x, "diffed buffers share x");
         assert_eq!(previous.area.y, next.area.y, "diffed buffers share y");
-        assert_eq!(previous.area.width, next.area.width, "diffed buffers share a width");
+        assert_eq!(
+            previous.area.width, next.area.width,
+            "diffed buffers share a width"
+        );
         let mut area = previous.area;
         area.height = area.height.min(next.area.height);
         Self(DiffCursor {

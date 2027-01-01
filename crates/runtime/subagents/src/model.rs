@@ -22,7 +22,9 @@ pub struct AgentContext {
 
 impl AgentContext {
     pub fn new(model: ModelSelection, thinking: Thinking, preferred: ReasoningMode) -> Self {
-        let reasoning_mode = model.capabilities(ModelTransport::Native).normalize_reasoning_mode(preferred);
+        let reasoning_mode = model
+            .capabilities(ModelTransport::Native)
+            .normalize_reasoning_mode(preferred);
         Self {
             model,
             thinking,
@@ -53,7 +55,9 @@ impl AgentContext {
 
 macro_rules! u64_id {
     ($name:ident) => {
-        #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+        #[derive(
+            Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+        )]
         #[serde(transparent)]
         pub struct $name(u64);
 
@@ -121,7 +125,11 @@ pub enum MessageSender {
 
 impl MessageSender {
     pub(super) const fn agent_id(self) -> Option<AgentId> {
-        if let Self::Agent { agent_id } = self { Some(agent_id) } else { None }
+        if let Self::Agent { agent_id } = self {
+            Some(agent_id)
+        } else {
+            None
+        }
     }
 }
 
@@ -302,7 +310,10 @@ impl AgentStatus {
     }
 
     pub(super) const fn wakes_parent(&self) -> bool {
-        matches!(self, Self::Completed { .. } | Self::Interrupted | Self::Failed { .. })
+        matches!(
+            self,
+            Self::Completed { .. } | Self::Interrupted | Self::Failed { .. }
+        )
     }
 
     pub(super) const fn is_wait_terminal(&self) -> bool {

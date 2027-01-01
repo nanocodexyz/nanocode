@@ -7,7 +7,8 @@ const MIN_CHARS: usize = 10;
 #[must_use]
 pub fn input(content: &str) -> Option<String> {
     let content = content.trim();
-    (content.chars().count() >= MIN_CHARS).then(|| format!("<session>\n{content}\n</session>\n\n{GUIDANCE}"))
+    (content.chars().count() >= MIN_CHARS)
+        .then(|| format!("<session>\n{content}\n</session>\n\n{GUIDANCE}"))
 }
 
 #[must_use]

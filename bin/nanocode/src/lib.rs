@@ -42,11 +42,17 @@ mod vertex_claude;
 mod view;
 mod wallet;
 use crate::{
-    cli::{Cli, Command, GatewayArgs, HandArgs, HarnessArg, LogArgs, LogCommand, NotifyArg, SessionArgs, SessionsArgs},
+    cli::{
+        Cli, Command, GatewayArgs, HandArgs, HarnessArg, LogArgs, LogCommand, NotifyArg,
+        SessionArgs, SessionsArgs,
+    },
     host::{Host, HostConfig, Result, Route},
 };
 pub use host::{ModelClients, Panel};
-use nanocode::{ModelSelection, ServiceTier, Thinking, agent::events::SharedTextDelta, durability::TranscriptItem, tools::mcp::McpServer};
+use nanocode::{
+    ModelSelection, ServiceTier, Thinking, agent::events::SharedTextDelta,
+    durability::TranscriptItem, tools::mcp::McpServer,
+};
 use nanocode_sync::{FutureExt, StreamExt};
 use nanocode_tui::ui::widgets::{Paragraph, Widget, Wrap};
 use serde::Deserialize;
@@ -83,7 +89,13 @@ const PATCH_UTILITY: psh_engine::util::UtilEntry = psh_engine::util::UtilEntry {
     destructive: false,
     mode: psh_engine::util::Mode::PathFallback,
     names: &["apply_patch", "applypatch"],
-    run: |ctx, argv| Box::pin(ctx.run_blocking(psh_engine::util::BlockingOptions { stdin: true }, argv.to_vec(), apply_patch_body)),
+    run: |ctx, argv| {
+        Box::pin(ctx.run_blocking(
+            psh_engine::util::BlockingOptions { stdin: true },
+            argv.to_vec(),
+            apply_patch_body,
+        ))
+    },
 };
 const SHELL_UTILITIES: &[psh_engine::util::UtilEntry] = &[PATCH_UTILITY, python::UTILITY];
 fn apply_patch_body(ctx: &mut psh_engine::util::SyncCtx, argv: Vec<Vec<u8>>) -> i32 {
@@ -91,7 +103,9 @@ fn apply_patch_body(ctx: &mut psh_engine::util::SyncCtx, argv: Vec<Vec<u8>>) -> 
         [_] => {
             let mut buf = Vec::new();
             if let Err(error) = ctx.stdin().read_to_end(&mut buf) {
-                ctx.error_raw(format!("Error: Failed to read PATCH from stdin.\n{error}\n").as_bytes());
+                ctx.error_raw(
+                    format!("Error: Failed to read PATCH from stdin.\n{error}\n").as_bytes(),
+                );
                 return 1;
             }
             if buf.is_empty() {
@@ -149,7 +163,10 @@ fn apply_cell_settings() -> std::result::Result<(), String> {
     }
     Ok(())
 }
-fn apply_mcp_config(clients: ModelClients, home: &Path) -> std::result::Result<ModelClients, String> {
+fn apply_mcp_config(
+    clients: ModelClients,
+    home: &Path,
+) -> std::result::Result<ModelClients, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Config {
@@ -178,23 +195,39 @@ fn apply_mcp_config(clients: ModelClients, home: &Path) -> std::result::Result<M
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(clients),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
-    let config: Config = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
-    config.mcp_servers.into_iter().try_fold(clients, |clients, (name, mut entry)| {
-        if let Value::Object(fields) = &mut entry
-            && !fields.contains_key("type")
-        {
-            fields.insert("type".to_owned(), Value::from("stdio"));
-        }
-        let server = serde_json::from_value::<Server>(entry).map_err(|error| format!("{}: server {name}: {error}", path.display()))?;
-        let built = match server {
-            Server::Stdio { command, args, env, cwd } => {
-                let s = env.into_iter().fold(McpServer::stdio(command).args(args), |s, (k, v)| s.env(k, v));
-                if let Some(cwd) = cwd { s.cwd(cwd) } else { s }
+    let config: Config =
+        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    config
+        .mcp_servers
+        .into_iter()
+        .try_fold(clients, |clients, (name, mut entry)| {
+            if let Value::Object(fields) = &mut entry
+                && !fields.contains_key("type")
+            {
+                fields.insert("type".to_owned(), Value::from("stdio"));
             }
-            Server::Http { url, headers } => headers.into_iter().fold(McpServer::http(url), |s, (k, v)| s.header(k, v)),
-        };
-        Ok(clients.mcp_server(name, built))
-    })
+            let server = serde_json::from_value::<Server>(entry)
+                .map_err(|error| format!("{}: server {name}: {error}", path.display()))?;
+            let built = match server {
+                Server::Stdio {
+                    command,
+                    args,
+                    env,
+                    cwd,
+                } => {
+                    let s = env
+                        .into_iter()
+                        .fold(McpServer::stdio(command).args(args), |s, (k, v)| {
+                            s.env(k, v)
+                        });
+                    if let Some(cwd) = cwd { s.cwd(cwd) } else { s }
+                }
+                Server::Http { url, headers } => headers
+                    .into_iter()
+                    .fold(McpServer::http(url), |s, (k, v)| s.header(k, v)),
+            };
+            Ok(clients.mcp_server(name, built))
+        })
 }
 #[cfg(target_os = "linux")]
 fn hide_arguments() -> std::io::Result<()> {
@@ -215,7 +248,10 @@ fn hide_arguments() -> std::io::Result<()> {
             .ok_or_else(|| io::Error::other(format!("/proc/self/stat has no address in field {n}")))
     };
     let (stack, start, end) = (field(28)?, field(48)?, field(49)?);
-    let mem = OpenOptions::new().read(true).write(true).open("/proc/self/mem")?;
+    let mem = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/proc/self/mem")?;
     let mut area = vec![0; usize::try_from(end - start).map_err(io::Error::other)?];
     mem.read_exact_at(&mut area, start)?;
     let args: Vec<&[u8]> = area
@@ -230,7 +266,9 @@ fn hide_arguments() -> std::io::Result<()> {
         .len()
         .checked_sub(count)
         .filter(|&s| s < args.len())
-        .ok_or_else(|| io::Error::other("the argument area does not hold the arguments exec gave"))?;
+        .ok_or_else(|| {
+            io::Error::other("the argument area does not hold the arguments exec gave")
+        })?;
     let mut slots = vec![0; count * WORD];
     mem.read_exact_at(&mut slots, stack + WORD as u64)?;
     let mut offset = start;
@@ -240,7 +278,11 @@ fn hide_arguments() -> std::io::Result<()> {
             if usize::from_ne_bytes(slot.try_into().map_err(io::Error::other)?) as u64 != offset {
                 return Err(io::Error::other("argv does not point at the argument area"));
             }
-            let copy = Box::leak(CString::new(*arg).map_err(io::Error::other)?.into_boxed_c_str());
+            let copy = Box::leak(
+                CString::new(*arg)
+                    .map_err(io::Error::other)?
+                    .into_boxed_c_str(),
+            );
             slot.copy_from_slice(&(copy.as_ptr() as usize).to_ne_bytes());
         }
         offset += arg.len() as u64 + 1;
@@ -251,8 +293,12 @@ fn hide_arguments() -> std::io::Result<()> {
 }
 fn session_gateway(cli: &Cli) -> Option<GatewayArgs> {
     match &cli.command {
-        None | Some(Command::Models { .. } | Command::Resume { .. } | Command::Default { .. }) => Some(cli.session.gateway.clone()),
-        Some(Command::Acp(args) | Command::Exec(args)) => Some(args.clone().or(cli.session.clone()).gateway),
+        None | Some(Command::Models { .. } | Command::Resume { .. } | Command::Default { .. }) => {
+            Some(cli.session.gateway.clone())
+        }
+        Some(Command::Acp(args) | Command::Exec(args)) => {
+            Some(args.clone().or(cli.session.clone()).gateway)
+        }
         _ => None,
     }
 }
@@ -268,7 +314,10 @@ fn cli_home(cli: &Cli) -> Result<PathBuf> {
     .or(cli.session.home.as_deref());
     host::home_dir(explicit)
 }
-fn install_telemetry(cli: &Cli, home: &Path) -> Result<Option<nanocode_observability::ObservabilityGuard>> {
+fn install_telemetry(
+    cli: &Cli,
+    home: &Path,
+) -> Result<Option<nanocode_observability::ObservabilityGuard>> {
     let build = |local_files: bool| {
         let args = &cli.observability;
         let interactive = !matches!(
@@ -286,9 +335,14 @@ fn install_telemetry(cli: &Cli, home: &Path) -> Result<Option<nanocode_observabi
         let output = match (args.log_filter().is_some(), interactive, local_files) {
             (false, _, _) | (true, true, false) => nanocode_observability::LogOutput::Disabled,
             (true, false, _) => nanocode_observability::LogOutput::Stderr,
-            (true, true, true) => nanocode_observability::LogOutput::File(home.join("log").join("nanocode.log")),
+            (true, true, true) => {
+                nanocode_observability::LogOutput::File(home.join("log").join("nanocode.log"))
+            }
         };
-        let telemetry = if matches!(cli.command, Some(Command::Hand(_) | Command::Sessions(_) | Command::Log(_))) {
+        let telemetry = if matches!(
+            cli.command,
+            Some(Command::Hand(_) | Command::Sessions(_) | Command::Log(_))
+        ) {
             nanocode_observability::Telemetry::Off
         } else {
             nanocode_observability::Telemetry::Agent
@@ -303,7 +357,9 @@ fn install_telemetry(cli: &Cli, home: &Path) -> Result<Option<nanocode_observabi
         }
     };
     match build(true).install() {
-        Err(nanocode_observability::ObservabilityError::LocalFile(path, error)) if path.starts_with(home) => {
+        Err(nanocode_observability::ObservabilityError::LocalFile(path, error))
+            if path.starts_with(home) =>
+        {
             eprintln!(
                 "nanocode: running without local logs and telemetry: cannot write {}: {error}; set --home or NANOCODE_HOME to a writable directory to keep them",
                 path.display()
@@ -315,7 +371,8 @@ fn install_telemetry(cli: &Cli, home: &Path) -> Result<Option<nanocode_observabi
 }
 #[cfg(unix)]
 fn embedded(cli: &Cli) -> bool {
-    matches!(&cli.command, Some(Command::Hand(args)) if args.own_processes) || nanocode_psh_embedded::embed().is_ok()
+    matches!(&cli.command, Some(Command::Hand(args)) if args.own_processes)
+        || nanocode_psh_embedded::embed().is_ok()
 }
 #[cfg(not(unix))]
 const fn embedded(_: &Cli) -> bool {
@@ -357,7 +414,10 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<Result<ExitCode>> {
             let home = match host::home_dir(cli.session.home.as_deref()) {
                 Ok(home) => home,
                 Err(error) => {
-                    return Some(Err(format!("failed to resolve the home directory: {error}").into()));
+                    return Some(Err(format!(
+                        "failed to resolve the home directory: {error}"
+                    )
+                    .into()));
                 }
             };
             match defaults::show_local(&home, clients) {
@@ -387,10 +447,14 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<Result<ExitCode>> {
 fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if nanocode_sys::entry::only_argument_in(nanocode_sys::entry::VERSION_ARGUMENTS) {
-        let _ = nanocode_sys::entry::print(concat!("nanocode ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
+        let _ = nanocode_sys::entry::print(
+            concat!("nanocode ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
+        );
         return ExitCode::SUCCESS;
     }
-    if let Some(code) = nanocode_psh::serve_if_requested(|args| psh::run_with(args, SHELL_UTILITIES)) {
+    if let Some(code) =
+        nanocode_psh::serve_if_requested(|args| psh::run_with(args, SHELL_UTILITIES))
+    {
         return code;
     }
     #[cfg(unix)]
@@ -416,7 +480,8 @@ fn start_inner<const EXEC: bool>(clients: ModelClients) -> Result<ExitCode> {
     }
     let shell = nanocode_psh::shell();
     #[cfg(target_os = "linux")]
-    if (cli.session.prompt.is_some() || matches!(&cli.command, Some(Command::Exec(args)) if args.prompt.is_some()))
+    if (cli.session.prompt.is_some()
+        || matches!(&cli.command, Some(Command::Exec(args)) if args.prompt.is_some()))
         && let Err(error) = hide_arguments()
     {
         eprintln!("nanocode: the prompt stays visible in this process's arguments: {error}");
@@ -438,13 +503,19 @@ fn start_inner<const EXEC: bool>(clients: ModelClients) -> Result<ExitCode> {
         None => custom_endpoint::apply(clients, &endpoint)?,
     };
     let (clients, mut closing) = match gateway.filter(|_| auth_home.is_none()) {
-        Some(gateway) => tempo::apply(clients, &gateway, matches!(cli.command, Some(Command::Exec(_) | Command::Acp(_))))?,
+        Some(gateway) => tempo::apply(
+            clients,
+            &gateway,
+            matches!(cli.command, Some(Command::Exec(_) | Command::Acp(_))),
+        )?,
         None => (clients, None),
     };
-    let home = cli_home(&cli).map_err(|error| format!("failed to resolve the home directory: {error}"))?;
+    let home =
+        cli_home(&cli).map_err(|error| format!("failed to resolve the home directory: {error}"))?;
     let clients = apply_mcp_config(clients, &home)?;
     let telemetry_started = Instant::now();
-    let telemetry = install_telemetry(&cli, &home).map_err(|error| format!("failed to start telemetry: {error}"))?;
+    let telemetry = install_telemetry(&cli, &home)
+        .map_err(|error| format!("failed to start telemetry: {error}"))?;
     let startup = nanocode_trace::info_span!(
         target: "nanocode",
         "nc.startup",
@@ -459,17 +530,28 @@ fn start_inner<const EXEC: bool>(clients: ModelClients) -> Result<ExitCode> {
     let runtime = startup
         .in_scope(|| {
             if one_shot {
-                nanocode_executor::Builder::new_current_thread().enable_all().build()
+                nanocode_executor::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
             } else {
-                nanocode_executor::Builder::new_multi_thread().worker_threads(1).enable_all().build()
+                nanocode_executor::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
             }
         })
         .map_err(|error| format!("failed to start the async runtime: {error}"))?;
-    startup.record("runtime.duration_ms", runtime_started.elapsed().as_secs_f64() * 1_000.0);
+    startup.record(
+        "runtime.duration_ms",
+        runtime_started.elapsed().as_secs_f64() * 1_000.0,
+    );
     drop(startup);
-    let warming = matches!(cli.command, None | Some(Command::Exec(_) | Command::Resume { .. }))
-        .then(|| clients.warming())
-        .flatten();
+    let warming = matches!(
+        cli.command,
+        None | Some(Command::Exec(_) | Command::Resume { .. })
+    )
+    .then(|| clients.warming())
+    .flatten();
     if one_shot {
         drop(nanocode::durability::drive_on(runtime.handle().clone()));
     }
@@ -482,7 +564,9 @@ fn start_inner<const EXEC: bool>(clients: ModelClients) -> Result<ExitCode> {
         paying => paying,
     };
     let drawn = matches!(cli.command, None | Some(Command::Resume { .. }));
-    let threads = telemetry.as_ref().map(nanocode_observability::ObservabilityGuard::exporter_threads);
+    let threads = telemetry
+        .as_ref()
+        .map(nanocode_observability::ObservabilityGuard::exporter_threads);
     if !drawn && let Some(threads) = &threads {
         threads.start();
     }
@@ -566,7 +650,9 @@ async fn opencode_login() -> Result<()> {
     );
     Ok(())
 }
-async fn on_worker<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+async fn on_worker<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
     nanocode_platform::spawn_task(work).await?
 }
 struct Prepared {
@@ -588,57 +674,83 @@ fn prepare<'a>(
 ) -> nanocode_sync::future::BoxFuture<'a, Result<Prepared>> {
     Box::pin(async move {
         let workspace = match &args.workspace {
-            Some(path) => std::fs::canonicalize(path).map_err(|error| format!("workspace {}: {error}", path.display()))?,
+            Some(path) => std::fs::canonicalize(path)
+                .map_err(|error| format!("workspace {}: {error}", path.display()))?,
             None => std::env::current_dir()?,
         };
         let home = host::home_dir(args.home.as_deref())?;
         let gateway = host::gateway(&args.gateway)?;
         if args.cyber_access_program.is_some() && gateway.is_some() {
-            return Err("--cyber-access-program needs OpenAI itself; it is unavailable with --gateway".into());
+            return Err(
+                "--cyber-access-program needs OpenAI itself; it is unavailable with --gateway"
+                    .into(),
+            );
         }
         if gateway.is_some() && clients.supplies_openai() {
-            return Err("this binary supplies its own Codex client; --gateway is unavailable".into());
+            return Err(
+                "this binary supplies its own Codex client; --gateway is unavailable".into(),
+            );
         }
         let saved = defaults::load(&home).await?;
         let saved_harness = saved.harness()?;
-        let saved_model = saved
-            .model
-            .clone()
-            .filter(|_| !clients.has_session_endpoint() && args.model.is_none() && args.harness.is_none_or(|h| Some(h) == saved_harness));
+        let saved_model = saved.model.clone().filter(|_| {
+            !clients.has_session_endpoint()
+                && args.model.is_none()
+                && args.harness.is_none_or(|h| Some(h) == saved_harness)
+        });
         let requested_model = args.model.clone().or_else(|| saved_model.clone());
-        let requested_harness = args
-            .harness
-            .or_else(|| saved_harness.filter(|_| !clients.has_session_endpoint() && args.model.is_none()));
+        let requested_harness = args.harness.or_else(|| {
+            saved_harness.filter(|_| !clients.has_session_endpoint() && args.model.is_none())
+        });
         let pi = requested_harness == Some(HarnessArg::Pi);
         let antigravity = match requested_harness {
             Some(h) => h == HarnessArg::Antigravity,
-            None => !clients.has_session_endpoint() && requested_model.as_deref().is_some_and(|m| m.starts_with("gemini-")),
+            None => {
+                !clients.has_session_endpoint()
+                    && requested_model
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("gemini-"))
+            }
         };
-        if !antigravity && !pi && requested_model.as_deref().is_none_or(|m| clients.resolve(m).is_err()) {
+        if !antigravity
+            && !pi
+            && requested_model
+                .as_deref()
+                .is_none_or(|m| clients.resolve(m).is_err())
+        {
             clients.listed().await?;
         }
         let (route, model) = match (&requested_model, requested_harness) {
             (model, _) if pi => (
                 Route::Native,
-                nanocode::pi::PiHarness::selection(model.clone().unwrap_or_else(|| nanocode::pi::DEFAULT_MODEL.to_owned())),
+                nanocode::pi::PiHarness::selection(
+                    model
+                        .clone()
+                        .unwrap_or_else(|| nanocode::pi::DEFAULT_MODEL.to_owned()),
+                ),
             ),
             (model, _) if antigravity => (
                 Route::Native,
                 nanocode::antigravity::AntigravityHarness::selection(
-                    model.clone().unwrap_or_else(|| nanocode::antigravity::DEFAULT_MODEL.to_owned()),
+                    model
+                        .clone()
+                        .unwrap_or_else(|| nanocode::antigravity::DEFAULT_MODEL.to_owned()),
                 ),
             ),
             (Some(model), harness) => {
-                let (route, model) = clients.resolve(model).map_err(|error| match &saved_model {
-                    Some(_) => format!(
-                        "the default model saved in {}: {error}; change it with nc default",
-                        defaults::path(&home).display()
-                    )
-                    .into(),
-                    None => error,
-                })?;
+                let (route, model) =
+                    clients.resolve(model).map_err(|error| match &saved_model {
+                        Some(_) => format!(
+                            "the default model saved in {}: {error}; change it with nc default",
+                            defaults::path(&home).display()
+                        )
+                        .into(),
+                        None => error,
+                    })?;
                 let model = match harness {
-                    Some(h) if host::follows_harness(&clients, route, &model, &family(h)) => host::on_harness(&model, &family(h)),
+                    Some(h) if host::follows_harness(&clients, route, &model, &family(h)) => {
+                        host::on_harness(&model, &family(h))
+                    }
                     _ => model,
                 };
                 if let Some(h) = harness
@@ -648,7 +760,10 @@ fn prepare<'a>(
                 }
                 (route, model)
             }
-            (None, harness) => (Route::Native, clients.default_model(harness.map(family).as_ref())?),
+            (None, harness) => (
+                Route::Native,
+                clients.default_model(harness.map(family).as_ref())?,
+            ),
         };
         clients.check_auth_model(route, &model)?;
         if let Some(gateway) = &gateway
@@ -656,14 +771,22 @@ fn prepare<'a>(
         {
             gateway.check(&model)?;
         }
-        let defaulted = requested_model.is_none() && requested_harness.is_none() && clients.codex_models().is_none();
+        let defaulted = requested_model.is_none()
+            && requested_harness.is_none()
+            && clients.codex_models().is_none();
         let capabilities = model.capabilities(nanocode::ModelTransport::Native);
-        let saved_thinking = saved.thinking()?.filter(|&t| capabilities.supports_thinking(t));
-        let saved_tier = saved.tier()?.filter(|&t| capabilities.supports_service_tier(t));
+        let saved_thinking = saved
+            .thinking()?
+            .filter(|&t| capabilities.supports_thinking(t));
+        let saved_tier = saved
+            .tier()?
+            .filter(|&t| capabilities.supports_service_tier(t));
         let thinking = match (&args.thinking, saved_thinking) {
             (Some(value), _) => host::parse_thinking(value)?,
             (None, Some(thinking)) => thinking,
-            (None, None) if defaulted && capabilities.supports_thinking(Thinking::Xhigh) => Thinking::Xhigh,
+            (None, None) if defaulted && capabilities.supports_thinking(Thinking::Xhigh) => {
+                Thinking::Xhigh
+            }
             (None, None) => model.default_thinking(),
         };
         capabilities.check_thinking(thinking)?;
@@ -763,7 +886,11 @@ fn prepare<'a>(
             while let Ok(event) = runner_events.try_recv() {
                 failures.extend(runner_failure(&event));
             }
-            return Err(if failures.is_empty() { error.into() } else { failures.join("; ").into() });
+            return Err(if failures.is_empty() {
+                error.into()
+            } else {
+                failures.join("; ").into()
+            });
         }
         if headless {
             for server in host.runtime.runner_servers() {
@@ -782,7 +909,9 @@ fn prepare<'a>(
         })
     })
 }
-fn working_state_policy(args: &SessionArgs) -> Result<Option<nanocode::oai::session::working_state::WorkingStatePolicy>> {
+fn working_state_policy(
+    args: &SessionArgs,
+) -> Result<Option<nanocode::oai::session::working_state::WorkingStatePolicy>> {
     let Some(budget) = args.working_state_budget else {
         return match args.working_state_retain {
             Some(_) => Err("--working-state-retain needs --working-state-budget".into()),
@@ -812,7 +941,9 @@ fn hedge_policy(args: &SessionArgs) -> Result<nanocode::hedge::HedgePolicy> {
     };
     Ok(nanocode::hedge::HedgePolicy {
         cap_percent,
-        floor: args.hedge_floor_ms.map_or(default.floor, Duration::from_millis),
+        floor: args
+            .hedge_floor_ms
+            .map_or(default.floor, Duration::from_millis),
         window,
         ..default
     })
@@ -833,7 +964,10 @@ fn family(harness: HarnessArg) -> nanocode::HarnessFamily {
     }
 }
 #[inline(never)]
-fn interactive(mut args: SessionArgs, clients: ModelClients) -> nanocode_sync::future::LocalBoxFuture<'static, Result<()>> {
+fn interactive(
+    mut args: SessionArgs,
+    clients: ModelClients,
+) -> nanocode_sync::future::LocalBoxFuture<'static, Result<()>> {
     Box::pin(async move {
         let name = naming::chosen_title(&args)?;
         let reload = match &args.reload_state {
@@ -841,7 +975,11 @@ fn interactive(mut args: SessionArgs, clients: ModelClients) -> nanocode_sync::f
             None => None,
         };
         if let Some(state) = &reload {
-            args.resume = if state.moved { Some(String::new()) } else { state.session.clone() };
+            args.resume = if state.moved {
+                Some(String::new())
+            } else {
+                state.session.clone()
+            };
             args.prompt = None;
             args.continue_last = false;
             args.model = Some(Route::of(state.provider.as_deref())?.label(&state.model));
@@ -859,18 +997,22 @@ fn interactive(mut args: SessionArgs, clients: ModelClients) -> nanocode_sync::f
             Some(NotifyArg::Bell) => nanocode_tui::terminal::Notifications::Bell,
             Some(NotifyArg::Off) => nanocode_tui::terminal::Notifications::Off,
         };
-        let mut terminal = nanocode_tui::terminal::TerminalSession::enter(nanocode_tui::terminal::TerminalOptions {
-            mouse_capture: !args.no_mouse,
-            keyboard_enhancement: true,
-            alternate_screen: !args.no_alt_screen,
-            notifications,
-        })?;
+        let mut terminal = nanocode_tui::terminal::TerminalSession::enter(
+            nanocode_tui::terminal::TerminalOptions {
+                mouse_capture: !args.no_mouse,
+                keyboard_enhancement: true,
+                alternate_screen: !args.no_alt_screen,
+                notifications,
+            },
+        )?;
         let prepared = prepare(
             &args,
             clients,
             &mut |message| {
                 terminal.draw(|frame| {
-                    Paragraph::new(message).wrap(Wrap::default()).render(frame.area(), frame.buffer_mut());
+                    Paragraph::new(message)
+                        .wrap(Wrap::default())
+                        .render(frame.area(), frame.buffer_mut());
                 })?;
                 Ok(())
             },
@@ -914,7 +1056,11 @@ fn interactive(mut args: SessionArgs, clients: ModelClients) -> nanocode_sync::f
                 prompt: args.prompt,
                 history_path: (!args.ephemeral).then(|| prepared.home.join("history.jsonl")),
                 home: prepared.home,
-                thinking_override: args.thinking.as_deref().map(host::parse_thinking).transpose()?,
+                thinking_override: args
+                    .thinking
+                    .as_deref()
+                    .map(host::parse_thinking)
+                    .transpose()?,
                 tier_override: args.tier.as_deref().map(host::parse_tier).transpose()?,
                 reload,
                 reload_path: args.reload_state,
@@ -953,15 +1099,19 @@ fn list_sessions(args: SessionsArgs) -> nanocode_sync::future::BoxFuture<'static
         }
         let workspace = std::env::current_dir()?;
         let limit = args.limit.map_or(Ok(sessions::PAGE), usize::try_from)?;
-        let keep = |r: &nanocode::durability::SessionRecord| sessions::user_facing(r.lineage.origin);
+        let keep =
+            |r: &nanocode::durability::SessionRecord| sessions::user_facing(r.lineage.origin);
         let mut page = if args.all {
             store.list_page(None, limit.saturating_add(1), keep).await?
         } else {
-            store.newest_page(workspace.as_path(), limit.saturating_add(1), keep).await?
+            store
+                .newest_page(workspace.as_path(), limit.saturating_add(1), keep)
+                .await?
         };
         let more = page.len() > limit;
         page.truncate(limit);
-        let elsewhere = page.is_empty() && !args.all && !store.list_page(None, 1, keep).await?.is_empty();
+        let elsewhere =
+            page.is_empty() && !args.all && !store.list_page(None, 1, keep).await?.is_empty();
         let live = rex::live_sessions().await.unwrap_or_else(|error| {
             let _ = writeln!(std::io::stderr().lock(), "nanocode: {error}");
             rex::LiveSessions::default()
@@ -990,7 +1140,10 @@ fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, Result<()>>
         };
         let mut tools = nanocode::hand::tools(directory.clone())?.into_builder();
         if args.cua {
-            let computer = nanocode_computer::ComputerTools::connect(nanocode_computer::ComputerConfig::detect()?).await?;
+            let computer = nanocode_computer::ComputerTools::connect(
+                nanocode_computer::ComputerConfig::detect()?,
+            )
+            .await?;
             for tool in computer.tools() {
                 tools = tools.tool(tool);
             }
@@ -1011,7 +1164,9 @@ fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, Result<()>>
         .name(&name)
         .directory(directory.clone());
         if let Some(path) = &args.pricing {
-            hand = hand.pricing(nanocode::hand::HandPricing::rules(&std::fs::read_to_string(path)?)?);
+            hand = hand.pricing(nanocode::hand::HandPricing::rules(
+                &std::fs::read_to_string(path)?,
+            )?);
         }
         if args.tools_only {
             hand = hand.tools_only();
@@ -1056,9 +1211,17 @@ fn model_call_started() {
     }
 }
 async fn latest_session(host: &Host) -> Result<String> {
-    let store = host.config.store.as_ref().ok_or("--continue requires durability")?;
+    let store = host
+        .config
+        .store
+        .as_ref()
+        .ok_or("--continue requires durability")?;
     store
-        .brief_page(Some(host.config.workspace.as_path()), 1, sessions::user_facing)
+        .brief_page(
+            Some(host.config.workspace.as_path()),
+            1,
+            sessions::user_facing,
+        )
         .await?
         .into_iter()
         .next()
@@ -1066,7 +1229,11 @@ async fn latest_session(host: &Host) -> Result<String> {
         .ok_or_else(|| "no saved session for this workspace".into())
 }
 async fn resumed_session(host: &Host, wanted: &str) -> Result<String> {
-    let store = host.config.store.as_ref().ok_or("--resume requires durability; remove --ephemeral")?;
+    let store = host
+        .config
+        .store
+        .as_ref()
+        .ok_or("--resume requires durability; remove --ephemeral")?;
     let held = match &host.config.gates {
         Some(gates) => gates.holds(wanted).await?,
         None => store.resumable(wanted).await?.is_some(),
@@ -1077,7 +1244,10 @@ async fn resumed_session(host: &Host, wanted: &str) -> Result<String> {
     let name = wanted.trim().to_lowercase();
     let named = store
         .list_page(Some(host.config.workspace.as_path()), usize::MAX, |r| {
-            sessions::user_facing(r.lineage.origin) && r.title.as_deref().is_some_and(|t| t.trim().to_lowercase() == name)
+            sessions::user_facing(r.lineage.origin)
+                && r.title
+                    .as_deref()
+                    .is_some_and(|t| t.trim().to_lowercase() == name)
         })
         .await?;
     match named.as_slice() {
@@ -1128,23 +1298,25 @@ async fn piped_prompt() -> Result<Option<String>> {
         }
     }
     let (chunks, mut received) = nanocode_sync::mpsc::unbounded_channel();
-    std::thread::Builder::new().name("nanocode-stdin".to_owned()).spawn(move || {
-        let mut stdin = std::io::stdin().lock();
-        loop {
-            let chunk = match stdin.fill_buf() {
-                Ok([]) => return,
-                Ok(bytes) => Ok(bytes.to_vec()),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => Err(error),
-            };
-            let length = chunk.as_ref().map_or(0, Vec::len);
-            let failed = chunk.is_err();
-            if chunks.send(chunk).is_err() || failed {
-                return;
+    std::thread::Builder::new()
+        .name("nanocode-stdin".to_owned())
+        .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                let chunk = match stdin.fill_buf() {
+                    Ok([]) => return,
+                    Ok(bytes) => Ok(bytes.to_vec()),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => Err(error),
+                };
+                let length = chunk.as_ref().map_or(0, Vec::len);
+                let failed = chunk.is_err();
+                if chunks.send(chunk).is_err() || failed {
+                    return;
+                }
+                stdin.consume(length);
             }
-            stdin.consume(length);
-        }
-    })?;
+        })?;
     let mut chunk = nanocode_sync::select! {
         chunk = received.recv() => chunk,
         () = nanocode_platform::sleep(PIPED_PROMPT_WAIT) => {
@@ -1169,7 +1341,12 @@ async fn piped_prompt() -> Result<Option<String>> {
     }
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
-async fn escalation_model(host: &Host, name: &str, route: Route, session: &ModelSelection) -> Result<ModelSelection> {
+async fn escalation_model(
+    host: &Host,
+    name: &str,
+    route: Route,
+    session: &ModelSelection,
+) -> Result<ModelSelection> {
     if host.config.clients.resolve(name).is_err() {
         host.config.clients.listed().await?;
     }
@@ -1206,12 +1383,16 @@ impl Stall {
                     return false;
                 }
                 let tool = call.get("tool").and_then(Value::as_str).unwrap_or_default();
-                let args = call.get("arguments").map(ToString::to_string).unwrap_or_default();
-                self.idle = if EDIT_TOOLS.contains(&tool) || WRITE_MARKS.iter().any(|m| args.contains(m)) {
-                    0
-                } else {
-                    self.idle + 1
-                };
+                let args = call
+                    .get("arguments")
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                self.idle =
+                    if EDIT_TOOLS.contains(&tool) || WRITE_MARKS.iter().any(|m| args.contains(m)) {
+                        0
+                    } else {
+                        self.idle + 1
+                    };
                 false
             }
             AgentEventKind::ModelCallStarted if !self.cancelled && self.idle >= self.after => {
@@ -1234,14 +1415,25 @@ fn maybe_release_pages(event: &nanocode::agent::events::AgentEvent) {
     }
     let counter = match event.kind {
         AgentEventKind::ModelCallStarted => &MODEL_CALLS,
-        AgentEventKind::ToolCall if serde_json::from_str::<Call>(event.payload.get()).is_ok_and(|c| c.parent_call_id.is_some()) => &NESTED_CALLS,
+        AgentEventKind::ToolCall
+            if serde_json::from_str::<Call>(event.payload.get())
+                .is_ok_and(|c| c.parent_call_id.is_some()) =>
+        {
+            &NESTED_CALLS
+        }
         _ => return,
     };
     if (counter.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two() {
         nanocode_sys::entry::release_file_pages();
     }
 }
-async fn stream_turn(mut turn: nanocode::agent::Turn, answers: impl Write, terminal: bool, stall: Option<u64>, json: bool) -> Result<bool> {
+async fn stream_turn(
+    mut turn: nanocode::agent::Turn,
+    answers: impl Write,
+    terminal: bool,
+    stall: Option<u64>,
+    json: bool,
+) -> Result<bool> {
     let mut printer = stream::Printer::new(std::io::BufWriter::new(answers), terminal);
     let control = turn.control();
     let mut stall = stall.map(|after| Stall {
@@ -1265,7 +1457,10 @@ async fn stream_turn(mut turn: nanocode::agent::Turn, answers: impl Write, termi
         if json {
             printer.json(&event.event)?;
         } else {
-            printer.event(&event.event, event.delta.as_ref().map(SharedTextDelta::borrowed))?;
+            printer.event(
+                &event.event,
+                event.delta.as_ref().map(SharedTextDelta::borrowed),
+            )?;
         }
         if stall.as_mut().is_some_and(|s| s.cancels(&event.event)) {
             control.cancel().await?;
@@ -1294,7 +1489,11 @@ async fn run_log(args: LogArgs, fallback_home: Option<PathBuf>) -> Result<()> {
             let _ = dump.jsonl;
             dump.home = dump.home.or(fallback_home);
             let home = host::home_dir(dump.home.as_deref())?;
-            let options = nanocode_store_sqlite::resolve_db_and_session(&home, dump.target.as_deref(), dump.session);
+            let options = nanocode_store_sqlite::resolve_db_and_session(
+                &home,
+                dump.target.as_deref(),
+                dump.session,
+            );
             let mut out = std::io::BufWriter::new(std::io::stdout());
             nanocode_store_sqlite::dump_jsonl(&options, &mut out).await?;
             Ok(())
@@ -1312,7 +1511,10 @@ fn print_transcript(transcript: &[TranscriptItem]) -> std::io::Result<()> {
     }
     out.flush()
 }
-fn print_sessions(page: &[nanocode::durability::SessionSummary], live: &rex::LiveSessions) -> std::io::Result<()> {
+fn print_sessions(
+    page: &[nanocode::durability::SessionSummary],
+    live: &rex::LiveSessions,
+) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
     for session in page {
         let r = &session.record;
@@ -1358,7 +1560,11 @@ async fn print_models(clients: &ModelClients, all: bool) -> Result<()> {
         }
         for (route, model, about) in &group.models {
             let cap = model.capabilities(nanocode::ModelTransport::Native);
-            let thinking = cap.thinking().map(Thinking::as_str).collect::<Vec<_>>().join("/");
+            let thinking = cap
+                .thinking()
+                .map(Thinking::as_str)
+                .collect::<Vec<_>>()
+                .join("/");
             let features = models::features(model);
             let detail = [features.as_str(), about.as_deref().unwrap_or_default()]
                 .into_iter()
@@ -1378,7 +1584,10 @@ async fn print_models(clients: &ModelClients, all: bool) -> Result<()> {
     });
     unless_closed(printed.and_then(|()| {
         if !all && clients.tempo_models().is_some() {
-            writeln!(out, "Run 'nanocode models --all' to include paid Tempo models.")?;
+            writeln!(
+                out,
+                "Run 'nanocode models --all' to include paid Tempo models."
+            )?;
         }
         out.flush()
     }))?;
@@ -1386,9 +1595,11 @@ async fn print_models(clients: &ModelClients, all: bool) -> Result<()> {
 }
 #[cfg(unix)]
 async fn terminated() -> std::io::Result<()> {
-    nanocode_executor::signal::unix::signal(nanocode_executor::signal::unix::SignalKind::terminate())?
-        .recv()
-        .await;
+    nanocode_executor::signal::unix::signal(
+        nanocode_executor::signal::unix::SignalKind::terminate(),
+    )?
+    .recv()
+    .await;
     Ok(())
 }
 #[cfg(not(unix))]
@@ -1398,7 +1609,9 @@ async fn terminated() -> std::io::Result<()> {
 #[cfg(unix)]
 fn leave_reader() -> std::io::Result<()> {
     if leave_commands()? {
-        eprintln!("hand: ended; what its commands left running is read by a process of its own until it ends");
+        eprintln!(
+            "hand: ended; what its commands left running is read by a process of its own until it ends"
+        );
     }
     Ok(())
 }

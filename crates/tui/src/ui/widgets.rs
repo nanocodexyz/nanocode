@@ -114,7 +114,9 @@ impl Widget for Paragraph<'_> {
                 if width == 0 {
                     continue;
                 }
-                buffer[(area.left() + x, area.top() + row)].set_symbol(symbol).set_style(style);
+                buffer[(area.left() + x, area.top() + row)]
+                    .set_symbol(symbol)
+                    .set_style(style);
                 x += width;
             }
         }
@@ -188,7 +190,10 @@ impl<'a> Block<'a> {
         self.titled(true, title.into())
     }
     fn titled(mut self, bottom: bool, title: Line<'a>) -> Self {
-        assert!(matches!(title.alignment, None | Some(Alignment::Left)), "block titles are left aligned");
+        assert!(
+            matches!(title.alignment, None | Some(Alignment::Left)),
+            "block titles are left aligned"
+        );
         self.titles.push((bottom, title));
         self
     }
@@ -239,7 +244,9 @@ impl<'a> Block<'a> {
             (Borders::LEFT | Borders::TOP, left, top, tl),
         ] {
             if self.borders.contains(border) {
-                buffer[(x, y)].set_symbol(symbol).set_style(self.border_style);
+                buffer[(x, y)]
+                    .set_symbol(symbol)
+                    .set_style(self.border_style);
             }
         }
     }
@@ -248,7 +255,11 @@ impl<'a> Block<'a> {
         let right_b = u16::from(self.borders.contains(Borders::RIGHT));
         let mut titles_area = Rect {
             x: area.left().saturating_add(left_b),
-            y: if bottom { area.bottom().saturating_sub(1) } else { area.top() },
+            y: if bottom {
+                area.bottom().saturating_sub(1)
+            } else {
+                area.top()
+            },
             width: area.width.saturating_sub(left_b).saturating_sub(right_b),
             height: 1,
         };

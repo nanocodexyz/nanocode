@@ -53,13 +53,20 @@ end tell
 end run"#;
 impl Split {
     pub fn detect() -> Result<Self, String> {
-        let executable = env::current_exe().map_err(|error| format!("could not locate the nanocode executable: {error}"))?;
+        let executable = env::current_exe()
+            .map_err(|error| format!("could not locate the nanocode executable: {error}"))?;
         Ok(Self {
             backend: detect()?,
             executable,
         })
     }
-    pub fn launch(&self, session: &str, family: &nanocode::HarnessFamily, home: &Path, workspace: &Path) -> Result<&'static str, String> {
+    pub fn launch(
+        &self,
+        session: &str,
+        family: &nanocode::HarnessFamily,
+        home: &Path,
+        workspace: &Path,
+    ) -> Result<&'static str, String> {
         let arguments = [
             self.executable.as_os_str(),
             OsStr::new("--home"),
@@ -73,65 +80,88 @@ impl Split {
         ]
         .map(OsString::from);
         let shell = || shell_command(&arguments);
-        let (program, mut command, wait, append): (&str, Vec<OsString>, bool, bool) = match &self.backend {
-            Backend::Neovim(address) => ("nvim", crate::nvim::split_arguments(address, &arguments)?, true, false),
-            Backend::Rex(block) => {
-                if arguments.iter().any(|arg| arg.to_str().is_none()) {
-                    return Err("Rex requires UTF-8 paths".to_owned());
+        let (program, mut command, wait, append): (&str, Vec<OsString>, bool, bool) =
+            match &self.backend {
+                Backend::Neovim(address) => (
+                    "nvim",
+                    crate::nvim::split_arguments(address, &arguments)?,
+                    true,
+                    false,
+                ),
+                Backend::Rex(block) => {
+                    if arguments.iter().any(|arg| arg.to_str().is_none()) {
+                        return Err("Rex requires UTF-8 paths".to_owned());
+                    }
+                    let mut cmd = words(&[
+                        "--autostart=false",
+                        "split",
+                        "--session",
+                        block,
+                        "--block",
+                        block,
+                        "--split=right",
+                        "--focus=false",
+                        "--shell=none",
+                        "--cwd",
+                    ]);
+                    cmd.extend([workspace.as_os_str().into(), "--".into()]);
+                    (REX, cmd, true, true)
                 }
-                let mut cmd = words(&[
-                    "--autostart=false",
-                    "split",
-                    "--session",
-                    block,
-                    "--block",
-                    block,
-                    "--split=right",
-                    "--focus=false",
-                    "--shell=none",
-                    "--cwd",
-                ]);
-                cmd.extend([workspace.as_os_str().into(), "--".into()]);
-                (REX, cmd, true, true)
-            }
-            Backend::Tmux(pane) => {
-                let mut cmd = words(&["split-window", "-d", "-h"]);
-                if let Some(pane) = pane {
-                    cmd.extend([OsString::from("-t"), pane.clone()]);
+                Backend::Tmux(pane) => {
+                    let mut cmd = words(&["split-window", "-d", "-h"]);
+                    if let Some(pane) = pane {
+                        cmd.extend([OsString::from("-t"), pane.clone()]);
+                    }
+                    cmd.push(shell()?);
+                    ("tmux", cmd, true, false)
                 }
-                cmd.push(shell()?);
-                ("tmux", cmd, true, false)
-            }
-            Backend::Zellij => (
-                "zellij",
-                words(&["action", "new-pane", "--direction", "right", "--close-on-exit", "--"]),
-                true,
-                true,
-            ),
-            Backend::WezTerm(pane) => {
-                let mut cmd = words(&["cli", "split-pane", "--right", "--pane-id"]);
-                cmd.extend([pane.clone(), OsString::from("--")]);
-                ("wezterm", cmd, true, true)
-            }
-            Backend::WindowsTerminal(pane) => (
-                "wt.exe",
-                words(if *pane {
-                    &["-w", "0", "split-pane", "-V"]
-                } else {
-                    &["-w", "new", "new-tab"]
-                }),
-                true,
-                true,
-            ),
-            Backend::Iterm => ("/usr/bin/osascript", vec!["-e".into(), ITERM_SCRIPT.into(), shell()?], true, false),
-            Backend::AppleTerminal => ("/usr/bin/osascript", vec!["-e".into(), TERMINAL_SCRIPT.into(), shell()?], true, false),
-            Backend::MacApp(app, prefix) => {
-                let mut cmd = words(&["-na", app, "--args"]);
-                cmd.extend(prefix.iter().map(OsString::from));
-                ("open", cmd, true, true)
-            }
-            Backend::Window(program, prefix) => (program, words(prefix), false, true),
-        };
+                Backend::Zellij => (
+                    "zellij",
+                    words(&[
+                        "action",
+                        "new-pane",
+                        "--direction",
+                        "right",
+                        "--close-on-exit",
+                        "--",
+                    ]),
+                    true,
+                    true,
+                ),
+                Backend::WezTerm(pane) => {
+                    let mut cmd = words(&["cli", "split-pane", "--right", "--pane-id"]);
+                    cmd.extend([pane.clone(), OsString::from("--")]);
+                    ("wezterm", cmd, true, true)
+                }
+                Backend::WindowsTerminal(pane) => (
+                    "wt.exe",
+                    words(if *pane {
+                        &["-w", "0", "split-pane", "-V"]
+                    } else {
+                        &["-w", "new", "new-tab"]
+                    }),
+                    true,
+                    true,
+                ),
+                Backend::Iterm => (
+                    "/usr/bin/osascript",
+                    vec!["-e".into(), ITERM_SCRIPT.into(), shell()?],
+                    true,
+                    false,
+                ),
+                Backend::AppleTerminal => (
+                    "/usr/bin/osascript",
+                    vec!["-e".into(), TERMINAL_SCRIPT.into(), shell()?],
+                    true,
+                    false,
+                ),
+                Backend::MacApp(app, prefix) => {
+                    let mut cmd = words(&["-na", app, "--args"]);
+                    cmd.extend(prefix.iter().map(OsString::from));
+                    ("open", cmd, true, true)
+                }
+                Backend::Window(program, prefix) => (program, words(prefix), false, true),
+            };
         if append {
             command.extend(arguments);
         }
@@ -199,21 +229,28 @@ fn detect() -> Result<Backend, String> {
         return Ok(MAC_APPS
             .into_iter()
             .find(|(needle, ..)| terminal.contains(needle))
-            .map_or(Backend::AppleTerminal, |(_, app, prefix)| Backend::MacApp(app, prefix)));
+            .map_or(Backend::AppleTerminal, |(_, app, prefix)| {
+                Backend::MacApp(app, prefix)
+            }));
     }
     if set("DISPLAY").is_none() && set("WAYLAND_DISPLAY").is_none() {
         return Err("no graphical display or terminal multiplexer is available".to_owned());
     }
     WINDOWS
         .into_iter()
-        .find(|(needle, program, _)| !needle.is_empty() && terminal.contains(needle) && available(program))
+        .find(|(needle, program, _)| {
+            !needle.is_empty() && terminal.contains(needle) && available(program)
+        })
         .or_else(|| WINDOWS.into_iter().find(|(_, p, _)| available(p)))
         .map(|(_, program, prefix)| Backend::Window(program, prefix))
         .ok_or_else(|| "no supported terminal emulator was found on PATH".to_owned())
 }
 fn run(name: &str, arguments: &[OsString], wait: bool) -> Result<(), String> {
     let mut command = Command::new(name);
-    command.args(arguments).stdin(Stdio::null()).stdout(Stdio::null());
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
     if !wait {
         command
             .stderr(Stdio::null())
@@ -250,12 +287,14 @@ fn words(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
 }
 fn available(program: &str) -> bool {
-    env::var_os("PATH").is_some_and(|paths| env::split_paths(&paths).any(|dir| executable(&dir.join(program))))
+    env::var_os("PATH")
+        .is_some_and(|paths| env::split_paths(&paths).any(|dir| executable(&dir.join(program))))
 }
 #[cfg(unix)]
 fn executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 #[cfg(not(unix))]
 fn executable(path: &Path) -> bool {

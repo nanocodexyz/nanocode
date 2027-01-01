@@ -82,7 +82,15 @@ impl From<TranscriptWire> for TranscriptItem {
                 arguments,
                 parent_call_id,
             },
-            TranscriptWire::ToolResult { call_id, output, outcome } => Self::ToolResult { call_id, output, outcome },
+            TranscriptWire::ToolResult {
+                call_id,
+                output,
+                outcome,
+            } => Self::ToolResult {
+                call_id,
+                output,
+                outcome,
+            },
         }
     }
 }
@@ -104,7 +112,15 @@ impl From<TranscriptItem> for TranscriptWire {
                 arguments,
                 parent_call_id,
             },
-            TranscriptItem::ToolResult { call_id, output, outcome } => Self::ToolResult { call_id, output, outcome },
+            TranscriptItem::ToolResult {
+                call_id,
+                output,
+                outcome,
+            } => Self::ToolResult {
+                call_id,
+                output,
+                outcome,
+            },
         }
     }
 }

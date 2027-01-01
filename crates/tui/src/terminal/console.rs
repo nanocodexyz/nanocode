@@ -2,8 +2,9 @@ use nanocode_sync::Slot;
 use nanocode_sys::{
     console::{console_mode, set_console_mode, window_size},
     windows_sys::Win32::System::Console::{
-        CONSOLE_MODE, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
-        ENABLE_PROCESSED_OUTPUT, ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
+        CONSOLE_MODE, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS,
+        ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_QUICK_EDIT_MODE,
+        ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
     },
 };
 use std::{
@@ -12,9 +13,12 @@ use std::{
     os::windows::io::{AsHandle, BorrowedHandle},
     sync::LazyLock,
 };
-const INPUT_COOKED: CONSOLE_MODE = ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE;
-const INPUT_RAW: CONSOLE_MODE = ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS;
-const OUTPUT_RAW: CONSOLE_MODE = ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_PROCESSED_OUTPUT | DISABLE_NEWLINE_AUTO_RETURN;
+const INPUT_COOKED: CONSOLE_MODE =
+    ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE;
+const INPUT_RAW: CONSOLE_MODE =
+    ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS;
+const OUTPUT_RAW: CONSOLE_MODE =
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_PROCESSED_OUTPUT | DISABLE_NEWLINE_AUTO_RETURN;
 #[derive(Clone, Copy)]
 struct Modes {
     input: CONSOLE_MODE,
@@ -47,12 +51,18 @@ pub fn enable_raw_mode() -> io::Result<()> {
         input: console_mode(input.as_handle())?,
         output: console_mode(output.as_handle())?,
     };
-    set_console_mode(input.as_handle(), (original.input & !INPUT_COOKED) | INPUT_RAW)?;
+    set_console_mode(
+        input.as_handle(),
+        (original.input & !INPUT_COOKED) | INPUT_RAW,
+    )?;
     if let Err(error) = set_console_mode(output.as_handle(), original.output | OUTPUT_RAW) {
         drop(set_console_mode(input.as_handle(), original.input));
         return Err(error);
     }
-    assert!(ORIGINAL_MODE.put(original).is_none(), "raw mode is entered once before it is left");
+    assert!(
+        ORIGINAL_MODE.put(original).is_none(),
+        "raw mode is entered once before it is left"
+    );
     Ok(())
 }
 pub fn disable_raw_mode() -> io::Result<()> {

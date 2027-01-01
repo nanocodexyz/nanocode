@@ -44,7 +44,9 @@ impl CodePointSet {
         i < self.0.len() && self.0[i].0 <= code
     }
     pub(super) fn add_range(&mut self, lo: u32, hi: u32) {
-        let start = self.0.partition_point(|&(_, end)| end.saturating_add(1) < lo);
+        let start = self
+            .0
+            .partition_point(|&(_, end)| end.saturating_add(1) < lo);
         let (mut a, mut b, mut end) = (lo, hi, start);
         while end < self.0.len() && self.0[end].0 <= hi.saturating_add(1) {
             (a, b, end) = (a.min(self.0[end].0), b.max(self.0[end].1), end + 1);
@@ -144,7 +146,9 @@ fn fold_key(codes: &[u32]) -> FoldKey {
 fn fold_table() -> &'static [(FoldKey, Vec<u32>)] {
     static TABLE: OnceLock<Vec<(FoldKey, Vec<u32>)>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut pairs: Vec<_> = unicode::case_foldings().map(|(u, f)| (fold_key(f.as_slice()), u)).collect();
+        let mut pairs: Vec<_> = unicode::case_foldings()
+            .map(|(u, f)| (fold_key(f.as_slice()), u))
+            .collect();
         pairs.sort_unstable();
         let mut groups: Vec<(FoldKey, Vec<u32>)> = Vec::new();
         for (key, unfold) in pairs {
@@ -158,7 +162,10 @@ fn fold_table() -> &'static [(FoldKey, Vec<u32>)] {
 }
 fn find_fold(codes: &[u32]) -> Option<&'static [u32]> {
     let table = fold_table();
-    table.binary_search_by_key(&fold_key(codes), |g| g.0).ok().map(|i| table[i].1.as_slice())
+    table
+        .binary_search_by_key(&fold_key(codes), |g| g.0)
+        .ok()
+        .map(|i| table[i].1.as_slice())
 }
 fn cartesian(codes: &[u32], skip: Option<&[u32]>) -> Vec<Vec<u32>> {
     let mut out = vec![Vec::new()];
@@ -187,7 +194,11 @@ fn fold_items(pat: &[u32]) -> Vec<(usize, Vec<u32>)> {
                 return unfolds
                     .iter()
                     .map(|&u| (len, vec![u]))
-                    .chain(cartesian(&key, Some(&pat[..len])).into_iter().map(|v| (len, v)))
+                    .chain(
+                        cartesian(&key, Some(&pat[..len]))
+                            .into_iter()
+                            .map(|v| (len, v)),
+                    )
                     .collect();
             }
         }
@@ -199,17 +210,31 @@ fn fold_items(pat: &[u32]) -> Vec<(usize, Vec<u32>)> {
             if f.len() == 1 {
                 items.push((1, vec![f[0]]));
             }
-            items.extend(find_fold(f).unwrap_or_default().iter().filter(|&&u| u != pat[0]).map(|&u| (1, vec![u])));
+            items.extend(
+                find_fold(f)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|&&u| u != pat[0])
+                    .map(|&u| (1, vec![u])),
+            );
             if f.len() > 1 {
                 items.extend(cartesian(f, None).into_iter().map(|v| (1, v)));
             }
         }
-        None => items.extend(find_fold(&[pat[0]]).unwrap_or_default().iter().map(|&u| (1, vec![u]))),
+        None => items.extend(
+            find_fold(&[pat[0]])
+                .unwrap_or_default()
+                .iter()
+                .map(|&u| (1, vec![u])),
+        ),
     }
     items
 }
 fn code_string(codes: &[u32]) -> String {
-    codes.iter().map(|&c| char::from_u32(c).expect("scalar")).collect()
+    codes
+        .iter()
+        .map(|&c| char::from_u32(c).expect("scalar"))
+        .collect()
 }
 fn class_of(codes: impl IntoIterator<Item = u32>) -> Node {
     Node::Class(Class {
@@ -246,7 +271,9 @@ fn unravel_ignore_case(text: &str, in_lb: bool) -> Result<Node, Error> {
         }
         let next = pos + consumed;
         if consumed == 1 && items.iter().all(|(_, v)| v.len() == 1) {
-            list.push(class_of(std::iter::once(pat[pos]).chain(items.iter().map(|(_, v)| v[0]))));
+            list.push(class_of(
+                std::iter::once(pat[pos]).chain(items.iter().map(|(_, v)| v[0])),
+            ));
         } else {
             let branches = std::iter::once(Node::Lit(code_string(&pat[pos..next])))
                 .chain(items.iter().map(|(_, v)| Node::Lit(code_string(v))))
@@ -255,7 +282,11 @@ fn unravel_ignore_case(text: &str, in_lb: bool) -> Result<Node, Error> {
         }
         pos = next;
     }
-    Ok(if list.len() == 1 { list.pop().expect("one") } else { Node::Concat(list) })
+    Ok(if list.len() == 1 {
+        list.pop().expect("one")
+    } else {
+        Node::Concat(list)
+    })
 }
 fn fold_class(class: Class) -> Node {
     let Class { mut set, negated } = class;
@@ -304,7 +335,13 @@ impl Regex {
             program: engine::compile(root, groups)?,
         })
     }
-    pub(crate) fn search(&self, text: &str, start: usize, region: &mut Region, searcher: &mut Searcher) -> Result<bool, SearchError> {
+    pub(crate) fn search(
+        &self,
+        text: &str,
+        start: usize,
+        region: &mut Region,
+        searcher: &mut Searcher,
+    ) -> Result<bool, SearchError> {
         assert!(start <= text.len() && text.is_char_boundary(start));
         searcher.search(&self.program, text, start, region)
     }

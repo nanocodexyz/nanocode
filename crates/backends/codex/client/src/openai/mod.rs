@@ -1,8 +1,8 @@
 use std::{borrow::Cow, fmt, num::NonZeroU32, sync::Arc};
 
 use crate::client::{
-    DefaultResponsesService, Model, OpenAiAuth, OpenAiAuthError, OpenAiAuthMode, ReasoningMode, ResponsesHistory, ResponsesRetryPolicy,
-    ResponsesService, ResponsesTransport, Thinking,
+    DefaultResponsesService, Model, OpenAiAuth, OpenAiAuthError, OpenAiAuthMode, ReasoningMode,
+    ResponsesHistory, ResponsesRetryPolicy, ResponsesService, ResponsesTransport, Thinking,
     call::Layer,
     pricing::ServiceTier,
     responses::StrictJsonSchema,
@@ -17,11 +17,16 @@ const LUNA_SYSTEM_PROMPT: &str = include_str!("../../prompts/luna.md");
 const GLM_SYSTEM_PROMPT: &str = include_str!("../../prompts/glm.md");
 const ASTRA_SYSTEM_PROMPT: &str = include_str!("../../prompts/astra.md");
 const UNKNOWN_MODEL_SYSTEM_PROMPT: &str = include_str!("../../prompts/codex-unknown-model.md");
-const ASTRA_63_PERSISTENT_INSTRUCTIONS: &str = include_str!("../../prompts/astra-6.3-persistent.md");
-const ASTRA_63_PERSISTENT_TURN_BUDGET: &str = include_str!("../../prompts/astra-6.3-persistent-turn-budget.json");
+const ASTRA_63_PERSISTENT_INSTRUCTIONS: &str =
+    include_str!("../../prompts/astra-6.3-persistent.md");
+const ASTRA_63_PERSISTENT_TURN_BUDGET: &str =
+    include_str!("../../prompts/astra-6.3-persistent-turn-budget.json");
 
 static ASTRA_63_TURN_BUDGET: std::sync::LazyLock<PersistentTurnBudget> =
-    std::sync::LazyLock::new(|| serde_json::from_str(ASTRA_63_PERSISTENT_TURN_BUDGET).expect("the pinned persistent turn budget is valid JSON"));
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(ASTRA_63_PERSISTENT_TURN_BUDGET)
+            .expect("the pinned persistent turn budget is valid JSON")
+    });
 
 #[derive(Debug, serde::Deserialize)]
 pub struct PersistentTurnBudget {
@@ -328,7 +333,8 @@ impl ModelConfig {
             Model::Luna => LUNA_SYSTEM_PROMPT,
             _ => ASTRA_SYSTEM_PROMPT,
         });
-        if self.system_prompt.is_none() && self.codesign && mutated(Mutation::UpstreamPromptMutated) {
+        if self.system_prompt.is_none() && self.codesign && mutated(Mutation::UpstreamPromptMutated)
+        {
             return Cow::Owned(base.replacen("# Plugins and Apps", "", 1));
         }
         Cow::Borrowed(base)
@@ -336,7 +342,11 @@ impl ModelConfig {
 
     #[must_use]
     pub fn system_prompt(&self) -> Cow<'_, str> {
-        Cow::Owned(format!("{}\n\n{}", self.base_system_prompt(), self.host_instructions()))
+        Cow::Owned(format!(
+            "{}\n\n{}",
+            self.base_system_prompt(),
+            self.host_instructions()
+        ))
     }
 
     #[doc(hidden)]
@@ -373,7 +383,10 @@ impl ModelConfig {
             out.push_str(part);
         };
         if self.system_prompt.is_none() && matches!(self.model, Model::Kimi | Model::Mimo) {
-            push(&format!("Model identity: you are powered by {}.", self.model.as_str()));
+            push(&format!(
+                "Model identity: you are powered by {}.",
+                self.model.as_str()
+            ));
         }
         if self.headless_tuning() {
             push(if self.single_verification {
@@ -468,13 +481,22 @@ impl ModelConfig {
                 .is_none_or(ResponsesGateway::supports_prompt_cache_retention)
     }
 
-    pub(crate) fn effective_prompt_cache_retention(&self, model: Model, wire_model: &str) -> Option<PromptCacheRetention> {
+    pub(crate) fn effective_prompt_cache_retention(
+        &self,
+        model: Model,
+        wire_model: &str,
+    ) -> Option<PromptCacheRetention> {
         self.prompt_cache_retention
             .filter(|_| self.supports_prompt_cache(model, wire_model, true))
     }
 
-    pub(crate) fn effective_prompt_cache_ttl(&self, model: Model, wire_model: &str) -> Option<PromptCacheTtl> {
-        self.prompt_cache_ttl.filter(|_| self.supports_prompt_cache(model, wire_model, false))
+    pub(crate) fn effective_prompt_cache_ttl(
+        &self,
+        model: Model,
+        wire_model: &str,
+    ) -> Option<PromptCacheTtl> {
+        self.prompt_cache_ttl
+            .filter(|_| self.supports_prompt_cache(model, wire_model, false))
     }
 }
 
@@ -534,7 +556,9 @@ pub struct CallerServiceFactory<M> {
 impl<M> CallerServiceFactory<M> {
     #[doc(hidden)]
     pub fn new(make: M) -> Self {
-        Self { make: Arc::new(make) }
+        Self {
+            make: Arc::new(make),
+        }
     }
 }
 
@@ -625,7 +649,9 @@ impl<M: Fn() -> S, S> ResponsesServiceFactory for CallerServiceFactory<M> {
     }
 }
 
-impl<F: ResponsesServiceFactory, L: Layer<F::Service> + Clone> ResponsesServiceFactory for LayeredServiceFactory<F, L> {
+impl<F: ResponsesServiceFactory, L: Layer<F::Service> + Clone> ResponsesServiceFactory
+    for LayeredServiceFactory<F, L>
+{
     type Service = L::Service;
 
     fn validate_config(&self, config: &ModelConfig) -> Result<(), OpenAiError> {
@@ -682,8 +708,10 @@ fn check(rules: &[(bool, &'static str)]) -> Result<(), OpenAiError> {
 pub fn apply_mode_defaults(config: &mut ModelConfig, mode: OpenAiAuthMode) {
     config.store_responses = false;
     config.responses_history = ResponsesHistory::Incremental;
-    mode.default_websocket_url().clone_into(&mut config.websocket_url);
-    mode.default_api_base_url().clone_into(&mut config.api_base_url);
+    mode.default_websocket_url()
+        .clone_into(&mut config.websocket_url);
+    mode.default_api_base_url()
+        .clone_into(&mut config.api_base_url);
 }
 
 #[doc(hidden)]
@@ -697,14 +725,22 @@ pub fn validate(config: &ModelConfig) -> Result<(), OpenAiError> {
     let api_key = config.auth.mode() == OpenAiAuthMode::ApiKey;
     let custom = match config.chat_gateway.as_deref() {
         Some(g) => g.allows_keyless_auth(),
-        None => config.responses_gateway.is_none() && https && crate::client::transport::endpoint::is_custom(&config.api_base_url),
+        None => {
+            config.responses_gateway.is_none()
+                && https
+                && crate::client::transport::endpoint::is_custom(&config.api_base_url)
+        }
     };
     let thinking_msg = match config.model {
         Model::Glm53 => "GLM-5.3 requires low, medium, or high reasoning effort",
         Model::Sol62 => "GPT-6.2 Sol requires low, medium, high, xhigh, or max reasoning effort",
         Model::Sol => "GPT-6.1 Sol requires low, medium, high, xhigh, or max reasoning effort",
-        Model::Astra63 => "GPT-6.3 Astra requires low, medium, high, xhigh, max, ultra, or persistent reasoning effort",
-        Model::Astra62 => "GPT-6.2 Astra requires low, medium, high, xhigh, or max reasoning effort",
+        Model::Astra63 => {
+            "GPT-6.3 Astra requires low, medium, high, xhigh, max, ultra, or persistent reasoning effort"
+        }
+        Model::Astra62 => {
+            "GPT-6.2 Astra requires low, medium, high, xhigh, or max reasoning effort"
+        }
         _ => "GPT-6 Astra requires low, medium, high, xhigh, or max reasoning effort",
     };
     let mode_msg = if config.model == Model::Glm53 {
@@ -718,14 +754,32 @@ pub fn validate(config: &ModelConfig) -> Result<(), OpenAiError> {
                 || config.host_transport.is_some()
                 || layered
                 || custom
-                || config.responses_gateway.as_deref().is_some_and(ResponsesGateway::authenticates_requests),
+                || config
+                    .responses_gateway
+                    .as_deref()
+                    .is_some_and(ResponsesGateway::authenticates_requests),
             "gateway-managed authentication requires a Responses host transport, an HTTP layer, a custom endpoint over HTTPS requests or a Cloudflare provider-native gateway with a gateway token",
         ),
-        (config.model.supports_thinking(config.thinking), thinking_msg),
-        (config.model.supports_reasoning_mode(config.reasoning_mode), mode_msg),
-        (config.context_window_tokens > 0, "the model context window must be greater than zero"),
-        (!config.websocket_url.trim().is_empty(), "the Responses WebSocket URL must not be empty"),
-        (!config.api_base_url.trim().is_empty(), "the OpenAI API base URL must not be empty"),
+        (
+            config.model.supports_thinking(config.thinking),
+            thinking_msg,
+        ),
+        (
+            config.model.supports_reasoning_mode(config.reasoning_mode),
+            mode_msg,
+        ),
+        (
+            config.context_window_tokens > 0,
+            "the model context window must be greater than zero",
+        ),
+        (
+            !config.websocket_url.trim().is_empty(),
+            "the Responses WebSocket URL must not be empty",
+        ),
+        (
+            !config.api_base_url.trim().is_empty(),
+            "the OpenAI API base URL must not be empty",
+        ),
     ])?;
     if let Some(p) = config.model_id_prefix.as_deref() {
         check(&[
@@ -739,14 +793,20 @@ pub fn validate(config: &ModelConfig) -> Result<(), OpenAiError> {
             ),
             (api_key, "model ID prefixes require API-key authentication"),
             (
-                https || config.responses_gateway.as_deref().is_some_and(ResponsesGateway::supports_websocket),
+                https
+                    || config
+                        .responses_gateway
+                        .as_deref()
+                        .is_some_and(ResponsesGateway::supports_websocket),
                 "model ID prefixes require the HTTPS Responses transport",
             ),
         ])?;
     }
     if let Some(gw) = config.responses_gateway.as_deref() {
         gw.validate()
-            .and_then(|()| crate::client::transport::gateway::validate_base_url(&config.api_base_url))
+            .and_then(|()| {
+                crate::client::transport::gateway::validate_base_url(&config.api_base_url)
+            })
             .map_err(|detail| OpenAiError::InvalidConfiguration { detail })?;
         check(&[
             (api_key, "Responses gateways require API-key authentication"),
@@ -759,7 +819,8 @@ pub fn validate(config: &ModelConfig) -> Result<(), OpenAiError> {
                 "Responses gateways serve the OpenAI Codex models Sol, Terra, Luna and Astra, and the Vercel AI Gateway also GLM-5.3, Kimi and MiMo; use the Chat Completions gateway for those elsewhere",
             ),
             (
-                !matches!(config.responses_transport, ResponsesTransport::WebSocket) || gw.supports_websocket(),
+                !matches!(config.responses_transport, ResponsesTransport::WebSocket)
+                    || gw.supports_websocket(),
                 "this gateway documents the Responses API over HTTPS only",
             ),
         ])?;
@@ -775,15 +836,23 @@ pub fn validate(config: &ModelConfig) -> Result<(), OpenAiError> {
                 gw.api_base_url_is_allowed(&config.api_base_url),
                 gw.api_base_url_rule(&config.api_base_url),
             ),
-            (gw.stall_timeout_is_valid(), "the gateway stall timeout must be greater than zero"),
+            (
+                gw.stall_timeout_is_valid(),
+                "the gateway stall timeout must be greater than zero",
+            ),
             (gw.wire_model_is_valid(), gw.wire_model_rule()),
-            (api_key, "Chat Completions gateways require API-key authentication"),
+            (
+                api_key,
+                "Chat Completions gateways require API-key authentication",
+            ),
             (
                 config.model_id_prefix.is_none(),
                 "Chat Completions gateways choose their own model IDs; remove the model ID prefix",
             ),
             (
-                https && !config.store_responses && matches!(config.responses_history, ResponsesHistory::FullReplay),
+                https
+                    && !config.store_responses
+                    && matches!(config.responses_history, ResponsesHistory::FullReplay),
                 "Chat Completions gateways require stateless HTTPS with full history replay",
             ),
         ])?;
@@ -794,7 +863,9 @@ pub fn validate(config: &ModelConfig) -> Result<(), OpenAiError> {
             "ChatGPT subscription authentication does not support store: true",
         ),
         (
-            !(https && !config.store_responses && matches!(config.responses_history, ResponsesHistory::Incremental)),
+            !(https
+                && !config.store_responses
+                && matches!(config.responses_history, ResponsesHistory::Incremental)),
             "HTTPS with store: false requires full client-history replay",
         ),
     ])

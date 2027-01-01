@@ -58,7 +58,8 @@ impl WireEncoder {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            encoder: FlushingEncoder::new(WIRE_LEVEL, WIRE_WINDOW_LOG).expect("wire compression parameters are valid"),
+            encoder: FlushingEncoder::new(WIRE_LEVEL, WIRE_WINDOW_LOG)
+                .expect("wire compression parameters are valid"),
         }
     }
     fn write_frame(&mut self, bytes: &[u8]) {
@@ -87,7 +88,11 @@ impl WireEncoder {
         self.encode_batch_chunks(&[frame], max_chunk_bytes)
     }
     #[must_use]
-    pub fn encode_batch_chunks<S: WireText>(&mut self, frames: &[S], max_chunk_bytes: usize) -> Vec<Vec<u8>> {
+    pub fn encode_batch_chunks<S: WireText>(
+        &mut self,
+        frames: &[S],
+        max_chunk_bytes: usize,
+    ) -> Vec<Vec<u8>> {
         let limit = max_chunk_bytes.max(1);
         let mut chunks = Vec::new();
         let mut batch_raw = 0_usize;
@@ -127,7 +132,12 @@ pub struct WireDecoder {
     pos: usize,
     max_frame_bytes: usize,
 }
-fn parse_frames(buf: &[u8], mut pos: usize, max_frame_bytes: usize, frames: &mut Vec<String>) -> Result<usize, CodeModeHostError> {
+fn parse_frames(
+    buf: &[u8],
+    mut pos: usize,
+    max_frame_bytes: usize,
+    frames: &mut Vec<String>,
+) -> Result<usize, CodeModeHostError> {
     while buf.len() - pos >= LENGTH_PREFIX_BYTES {
         let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
         if len > max_frame_bytes {
@@ -162,7 +172,10 @@ impl WireDecoder {
         }
     }
     pub fn decode(&mut self, bytes: &[u8]) -> Result<Vec<String>, CodeModeHostError> {
-        let max_pending = self.max_frame_bytes.saturating_add(WIRE_CHUNK_BYTES_MAX).max(BATCH_OUTPUT_FLOOR);
+        let max_pending = self
+            .max_frame_bytes
+            .saturating_add(WIRE_CHUNK_BYTES_MAX)
+            .max(BATCH_OUTPUT_FLOOR);
         let remaining = max_pending.saturating_sub(self.pending.len().saturating_sub(self.pos));
         self.decoder
             .push_bounded(bytes, remaining)

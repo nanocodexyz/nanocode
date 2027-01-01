@@ -35,10 +35,14 @@ impl std::fmt::Display for RegionError {
 impl std::error::Error for RegionError {}
 
 fn word(region: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(region.get(at..at + U64)?.try_into().ok()?))
+    Some(u64::from_le_bytes(
+        region.get(at..at + U64)?.try_into().ok()?,
+    ))
 }
 fn utf8(bytes: &[u8]) -> Result<String, RegionError> {
-    std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| RegionError::Utf8)
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| RegionError::Utf8)
 }
 pub(crate) fn encode(endpoint: &str, headers: &HeaderMap, body: &[u8]) -> Vec<u8> {
     let mut meta = Vec::new();
@@ -71,7 +75,11 @@ pub(crate) fn decode(region: &[u8]) -> Result<Region, RegionError> {
     };
     let meta_len = usize::try_from(ml).map_err(|_| RegionError::Torn)?;
     let body_len = usize::try_from(bl).map_err(|_| RegionError::Torn)?;
-    if meta_len.checked_add(body_len).and_then(|n| n.checked_add(FIELDS)) != Some(region.len()) {
+    if meta_len
+        .checked_add(body_len)
+        .and_then(|n| n.checked_add(FIELDS))
+        != Some(region.len())
+    {
         return Err(RegionError::Torn);
     }
     if nanocode_digest::xxh64(&region[FIELDS..], 0) != sum {
@@ -86,7 +94,11 @@ pub(crate) fn decode(region: &[u8]) -> Result<Region, RegionError> {
         headers.append(name, value);
     }
     let body = utf8(&region[FIELDS + meta_len..])?;
-    Ok(Region { body, endpoint, headers })
+    Ok(Region {
+        body,
+        endpoint,
+        headers,
+    })
 }
 fn push(meta: &mut Vec<u8>, bytes: &[u8]) {
     meta.extend_from_slice(&(bytes.len() as u64).to_le_bytes());

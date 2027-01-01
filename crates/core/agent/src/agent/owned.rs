@@ -1,6 +1,6 @@
 use super::backend::{
-    BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey, ContinuationAhead, LifecycleBackend, Prefetched,
-    SteerReceiptStatus,
+    BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
+    ContinuationAhead, LifecycleBackend, Prefetched, SteerReceiptStatus,
 };
 use super::handle::{Interrupted, OwnershipProbe, Requests, Signal};
 use super::*;
@@ -31,7 +31,9 @@ impl Lifecycle {
     }
 
     fn turn(&self, from: Life, to: Life) {
-        let _ = self.0.compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self
+            .0
+            .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire);
     }
 
     fn close(&self) {
@@ -176,7 +178,9 @@ impl Shared {
     }
 
     fn heals(&self, error: &NanocodeError, prompt: &BackendPrompt) -> bool {
-        requires_reopen(error) && self.life.get() != Life::Closed && !prompt.events.turn_is_terminal()
+        requires_reopen(error)
+            && self.life.get() != Life::Closed
+            && !prompt.events.turn_is_terminal()
     }
 
     fn stale(&self) -> bool {
@@ -186,7 +190,9 @@ impl Shared {
     async fn healed(&self, retry: &mut BackendPrompt) -> Arc<dyn LifecycleBackend> {
         let backend = self.backend();
         let events = retry.events.clone();
-        self.heal(&backend, &events, Some(retry)).await.unwrap_or(backend)
+        self.heal(&backend, &events, Some(retry))
+            .await
+            .unwrap_or(backend)
     }
 
     async fn heal(
@@ -201,7 +207,9 @@ impl Shared {
                 return Ok(current);
             }
             let signal = Arc::new(Signal::new());
-            let previous = self.healing.rcu(|healing| healing.clone().or_else(|| Some(Arc::clone(&signal))));
+            let previous = self
+                .healing
+                .rcu(|healing| healing.clone().or_else(|| Some(Arc::clone(&signal))));
             if let Some(running) = previous {
                 running.wait().await;
                 continue;
@@ -220,7 +228,9 @@ impl Shared {
         retry: Option<&mut BackendPrompt>,
     ) -> Result<Arc<dyn LifecycleBackend>> {
         let owner = self.owner.upgrade().ok_or(NanocodeError::AgentStopped)?;
-        let reopened = owner.reopen(&self.session_id).ok_or(NanocodeError::AgentStopped)?;
+        let reopened = owner
+            .reopen(&self.session_id)
+            .ok_or(NanocodeError::AgentStopped)?;
         let (agent, agent_events) = reopened.await?;
         let backend = Arc::clone(&agent.backend);
         let previous = self.inner.swap(Arc::new(Arc::clone(&backend)));
@@ -240,10 +250,14 @@ impl Shared {
             prompts.push(backend.decode_durable_prompt(input.clone())?);
         }
         let retried = serde_json::to_value(&retry.prompt).ok();
-        let matched = turns.iter().zip(&prompts).position(|((id, _), prompt)| match &retry.request_id {
-            Some(request_id) => request_id == id,
-            None => serde_json::to_value(prompt).ok() == retried,
-        });
+        let matched =
+            turns
+                .iter()
+                .zip(&prompts)
+                .position(|((id, _), prompt)| match &retry.request_id {
+                    Some(request_id) => request_id == id,
+                    None => serde_json::to_value(prompt).ok() == retried,
+                });
         let later = match matched {
             Some(position) => {
                 let later = turns.split_off(position + 1);
@@ -275,12 +289,20 @@ impl Shared {
     }
 
     fn refresh_cancel(&self, prompt: &mut BackendPrompt) {
-        if prompt.request_id.as_deref().is_some_and(|id| self.requests.is_cancelled(id)) {
+        if prompt
+            .request_id
+            .as_deref()
+            .is_some_and(|id| self.requests.is_cancelled(id))
+        {
             prompt.cancel_on_admission = true;
         }
     }
 
-    async fn route_healed(&self, backend: &Arc<dyn LifecycleBackend>, mut prompt: BackendPrompt) -> Result<BackendPromptRoute> {
+    async fn route_healed(
+        &self,
+        backend: &Arc<dyn LifecycleBackend>,
+        mut prompt: BackendPrompt,
+    ) -> Result<BackendPromptRoute> {
         self.refresh_cancel(&mut prompt);
         if !prompt.cancel_on_admission {
             return backend.route(prompt).await;
@@ -294,7 +316,10 @@ impl Shared {
     }
 }
 
-fn forward_events(mut events: AgentEvents, publisher: nanocode_types::events::WeakAgentEventPublisher) {
+fn forward_events(
+    mut events: AgentEvents,
+    publisher: nanocode_types::events::WeakAgentEventPublisher,
+) {
     spawn_detached(async move {
         while let Some(event) = events.recv().await {
             let Some(publisher) = publisher.upgrade() else {
@@ -322,7 +347,9 @@ struct Owned(Arc<Shared>);
 fn requires_reopen(error: &NanocodeError) -> bool {
     matches!(
         error,
-        NanocodeError::AgentStopped | NanocodeError::TurnStopped | NanocodeError::ExecutionPolicyOwnerStopped
+        NanocodeError::AgentStopped
+            | NanocodeError::TurnStopped
+            | NanocodeError::ExecutionPolicyOwnerStopped
     ) || error.execution_policy_disposition() == Some(crate::ExecutionPolicyDisposition::Reopen)
 }
 
@@ -404,7 +431,9 @@ impl LifecycleBackend for Owned {
                 outcome => outcome,
             };
             shared.observe(route).map(|route| match route {
-                BackendPromptRoute::Started(turn) => BackendPromptRoute::Started(shared.observed_turn(turn)),
+                BackendPromptRoute::Started(turn) => {
+                    BackendPromptRoute::Started(shared.observed_turn(turn))
+                }
                 BackendPromptRoute::Steered => BackendPromptRoute::Steered,
             })
         })
@@ -434,7 +463,11 @@ impl LifecycleBackend for Owned {
         self.0.backend().generate_title(prompt)
     }
 
-    fn generate_title_with_model(&self, content: String, model: crate::ModelSelection) -> BackendFuture<Result<Option<String>>> {
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: crate::ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
         self.0.backend().generate_title_with_model(content, model)
     }
 
@@ -444,9 +477,14 @@ impl LifecycleBackend for Owned {
         model: crate::ModelSelection,
         thinking: crate::Thinking,
     ) -> BackendFuture<Result<Option<String>>> {
-        self.0.backend().generate_title_with_thinking(content, model, thinking)
+        self.0
+            .backend()
+            .generate_title_with_thinking(content, model, thinking)
     }
-    fn reopen(&self, events: nanocode_types::events::AgentEventPublisher) -> BackendFuture<Result<()>> {
+    fn reopen(
+        &self,
+        events: nanocode_types::events::AgentEventPublisher,
+    ) -> BackendFuture<Result<()>> {
         let shared = Arc::clone(&self.0);
         Box::pin(async move {
             if shared.life.get() == Life::Closed {
@@ -459,13 +497,22 @@ impl LifecycleBackend for Owned {
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
         self.0.backend().steer(key, prompt)
     }
-    fn steer_with_id(&self, key: BackendTurnKey, id: String, prompt: Prompt) -> BackendFuture<Result<()>> {
+    fn steer_with_id(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        prompt: Prompt,
+    ) -> BackendFuture<Result<()>> {
         self.0.backend().steer_with_id(key, id, prompt)
     }
     fn withdraw_steer(&self, key: BackendTurnKey, id: String) -> BackendFuture<Result<bool>> {
         self.0.backend().withdraw_steer(key, id)
     }
-    fn steer_receipt(&self, id: String, prompt: Prompt) -> BackendFuture<Result<SteerReceiptStatus>> {
+    fn steer_receipt(
+        &self,
+        id: String,
+        prompt: Prompt,
+    ) -> BackendFuture<Result<SteerReceiptStatus>> {
         self.0.backend().steer_receipt(id, prompt)
     }
     fn unfinished_request(&self, id: String) -> BackendFuture<Result<bool>> {
@@ -477,7 +524,11 @@ impl LifecycleBackend for Owned {
     fn prefetch_request(&self, id: String) -> BackendFuture<Result<bool>> {
         self.0.backend().prefetch_request(id)
     }
-    fn prefetch_request_ahead(&self, id: String, ahead: BackendFuture<Option<ContinuationAhead>>) -> BackendFuture<Result<Prefetched>> {
+    fn prefetch_request_ahead(
+        &self,
+        id: String,
+        ahead: BackendFuture<Option<ContinuationAhead>>,
+    ) -> BackendFuture<Result<Prefetched>> {
         self.0.backend().prefetch_request_ahead(id, ahead)
     }
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
@@ -516,10 +567,17 @@ impl LifecycleBackend for Owned {
     fn preconnect(&self) -> BackendFuture<Result<()>> {
         self.0.backend().preconnect()
     }
-    fn append_developer_message(&self, text: String) -> BackendFuture<Result<crate::AgentSessionContext>> {
+    fn append_developer_message(
+        &self,
+        text: String,
+    ) -> BackendFuture<Result<crate::AgentSessionContext>> {
         self.0.backend().append_developer_message(text)
     }
-    fn append_developer_notice(&self, text: String, prefix: Option<String>) -> BackendFuture<Result<bool>> {
+    fn append_developer_notice(
+        &self,
+        text: String,
+        prefix: Option<String>,
+    ) -> BackendFuture<Result<bool>> {
         self.0.backend().append_developer_notice(text, prefix)
     }
     fn context(&self) -> BackendFuture<Result<crate::AgentSessionContext>> {
@@ -542,12 +600,24 @@ impl LifecycleBackend for Owned {
     }
     fn spawn(&self, options: SpawnOptions) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let inner = self.0.backend();
-        Box::pin(adopt_created(self.0.owner.clone(), move || inner.spawn(options), None))
+        Box::pin(adopt_created(
+            self.0.owner.clone(),
+            move || inner.spawn(options),
+            None,
+        ))
     }
     fn fork(&self, request: ForkRequest) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let inner = self.0.backend();
-        let parent = matches!(request.origin(), crate::Origin::Fork | crate::Origin::SideConversation).then(|| Arc::clone(&self.0.session_id));
-        Box::pin(adopt_created(self.0.owner.clone(), move || inner.fork(request), parent))
+        let parent = matches!(
+            request.origin(),
+            crate::Origin::Fork | crate::Origin::SideConversation
+        )
+        .then(|| Arc::clone(&self.0.session_id));
+        Box::pin(adopt_created(
+            self.0.owner.clone(),
+            move || inner.fork(request),
+            parent,
+        ))
     }
     fn flush(&self) -> BackendFuture<Result<()>> {
         self.0.backend().flush()

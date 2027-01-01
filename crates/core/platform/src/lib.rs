@@ -10,8 +10,9 @@ pub mod unix {
     #[cfg(target_os = "linux")]
     pub use nanocode_sys::unix::forbid_core_dumps;
     pub use nanocode_sys::unix::{
-        SystemRelease, UserEntry, available_bytes, host_name, probe_process, process_group, redirect_output, signal_group, signal_process, sync_file,
-        system_release, thread_cpu_time, user_entry, user_id,
+        SystemRelease, UserEntry, available_bytes, host_name, probe_process, process_group,
+        redirect_output, signal_group, signal_process, sync_file, system_release, thread_cpu_time,
+        user_entry, user_id,
     };
 }
 
@@ -25,14 +26,18 @@ mod uuid;
 pub use uuid::{Simple, Uuid, UuidError, Variant};
 
 mod zone;
-pub use zone::{civil_from_days, days_from_civil, local_date, parse_utc_date_time, time_zone_name, utc_date, utc_date_time, utc_offset_seconds};
+pub use zone::{
+    civil_from_days, days_from_civil, local_date, parse_utc_date_time, time_zone_name, utc_date,
+    utc_date_time, utc_offset_seconds,
+};
 
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(not(target_family = "wasm"))]
 pub use native::{
-    Handle, Host, HostFuture, Lent, Sleep, TryCurrentError, block_on, build, executable_build, host, install, lend, now, sleep, sleep_until, spawn,
-    spawn_blocking, spawn_joined, spawn_on, spawn_task, system_time, timeout, timeout_at,
+    Handle, Host, HostFuture, Lent, Sleep, TryCurrentError, block_on, build, executable_build,
+    host, install, lend, now, sleep, sleep_until, spawn, spawn_blocking, spawn_joined, spawn_on,
+    spawn_task, system_time, timeout, timeout_at,
 };
 
 #[cfg(not(target_family = "wasm"))]
@@ -93,20 +98,30 @@ impl From<Elapsed> for std::io::Error {
 }
 
 #[cfg(target_family = "wasm")]
-pub async fn timeout<F: std::future::Future>(duration: Duration, future: F) -> Result<F::Output, Elapsed> {
+pub async fn timeout<F: std::future::Future>(
+    duration: Duration,
+    future: F,
+) -> Result<F::Output, Elapsed> {
     let mut future = std::pin::pin!(future);
     let mut delay = None;
     std::future::poll_fn(|context| {
         if let std::task::Poll::Ready(output) = future.as_mut().poll(context) {
             return std::task::Poll::Ready(Ok(output));
         }
-        delay.get_or_insert_with(|| sleep(duration)).as_mut().poll(context).map(|()| Err(Elapsed))
+        delay
+            .get_or_insert_with(|| sleep(duration))
+            .as_mut()
+            .poll(context)
+            .map(|()| Err(Elapsed))
     })
     .await
 }
 
 #[cfg(target_family = "wasm")]
-pub async fn timeout_at<F: std::future::Future>(deadline: Instant, future: F) -> Result<F::Output, Elapsed> {
+pub async fn timeout_at<F: std::future::Future>(
+    deadline: Instant,
+    future: F,
+) -> Result<F::Output, Elapsed> {
     timeout(deadline.saturating_duration_since(Instant::now()), future).await
 }
 
@@ -117,7 +132,9 @@ pub fn elapsed(since: Instant) -> Duration {
 pub fn unix_millis() -> u64 {
     system_time()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -190,13 +207,18 @@ pub fn uuid_v7() -> Uuid {
         .duration_since(UNIX_EPOCH)
         .expect("the system clock predates the Unix epoch")
         .as_millis();
-    assert!(millis < 1 << 48, "the system clock exceeds the UUIDv7 timestamp range");
+    assert!(
+        millis < 1 << 48,
+        "the system clock exceeds the UUIDv7 timestamp range"
+    );
     let floor = (millis as u64) << 12;
     let next = |last: u64| floor.max(last + 1);
     let stamps = host().and_then(Host::uuid_stamps).unwrap_or(&LAST);
     let stamp = next(
         stamps
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(next(last)))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                Some(next(last))
+            })
             .unwrap_or_else(|last| last),
     );
     let [.., high, low] = stamp.to_be_bytes();
@@ -213,7 +235,10 @@ pub fn uuid_v7() -> Uuid {
         .duration_since(UNIX_EPOCH)
         .expect("the host clock predates the Unix epoch")
         .as_millis();
-    assert!(millis < 1 << 48, "the host clock exceeds the UUIDv7 timestamp range");
+    assert!(
+        millis < 1 << 48,
+        "the host clock exceeds the UUIDv7 timestamp range"
+    );
     let mut bytes = [0; 10];
     fill_random(&mut bytes).expect("the host could not provide UUID randomness");
     Uuid::from_unix_millis(millis as u64, &bytes)

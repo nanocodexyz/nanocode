@@ -148,7 +148,11 @@ fn char_length(node: &Node, level: u32) -> Result<(u32, u32, bool, bool), Error>
             let mut acc = (0_u32, 0_u32, true);
             for n in ns {
                 let (lo, hi, s, _) = char_length(n, lvl)?;
-                acc = (acc.0.saturating_add(lo), acc.1.saturating_add(hi), acc.2 && s);
+                acc = (
+                    acc.0.saturating_add(lo),
+                    acc.1.saturating_add(hi),
+                    acc.2 && s,
+                );
             }
             acc
         }
@@ -179,7 +183,11 @@ fn char_length(node: &Node, level: u32) -> Result<(u32, u32, bool, bool), Error>
         Node::Repeat(r) if r.upper == Some(0) => (0, 0, true),
         Node::Repeat(r) => {
             let (lo, hi, sure, _) = char_length(&r.body, lvl)?;
-            (lo.saturating_mul(r.lower), r.upper.map_or(INFINITE, |u| hi.saturating_mul(u)), sure)
+            (
+                lo.saturating_mul(r.lower),
+                r.upper.map_or(INFINITE, |u| hi.saturating_mul(u)),
+                sure,
+            )
         }
         Node::Capture(_, b) => {
             let (lo, hi, _, _) = char_length(b, lvl)?;
@@ -225,8 +233,15 @@ fn resolve_lookbehinds(node: &mut Node) -> Result<(), Error> {
                 let Node::Alt(bs) = std::mem::replace(body.as_mut(), Node::Empty) else {
                     unreachable!()
                 };
-                let parts = bs.into_iter().map(|b| Node::LookBehind(negated, 0, Box::new(b))).collect();
-                *node = if negated { Node::Concat(parts) } else { Node::Alt(parts) };
+                let parts = bs
+                    .into_iter()
+                    .map(|b| Node::LookBehind(negated, 0, Box::new(b)))
+                    .collect();
+                *node = if negated {
+                    Node::Concat(parts)
+                } else {
+                    Node::Alt(parts)
+                };
                 return resolve_lookbehinds(node);
             }
             if min == INFINITE {
@@ -249,7 +264,10 @@ fn min_byte_length(node: &Node) -> usize {
         Node::Class(_) | Node::Word(_) | Node::Any(_) => 1,
         Node::Capture(_, b) | Node::Atomic(b) => min_byte_length(b),
         Node::Repeat(r) => min_byte_length(&r.body).saturating_mul(r.lower as usize),
-        Node::Concat(ns) => ns.iter().map(min_byte_length).fold(0, usize::saturating_add),
+        Node::Concat(ns) => ns
+            .iter()
+            .map(min_byte_length)
+            .fold(0, usize::saturating_add),
         Node::Alt(ns) => ns.iter().map(min_byte_length).min().unwrap_or(0),
         _ => 0,
     }
@@ -277,7 +295,13 @@ impl Compiler {
             other => unreachable!("cannot patch {other:?}"),
         };
     }
-    fn compile_look(&mut self, negated: bool, step_back: u32, restore: bool, body: &Node) -> Result<(), Error> {
+    fn compile_look(
+        &mut self,
+        negated: bool,
+        step_back: u32,
+        restore: bool,
+        body: &Node,
+    ) -> Result<(), Error> {
         self.marks += 1;
         let id = self.marks;
         let push = negated.then(|| self.emit(Op::Push(0)));
@@ -392,7 +416,9 @@ impl Compiler {
                 let id = self.program.repeats.len() as u32;
                 let start = self.emit(Op::Repeat(id, r.greedy, 0));
                 let body = self.pos();
-                self.program.repeats.push(RepeatRange(r.lower, r.upper, body));
+                self.program
+                    .repeats
+                    .push(RepeatRange(r.lower, r.upper, body));
                 self.checked_body(r)?;
                 self.emit(Op::RepeatInc(id, r.greedy));
                 self.patch(start, self.pos());
@@ -402,10 +428,20 @@ impl Compiler {
     }
 }
 fn resolved(c: &Class) -> CodePointSet {
-    if c.negated { c.set.complement() } else { c.set.clone() }
+    if c.negated {
+        c.set.complement()
+    } else {
+        c.set.clone()
+    }
 }
 fn add_set_bytes(mask: &mut ByteMask, ranges: &[(u32, u32)]) {
-    const BOUNDS: [(u32, u32); 5] = [(0, 0x7F), (0x80, 0x7FF), (0x800, 0xD7FF), (0xE000, 0xFFFF), (0x1_0000, 0x10_FFFF)];
+    const BOUNDS: [(u32, u32); 5] = [
+        (0, 0x7F),
+        (0x80, 0x7FF),
+        (0x800, 0xD7FF),
+        (0xE000, 0xFFFF),
+        (0x1_0000, 0x10_FFFF),
+    ];
     let lead = |c: u32| {
         let mut buf = [0_u8; 4];
         char::from_u32(c).expect("scalar").encode_utf8(&mut buf);
@@ -508,7 +544,9 @@ fn required_bytes(node: &Node, sets: &mut Vec<ByteMask>) {
             sets.push(union);
         }
         Node::Repeat(r) if r.lower > 0 => required_bytes(&r.body, sets),
-        Node::Capture(_, b) | Node::Atomic(b) | Node::LookAhead(false, b) => required_bytes(b, sets),
+        Node::Capture(_, b) | Node::Atomic(b) | Node::LookAhead(false, b) => {
+            required_bytes(b, sets)
+        }
         _ => {}
     }
 }
@@ -540,7 +578,10 @@ fn char_at(text: &str, pos: usize) -> Option<char> {
 }
 fn assertion(anchor: Anchor, text: &str, pos: usize, search_start: usize) -> bool {
     let (bytes, end) = (text.as_bytes(), text.len());
-    let wb = || char_at(text, pos).is_some_and(is_word) != text[..pos].chars().next_back().is_some_and(is_word);
+    let wb = || {
+        char_at(text, pos).is_some_and(is_word)
+            != text[..pos].chars().next_back().is_some_and(is_word)
+    };
     match anchor {
         Anchor::BeginLine => pos == 0 || (pos != end && bytes[pos - 1] == b'\n'),
         Anchor::EndLine => pos == end || bytes[pos] == b'\n',
@@ -553,12 +594,22 @@ fn assertion(anchor: Anchor, text: &str, pos: usize, search_start: usize) -> boo
     }
 }
 impl Searcher {
-    pub(super) fn search(&mut self, program: &Program, text: &str, start: usize, region: &mut Region) -> Result<bool, SearchError> {
+    pub(super) fn search(
+        &mut self,
+        program: &Program,
+        text: &str,
+        start: usize,
+        region: &mut Region,
+    ) -> Result<bool, SearchError> {
         let regs = program.groups + 1;
         self.starts.resize(regs, UNSET);
         self.ends.resize(regs, UNSET);
         let bytes = text.as_bytes();
-        if program.required.iter().any(|r| !bytes[start..].iter().any(|&b| r.contains(b))) {
+        if program
+            .required
+            .iter()
+            .any(|r| !bytes[start..].iter().any(|&b| r.contains(b)))
+        {
             return Ok(false);
         }
         let mut pos = start;
@@ -574,7 +625,9 @@ impl Searcher {
                 region.positions.push(Some((pos, end)));
                 for g in 1..regs {
                     let (s, e) = (self.starts[g], self.ends[g]);
-                    region.positions.push((s != UNSET && e != UNSET).then_some((s, e)));
+                    region
+                        .positions
+                        .push((s != UNSET && e != UNSET).then_some((s, e)));
                 }
                 return Ok(true);
             }
@@ -600,7 +653,13 @@ impl Searcher {
         }
         Ok(None)
     }
-    fn match_at(&mut self, program: &Program, text: &str, search_start: usize, start: usize) -> Result<Option<usize>, SearchError> {
+    fn match_at(
+        &mut self,
+        program: &Program,
+        text: &str,
+        search_start: usize,
+        start: usize,
+    ) -> Result<Option<usize>, SearchError> {
         self.stack.clear();
         self.starts.fill(UNSET);
         self.ends.fill(UNSET);
@@ -611,7 +670,10 @@ impl Searcher {
             let matched = match program.ops[pc as usize] {
                 Op::Lit(s, len) => {
                     let lit = &program.literals[s as usize..(s + len) as usize];
-                    bytes[pos..].starts_with(lit).then(|| pos += lit.len()).is_some()
+                    bytes[pos..]
+                        .starts_with(lit)
+                        .then(|| pos += lit.len())
+                        .is_some()
                 }
                 op @ (Op::Set(_) | Op::Word(_) | Op::Any(_)) => char_at(text, pos)
                     .filter(|&c| match op {
@@ -642,7 +704,13 @@ impl Searcher {
                 }
                 Op::Backref(g) => {
                     let (gs, ge) = (self.starts[g as usize], self.ends[g as usize]);
-                    gs != UNSET && ge != UNSET && (ge <= gs || bytes[pos..].starts_with(&bytes[gs..ge]).then(|| pos += ge - gs).is_some())
+                    gs != UNSET
+                        && ge != UNSET
+                        && (ge <= gs
+                            || bytes[pos..]
+                                .starts_with(&bytes[gs..ge])
+                                .then(|| pos += ge - gs)
+                                .is_some())
                 }
                 Op::EmptyStart(id) => {
                     self.stack.push(Frame::Empty(id, pos));
@@ -682,7 +750,9 @@ impl Searcher {
                     while let Some(frame) = self.stack.pop() {
                         match frame {
                             Frame::Mark(fid, _) if fid == id => break,
-                            Frame::Cap(g, s, e) => (self.starts[g as usize], self.ends[g as usize]) = (s, e),
+                            Frame::Cap(g, s, e) => {
+                                (self.starts[g as usize], self.ends[g as usize]) = (s, e)
+                            }
                             _ => {}
                         }
                     }
@@ -693,11 +763,20 @@ impl Searcher {
                     true
                 }
                 Op::Fail => false,
-                Op::StepBack(chars) => text[..pos].char_indices().rev().nth(chars as usize - 1).map(|(i, _)| pos = i).is_some(),
+                Op::StepBack(chars) => text[..pos]
+                    .char_indices()
+                    .rev()
+                    .nth(chars as usize - 1)
+                    .map(|(i, _)| pos = i)
+                    .is_some(),
                 Op::Repeat(id, greedy, exit) => {
                     self.stack.push(Frame::Rep(id, 0));
                     if program.repeats[id as usize].0 == 0 {
-                        let (alt, go) = if greedy { (exit, next_pc) } else { (next_pc, exit) };
+                        let (alt, go) = if greedy {
+                            (exit, next_pc)
+                        } else {
+                            (next_pc, exit)
+                        };
                         self.stack.push(Frame::Alt(alt, pos));
                         next_pc = go;
                     }
@@ -720,7 +799,11 @@ impl Searcher {
                     }
                     if !hi.is_some_and(|u| count >= u) {
                         if count >= lo {
-                            let (alt, go) = if greedy { (next_pc, body) } else { (body, next_pc) };
+                            let (alt, go) = if greedy {
+                                (next_pc, body)
+                            } else {
+                                (body, next_pc)
+                            };
                             self.stack.push(Frame::Alt(alt, pos));
                             next_pc = go;
                         } else {

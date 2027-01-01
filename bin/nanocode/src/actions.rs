@@ -1,9 +1,15 @@
 use crate::{
-    app::{App, AppEvent, BtwUpdate, Ready, Redraw, TurnState, apply_tier, family_label, open_session, subagent_status},
+    app::{
+        App, AppEvent, BtwUpdate, Ready, Redraw, TurnState, apply_tier, family_label, open_session,
+        subagent_status,
+    },
     focus::Scope,
     host::Route,
 };
-use nanocode::{AgentStatus, AgentUpdate, ModelSelection, Mutability, ScopedAgentUpdate, ServiceTier, Thinking, agent::events::AgentEventKind};
+use nanocode::{
+    AgentStatus, AgentUpdate, ModelSelection, Mutability, ScopedAgentUpdate, ServiceTier, Thinking,
+    agent::events::AgentEventKind,
+};
 use nanocode_tui::{
     transcript::{CellKind, NoticeLevel},
     tree::{NodeStatus, TreeNode},
@@ -11,12 +17,20 @@ use nanocode_tui::{
 impl App {
     fn model_fixed(&mut self, model: &ModelSelection, route: Route) -> bool {
         if self.session_started && (*model != self.model || route != self.route) {
-            self.flash("the model is fixed for this thread; use /new before choosing another model");
+            self.flash(
+                "the model is fixed for this thread; use /new before choosing another model",
+            );
             return true;
         }
         false
     }
-    pub(crate) fn request_switch(&mut self, model: ModelSelection, thinking: Thinking, tier: ServiceTier, route: Route) {
+    pub(crate) fn request_switch(
+        &mut self,
+        model: ModelSelection,
+        thinking: Thinking,
+        tier: ServiceTier,
+        route: Route,
+    ) {
         let _span = self.action_span("request_switch");
         if self.model_fixed(&model, route) {
             return;
@@ -28,13 +42,22 @@ impl App {
         }
         self.switch(model, thinking, tier, route);
     }
-    pub(crate) fn switch(&mut self, model: ModelSelection, thinking: Thinking, tier: ServiceTier, route: Route) {
+    pub(crate) fn switch(
+        &mut self,
+        model: ModelSelection,
+        thinking: Thinking,
+        tier: ServiceTier,
+        route: Route,
+    ) {
         let _span = self.action_span("switch");
         if self.model_fixed(&model, route) {
             return;
         }
         let capabilities = model.capabilities(nanocode::ModelTransport::Native);
-        if let Err(error) = capabilities.check_thinking(thinking).and_then(|()| capabilities.check_service_tier(tier)) {
+        if let Err(error) = capabilities
+            .check_thinking(thinking)
+            .and_then(|()| capabilities.check_service_tier(tier))
+        {
             self.notice(NoticeLevel::Error, error.to_string());
             return;
         }
@@ -48,7 +71,10 @@ impl App {
         let tx = self.tx.clone();
         let mutability = agent.capabilities();
         let started = self.session_started;
-        let mutable = |s: Mutability| matches!(s, Mutability::Anytime | Mutability::BetweenTurns) || s == Mutability::BeforeFirstPrompt && !started;
+        let mutable = |s: Mutability| {
+            matches!(s, Mutability::Anytime | Mutability::BetweenTurns)
+                || s == Mutability::BeforeFirstPrompt && !started
+        };
         let model_changed = model != self.model;
         let thinking_changed = thinking != self.thinking;
         let tier_changed = tier != self.tier;
@@ -75,7 +101,8 @@ impl App {
                 let result = applied.await.map_or_else(
                     |error| Err(error.to_string()),
                     |()| {
-                        let notice = format!("using {model} · thinking {thinking} · {}", tier.as_str());
+                        let notice =
+                            format!("using {model} · thinking {thinking} · {}", tier.as_str());
                         Ok((model, thinking, tier, notice))
                     },
                 );
@@ -90,7 +117,9 @@ impl App {
             let ready = async {
                 let session_id = agent.session_id().to_owned();
                 let (next, events) = if started {
-                    host.runtime.switch(&agent, model.clone(), Some(thinking)).await?
+                    host.runtime
+                        .switch(&agent, model.clone(), Some(thinking))
+                        .await?
                 } else {
                     host.start(&model, thinking, route).await?
                 };
@@ -113,7 +142,9 @@ impl App {
                     tier.as_str(),
                     next.session_id()
                 );
-                Ok::<_, crate::host::Error>(Ready::fresh(next, events, model, route, thinking, tier, notice, false))
+                Ok::<_, crate::host::Error>(Ready::fresh(
+                    next, events, model, route, thinking, tier, notice, false,
+                ))
             };
             let event = match ready.await {
                 Ok(ready) => AppEvent::AgentReady(Box::new(ready)),
@@ -135,7 +166,8 @@ impl App {
         let Some(transcript) = self.side_transcript_mut() else {
             return;
         };
-        if let (BtwUpdate::Message(text), Some(CellKind::Btw { answer, .. })) = (&update, transcript.get(cell))
+        if let (BtwUpdate::Message(text), Some(CellKind::Btw { answer, .. })) =
+            (&update, transcript.get(cell))
             && text.starts_with(answer.as_str())
         {
             let start = answer.len();
@@ -172,14 +204,25 @@ impl App {
                 self.track_subagent(scope, &descriptor);
                 let id = scope.tree_id(descriptor.id);
                 let mut existing = None;
-                self.tree.update(&id, |node| existing = Some((node.status, node.label.clone())));
-                let (status, label) =
-                    existing.unwrap_or_else(|| (NodeStatus::Pending, format!("{}#{} {}", scope.prefix(), descriptor.id, descriptor.role)));
+                self.tree.update(&id, |node| {
+                    existing = Some((node.status, node.label.clone()))
+                });
+                let (status, label) = existing.unwrap_or_else(|| {
+                    (
+                        NodeStatus::Pending,
+                        format!("{}#{} {}", scope.prefix(), descriptor.id, descriptor.role),
+                    )
+                });
                 self.tree.upsert(TreeNode {
                     id,
                     parent: descriptor.parent.map(|parent| scope.tree_id(parent)),
                     label,
-                    detail: descriptor.task.lines().next().unwrap_or_default().to_owned(),
+                    detail: descriptor
+                        .task
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
                     status,
                 });
                 Redraw::Streaming
@@ -202,7 +245,9 @@ impl App {
             AgentUpdate::Event { id, event, .. } => {
                 let payload = matches!(
                     event.kind,
-                    AgentEventKind::RunStarted | AgentEventKind::ToolCall | AgentEventKind::AssistantMessage
+                    AgentEventKind::RunStarted
+                        | AgentEventKind::ToolCall
+                        | AgentEventKind::AssistantMessage
                 )
                 .then(|| serde_json::from_str::<serde_json::Value>(event.payload.get()).ok())
                 .flatten();
@@ -218,15 +263,20 @@ impl App {
                 {
                     let model = model.to_owned();
                     self.tree.update(&key, |node| {
-                        let role = node.label.split(" · ").next().unwrap_or_default().to_owned();
+                        let role = node
+                            .label
+                            .split(" · ")
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned();
                         node.label = format!("{role} · {model}");
                     });
                     redraw = Redraw::Streaming;
                 }
                 let detail = payload.and_then(|p| match event.kind {
-                    AgentEventKind::ToolCall => p["tool"]
-                        .as_str()
-                        .map(|tool| format!("▸ {}", crate::events::tool_label(tool, &p["arguments"]))),
+                    AgentEventKind::ToolCall => p["tool"].as_str().map(|tool| {
+                        format!("▸ {}", crate::events::tool_label(tool, &p["arguments"]))
+                    }),
                     AgentEventKind::AssistantMessage => p["text"]
                         .as_str()
                         .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
@@ -295,8 +345,10 @@ impl App {
             self.resume_here(session_id);
         }
     }
-    fn replace_session<Fut>(&mut self, build: impl FnOnce(crate::host::Host) -> Fut + Send + 'static)
-    where
+    fn replace_session<Fut>(
+        &mut self,
+        build: impl FnOnce(crate::host::Host) -> Fut + Send + 'static,
+    ) where
         Fut: Future<Output = std::result::Result<Ready, String>> + Send,
     {
         let previous = self.agent.take();
@@ -329,13 +381,16 @@ impl App {
             self.flash("interrupt the running turn (esc) before starting a new session");
             return;
         }
-        let (model, route, thinking, tier) = (self.model.clone(), self.route, self.thinking, self.tier);
+        let (model, route, thinking, tier) =
+            (self.model.clone(), self.route, self.thinking, self.tier);
         self.replace_session(move |host| async move {
             let ready = async {
                 let (agent, events) = host.start(&model, thinking, route).await?;
                 apply_tier(&agent, &model, tier).await?;
                 let notice = format!("new session {}", agent.session_id());
-                Ok::<_, crate::host::Error>(Ready::fresh(agent, events, model, route, thinking, tier, notice, true))
+                Ok::<_, crate::host::Error>(Ready::fresh(
+                    agent, events, model, route, thinking, tier, notice, true,
+                ))
             };
             ready.await.map_err(|error| error.to_string())
         });
@@ -368,7 +423,9 @@ impl App {
         nanocode_platform::spawn_task(async move {
             let event = match agent.compact().await {
                 Ok(()) => AppEvent::Compacted { since },
-                Err(error) => AppEvent::Notice(NoticeLevel::Error, format!("compaction failed: {error}")),
+                Err(error) => {
+                    AppEvent::Notice(NoticeLevel::Error, format!("compaction failed: {error}"))
+                }
             };
             drop(tx.send(event));
         });

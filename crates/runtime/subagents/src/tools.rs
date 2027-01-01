@@ -3,14 +3,21 @@ use super::{
     message::{MAX_MESSAGE_BYTES, SendMessageTask},
     model::{AgentDescriptor, AgentId, AgentStatus, AgentUpdate, agent_prompt},
     policy::{SpawnParent, SpawnPolicy, SpawnPolicyError, SpawnProvider},
-    runtime::{AgentDirectoryEntry, AgentSummary, OutputContract, Registry, RegistryFuture, SubmissionOutcome, UnstartedState, WaitCall},
+    runtime::{
+        AgentDirectoryEntry, AgentSummary, OutputContract, Registry, RegistryFuture,
+        SubmissionOutcome, UnstartedState, WaitCall,
+    },
 };
 use nanocode_agent_core::usage::{UsdAmount, usd_number};
 use nanocode_agent_core::{
-    Agent, AgentEvents, AgentHandle, ClaudeModel, ForkRequest, HarnessFamily, Model, ModelSelection, ReasoningMode, SpawnOptions, Thinking,
+    Agent, AgentEvents, AgentHandle, ClaudeModel, ForkRequest, HarnessFamily, Model,
+    ModelSelection, ReasoningMode, SpawnOptions, Thinking,
 };
 use nanocode_sync::Atom;
-use nanocode_tool_contracts::{Tool, ToolCallFuture, ToolCollection, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult};
+use nanocode_tool_contracts::{
+    Tool, ToolCallFuture, ToolCollection, ToolContext, ToolDefinition, ToolInput, ToolOutput,
+    ToolResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
@@ -34,7 +41,9 @@ fn answered(result: ToolResult) -> ToolOutput {
 }
 
 fn live_registry(registry: &Weak<Registry>) -> std::io::Result<Arc<Registry>> {
-    registry.upgrade().ok_or_else(|| std::io::Error::other("subagent runtime is closed"))
+    registry
+        .upgrade()
+        .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))
 }
 
 fn schema(text: &str) -> Value {
@@ -78,7 +87,10 @@ impl OutputContractNode {
                 let mut dedup = BTreeMap::new();
                 for f in fields {
                     if dedup.contains_key(&f.name) {
-                        return Err(std::io::Error::other(format!("duplicate output_contract field name: {}", f.name)));
+                        return Err(std::io::Error::other(format!(
+                            "duplicate output_contract field name: {}",
+                            f.name
+                        )));
                     }
                     dedup.insert(f.name, (f.schema, f.required));
                 }
@@ -96,7 +108,9 @@ impl OutputContractNode {
             Self::String => json!({ "type": "string" }),
             Self::StringEnum { values } => {
                 if values.is_empty() {
-                    return Err(std::io::Error::other("output_contract string_enum requires at least one value"));
+                    return Err(std::io::Error::other(
+                        "output_contract string_enum requires at least one value",
+                    ));
                 }
                 json!({ "type": "string", "enum": values })
             }
@@ -212,7 +226,10 @@ pub struct AgentStartReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Thinking>,
     pub reasoning_mode: ReasoningMode,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "usd_number::serialize")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "usd_number::serialize"
+    )]
     pub budget_usd: Option<UsdAmount>,
 }
 
@@ -231,10 +248,18 @@ impl AgentStartReport {
 }
 
 fn listed_family(provider: &SpawnProvider, model: &str) -> Option<HarnessFamily> {
-    provider.models.iter().find(|m| m.as_str() == model).map(ModelSelection::family)
+    provider
+        .models
+        .iter()
+        .find(|m| m.as_str() == model)
+        .map(ModelSelection::family)
 }
 
-fn offered_family(policy: &SpawnPolicy, parent: Option<&HarnessFamily>, model: &str) -> Option<HarnessFamily> {
+fn offered_family(
+    policy: &SpawnPolicy,
+    parent: Option<&HarnessFamily>,
+    model: &str,
+) -> Option<HarnessFamily> {
     let families: Vec<_> = policy
         .offered_models()?
         .iter()
@@ -252,7 +277,8 @@ fn offered_family(policy: &SpawnPolicy, parent: Option<&HarnessFamily>, model: &
 }
 
 fn inferred_harness(parent: Option<HarnessFamily>, model: &str) -> std::io::Result<HarnessFamily> {
-    let parent = parent.ok_or_else(|| std::io::Error::other("a model requires a backend selection or parent"))?;
+    let parent = parent
+        .ok_or_else(|| std::io::Error::other("a model requires a backend selection or parent"))?;
     Ok(if Model::known(model).is_some() {
         HarnessFamily::Codex
     } else if model.parse::<ClaudeModel>().is_ok() {
@@ -265,7 +291,11 @@ fn inferred_harness(parent: Option<HarnessFamily>, model: &str) -> std::io::Resu
 }
 
 #[inline(never)]
-fn spawn_parent<'a>(parent: &'a AgentHandle, registry: &'a Registry, session_id: &'a str) -> RegistryFuture<'a, AgentToolResult<SpawnParent>> {
+fn spawn_parent<'a>(
+    parent: &'a AgentHandle,
+    registry: &'a Registry,
+    session_id: &'a str,
+) -> RegistryFuture<'a, AgentToolResult<SpawnParent>> {
     Box::pin(async move {
         let registered = registry.descriptor_for_session(session_id).await.is_some();
         let (model, thinking) = parent.settings().await?;
@@ -278,17 +308,33 @@ fn spawn_parent<'a>(parent: &'a AgentHandle, registry: &'a Registry, session_id:
     })
 }
 
-fn admit_options(policy: &SpawnPolicy, parent: &SpawnParent, options: SpawnOptions) -> AgentToolResult<SpawnOptions> {
-    let thinking = parent.thinking.ok_or(SpawnPolicyError::ParentThinkingUnknown)?;
+fn admit_options(
+    policy: &SpawnPolicy,
+    parent: &SpawnParent,
+    options: SpawnOptions,
+) -> AgentToolResult<SpawnOptions> {
+    let thinking = parent
+        .thinking
+        .ok_or(SpawnPolicyError::ParentThinkingUnknown)?;
     let options = match &policy.default_model {
-        Some(dm) if options.selected_harness().is_none() && options.selected_harness_model().is_none() => {
+        Some(dm)
+            if options.selected_harness().is_none()
+                && options.selected_harness_model().is_none() =>
+        {
             options.harness(dm.family()).harness_model(dm.clone())
         }
         _ => options,
     };
     let options = options.resolve(parent.model.clone(), thinking)?;
-    policy.admit(parent, options.selected_harness_model().as_ref(), options.selected_thinking())?;
-    policy.admit_reasoning_mode(parent, options.selected_reasoning_mode().unwrap_or_default())?;
+    policy.admit(
+        parent,
+        options.selected_harness_model().as_ref(),
+        options.selected_thinking(),
+    )?;
+    policy.admit_reasoning_mode(
+        parent,
+        options.selected_reasoning_mode().unwrap_or_default(),
+    )?;
     Ok(options)
 }
 
@@ -303,7 +349,9 @@ async fn resolve_route(
     let Some(router) = router else {
         return Ok(None);
     };
-    let route = router.resolve_spawn(session_id, role, task, options.clone(), host_context).await?;
+    let route = router
+        .resolve_spawn(session_id, role, task, options.clone(), host_context)
+        .await?;
     route.validate(options.clone())?;
     Ok(Some(route))
 }
@@ -316,7 +364,12 @@ async fn bind_child_route(
     host_context: Option<&str>,
 ) -> AgentToolResult<()> {
     if let (Some(router), Some(route)) = (router, route) {
-        if let Err(error) = router.bind(parent_session, child.session_id(), route.reference(), host_context) {
+        if let Err(error) = router.bind(
+            parent_session,
+            child.session_id(),
+            route.reference(),
+            host_context,
+        ) {
             let _ = child.shutdown().await;
             return Err(error.into());
         }
@@ -339,7 +392,10 @@ async fn child_settings(
         }
         Err(error) => match policy {
             Some((registry, _)) if !registry.spawn_policy().is_unrestricted() => {
-                Err(SpawnPolicyError::ChildSettingsUnknown { reason: error.to_string() }.into())
+                Err(SpawnPolicyError::ChildSettingsUnknown {
+                    reason: error.to_string(),
+                }
+                .into())
             }
             _ => Ok((None, None, ReasoningMode::Standard)),
         },
@@ -389,7 +445,9 @@ where
 {
     let ids = Vec::<AgentId>::deserialize(deserializer)?;
     if ids.iter().any(|id| id.get() == 0) {
-        return Err(serde::de::Error::custom("each agent_ids entry must be at least 1"));
+        return Err(serde::de::Error::custom(
+            "each agent_ids entry must be at least 1",
+        ));
     }
     Ok(Some(ids))
 }
@@ -418,7 +476,10 @@ struct AgentDirectory {
     next_after_agent_id: Option<AgentId>,
 }
 
-fn agent_reports(agents: Vec<AgentSummary>, delivered: &HashSet<AgentId>) -> serde_json::Result<Vec<Value>> {
+fn agent_reports(
+    agents: Vec<AgentSummary>,
+    delivered: &HashSet<AgentId>,
+) -> serde_json::Result<Vec<Value>> {
     agents
         .into_iter()
         .map(|agent| {
@@ -443,7 +504,12 @@ fn json_output(v: &impl Serialize) -> ToolResult {
 
 pub type AgentToolResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync + 'static>>;
 
-pub async fn start_agent(parent: &AgentHandle, registry: &Arc<Registry>, session_id: &str, task: AgentTask) -> AgentToolResult<AgentStartReport> {
+pub async fn start_agent(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    session_id: &str,
+    task: AgentTask,
+) -> AgentToolResult<AgentStartReport> {
     start_agent_with(parent, registry, session_id, task, SpawnOptions::new()).await
 }
 
@@ -489,24 +555,49 @@ pub async fn start_agents_observed(
         .collect();
     let mut used = Vec::with_capacity(prepared.len());
     let router = registry.spawn_router();
-    let children = if router.is_none() && registry.spawn_policy().default_model.is_none() && ledger.is_none() {
-        admit_options(&registry.spawn_policy(), &policy_parent, SpawnOptions::new())?;
+    let children = if router.is_none()
+        && registry.spawn_policy().default_model.is_none()
+        && ledger.is_none()
+    {
+        admit_options(
+            &registry.spawn_policy(),
+            &policy_parent,
+            SpawnOptions::new(),
+        )?;
         parent
-            .spawn_many_observed_with_host_context(prepared.len(), observe_session, host_context.clone())
+            .spawn_many_observed_with_host_context(
+                prepared.len(),
+                observe_session,
+                host_context.clone(),
+            )
             .await?
     } else {
         let mut plan = Vec::with_capacity(prepared.len());
         if let Some(router) = &router {
             for (task, _) in &prepared {
                 let route = router
-                    .resolve_spawn(session_id, &task.role, &task.task, SpawnOptions::new(), host_context.as_deref())
+                    .resolve_spawn(
+                        session_id,
+                        &task.role,
+                        &task.task,
+                        SpawnOptions::new(),
+                        host_context.as_deref(),
+                    )
                     .await?;
                 route.validate(SpawnOptions::new())?;
-                let opts = admit_options(&registry.spawn_policy(), &policy_parent, route.options(SpawnOptions::new()))?;
+                let opts = admit_options(
+                    &registry.spawn_policy(),
+                    &policy_parent,
+                    route.options(SpawnOptions::new()),
+                )?;
                 plan.push((Some(route), opts));
             }
         } else {
-            let opts = admit_options(&registry.spawn_policy(), &policy_parent, SpawnOptions::new())?;
+            let opts = admit_options(
+                &registry.spawn_policy(),
+                &policy_parent,
+                SpawnOptions::new(),
+            )?;
             for _ in 0..prepared.len() {
                 plan.push((None, opts.clone()));
             }
@@ -525,7 +616,10 @@ pub async fn start_agents_observed(
                 }
             };
             used.push(opts.clone());
-            let child = match parent.spawn_with_host_context(opts, host_context.clone()).await {
+            let child = match parent
+                .spawn_with_host_context(opts, host_context.clone())
+                .await
+            {
                 Ok(child) => child,
                 Err(error) => {
                     abandon_all(&children).await;
@@ -534,7 +628,12 @@ pub async fn start_agents_observed(
             };
             observe_session(child.0.session_id());
             if let (Some(router), Some(route)) = (&router, &route)
-                && let Err(error) = router.bind(session_id, child.0.session_id(), route.reference(), host_context.as_deref())
+                && let Err(error) = router.bind(
+                    session_id,
+                    child.0.session_id(),
+                    route.reference(),
+                    host_context.as_deref(),
+                )
             {
                 child.0.abandon_created().await;
                 abandon_all(&children).await;
@@ -558,7 +657,8 @@ pub async fn start_agents_observed(
 
     if let Some(ledger) = &ledger {
         let ids: Vec<AgentId> = reservations.iter().map(|r| r.id).collect();
-        if let Err(error) = record_batch(ledger, &ids, &prepared, &used, &children, &sessions).await {
+        if let Err(error) = record_batch(ledger, &ids, &prepared, &used, &children, &sessions).await
+        {
             abandon_all(&children).await;
             return Err(error);
         }
@@ -566,7 +666,10 @@ pub async fn start_agents_observed(
     let mut reports = Vec::with_capacity(prepared.len());
     let mut launches = Vec::with_capacity(prepared.len());
     let mut additions = Vec::with_capacity(prepared.len());
-    for (index, ((((res, (task, contract)), (child, events)), capacity), (model, thinking, mode))) in reservations
+    for (
+        index,
+        ((((res, (task, contract)), (child, events)), capacity), (model, thinking, mode)),
+    ) in reservations
         .into_iter()
         .zip(prepared)
         .zip(children)
@@ -608,7 +711,12 @@ pub async fn start_agents_observed(
         };
         startup.track(&res.root_session_id, id);
         additions.push(announce);
-        launches.push((res.root_session_id, id, agent_prompt(id, &task.task, None), capacity));
+        launches.push((
+            res.root_session_id,
+            id,
+            agent_prompt(id, &task.task, None),
+            capacity,
+        ));
     }
 
     for announce in additions {
@@ -617,8 +725,16 @@ pub async fn start_agents_observed(
 
     let launches = launches
         .into_iter()
-        .map(|(root, id, prompt, capacity)| async move { registry.launch_initial_turn(&root, id, prompt, capacity).await });
-    if let Some(error) = nanocode_sync::join_in_order(launches).await.into_iter().find_map(Result::err) {
+        .map(|(root, id, prompt, capacity)| async move {
+            registry
+                .launch_initial_turn(&root, id, prompt, capacity)
+                .await
+        });
+    if let Some(error) = nanocode_sync::join_in_order(launches)
+        .await
+        .into_iter()
+        .find_map(Result::err)
+    {
         return Err(startup.fail(error).await.into());
     }
     startup.commit().await?;
@@ -651,8 +767,16 @@ async fn record_batch(
     children: &[(Agent, AgentEvents)],
     sessions: &[Option<String>],
 ) -> AgentToolResult<()> {
-    assert_eq!(ids.len(), prepared.len(), "a batch reserves one id per task");
-    assert_eq!(used.len(), prepared.len(), "a facts-only batch spawns each child alone");
+    assert_eq!(
+        ids.len(),
+        prepared.len(),
+        "a batch reserves one id per task"
+    );
+    assert_eq!(
+        used.len(),
+        prepared.len(),
+        "a facts-only batch spawns each child alone"
+    );
     for ((child, _), session) in children.iter().zip(sessions) {
         opened_as(child, session.as_ref())?;
     }
@@ -676,7 +800,10 @@ async fn record_batch(
             nested: None,
         })
         .collect();
-    ledger.record(&spawns).await.map_err(std::io::Error::other)?;
+    ledger
+        .record(&spawns)
+        .await
+        .map_err(std::io::Error::other)?;
     Ok(())
 }
 
@@ -751,12 +878,20 @@ pub async fn start_fork_agent(
 }
 
 #[doc(hidden)]
-pub async fn reopen_facts(parent: &AgentHandle, registry: &Arc<Registry>, root_session_id: &str) -> AgentToolResult<crate::facts::Tree> {
+pub async fn reopen_facts(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    root_session_id: &str,
+) -> AgentToolResult<crate::facts::Tree> {
     reopened_facts(parent, registry, root_session_id, Reopen::All, &|| {}).await
 }
 
 #[doc(hidden)]
-pub async fn list_facts(parent: &AgentHandle, registry: &Arc<Registry>, root_session_id: &str) -> AgentToolResult<crate::facts::Tree> {
+pub async fn list_facts(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    root_session_id: &str,
+) -> AgentToolResult<crate::facts::Tree> {
     let mode = if crate::sim::mutated(crate::sim::Mutation::FactsListingResumes) {
         Reopen::All
     } else {
@@ -806,14 +941,19 @@ pub(crate) async fn reopened_facts(
             .as_ref()
             .map(|(turn, _)| turn.clone())
             .unwrap_or_else(|| crate::harness::Delivery::Task.request_id(&child.state));
-        if registry.can_reattach_remote(&child.state, &request_id).await {
+        if registry
+            .can_reattach_remote(&child.state, &request_id)
+            .await
+        {
             child.cut = false;
             child.assign = false;
             reattached.insert(child.state.clone());
         }
     }
     registry.facts_reopened(root_session_id, &tree);
-    registry.facts_messages(root_session_id, tree.messages).await;
+    registry
+        .facts_messages(root_session_id, tree.messages)
+        .await;
     registry.load_providers().await;
     let policy = registry.spawn_policy();
     let host_context = registry.host_context_for_session(root_session_id).await;
@@ -822,10 +962,14 @@ pub(crate) async fn reopened_facts(
         if !child.acknowledged && !child.started {
             continue;
         }
-        let parent_family = families.get(&child.of.parent).cloned().unwrap_or_else(|| parent.harness_family());
+        let parent_family = families
+            .get(&child.of.parent)
+            .cloned()
+            .unwrap_or_else(|| parent.harness_family());
         let (task, options, budget) = match child.origin {
             crate::facts::Origin::Call => {
-                serde_json::from_slice::<SpawnAgentTask>(&child.input)?.into_parts_with_parent(Some(parent_family.clone()), &policy)?
+                serde_json::from_slice::<SpawnAgentTask>(&child.input)?
+                    .into_parts_with_parent(Some(parent_family.clone()), &policy)?
             }
             crate::facts::Origin::Spawned { .. } => {
                 let spawn: crate::facts::Spawn = serde_json::from_slice(&child.input)?;
@@ -882,7 +1026,10 @@ pub(crate) async fn reopened_facts(
                 contract,
                 Some(super::durable::Spawned {
                     session: child.of.parent.clone(),
-                    call: child.nested.clone().unwrap_or_else(|| child.of.call.clone()),
+                    call: child
+                        .nested
+                        .clone()
+                        .unwrap_or_else(|| child.of.call.clone()),
                 }),
                 UnstartedState {
                     runtime: unstarted,
@@ -911,7 +1058,9 @@ pub(crate) async fn reopened_facts(
             start_unstarted(registry, root_session_id, child.of.agent_id, capacity).await;
         }
         if cut {
-            registry.facts_cut(root_session_id, child.of.agent_id, resume).await;
+            registry
+                .facts_cut(root_session_id, child.of.agent_id, resume)
+                .await;
         }
         if settled {
             registry
@@ -939,7 +1088,9 @@ pub(crate) async fn reopened_facts(
             if let Some(id) = sent.id
                 && let Ok(msg) = serde_json::from_slice::<SendMessageTask>(&sent.input)
             {
-                registry.restore_fact_message(&sent.parent, id, sent.thread_id, msg).await;
+                registry
+                    .restore_fact_message(&sent.parent, id, sent.thread_id, msg)
+                    .await;
             }
             continue;
         }
@@ -953,7 +1104,9 @@ pub(crate) async fn reopened_facts(
                 Some(&sent.call),
                 msg,
                 false,
-                sent.id.filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsRedeliveryRenumbered)),
+                sent.id.filter(|_| {
+                    !crate::sim::mutated(crate::sim::Mutation::FactsRedeliveryRenumbered)
+                }),
             )
             .await?;
     }
@@ -989,9 +1142,10 @@ async fn prepare_spawn(
     registry.register_handle(parent.clone());
     let policy_parent = spawn_parent(parent, registry, session_id).await?;
     if !fork {
-        registry
-            .spawn_policy()
-            .admit_reasoning_mode(&policy_parent, options.selected_reasoning_mode().unwrap_or_default())?;
+        registry.spawn_policy().admit_reasoning_mode(
+            &policy_parent,
+            options.selected_reasoning_mode().unwrap_or_default(),
+        )?;
     }
     Ok(policy_parent)
 }
@@ -1016,8 +1170,13 @@ fn start_child<'a>(
         if fork && parent.session_id() != session_id {
             return Err("child caller identity must match its native parent handle".into());
         }
-        let policy_parent = prepare_spawn(parent, registry, session_id, &options, budget, fork).await?;
-        let AgentTask { role, task, output_schema } = task;
+        let policy_parent =
+            prepare_spawn(parent, registry, session_id, &options, budget, fork).await?;
+        let AgentTask {
+            role,
+            task,
+            output_schema,
+        } = task;
         let contract = OutputContract::compile(&output_schema)?;
         let capacity = match capacity {
             Some(capacity) => capacity,
@@ -1032,14 +1191,24 @@ fn start_child<'a>(
             None => registry.host_context_for_session(session_id).await,
         };
         let router = (!fork).then(|| registry.spawn_router()).flatten();
-        let route = resolve_route(&router, session_id, &role, &task, &options, host_context.as_deref()).await?;
+        let route = resolve_route(
+            &router,
+            session_id,
+            &role,
+            &task,
+            &options,
+            host_context.as_deref(),
+        )
+        .await?;
         let options = if fork {
             options
         } else {
             admit_options(
                 &registry.spawn_policy(),
                 &policy_parent,
-                route.as_ref().map_or_else(|| options.clone(), |r| r.options(options.clone())),
+                route
+                    .as_ref()
+                    .map_or_else(|| options.clone(), |r| r.options(options.clone())),
             )?
         };
         let call_id = called.map(Called::id);
@@ -1068,7 +1237,9 @@ fn start_child<'a>(
             };
             parent.fork(req).await?
         } else {
-            parent.spawn_with_host_context(options.clone(), host_context.clone()).await?
+            parent
+                .spawn_with_host_context(options.clone(), host_context.clone())
+                .await?
         };
         if ledger.is_some()
             && let Err(error) = opened_as(&child, session.as_ref())
@@ -1076,7 +1247,11 @@ fn start_child<'a>(
             child.abandon_created().await;
             return Err(error);
         }
-        let (model, thinking, reasoning_mode) = child_settings_or_abandon(&child, (!fork).then_some((registry.as_ref(), &policy_parent))).await?;
+        let (model, thinking, reasoning_mode) = child_settings_or_abandon(
+            &child,
+            (!fork).then_some((registry.as_ref(), &policy_parent)),
+        )
+        .await?;
         bind_child_route(&router, &route, session_id, &child, host_context.as_deref()).await?;
         let spawned = match (&ledger, call_id) {
             (Some(ledger), _) => {
@@ -1120,7 +1295,15 @@ fn start_child<'a>(
         };
         let report = AgentStartReport::running(&descriptor);
         let announce = registry
-            .insert(res.root_session_id.clone(), descriptor, host_context, child, events, contract, spawned)
+            .insert(
+                res.root_session_id.clone(),
+                descriptor,
+                host_context,
+                child,
+                events,
+                contract,
+                spawned,
+            )
             .await?;
         startup.track(&res.root_session_id, id);
         announce(registry);
@@ -1129,7 +1312,12 @@ fn start_child<'a>(
             Err(error) => return Err(startup.fail(error).await.into()),
         };
         if let Err(error) = registry
-            .launch_initial_turn(&res.root_session_id, id, agent_prompt(id, &brief, budget), capacity)
+            .launch_initial_turn(
+                &res.root_session_id,
+                id,
+                agent_prompt(id, &brief, budget),
+                capacity,
+            )
             .await
         {
             return Err(startup.fail(error).await.into());
@@ -1139,14 +1327,20 @@ fn start_child<'a>(
     })
 }
 
-async fn record_one(ledger: &crate::facts::Ledger, spawn: crate::facts::Spawn) -> AgentToolResult<()> {
+async fn record_one(
+    ledger: &crate::facts::Ledger,
+    spawn: crate::facts::Spawn,
+) -> AgentToolResult<()> {
     let unlogged = if spawn.fork {
         crate::sim::Mutation::FactsForkSpawnUnlogged
     } else {
         crate::sim::Mutation::FactsBatchSpawnUnlogged
     };
     if !crate::sim::mutated(unlogged) {
-        ledger.record(&[spawn]).await.map_err(std::io::Error::other)?;
+        ledger
+            .record(&[spawn])
+            .await
+            .map_err(std::io::Error::other)?;
     }
     Ok(())
 }
@@ -1163,8 +1357,13 @@ async fn enqueue_child(
     call_id: &str,
     nested: bool,
 ) -> AgentToolResult<AgentStartReport> {
-    let policy_parent = prepare_spawn(parent, registry, session_id, &options, budget, false).await?;
-    let AgentTask { role, task, output_schema } = task;
+    let policy_parent =
+        prepare_spawn(parent, registry, session_id, &options, budget, false).await?;
+    let AgentTask {
+        role,
+        task,
+        output_schema,
+    } = task;
     let contract = OutputContract::compile(&output_schema)?;
     let admitted = match registry.spawn_router() {
         Some(_) => options.clone(),
@@ -1247,7 +1446,12 @@ pub(super) fn start_unstarted<'a>(
     Box::pin(async move {
         if let Err(e) = build_unstarted(registry, root_session_id, id, capacity).await {
             registry
-                .fail_unstarted(root_session_id, id, format!("subagent {id} could not start: {e}"), true)
+                .fail_unstarted(
+                    root_session_id,
+                    id,
+                    format!("subagent {id} could not start: {e}"),
+                    true,
+                )
                 .await;
         }
     })
@@ -1286,12 +1490,16 @@ fn build_unstarted<'a>(
         let options = admit_options(
             &registry.spawn_policy(),
             &policy_parent,
-            route.as_ref().map_or_else(|| options.clone(), |r| r.options(options.clone())),
+            route
+                .as_ref()
+                .map_or_else(|| options.clone(), |r| r.options(options.clone())),
         )?
         .session_id(&child.descriptor.session_id);
         let schema = OutputContract::compile(&child.output_schema)?.into_schema();
         let respawned = if child.unstarted.restored {
-            parent.respawn_with_host_context(options.clone(), child.host_context.clone()).await
+            parent
+                .respawn_with_host_context(options.clone(), child.host_context.clone())
+                .await
         } else {
             None
         };
@@ -1300,35 +1508,76 @@ fn build_unstarted<'a>(
             None if child.unstarted.restored => {
                 let issued = registry.reissue_unstarted(root_session_id, id).await?;
                 parent
-                    .spawn_with_host_context(options.session_id(&issued), child.host_context.clone())
+                    .spawn_with_host_context(
+                        options.session_id(&issued),
+                        child.host_context.clone(),
+                    )
                     .await?
             }
-            None => parent.spawn_with_host_context(options, child.host_context.clone()).await?,
+            None => {
+                parent
+                    .spawn_with_host_context(options, child.host_context.clone())
+                    .await?
+            }
         };
-        let (model, thinking, reasoning_mode) = child_settings_or_abandon(&agent, Some((registry.as_ref(), &policy_parent))).await?;
-        bind_child_route(&router, &route, &child.parent_session, &agent, child.host_context.as_deref()).await?;
+        let (model, thinking, reasoning_mode) =
+            child_settings_or_abandon(&agent, Some((registry.as_ref(), &policy_parent))).await?;
+        bind_child_route(
+            &router,
+            &route,
+            &child.parent_session,
+            &agent,
+            child.host_context.as_deref(),
+        )
+        .await?;
         registry
-            .attach_started(root_session_id, id, agent, events, model, thinking, reasoning_mode, schema)
+            .attach_started(
+                root_session_id,
+                id,
+                agent,
+                events,
+                model,
+                thinking,
+                reasoning_mode,
+                schema,
+            )
             .await?;
         if child.unstarted.reopened {
             return Ok(());
         }
-        let brief = registry.briefed(&child.descriptor.session_id, &child.descriptor.task).await?;
+        let brief = registry
+            .briefed(&child.descriptor.session_id, &child.descriptor.task)
+            .await?;
         registry
-            .launch_initial_turn(root_session_id, id, agent_prompt(id, &brief, child.descriptor.budget_usd), capacity)
+            .launch_initial_turn(
+                root_session_id,
+                id,
+                agent_prompt(id, &brief, child.descriptor.budget_usd),
+                capacity,
+            )
             .await?;
         Ok(())
     })
 }
 
-async fn admit_budget(registry: &Registry, session_id: &str, budget: UsdAmount) -> AgentToolResult<()> {
+async fn admit_budget(
+    registry: &Registry,
+    session_id: &str,
+    budget: UsdAmount,
+) -> AgentToolResult<()> {
     if !registry.spawn_policy().budgets {
-        return Err("budget_usd is not offered here: this host does not meter what subagents spend".into());
+        return Err(
+            "budget_usd is not offered here: this host does not meter what subagents spend".into(),
+        );
     }
     if budget.nano_usd() == 0 {
         return Err("budget_usd must be more than 0".into());
     }
-    if let Some((owner, limit)) = registry.budgets(session_id).await.into_iter().min_by_key(|(_, l)| l.nano_usd())
+    if let Some((owner, limit)) = registry
+        .budgets(session_id)
+        .await
+        .into_iter()
+        .min_by_key(|(_, l)| l.nano_usd())
         && budget.nano_usd() > limit.nano_usd()
     {
         return Err(format!("budget_usd {budget} exceeds the {limit} that agent {owner} and its subagents may spend together").into());
@@ -1346,7 +1595,9 @@ impl RegistryTool {
             LATEST.read(|latest| {
                 latest
                     .as_ref()
-                    .filter(|l| std::ptr::eq(Arc::as_ptr(&l.policy), policy) && l.code_mode == code_mode)
+                    .filter(|l| {
+                        std::ptr::eq(Arc::as_ptr(&l.policy), policy) && l.code_mode == code_mode
+                    })
                     .map(|l| l.definition.clone())
             })
         });
@@ -1371,7 +1622,8 @@ struct Offered {
 }
 
 fn spawn_agent_definition(mut policy: SpawnPolicy, code_mode: bool) -> ToolDefinition {
-    static DEFINITIONS: LazyLock<Atom<HashMap<String, ToolDefinition>>> = LazyLock::new(Atom::default);
+    static DEFINITIONS: LazyLock<Atom<HashMap<String, ToolDefinition>>> =
+        LazyLock::new(Atom::default);
     for provider in policy.providers.iter_mut().flatten() {
         provider.models.clear();
         provider.note = None;
@@ -1393,9 +1645,15 @@ fn spawn_agent_definition(mut policy: SpawnPolicy, code_mode: bool) -> ToolDefin
     let description = format!(
         "Starts a reusable clean-room subagent without inherited conversation history and immediately returns its ID. When the root agent is durable, the task tree survives runtime restarts with the same IDs and interrupted children resume from their latest committed checkpoint; otherwise children are dropped when the parent runtime restarts. Delegate meaningful, separable work and handle trivial or tightly coupled work directly. {middle}Do not repeat delegated work; double-check results against the relevant evidence before relying on them. Use output contracts that expose the fields downstream stages need, keep concurrent write scopes disjoint, and own final synthesis and verification.{tail}"
     );
-    let definition = ToolDefinition::function(SPAWN_AGENT_TOOL, description, spawn_agent_parameters_for(&policy))
-        .with_strict_parameters()
-        .with_output_schema(nanocode_tool_contracts::lazy_json_schema!(spawn_agent_output_schema()));
+    let definition = ToolDefinition::function(
+        SPAWN_AGENT_TOOL,
+        description,
+        spawn_agent_parameters_for(&policy),
+    )
+    .with_strict_parameters()
+    .with_output_schema(nanocode_tool_contracts::lazy_json_schema!(
+        spawn_agent_output_schema()
+    ));
     DEFINITIONS.update(|d| {
         d.insert(key.clone(), definition.clone());
     });
@@ -1403,10 +1661,22 @@ fn spawn_agent_definition(mut policy: SpawnPolicy, code_mode: bool) -> ToolDefin
 }
 
 impl RegistryTool {
-    async fn spawn(&self, parent: &AgentHandle, input: ToolInput, context: ToolContext<'_>, resumed: bool) -> ToolResult {
+    async fn spawn(
+        &self,
+        parent: &AgentHandle,
+        input: ToolInput,
+        context: ToolContext<'_>,
+        resumed: bool,
+    ) -> ToolResult {
         let registry = live_registry(&self.registry)?;
-        if resumed && let Some(descriptor) = registry.respawned(context.session_id(), context.call_id()).await? {
-            registry.spawned_in_turn(context.session_id(), descriptor.id).await;
+        if resumed
+            && let Some(descriptor) = registry
+                .respawned(context.session_id(), context.call_id())
+                .await?
+        {
+            registry
+                .spawned_in_turn(context.session_id(), descriptor.id)
+                .await;
             return json_output(&AgentStartReport::running(&descriptor));
         }
         registry.load_providers().await;
@@ -1436,7 +1706,11 @@ impl RegistryTool {
             let call_id = context.call_id().to_owned();
             let nested = context.deferred_output();
             let pending = super::platform::spawn(async move {
-                let called = if nested { Called::Nested(&call_id) } else { Called::Direct(&call_id) };
+                let called = if nested {
+                    Called::Nested(&call_id)
+                } else {
+                    Called::Direct(&call_id)
+                };
                 start_child(
                     &parent,
                     &reg,
@@ -1454,15 +1728,20 @@ impl RegistryTool {
                 .await
             });
             let _cancel = pending.abort_on_drop();
-            pending.await.map_err(|_| std::io::Error::other("subagent startup was cancelled"))??
+            pending
+                .await
+                .map_err(|_| std::io::Error::other("subagent startup was cancelled"))??
         };
-        registry.spawned_in_turn(context.session_id(), report.agent_id).await;
+        registry
+            .spawned_in_turn(context.session_id(), report.agent_id)
+            .await;
         json_output(&report)
     }
 }
 
 fn memoized(key: &'static str, build: impl FnOnce() -> ToolDefinition) -> ToolDefinition {
-    static DEFINITIONS: LazyLock<Atom<HashMap<&'static str, ToolDefinition>>> = LazyLock::new(Atom::default);
+    static DEFINITIONS: LazyLock<Atom<HashMap<&'static str, ToolDefinition>>> =
+        LazyLock::new(Atom::default);
     if let Some(def) = DEFINITIONS.read(|d| d.get(key).cloned()) {
         return def;
     }
@@ -1490,14 +1769,24 @@ fn spawn_agent_parameters_for(policy: &SpawnPolicy) -> Value {
     let properties = &mut parameters["properties"];
     if let Some(models) = policy.offered_models() {
         properties["model"]["enum"] = unique_nullable(models.iter().map(|m| json!(m.as_str())));
-        properties["harness"]["enum"] = unique_nullable(models.iter().map(|m| json!(m.family().as_str())));
+        properties["harness"]["enum"] =
+            unique_nullable(models.iter().map(|m| json!(m.family().as_str())));
     }
     if policy.min_thinking.is_some() || policy.max_thinking.is_some() {
-        properties["thinking"]["enum"] = unique_nullable(policy.offered_thinking().into_iter().map(|t| json!(t.as_str())));
+        properties["thinking"]["enum"] = unique_nullable(
+            policy
+                .offered_thinking()
+                .into_iter()
+                .map(|t| json!(t.as_str())),
+        );
     }
     if policy.bounded_by_parent_thinking {
-        let base = properties["thinking"]["description"].as_str().unwrap_or_default();
-        properties["thinking"]["description"] = json!(format!("{base} A subagent cannot request more effort than its spawning agent's own."));
+        let base = properties["thinking"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        properties["thinking"]["description"] = json!(format!(
+            "{base} A subagent cannot request more effort than its spawning agent's own."
+        ));
     }
     if let Some(default_model) = &policy.default_model {
         properties["harness"]["description"] = json!(format!(
@@ -1517,7 +1806,9 @@ fn spawn_agent_parameters_for(policy: &SpawnPolicy) -> Value {
             .map(|p| format!("{}/ ({})", p.name, p.about))
             .collect::<Vec<_>>()
             .join("; ");
-        let base = parameters["properties"]["model"]["description"].as_str().unwrap_or_default();
+        let base = parameters["properties"]["model"]["description"]
+            .as_str()
+            .unwrap_or_default();
         parameters["properties"]["model"]["description"] = json!(format!(
             "{base} A model reached through a provider is named <provider>/<model>: {offered}; list_models lists their models."
         ));
@@ -1541,7 +1832,10 @@ fn spawn_agent_parameters() -> Value {
 }
 
 enum ToolKind {
-    Spawn { parent: AgentHandle, code_mode: bool },
+    Spawn {
+        parent: AgentHandle,
+        code_mode: bool,
+    },
     SubmitResult,
     SendAgentMessage,
     ListModels,
@@ -1625,19 +1919,26 @@ impl Tool for RegistryTool {
             }),
             ToolKind::WaitAgent => {
                 let continues = self.registry.upgrade().is_some_and(|r| r.continues_root());
-                memoized(if continues { "wait_agent continued" } else { WAIT_AGENT_TOOL }, || {
-                    let suffix = if continues {
-                        " Use wait_agent only while other work still needs this turn to stay alive. When the root agent has no other work and is only waiting on running direct children, end the turn instead of blocking on them: the runtime continues the root when any direct child completes, fails, or is interrupted. Subagents are not continued by their children, so a subagent keeps its turn alive until it can submit its result."
+                memoized(
+                    if continues {
+                        "wait_agent continued"
                     } else {
-                        ""
-                    };
-                    ToolDefinition::function(
+                        WAIT_AGENT_TOOL
+                    },
+                    || {
+                        let suffix = if continues {
+                            " Use wait_agent only while other work still needs this turn to stay alive. When the root agent has no other work and is only waiting on running direct children, end the turn instead of blocking on them: the runtime continues the root when any direct child completes, fails, or is interrupted. Subagents are not continued by their children, so a subagent keeps its turn alive until it can submit its result."
+                        } else {
+                            ""
+                        };
+                        ToolDefinition::function(
                         WAIT_AGENT_TOOL,
                         format!("Waits until any requested subagent reaches a terminal status and returns a snapshot of every requested agent. The result includes pending, running, and closing agents; consumers must preserve those nonterminal agents and act only on completed, failed, interrupted, or closed entries. Each entry's status is an object; read its terminal state from status.state. Only results this caller has not yet received end the wait: already-reported terminal agents do not, so waiting again with the same IDs blocks for the next result. When every requested agent is terminal and already reported, the snapshot returns immediately; repeating that identical call errors because nothing is left to wait for. Use one call with multiple IDs instead of polling the workspace. Tasks are abbreviated. A completed entry omits status.output when this caller already received that result from an earlier wait_agent call or a completion notice; list_agents with include_completed=true returns it again.{suffix}"),
                         schema(r##"{"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"integer","minimum":1},"minItems":1,"description":"Agent IDs returned by spawn_agent. Waiting returns when any one becomes terminal."},"timeout_ms":{"type":"integer","minimum":1,"description":"Wait in milliseconds. Defaults to 30000."}},"required":["agent_ids"],"additionalProperties":false}"##),
                     )
                     .with_output_schema(wait_agent_output_schema())
-                })
+                    },
+                )
             }
             ToolKind::InterruptAgent => memoized("interrupt_agent", || {
                 lifecycle_definition(
@@ -1654,7 +1955,11 @@ impl Tool for RegistryTool {
         }
     }
 
-    fn execute<'a, 'b, 'c>(&'a self, input: ToolInput, context: ToolContext<'b>) -> ToolCallFuture<'c, ToolResult>
+    fn execute<'a, 'b, 'c>(
+        &'a self,
+        input: ToolInput,
+        context: ToolContext<'b>,
+    ) -> ToolCallFuture<'c, ToolResult>
     where
         'a: 'c,
         'b: 'c,
@@ -1663,13 +1968,19 @@ impl Tool for RegistryTool {
         Box::pin(self.run(input, context, false))
     }
 
-    fn recover<'a, 'b, 'c>(&'a self, input: ToolInput, context: ToolContext<'b>) -> Option<ToolCallFuture<'c, Option<ToolOutput>>>
+    fn recover<'a, 'b, 'c>(
+        &'a self,
+        input: ToolInput,
+        context: ToolContext<'b>,
+    ) -> Option<ToolCallFuture<'c, Option<ToolOutput>>>
     where
         'a: 'c,
         'b: 'c,
         Self: 'c,
     {
-        Some(Box::pin(async move { Some(answered(self.run(input, context, true).await)) }))
+        Some(Box::pin(async move {
+            Some(answered(self.run(input, context, true).await))
+        }))
     }
 }
 
@@ -1696,7 +2007,12 @@ impl RegistryTool {
                 let SubmitResultArgs { output } = input.decode_json()?;
                 let registry = live_registry(&self.registry)?;
                 let (outcome, durable) = registry
-                    .submit_result_durably(context.session_id(), context.instruction_revision(), output, resumed)
+                    .submit_result_durably(
+                        context.session_id(),
+                        context.instruction_revision(),
+                        output,
+                        resumed,
+                    )
                     .await?;
                 let value = match outcome {
                     SubmissionOutcome::Accepted { decoded_json_text } => {
@@ -1707,7 +2023,9 @@ impl RegistryTool {
                             "next": "Your parent receives this result, not your final message. End the turn now with one short sentence and no tool calls.",
                         });
                         if !durable {
-                            receipt["note"] = json!("Accepted in memory; not yet durable across a restart. Do not submit again.");
+                            receipt["note"] = json!(
+                                "Accepted in memory; not yet durable across a restart. Do not submit again."
+                            );
                         }
                         if decoded_json_text {
                             receipt["decoded_json_text"] = json!(true);
@@ -1746,12 +2064,17 @@ impl RegistryTool {
                         obj
                     })
                     .collect();
-                Ok(ToolOutput::from_json(json!({ "providers": providers }), true))
+                Ok(ToolOutput::from_json(
+                    json!({ "providers": providers }),
+                    true,
+                ))
             }
             ToolKind::ListAgentModels => {
                 let EmptyArgs {} = input.decode_json()?;
                 let registry = live_registry(&self.registry)?;
-                Ok(ToolOutput::text(agent_model_listing(&registry.spawn_policy())))
+                Ok(ToolOutput::text(agent_model_listing(
+                    &registry.spawn_policy(),
+                )))
             }
             ToolKind::ListAgents => self.list(input, context).await,
             ToolKind::WaitAgent => self.wait(input, context, resumed).await,
@@ -1759,10 +2082,15 @@ impl RegistryTool {
                 let TargetAgent { agent_id } = input.decode_json()?;
                 let registry = live_registry(&self.registry)?;
                 let agents = match self.kind {
-                    ToolKind::InterruptAgent => registry.interrupt(context.session_id(), agent_id).await?,
+                    ToolKind::InterruptAgent => {
+                        registry.interrupt(context.session_id(), agent_id).await?
+                    }
                     _ => registry.close(context.session_id(), agent_id).await?,
                 };
-                Ok(ToolOutput::from_json(json!({ "agents": agent_reports(agents, &HashSet::new())? }), true))
+                Ok(ToolOutput::from_json(
+                    json!({ "agents": agent_reports(agents, &HashSet::new())? }),
+                    true,
+                ))
             }
         }
     }
@@ -1772,27 +2100,38 @@ impl RegistryTool {
         let agent_id = task.agent_id;
         let registry = live_registry(&self.registry)?;
         if resumed {
-            if let Some(receipt) = registry.resent_to(context.session_id(), context.call_id(), agent_id).await? {
+            if let Some(receipt) = registry
+                .resent_to(context.session_id(), context.call_id(), agent_id)
+                .await?
+            {
                 return json_output(&receipt);
             }
             if registry
                 .child_session_id(context.session_id(), agent_id)
                 .await
                 .ok()
-                .is_some_and(|to| registry.facts_delivered(context.session_id(), &to, context.call_id()))
+                .is_some_and(|to| {
+                    registry.facts_delivered(context.session_id(), &to, context.call_id())
+                })
             {
                 return json_output(&json!({ "to_agent_id": agent_id, "delivered": true }));
             }
         }
         #[cfg(not(target_family = "wasm"))]
-        let receipt = registry.send_task(context.session_id(), Some(context.call_id()), task).await?;
+        let receipt = registry
+            .send_task(context.session_id(), Some(context.call_id()), task)
+            .await?;
         #[cfg(target_family = "wasm")]
         let receipt = {
             let session_id = context.session_id().to_owned();
             let call_id = context.call_id().to_owned();
-            let pending = super::platform::spawn(async move { registry.send_task(&session_id, Some(&call_id), task).await });
+            let pending = super::platform::spawn(async move {
+                registry.send_task(&session_id, Some(&call_id), task).await
+            });
             let _cancel = pending.abort_on_drop();
-            pending.await.map_err(|_| std::io::Error::other("subagent message was cancelled"))??
+            pending
+                .await
+                .map_err(|_| std::io::Error::other("subagent message was cancelled"))??
         };
         json_output(&receipt)
     }
@@ -1807,17 +2146,34 @@ impl RegistryTool {
             limit,
         } = input.decode_json()?;
         let registry = live_registry(&self.registry)?;
-        let agent_ids = agent_ids.filter(|_| !crate::sim::mutated(crate::sim::Mutation::DirectoryIgnoresIds));
+        let agent_ids =
+            agent_ids.filter(|_| !crate::sim::mutated(crate::sim::Mutation::DirectoryIgnoresIds));
         let (agents, next_after_agent_id) = registry
-            .directory_page(context.session_id(), include_completed, include_self, agent_ids, after_agent_id, limit)
+            .directory_page(
+                context.session_id(),
+                include_completed,
+                include_self,
+                agent_ids,
+                after_agent_id,
+                limit,
+            )
             .await?;
-        let receipt = if include_output || crate::sim::mutated(crate::sim::Mutation::DirectoryObservesStatus) {
-            registry.observe_listed(context.session_id(), &agents, context.call_id()).await
+        let receipt = if include_output
+            || crate::sim::mutated(crate::sim::Mutation::DirectoryObservesStatus)
+        {
+            registry
+                .observe_listed(context.session_id(), &agents, context.call_id())
+                .await
         } else {
             None
         };
-        let mut directory = AgentDirectory { agents, next_after_agent_id };
-        let output = if include_output || crate::sim::mutated(crate::sim::Mutation::DirectoryIncludesOutput) {
+        let mut directory = AgentDirectory {
+            agents,
+            next_after_agent_id,
+        };
+        let output = if include_output
+            || crate::sim::mutated(crate::sim::Mutation::DirectoryIncludesOutput)
+        {
             json_output(&directory)
         } else {
             for agent in &mut directory.agents {
@@ -1841,24 +2197,38 @@ impl RegistryTool {
     }
 
     async fn wait(&self, input: ToolInput, context: ToolContext<'_>, resumed: bool) -> ToolResult {
-        let WaitTask { agent_ids, timeout_ms } = input.decode_json()?;
+        let WaitTask {
+            agent_ids,
+            timeout_ms,
+        } = input.decode_json()?;
         let registry = live_registry(&self.registry)?;
-        let duration = timeout_ms.map(Duration::from_millis).unwrap_or(DEFAULT_WAIT_TIMEOUT);
+        let duration = timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT);
         let call = WaitCall {
             call_id: context.call_id(),
             turn_id: context.turn_id(),
             deferred: context.deferred_output(),
         };
         let answered = if resumed {
-            registry.rewait_in_turn(context.session_id(), call, &agent_ids).await?
+            registry
+                .rewait_in_turn(context.session_id(), call, &agent_ids)
+                .await?
         } else {
             None
         };
         let (agents, delivered, timed_out, receipt) = match answered {
             Some(a) => a,
-            None => registry.wait_in_turn(context.session_id(), call, &agent_ids, duration).await?,
+            None => {
+                registry
+                    .wait_in_turn(context.session_id(), call, &agent_ids, duration)
+                    .await?
+            }
         };
-        let output = ToolOutput::from_json(json!({ "agents": agent_reports(agents, &delivered)?, "timed_out": timed_out }), true);
+        let output = ToolOutput::from_json(
+            json!({ "agents": agent_reports(agents, &delivered)?, "timed_out": timed_out }),
+            true,
+        );
         Ok(match receipt {
             Some(r) => output.with_receipt(r),
             None => output,
@@ -1869,7 +2239,10 @@ impl RegistryTool {
 fn agent_model_listing(policy: &SpawnPolicy) -> String {
     let models = match policy.offered_models() {
         Some(models) => models.to_vec(),
-        None => HarnessFamily::builtin().into_iter().flat_map(|f| f.models()).collect(),
+        None => HarnessFamily::builtin()
+            .into_iter()
+            .flat_map(|f| f.models())
+            .collect(),
     };
     if models.is_empty() {
         return "No picker-visible model overrides are currently loaded.".to_owned();
@@ -1893,7 +2266,13 @@ fn agent_model_listing(policy: &SpawnPolicy) -> String {
             let eff: Vec<_> = offered
                 .iter()
                 .filter(|t| model.supports_thinking(**t))
-                .map(|t| if *t == default { format!("{t} (default)") } else { t.to_string() })
+                .map(|t| {
+                    if *t == default {
+                        format!("{t} (default)")
+                    } else {
+                        t.to_string()
+                    }
+                })
                 .collect();
             let efforts = if eff.is_empty() {
                 String::new()
@@ -1909,7 +2288,12 @@ fn agent_model_listing(policy: &SpawnPolicy) -> String {
     )
 }
 
-fn shared_tools(parent: AgentHandle, registry: &Arc<Registry>, code_mode: bool, turn_authority: bool) -> Vec<Arc<dyn Tool>> {
+fn shared_tools(
+    parent: AgentHandle,
+    registry: &Arc<Registry>,
+    code_mode: bool,
+    turn_authority: bool,
+) -> Vec<Arc<dyn Tool>> {
     registry.register_handle(parent.clone());
     let reg_tool = |kind| -> Arc<dyn Tool> {
         Arc::new(RegistryTool {
@@ -1939,19 +2323,35 @@ fn shared_tools(parent: AgentHandle, registry: &Arc<Registry>, code_mode: bool, 
     tools
 }
 
-pub fn install_tools<T: ToolCollection>(tools: T, parent: AgentHandle, registry: Arc<Registry>) -> Result<T, T::Error> {
+pub fn install_tools<T: ToolCollection>(
+    tools: T,
+    parent: AgentHandle,
+    registry: Arc<Registry>,
+) -> Result<T, T::Error> {
     tools.add_shared_tools(shared_tools(parent, &registry, true, false))
 }
 
-pub fn install_direct_tools<T: ToolCollection>(tools: T, parent: AgentHandle, registry: Arc<Registry>) -> Result<T, T::Error> {
+pub fn install_direct_tools<T: ToolCollection>(
+    tools: T,
+    parent: AgentHandle,
+    registry: Arc<Registry>,
+) -> Result<T, T::Error> {
     tools.add_shared_tools(shared_tools(parent, &registry, false, false))
 }
 
-pub fn install_claude_tools<T: ToolCollection>(tools: T, parent: AgentHandle, registry: Arc<Registry>) -> Result<T, T::Error> {
+pub fn install_claude_tools<T: ToolCollection>(
+    tools: T,
+    parent: AgentHandle,
+    registry: Arc<Registry>,
+) -> Result<T, T::Error> {
     tools.add_shared_tools(shared_tools(parent, &registry, true, true))
 }
 
-pub fn install_direct_claude_tools<T: ToolCollection>(tools: T, parent: AgentHandle, registry: Arc<Registry>) -> Result<T, T::Error> {
+pub fn install_direct_claude_tools<T: ToolCollection>(
+    tools: T,
+    parent: AgentHandle,
+    registry: Arc<Registry>,
+) -> Result<T, T::Error> {
     tools.add_shared_tools(shared_tools(parent, &registry, false, true))
 }
 

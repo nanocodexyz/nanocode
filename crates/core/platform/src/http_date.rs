@@ -94,7 +94,11 @@ fn rfc850(bytes: &[u8]) -> Option<Fields> {
         .iter()
         .zip(0u8..)
         .find_map(|(name, index)| bytes.strip_prefix(*name).map(|rest| (index, rest)))?;
-    if rest.len() != RFC850_AFTER_WEEKDAY_BYTES || rest[12] != b':' || rest[15] != b':' || &rest[18..22] != b" GMT" {
+    if rest.len() != RFC850_AFTER_WEEKDAY_BYTES
+        || rest[12] != b':'
+        || rest[15] != b':'
+        || &rest[18..22] != b" GMT"
+    {
         return None;
     }
     if rest[2] != b'-' || rest[6] != b'-' {
@@ -125,7 +129,11 @@ fn asctime(bytes: &[u8]) -> Option<Fields> {
     if text[3] != b' ' || text[7] != b' ' {
         return None;
     }
-    let day = if text[8] == b' ' { digit(text[9])? } else { two_digits(&text[8..10])? };
+    let day = if text[8] == b' ' {
+        digit(text[9])?
+    } else {
+        two_digits(&text[8..10])?
+    };
     Some(Fields {
         second: two_digits(&text[17..19])?,
         minute: two_digits(&text[14..16])?,
@@ -160,7 +168,9 @@ fn two_digits(bytes: &[u8]) -> Option<u8> {
 }
 
 fn four_digits(bytes: &[u8]) -> Option<u16> {
-    bytes.iter().try_fold(0u16, |value, &byte| Some(value * 10 + u16::from(digit(byte)?)))
+    bytes.iter().try_fold(0u16, |value, &byte| {
+        Some(value * 10 + u16::from(digit(byte)?))
+    })
 }
 
 const fn is_leap_year(year: u16) -> bool {
@@ -188,7 +198,8 @@ impl Fields {
             return None;
         }
         let later_leap_day = u64::from(is_leap_year(self.year) && self.month > FEBRUARY);
-        let days = u64::from(self.year - YEAR_MIN) * DAYS_PER_YEAR + leap_years_before(self.year) - leap_years_before(YEAR_MIN)
+        let days = u64::from(self.year - YEAR_MIN) * DAYS_PER_YEAR + leap_years_before(self.year)
+            - leap_years_before(YEAR_MIN)
             + DAYS_BEFORE_MONTH[month_index]
             + later_leap_day
             + u64::from(self.day)
@@ -196,8 +207,10 @@ impl Fields {
         if (days + EPOCH_WEEKDAY) % DAYS_PER_WEEK != u64::from(self.weekday) {
             return None;
         }
-        let seconds =
-            ((days * HOURS_PER_DAY + u64::from(self.hour)) * MINUTES_PER_HOUR + u64::from(self.minute)) * SECONDS_PER_MINUTE + u64::from(self.second);
+        let seconds = ((days * HOURS_PER_DAY + u64::from(self.hour)) * MINUTES_PER_HOUR
+            + u64::from(self.minute))
+            * SECONDS_PER_MINUTE
+            + u64::from(self.second);
         Some(UNIX_EPOCH + Duration::from_secs(seconds))
     }
 }

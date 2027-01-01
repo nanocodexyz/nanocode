@@ -51,7 +51,11 @@ impl SseDecoder {
             let start = self.cursor;
             self.cursor = nl + 1;
             self.scan = self.cursor;
-            let end = if nl > start && self.buf[nl - 1] == b'\r' { nl - 1 } else { nl };
+            let end = if nl > start && self.buf[nl - 1] == b'\r' {
+                nl - 1
+            } else {
+                nl
+            };
             let Ok(line) = core::str::from_utf8(&self.buf[start..end]) else {
                 continue;
             };
@@ -249,7 +253,10 @@ pub fn parse_query_params(input: &str) -> Vec<(String, String)> {
 pub fn extract_callback_code(input: &str, expected_state: Option<&str>) -> Result<String, String> {
     let params = parse_query_params(input);
     if let Some(expected) = expected_state {
-        let state = params.iter().find(|(k, _)| k == "state").map(|(_, v)| v.as_str());
+        let state = params
+            .iter()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.as_str());
         if state != Some(expected) {
             return Err("callback state does not match".into());
         }
@@ -322,29 +329,39 @@ mod native {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
-                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
             }
             #[cfg(not(unix))]
             std::fs::create_dir_all(parent)?;
         }
-        let bytes = serde_json::to_vec_pretty(value).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let bytes =
+            serde_json::to_vec_pretty(value).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         let mut tmp = TemporaryFile::new_in(parent)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        tmp.persist(path).map_err(|e| std::io::Error::other(e.to_string()))?;
+        tmp.persist(path)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(())
     }
 
     pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
         match std::fs::read(path) {
             Ok(bytes) => {
-                let val = serde_json::from_slice(&bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+                let val = serde_json::from_slice(&bytes)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
                 Ok(Some(val))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -387,21 +404,38 @@ mod native {
         }
         Err(format!(
             "could not listen on localhost ports {}",
-            ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+            ports
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         ))
     }
 
     impl LoopbackCallback {
-        pub async fn await_callback(&self, timeout: Duration, success_html: &str, error_html: &str) -> Result<Vec<(String, String)>, String> {
+        pub async fn await_callback(
+            &self,
+            timeout: Duration,
+            success_html: &str,
+            error_html: &str,
+        ) -> Result<Vec<(String, String)>, String> {
             let fut = self.receive(success_html, error_html);
             nanocode_platform::timeout(timeout, fut)
                 .await
                 .map_err(|_| "timed out waiting for OAuth callback".to_owned())?
         }
 
-        async fn receive(&self, success_html: &str, error_html: &str) -> Result<Vec<(String, String)>, String> {
+        async fn receive(
+            &self,
+            success_html: &str,
+            error_html: &str,
+        ) -> Result<Vec<(String, String)>, String> {
             loop {
-                let (mut stream, _) = self.listener.accept().await.map_err(|e| format!("accept failed: {e}"))?;
+                let (mut stream, _) = self
+                    .listener
+                    .accept()
+                    .await
+                    .map_err(|e| format!("accept failed: {e}"))?;
                 let target = match read_request_target(&mut stream).await {
                     Ok(t) => t,
                     Err(_) => continue,
@@ -456,7 +490,11 @@ mod native {
         drop(stream.shutdown().await);
     }
 
-    pub async fn post_form_json<T: DeserializeOwned>(client: &Client, url: &str, pairs: &[(&str, &str)]) -> Result<T, String> {
+    pub async fn post_form_json<T: DeserializeOwned>(
+        client: &Client,
+        url: &str,
+        pairs: &[(&str, &str)],
+    ) -> Result<T, String> {
         let body = super::form_encode(pairs);
         let resp = client
             .post(url)
@@ -466,7 +504,10 @@ mod native {
             .await
             .map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| format!("body read failed: {e}"))?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("body read failed: {e}"))?;
         if !status.is_success() {
             let detail = String::from_utf8_lossy(&bytes);
             return Err(format!("HTTP {status}: {detail}"));
@@ -474,15 +515,27 @@ mod native {
         serde_json::from_slice(&bytes).map_err(|e| format!("JSON decode failed: {e}"))
     }
 
-    pub async fn post_json_value(client: &Client, url: &str, bearer: Option<&str>, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    pub async fn post_json_value(
+        client: &Client,
+        url: &str,
+        bearer: Option<&str>,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         let mut req = client.post(url).header("Content-Type", "application/json");
         if let Some(token) = bearer {
             req = req.bearer_auth(token);
         }
         let payload = serde_json::to_vec(body).map_err(|e| format!("serialize failed: {e}"))?;
-        let resp = req.body(payload).send().await.map_err(|e| format!("request failed: {e}"))?;
+        let resp = req
+            .body(payload)
+            .send()
+            .await
+            .map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| format!("body read failed: {e}"))?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("body read failed: {e}"))?;
         if !status.is_success() {
             let detail = String::from_utf8_lossy(&bytes);
             return Err(format!("HTTP {status}: {detail}"));
@@ -492,4 +545,7 @@ mod native {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use native::{LoopbackCallback, LoopbackConfig, OAuthTokens, bind_loopback, post_form_json, post_json_value, read_json_file, write_private_json};
+pub use native::{
+    LoopbackCallback, LoopbackConfig, OAuthTokens, bind_loopback, post_form_json, post_json_value,
+    read_json_file, write_private_json,
+};

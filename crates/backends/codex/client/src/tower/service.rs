@@ -15,9 +15,11 @@ use nanocode_sync::Actor;
 use nanocode_trace::{Instrument, info_span};
 
 use crate::client::{
-    AgentEventKind, EncodedRequest, EventError, ModelConfig, OpenAiAuthMode, OpenAiAuthSnapshot, ResponsesError, ResponsesHistory,
-    ResponsesTransport as Transport,
-    attempt::{ResponsesAttempt, ResponsesAttemptKind as Kind, ResponsesOutput, ResponsesServiceResponse},
+    AgentEventKind, EncodedRequest, EventError, ModelConfig, OpenAiAuthMode, OpenAiAuthSnapshot,
+    ResponsesError, ResponsesHistory, ResponsesTransport as Transport,
+    attempt::{
+        ResponsesAttempt, ResponsesAttemptKind as Kind, ResponsesOutput, ResponsesServiceResponse,
+    },
     call::{Retry, Service},
     http::{HttpMetadata, ResponsesHttpStream},
     middleware::{DefaultResponsesService, ResponsesRetryPolicy},
@@ -26,8 +28,9 @@ use crate::client::{
     socket::{ConnectionMetadata, ReceivedText, ResponsesSocket, decode_event},
     stream::{self, ResponseEventSource},
     telemetry::{
-        ApiEvent, ApiEventData, AttemptFailed, AttemptStarted, ConnectionCompleted, ConnectionFailed, ConnectionPurpose as Purpose,
-        ConnectionStarted, TRANSPORT, display_endpoint, duration_ns, elapsed_ns,
+        ApiEvent, ApiEventData, AttemptFailed, AttemptStarted, ConnectionCompleted,
+        ConnectionFailed, ConnectionPurpose as Purpose, ConnectionStarted, TRANSPORT,
+        display_endpoint, duration_ns, elapsed_ns,
     },
     transport::{
         OutgoingRequest, SendOutcome,
@@ -70,7 +73,10 @@ struct OpenedHttp {
 }
 
 enum Lead {
-    Hedge(Box<(EstablishedConnection, Instant)>, VecDeque<ReceivedText>),
+    Hedge(
+        Box<(EstablishedConnection, Instant)>,
+        VecDeque<ReceivedText>,
+    ),
     Primary(VecDeque<ReceivedText>),
 }
 
@@ -104,7 +110,11 @@ impl ConnectionState {
 
     fn capture_turn_state(&mut self) {
         if self.turn_state.is_none() {
-            self.turn_state = self.socket.as_ref().and_then(|(s, _)| s.turn_state()).map(str::to_owned);
+            self.turn_state = self
+                .socket
+                .as_ref()
+                .and_then(|(s, _)| s.turn_state())
+                .map(str::to_owned);
         }
     }
 
@@ -118,7 +128,9 @@ impl ConnectionState {
         if matches!(kind, Kind::Warmup) {
             self.invalidate(Purpose::WarmupFallback);
         } else if failure.retry_advice.is_some()
-            || (matches!(transport, Transport::WebSocket) && failure.is_checkpoint_missing() && !mutated(Mutation::CheckpointMissingReusesSocket))
+            || (matches!(transport, Transport::WebSocket)
+                && failure.is_checkpoint_missing()
+                && !mutated(Mutation::CheckpointMissingReusesSocket))
         {
             self.invalidate(Purpose::Reconnect);
         }
@@ -180,7 +192,15 @@ impl Drop for AttemptGuard<'_> {
         self.span.record("otel.status_code", "ERROR");
         self.span.record("duration_ns", dur);
         let msg = "Responses attempt cancelled before a provider terminal event";
-        if let Err(err) = emit_attempt_failed(self.request, dur, Phase::Completion, "cancelled", false, g, msg) {
+        if let Err(err) = emit_attempt_failed(
+            self.request,
+            dur,
+            Phase::Completion,
+            "cancelled",
+            false,
+            g,
+            msg,
+        ) {
             nanocode_trace::error!(
                 target: "nanocode_codex",
                 parent: &self.span,
@@ -238,20 +258,27 @@ impl ResponsesService {
 
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
-    pub(crate) fn new_with_http_client(config: Arc<ModelConfig>, http_client: nanocode_http::Client) -> Self {
+    pub(crate) fn new_with_http_client(
+        config: Arc<ModelConfig>,
+        http_client: nanocode_http::Client,
+    ) -> Self {
         let platform = platform::ServicePlatform::with_http_client(&config, http_client);
         Self::from_platform(config, platform)
     }
 
     fn wrap_retry(mut self, max_attempts: NonZeroU32) -> DefaultResponsesService {
         self.max_attempts = max_attempts;
-        let retry = ResponsesRetryPolicy::for_config(max_attempts, &self.config).with_standard_transport_fallback(self.config.responses_transport);
+        let retry = ResponsesRetryPolicy::for_config(max_attempts, &self.config)
+            .with_standard_transport_fallback(self.config.responses_transport);
         Retry::new(retry, self)
     }
 
     #[cfg(target_family = "wasm")]
     #[must_use]
-    pub(crate) fn standard_with_max_attempts(config: Arc<ModelConfig>, max_attempts: NonZeroU32) -> DefaultResponsesService {
+    pub(crate) fn standard_with_max_attempts(
+        config: Arc<ModelConfig>,
+        max_attempts: NonZeroU32,
+    ) -> DefaultResponsesService {
         Self::new(config).wrap_retry(max_attempts)
     }
 
@@ -277,9 +304,12 @@ impl ResponsesService {
         if let Some(conn) = self.connection.get() {
             return Ok(conn);
         }
-        let spawned = Actor::spawn(ConnectionState::new()).map_err(|_| SvcErr::from(ResponsesError::HostUnavailable))?;
+        let spawned = Actor::spawn(ConnectionState::new())
+            .map_err(|_| SvcErr::from(ResponsesError::HostUnavailable))?;
         let _ = self.connection.set(spawned);
-        self.connection.get().ok_or_else(|| SvcErr::from(ResponsesError::HostUnavailable))
+        self.connection
+            .get()
+            .ok_or_else(|| SvcErr::from(ResponsesError::HostUnavailable))
     }
 
     fn renew_websocket(&self, conn: &mut ConnectionState, req: &mut Cow<'_, ResponsesAttempt>) {
@@ -289,7 +319,13 @@ impl ResponsesService {
         }
     }
 
-    async fn rotate_throttled(&self, throttled: &mut Vec<Arc<str>>, auth: &OpenAiAuthSnapshot, error: &SvcErr, warn_msg: &'static str) -> bool {
+    async fn rotate_throttled(
+        &self,
+        throttled: &mut Vec<Arc<str>>,
+        auth: &OpenAiAuthSnapshot,
+        error: &SvcErr,
+        warn_msg: &'static str,
+    ) -> bool {
         let Some(wait) = error.throttled_on_first_event() else {
             return false;
         };
@@ -316,7 +352,11 @@ impl ResponsesService {
         transport: Transport,
         queue_ns: u64,
     ) -> Result<ResponsesServiceResponse, SvcErr> {
-        request.observer.stats.response_attempts.fetch_add(1, Ordering::Relaxed);
+        request
+            .observer
+            .stats
+            .response_attempts
+            .fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         conn.credentials = self.gateway_credentials();
         conn.credentials.extend(&conn.socket_credentials);
@@ -385,9 +425,13 @@ impl ResponsesService {
         creds: &Credentials,
         meta: StreamTimingMeta,
     ) -> Result<ResponsesOutput, SvcErr> {
-        let call_index = request
-            .call_index
-            .ok_or_else(|| SvcErr::invalid_attempt_state("generation attempt did not have a model call index", Phase::Completion, 0))?;
+        let call_index = request.call_index.ok_or_else(|| {
+            SvcErr::invalid_attempt_state(
+                "generation attempt did not have a model call index",
+                Phase::Completion,
+                0,
+            )
+        })?;
         let (output, stats) = match request.kind {
             Kind::Generation => {
                 let mut out = stream::receive(
@@ -428,11 +472,21 @@ impl ResponsesService {
                 unreachable!("stream receive handles generation/compaction")
             }
         };
-        record_pipeline_stats(&nanocode_trace::Span::current(), meta.bytes, meta.encode_ns, meta.send_ns, stats);
+        record_pipeline_stats(
+            &nanocode_trace::Span::current(),
+            meta.bytes,
+            meta.encode_ns,
+            meta.send_ns,
+            stats,
+        );
         Ok(output)
     }
 
-    async fn run_transport(&self, conn: &mut AttemptGuard<'_>, req: &mut Cow<'_, ResponsesAttempt>) -> Result<ResponsesServiceResponse, SvcErr> {
+    async fn run_transport(
+        &self,
+        conn: &mut AttemptGuard<'_>,
+        req: &mut Cow<'_, ResponsesAttempt>,
+    ) -> Result<ResponsesServiceResponse, SvcErr> {
         let websocket = matches!(conn.transport, Transport::WebSocket);
         let started = conn.started_at;
         let g = conn.generation;
@@ -450,7 +504,12 @@ impl ResponsesService {
                 Ok(response) => return Ok(response),
                 Err(failure) => failure,
             };
-            if websocket && !renewed && g > 0 && conn.generation == g && error.can_renew_connection() {
+            if websocket
+                && !renewed
+                && g > 0
+                && conn.generation == g
+                && error.can_renew_connection()
+            {
                 renewed = true;
                 self.renew_websocket(conn, req);
                 nanocode_trace::info!(
@@ -467,7 +526,10 @@ impl ResponsesService {
             } else {
                 "credential rotation after a throttled HTTPS first event failed"
             };
-            if !self.rotate_throttled(&mut throttled, &auth, &error, warning).await {
+            if !self
+                .rotate_throttled(&mut throttled, &auth, &error, warning)
+                .await
+            {
                 return Err(error);
             }
             conn.turn_state = None;
@@ -496,7 +558,8 @@ impl ResponsesService {
         req: &mut Cow<'_, ResponsesAttempt>,
         started: Instant,
     ) -> Result<ResponsesServiceResponse, SvcErr> {
-        let (bytes, connect_ns, encode_ns, send_ns, sent_ns) = self.send_websocket(conn, req).await?;
+        let (bytes, connect_ns, encode_ns, send_ns, sent_ns) =
+            self.send_websocket(conn, req).await?;
         let req = req.as_ref();
         let (hedge, buffered) = match (req.kind, self.config.hedging.as_deref()) {
             (Kind::Generation, Some(hedging)) => self.hedge_websocket(conn, req, hedging).await?,
@@ -505,13 +568,19 @@ impl ResponsesService {
         let g = conn.generation;
         record_hedge(&nanocode_trace::Span::current(), hedge);
         let creds = conn.credentials.clone();
-        let socket = conn
-            .socket
-            .as_mut()
-            .map(|(s, _)| s)
-            .ok_or_else(|| SvcErr::invalid_attempt_state("request sent without an installed WebSocket", Phase::Send, g))?;
+        let socket = conn.socket.as_mut().map(|(s, _)| s).ok_or_else(|| {
+            SvcErr::invalid_attempt_state(
+                "request sent without an installed WebSocket",
+                Phase::Send,
+                g,
+            )
+        })?;
         let output = match req.kind {
-            Kind::Warmup => ResponsesOutput::Warmup(receive_warmup(socket, req, &creds).await.map_err(|e| e.with_connection_generation(g))?),
+            Kind::Warmup => ResponsesOutput::Warmup(
+                receive_warmup(socket, req, &creds)
+                    .await
+                    .map_err(|e| e.with_connection_generation(g))?,
+            ),
             Kind::Connect => ResponsesOutput::Connected,
             Kind::Generation | Kind::Compaction => self
                 .receive_stream(
@@ -559,17 +628,34 @@ impl ResponsesService {
         }
         let enc_started = Instant::now();
         let encoded = self
-            .build_request(req, conn.turn_state.as_deref(), conn.generation, Transport::Https, false)
+            .build_request(
+                req,
+                conn.turn_state.as_deref(),
+                conn.generation,
+                Transport::Https,
+                false,
+            )
             .map_err(|e| (e, None))?;
         let encode_ns = elapsed_ns(enc_started);
         let bytes = usize::try_from(encoded.bytes()).unwrap_or(usize::MAX);
         let transport = Transport::Https.as_str();
         let span = nanocode_trace::Span::current();
         if req.traces_input() {
-            let input = encoded.input_text().map_err(|e| (SvcErr::responses(e, Phase::Encode, 0), None))?;
+            let input = encoded
+                .input_text()
+                .map_err(|e| (SvcErr::responses(e, Phase::Encode, 0), None))?;
             req.trace_input(input.as_deref());
         }
-        emit_outbound(&span, req, transport, bytes, encode_ns, &encoded, ApiEventData::Outgoing(&encoded)).map_err(|e| (e, None))?;
+        emit_outbound(
+            &span,
+            req,
+            transport,
+            bytes,
+            encode_ns,
+            &encoded,
+            ApiEventData::Outgoing(&encoded),
+        )
+        .map_err(|e| (e, None))?;
         let send_started = Instant::now();
         let turn_state = conn.turn_state.clone();
         let (hedge, opened) = if matches!(req.kind, Kind::Generation)
@@ -580,23 +666,43 @@ impl ResponsesService {
             let hedged = hedging
                 .race_when(
                     req.model().as_str(),
-                    Box::pin(self.open_https(req, &encoded, &mut conn.credentials, turn_state.as_deref(), true)),
+                    Box::pin(self.open_https(
+                        req,
+                        &encoded,
+                        &mut conn.credentials,
+                        turn_state.as_deref(),
+                        true,
+                    )),
                     || {
                         Some(Box::pin(async {
-                            let req_enc = self.build_request(req, None, g, Transport::Https, true).map_err(|e| (e, false))?;
-                            self.open_https(req, &req_enc, &mut hedge_creds, None, true).await
+                            let req_enc = self
+                                .build_request(req, None, g, Transport::Https, true)
+                                .map_err(|e| (e, false))?;
+                            self.open_https(req, &req_enc, &mut hedge_creds, None, true)
+                                .await
                         }))
                     },
                 )
                 .await;
             conn.credentials.extend(&hedge_creds);
-            (hedged.outcome, hedged.result.map_err(|(e, sse)| (self.https_gen_err(req, e, sse), None))?)
+            (
+                hedged.outcome,
+                hedged
+                    .result
+                    .map_err(|(e, sse)| (self.https_gen_err(req, e, sse), None))?,
+            )
         } else {
             (
                 HedgeOutcome::Unneeded,
-                Box::pin(self.open_https(req, &encoded, &mut conn.credentials, turn_state.as_deref(), false))
-                    .await
-                    .map_err(|(e, _)| (e, None))?,
+                Box::pin(self.open_https(
+                    req,
+                    &encoded,
+                    &mut conn.credentials,
+                    turn_state.as_deref(),
+                    false,
+                ))
+                .await
+                .map_err(|(e, _)| (e, None))?,
             )
         };
         let OpenedHttp {
@@ -745,7 +851,9 @@ impl ResponsesService {
                     Some(spare) => Ok(spare),
                     None => {
                         let t = Instant::now();
-                        self.establish_connection(req, Purpose::Hedge, next_gen, None).await.map(|est| (est, t))
+                        self.establish_connection(req, Purpose::Hedge, next_gen, None)
+                            .await
+                            .map(|est| (est, t))
                     }
                 };
                 let _ = ready.send(spare);
@@ -761,14 +869,22 @@ impl ResponsesService {
         let hedged = hedging
             .race_when(req.model().as_str(), Box::pin(primary), || {
                 Some(Box::pin(async move {
-                    let (mut est, connected_at) = pending
-                        .await
-                        .map_err(|_| SvcErr::invalid_attempt_state("hedge connection ended before it was established", Phase::Connect, next_gen))??;
+                    let (mut est, connected_at) = pending.await.map_err(|_| {
+                        SvcErr::invalid_attempt_state(
+                            "hedge connection ended before it was established",
+                            Phase::Connect,
+                            next_gen,
+                        )
+                    })??;
                     let mut replay = req.clone();
                     replay.force_full_replay();
                     let encoded = self.encode_websocket(None, next_gen, &replay, true).await?;
                     replay.trace_encoded_input(encoded.json());
-                    let outcome = est.socket.send(encoded).await.map_err(|e| SvcErr::responses(e, Phase::Send, next_gen))?;
+                    let outcome = est
+                        .socket
+                        .send(encoded)
+                        .await
+                        .map_err(|e| SvcErr::responses(e, Phase::Send, next_gen))?;
                     if matches!(outcome, SendOutcome::Disconnected) {
                         return Err(SvcErr::responses(
                             ResponsesError::Closed {
@@ -820,7 +936,9 @@ impl ResponsesService {
             }
             let g = conn.generation;
             let enc_started = Instant::now();
-            let encoded = self.encode_websocket(conn.turn_state.as_deref(), g, req.as_ref(), false).await?;
+            let encoded = self
+                .encode_websocket(conn.turn_state.as_deref(), g, req.as_ref(), false)
+                .await?;
             let encode_ns = elapsed_ns(enc_started);
             let bytes = encoded.json().len();
             let span = nanocode_trace::Span::current();
@@ -834,20 +952,31 @@ impl ResponsesService {
                 &encoded.json(),
                 ApiEventData::Encoded(encoded.json()),
             )?;
-            let socket = conn
-                .socket
-                .as_mut()
-                .map(|(s, _)| s)
-                .ok_or_else(|| SvcErr::invalid_attempt_state("connection completed without installing a WebSocket", Phase::Connect, g))?;
+            let socket = conn.socket.as_mut().map(|(s, _)| s).ok_or_else(|| {
+                SvcErr::invalid_attempt_state(
+                    "connection completed without installing a WebSocket",
+                    Phase::Connect,
+                    g,
+                )
+            })?;
             span.record("replay.mode", req.replay_mode());
             span.record("model.input.item_count", req.input_item_count());
             let send_started = Instant::now();
-            let outcome = socket.send(encoded).await.map_err(|e| SvcErr::responses(e, Phase::Send, g))?;
+            let outcome = socket
+                .send(encoded)
+                .await
+                .map_err(|e| SvcErr::responses(e, Phase::Send, g))?;
             let send_ns = elapsed_ns(send_started);
             span.record("request.send.duration_ns", send_ns);
             match outcome {
                 SendOutcome::Sent => {
-                    return Ok((bytes, connect_ns, encode_ns, send_ns, req.model_call_started_at.map(elapsed_ns)));
+                    return Ok((
+                        bytes,
+                        connect_ns,
+                        encode_ns,
+                        send_ns,
+                        req.model_call_started_at.map(elapsed_ns),
+                    ));
                 }
                 SendOutcome::Disconnected if reused => {
                     conn.invalidate(Purpose::Reconnect);
@@ -867,7 +996,13 @@ impl ResponsesService {
         }
     }
 
-    async fn encode_websocket(&self, turn_state: Option<&str>, g: u32, req: &ResponsesAttempt, hedge: bool) -> Result<EncodedRequest, SvcErr> {
+    async fn encode_websocket(
+        &self,
+        turn_state: Option<&str>,
+        g: u32,
+        req: &ResponsesAttempt,
+        hedge: bool,
+    ) -> Result<EncodedRequest, SvcErr> {
         let outgoing = self.build_request(req, turn_state, g, Transport::WebSocket, hedge)?;
         let fail = |e| SvcErr::responses(e, Phase::Encode, g);
         let bytes = outgoing.bytes();
@@ -883,7 +1018,11 @@ impl ResponsesService {
             .memory_budget
             .reserve(bytes)
             .await
-            .map_err(|e| fail(ResponsesError::MessageTooLarge { detail: e.to_string() }))?;
+            .map_err(|e| {
+                fail(ResponsesError::MessageTooLarge {
+                    detail: e.to_string(),
+                })
+            })?;
         outgoing.into_encoded(reservation).map_err(fail)
     }
 
@@ -910,9 +1049,16 @@ impl ResponsesService {
             ));
         }
         let encoded = match req.kind {
-            Kind::Warmup => ResponseCreate::warmup(&self.config, req.model(), req.thinking(), req.service_tier(), &req.profile, turn_state)
-                .map_err(ResponsesError::EncodeRequest)
-                .and_then(|c| OutgoingRequest::planned(&c)),
+            Kind::Warmup => ResponseCreate::warmup(
+                &self.config,
+                req.model(),
+                req.thinking(),
+                req.service_tier(),
+                &req.profile,
+                turn_state,
+            )
+            .map_err(ResponsesError::EncodeRequest)
+            .and_then(|c| OutgoingRequest::planned(&c)),
             Kind::Connect => {
                 return Err(SvcErr::invalid_attempt_state(
                     "a connect attempt does not encode a request",
@@ -921,7 +1067,8 @@ impl ResponsesService {
                 ));
             }
             Kind::Generation | Kind::Compaction => {
-                let policy = CreatePolicy::new(transport, req.model(), req.thinking(), req.service_tier());
+                let policy =
+                    CreatePolicy::new(transport, req.model(), req.thinking(), req.service_tier());
                 ResponseCreate::render(
                     &self.config,
                     if hedge { policy.hedged() } else { policy },
@@ -931,15 +1078,27 @@ impl ResponsesService {
                     turn_state,
                 )
                 .map_err(ResponsesError::EncodeRequest)
-                .and_then(|c| OutgoingRequest::planned(&if req.is_local_compaction() { c.with_tool_choice_none() } else { c }))
+                .and_then(|c| {
+                    OutgoingRequest::planned(&if req.is_local_compaction() {
+                        c.with_tool_choice_none()
+                    } else {
+                        c
+                    })
+                })
             }
         };
         encoded.map_err(|e| SvcErr::responses(e, Phase::Encode, g))
     }
 
-    async fn connect(&self, conn: &mut ConnectionState, req: &ResponsesAttempt) -> Result<u64, SvcErr> {
+    async fn connect(
+        &self,
+        conn: &mut ConnectionState,
+        req: &ResponsesAttempt,
+    ) -> Result<u64, SvcErr> {
         let (purpose, g, connected_at) = (conn.next_purpose, conn.generation + 1, Instant::now());
-        let est = self.establish_connection(req, purpose, g, conn.turn_state.as_deref()).await?;
+        let est = self
+            .establish_connection(req, purpose, g, conn.turn_state.as_deref())
+            .await?;
         Self::install(conn, req, est, purpose, connected_at)
     }
 
@@ -956,7 +1115,10 @@ impl ResponsesService {
         conn.generation += 1;
         conn.next_purpose = Purpose::Reconnect;
         if matches!(purpose, Purpose::Reconnect | Purpose::WarmupFallback) {
-            req.observer.stats.websocket_reconnects.fetch_add(1, Ordering::Relaxed);
+            req.observer
+                .stats
+                .websocket_reconnects
+                .fetch_add(1, Ordering::Relaxed);
         }
         if est.metadata.turn_state.is_some() {
             conn.turn_state.clone_from(&est.metadata.turn_state);
@@ -988,7 +1150,12 @@ impl ResponsesService {
         turn_state: Option<&str>,
     ) -> Result<EstablishedConnection, SvcErr> {
         let started = Instant::now();
-        let attempt = req.observer.stats.connection_attempts.fetch_add(1, Ordering::Relaxed) + 1;
+        let attempt = req
+            .observer
+            .stats
+            .connection_attempts
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
         req.observer.emit(
             AgentEventKind::ModelConnectionStarted,
             ConnectionStarted {
@@ -1013,13 +1180,24 @@ impl ResponsesService {
         let (sid, tid) = (req.profile.session_id(), req.profile.thread_id());
         let res = self
             .send_rotating(&mut creds, |auth, rotated| async move {
-                platform::connect_socket(&self.platform, &self.config, &auth, sid, tid, (!rotated).then_some(turn_state).flatten()).await
+                platform::connect_socket(
+                    &self.platform,
+                    &self.config,
+                    &auth,
+                    sid,
+                    tid,
+                    (!rotated).then_some(turn_state).flatten(),
+                )
+                .await
             })
             .instrument(span.clone())
             .await;
         let dur = duration_ns(started.elapsed());
         record_span_outcome(&span, res.is_ok(), dur);
-        req.observer.stats.connection_duration_ns.fetch_add(dur, Ordering::Relaxed);
+        req.observer
+            .stats
+            .connection_duration_ns
+            .fetch_add(dur, Ordering::Relaxed);
         let ((socket, metadata), auth) = match res {
             Ok(conn) => conn,
             Err(mut err) => {
@@ -1068,7 +1246,9 @@ impl ResponsesService {
         creds: &mut Credentials,
         mut send: impl FnMut(OpenAiAuthSnapshot, bool) -> Sent,
     ) -> Result<(T, OpenAiAuthSnapshot), ResponsesError> {
-        let auth_err = |e: crate::client::OpenAiAuthError| ResponsesError::Authorization { detail: e.to_string() };
+        let auth_err = |e: crate::client::OpenAiAuthError| ResponsesError::Authorization {
+            detail: e.to_string(),
+        };
         let mut throttled = Vec::new();
         let mut unauthorized_retried = false;
         let mut rotated = false;
@@ -1081,11 +1261,16 @@ impl ResponsesService {
             };
             if matches!(
                 err,
-                ResponsesError::HttpRejected { status: 401, .. } | ResponsesError::HandshakeRejected { status: 401, .. }
+                ResponsesError::HttpRejected { status: 401, .. }
+                    | ResponsesError::HandshakeRejected { status: 401, .. }
             ) && auth.mode() == OpenAiAuthMode::ChatGpt
                 && !unauthorized_retried
             {
-                self.config.auth.recover_unauthorized(&auth).await.map_err(auth_err)?;
+                self.config
+                    .auth
+                    .recover_unauthorized(&auth)
+                    .await
+                    .map_err(auth_err)?;
                 unauthorized_retried = true;
                 rotated = true;
                 continue;
@@ -1093,7 +1278,14 @@ impl ResponsesService {
             let Some(wait) = err.throttled_for() else {
                 return Err(err);
             };
-            if throttled.contains(auth.shared_bearer()) || !self.config.auth.recover_throttled(&auth, wait).await.map_err(auth_err)? {
+            if throttled.contains(auth.shared_bearer())
+                || !self
+                    .config
+                    .auth
+                    .recover_throttled(&auth, wait)
+                    .await
+                    .map_err(auth_err)?
+            {
                 return Err(err);
             }
             throttled.push(Arc::clone(auth.shared_bearer()));
@@ -1101,12 +1293,18 @@ impl ResponsesService {
         }
     }
 
-    async fn attempt(self, conn: &mut ConnectionState, mut req: ResponsesAttempt, queued_at: Instant) -> Result<ResponsesServiceResponse, SvcErr> {
+    async fn attempt(
+        self,
+        conn: &mut ConnectionState,
+        mut req: ResponsesAttempt,
+        queued_at: Instant,
+    ) -> Result<ResponsesServiceResponse, SvcErr> {
         let queue_ns = elapsed_ns(queued_at);
         let span = nanocode_trace::Span::current();
         span.record("request.queue.duration_ns", queue_ns);
         conn.enter_logical_turn(req.logical_turn);
-        let anthropic = crate::client::transport::anthropic::is_anthropic_model(req.model().as_str());
+        let anthropic =
+            crate::client::transport::anthropic::is_anthropic_model(req.model().as_str());
         let transport = if anthropic {
             Transport::Https
         } else {
@@ -1165,7 +1363,9 @@ impl ResponsesService {
             || ((matches!(self.config.responses_history, ResponsesHistory::FullReplay)
                 || (matches!(transport, Transport::Https) && !self.config.store_responses))
                 && !mutated(Mutation::StoreFalseKeepsContinuation))
-            || (matches!(transport, Transport::WebSocket) && conn.socket.is_none() && conn.generation > 0)
+            || (matches!(transport, Transport::WebSocket)
+                && conn.socket.is_none()
+                && conn.generation > 0)
         {
             req.force_full_replay();
         }
@@ -1186,7 +1386,10 @@ impl Service<ResponsesAttempt> for ResponsesService {
 
     fn call(&mut self, mut req: ResponsesAttempt) -> Self::Future {
         req.limit_attempts(self.max_attempts);
-        req.observer.events = req.observer.events.with_raw_api_events(self.config.raw_api_events);
+        req.observer.events = req
+            .observer
+            .events
+            .with_raw_api_events(self.config.raw_api_events);
         req.observer.raw_api_events = self.config.raw_api_events;
         req.observer.tool_input_deltas = self.config.tool_input_deltas;
         let service = self.clone();
@@ -1234,13 +1437,15 @@ impl Service<ResponsesAttempt> for ResponsesService {
             let queued = Instant::now();
             let conn = service.connection()?.clone();
             let origin = req.origin.clone();
-            conn.run(move |c| Box::pin(origin.scope(service.attempt(c, req, queued).instrument(span))))
-                .await
-                .map_err(|_| {
-                    SvcErr::from(ResponsesError::Closed {
-                        detail: "because its connection owner stopped".to_owned(),
-                    })
-                })?
+            conn.run(move |c| {
+                Box::pin(origin.scope(service.attempt(c, req, queued).instrument(span)))
+            })
+            .await
+            .map_err(|_| {
+                SvcErr::from(ResponsesError::Closed {
+                    detail: "because its connection owner stopped".to_owned(),
+                })
+            })?
         })
     }
 }
@@ -1343,21 +1548,42 @@ fn record_hedge(span: &nanocode_trace::Span, hedge: HedgeOutcome) {
     }
 }
 
-fn record_pipeline_stats(span: &nanocode_trace::Span, bytes: usize, encode_ns: u64, send_ns: u64, s: stream::ResponsePipelineStats) {
+fn record_pipeline_stats(
+    span: &nanocode_trace::Span,
+    bytes: usize,
+    encode_ns: u64,
+    send_ns: u64,
+    s: stream::ResponsePipelineStats,
+) {
     for (k, v) in [
         ("response.event.count", s.event_count),
         ("response.bytes", s.event_bytes),
-        ("response.receive.wait_duration_ns", s.receive_wait_duration_ns),
+        (
+            "response.receive.wait_duration_ns",
+            s.receive_wait_duration_ns,
+        ),
         ("response.parse.duration_ns", s.parse_duration_ns),
         ("response.emit.duration_ns", s.emit_duration_ns),
         ("response.decode.duration_ns", s.decode_duration_ns),
-        ("response.socket_queue.duration_ns", s.socket_queue_duration_ns),
+        (
+            "response.socket_queue.duration_ns",
+            s.socket_queue_duration_ns,
+        ),
         ("response.display_delta.count", s.display_delta_count),
         ("response.display_delta.bytes", s.display_delta_bytes),
         ("response.inter_delta_gap.max_ns", s.inter_delta_gap_max_ns),
-        ("response.inter_delta_stall_50ms.count", s.inter_delta_stall_50ms_count),
-        ("response.inter_delta_stall_100ms.count", s.inter_delta_stall_100ms_count),
-        ("response.inter_delta_stall_250ms.count", s.inter_delta_stall_250ms_count),
+        (
+            "response.inter_delta_stall_50ms.count",
+            s.inter_delta_stall_50ms_count,
+        ),
+        (
+            "response.inter_delta_stall_100ms.count",
+            s.inter_delta_stall_100ms_count,
+        ),
+        (
+            "response.inter_delta_stall_250ms.count",
+            s.inter_delta_stall_250ms_count,
+        ),
     ] {
         span.record(k, v);
     }
@@ -1385,7 +1611,11 @@ fn record_pipeline_stats(span: &nanocode_trace::Span, bytes: usize, encode_ns: u
     );
 }
 
-async fn receive_warmup(socket: &mut ResponsesSocket, req: &ResponsesAttempt, creds: &Credentials) -> Result<WarmupResponse, SvcErr> {
+async fn receive_warmup(
+    socket: &mut ResponsesSocket,
+    req: &ResponsesAttempt,
+    creds: &Credentials,
+) -> Result<WarmupResponse, SvcErr> {
     let mut first = true;
     loop {
         let received = socket.next_text().await?;
@@ -1413,8 +1643,11 @@ async fn receive_warmup(socket: &mut ResponsesSocket, req: &ResponsesAttempt, cr
         )?;
         match parsed.decoded? {
             WarmupServerEvent::Completed { response } => return Ok(response),
-            WarmupServerEvent::Error | WarmupServerEvent::Failed | WarmupServerEvent::Incomplete => {
-                return Err(SvcErr::from(ResponsesError::api_event(raw.to_owned())).with_connection_renewal(first));
+            WarmupServerEvent::Error
+            | WarmupServerEvent::Failed
+            | WarmupServerEvent::Incomplete => {
+                return Err(SvcErr::from(ResponsesError::api_event(raw.to_owned()))
+                    .with_connection_renewal(first));
             }
             WarmupServerEvent::Created { response } => drop(response.id),
             WarmupServerEvent::Other => {}

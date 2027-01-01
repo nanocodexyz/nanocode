@@ -75,16 +75,31 @@ fn columns(items: &[PickerItem], shown: &[usize]) -> Vec<(usize, usize)> {
         if end < shown.len() && items[shown[end]].kind != ItemKind::Header {
             continue;
         }
-        let choices = shown[start..end].iter().map(|&i| &items[i]).filter(|item| item.kind == ItemKind::Choice);
-        let label = choices.clone().map(|item| unicode::width(&item.label)).max().unwrap_or(0);
-        let badge = choices.map(|item| item.badge.as_deref().map_or(0, unicode::width)).max().unwrap_or(0);
+        let choices = shown[start..end]
+            .iter()
+            .map(|&i| &items[i])
+            .filter(|item| item.kind == ItemKind::Choice);
+        let label = choices
+            .clone()
+            .map(|item| unicode::width(&item.label))
+            .max()
+            .unwrap_or(0);
+        let badge = choices
+            .map(|item| item.badge.as_deref().map_or(0, unicode::width))
+            .max()
+            .unwrap_or(0);
         widths[start..end].fill((label, badge));
         start = end;
     }
     widths
 }
 fn choice_extra(item: &PickerItem, badge: usize) -> usize {
-    4 + if badge == 0 { 0 } else { badge + 2 } + if item.detail.is_empty() { 0 } else { unicode::width(&item.detail) + 2 }
+    4 + if badge == 0 { 0 } else { badge + 2 }
+        + if item.detail.is_empty() {
+            0
+        } else {
+            unicode::width(&item.detail) + 2
+        }
 }
 #[derive(Clone, Debug)]
 pub struct Picker {
@@ -142,7 +157,10 @@ impl Picker {
     pub fn selected(&self) -> Option<usize> {
         self.selected.map(|pos| self.visible[pos])
     }
-    pub fn update_details(&mut self, mut update: impl FnMut(usize, &str) -> Option<String>) -> bool {
+    pub fn update_details(
+        &mut self,
+        mut update: impl FnMut(usize, &str) -> Option<String>,
+    ) -> bool {
         let (selected, offset) = (self.selected(), self.offset);
         let mut changed = false;
         for (index, item) in self.items.iter_mut().enumerate() {
@@ -177,9 +195,16 @@ impl Picker {
         ranked.sort_by_key(|(best, _, _)| *best);
         self.visible = ranked
             .into_iter()
-            .flat_map(|(_, header, choices)| header.into_iter().chain(choices.into_iter().map(|(_, i)| i)))
+            .flat_map(|(_, header, choices)| {
+                header
+                    .into_iter()
+                    .chain(choices.into_iter().map(|(_, i)| i))
+            })
             .collect();
-        self.selected = self.visible.iter().position(|&i| self.items[i].kind == ItemKind::Choice);
+        self.selected = self
+            .visible
+            .iter()
+            .position(|&i| self.items[i].kind == ItemKind::Choice);
         self.offset = 0;
     }
     fn ranked_group(&self, header: Option<usize>, choices: Vec<usize>) -> Option<RankedGroup> {
@@ -192,7 +217,12 @@ impl Picker {
             .filter_map(|index| {
                 let item = &self.items[index];
                 grouped
-                    .or_else(|| fuzzy::find(query, &[Field::Name(&item.label), Field::Text(&item.detail)]))
+                    .or_else(|| {
+                        fuzzy::find(
+                            query,
+                            &[Field::Name(&item.label), Field::Text(&item.detail)],
+                        )
+                    })
                     .map(|found| (found.rank(), index))
             })
             .collect();
@@ -202,7 +232,8 @@ impl Picker {
     fn switch_group(&mut self, forward: bool) -> PickerAction {
         let starts: Vec<_> = (0..self.visible.len())
             .filter(|&pos| {
-                self.items[self.visible[pos]].kind == ItemKind::Choice && (pos == 0 || self.items[self.visible[pos - 1]].kind == ItemKind::Header)
+                self.items[self.visible[pos]].kind == ItemKind::Choice
+                    && (pos == 0 || self.items[self.visible[pos - 1]].kind == ItemKind::Header)
             })
             .collect();
         if starts.len() < 2 {
@@ -247,7 +278,9 @@ impl Picker {
         match key.code {
             KeyCode::Esc => PickerAction::Cancelled,
             KeyCode::Char('c') if control => PickerAction::Cancelled,
-            KeyCode::Enter => self.selected().map_or(PickerAction::Ignored, PickerAction::Selected),
+            KeyCode::Enter => self
+                .selected()
+                .map_or(PickerAction::Ignored, PickerAction::Selected),
             KeyCode::Up => self.step(false, 1),
             KeyCode::Down => self.step(true, 1),
             KeyCode::Tab => self.switch_group(true),
@@ -290,13 +323,23 @@ impl Picker {
             .unwrap_or(0)
             .max(unicode::width(&self.title) + 4)
             .max(self.footer.as_deref().map_or(0, |f| unicode::width(f) + 4));
-        let width = u16::try_from(widest + 8).unwrap_or(u16::MAX).min(area.width.saturating_sub(4));
+        let width = u16::try_from(widest + 8)
+            .unwrap_or(u16::MAX)
+            .min(area.width.saturating_sub(4));
         let rows = self.visible.len().max(1) + usize::from(self.filterable) + 2;
-        let height = u16::try_from(rows).unwrap_or(u16::MAX).min(area.height.saturating_sub(2));
+        let height = u16::try_from(rows)
+            .unwrap_or(u16::MAX)
+            .min(area.height.saturating_sub(2));
         (width, height)
     }
     pub fn render(&mut self, area: Rect, buffer: &mut Buffer, theme: &Theme) {
-        let _span = nanocode_trace::info_span!("tui.picker.render", width = area.width, height = area.height, items = self.items.len()).entered();
+        let _span = nanocode_trace::info_span!(
+            "tui.picker.render",
+            width = area.width,
+            height = area.height,
+            items = self.items.len()
+        )
+        .entered();
         let (width, height) = self.desired_size(area);
         let popup = overlay::centered(area, width, height);
         let inner = overlay::frame(popup, buffer, theme, &self.title, self.footer.as_deref());
@@ -321,7 +364,10 @@ impl Picker {
             }
         }
         if self.visible.is_empty() {
-            lines.push(Line::styled("  no matches", Style::default().fg(theme.muted())));
+            lines.push(Line::styled(
+                "  no matches",
+                Style::default().fg(theme.muted()),
+            ));
         }
         let mut widths = columns(&self.items, &self.visible);
         let rest = widths
@@ -331,37 +377,65 @@ impl Picker {
             .map(|(&(_, badge), &i)| choice_extra(&self.items[i], badge))
             .max()
             .unwrap_or(0);
-        if let Some(left) = usize::from(inner.width).checked_sub(rest).filter(|&l| l > 0) {
+        if let Some(left) = usize::from(inner.width)
+            .checked_sub(rest)
+            .filter(|&l| l > 0)
+        {
             for (label, _) in &mut widths {
                 *label = (*label).min(left);
             }
         }
-        for (position, &index) in self.visible.iter().enumerate().skip(self.offset).take(list_height) {
+        for (position, &index) in self
+            .visible
+            .iter()
+            .enumerate()
+            .skip(self.offset)
+            .take(list_height)
+        {
             let item = &self.items[index];
             let selected = self.selected == Some(position);
             let line = match item.kind {
-                ItemKind::Header => Line::styled(item.label.clone(), Style::default().fg(theme.muted()).add_modifier(Modifier::BOLD)),
+                ItemKind::Header => Line::styled(
+                    item.label.clone(),
+                    Style::default()
+                        .fg(theme.muted())
+                        .add_modifier(Modifier::BOLD),
+                ),
                 ItemKind::Choice => {
                     let label_style = if selected {
-                        Style::default().fg(theme.accent()).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(theme.accent())
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text())
                     };
                     let (label_w, badge_w) = widths[position];
                     let label = unicode::ellipsize(&item.label, label_w);
                     let mut spans = vec![
-                        Span::styled(if selected { "› " } else { "  " }, Style::default().fg(theme.accent())),
+                        Span::styled(
+                            if selected { "› " } else { "  " },
+                            Style::default().fg(theme.accent()),
+                        ),
                         Span::styled(label.clone(), label_style),
-                        Span::styled(if item.current { " ✓" } else { "  " }, Style::default().fg(theme.accent())),
+                        Span::styled(
+                            if item.current { " ✓" } else { "  " },
+                            Style::default().fg(theme.accent()),
+                        ),
                         Span::raw(" ".repeat(label_w - unicode::width(&label))),
                     ];
                     if badge_w > 0 {
                         let badge = item.badge.as_deref().unwrap_or_default();
                         let pad = " ".repeat(badge_w - unicode::width(badge));
-                        spans.push(Span::styled(format!("  {badge}{pad}"), Style::default().fg(theme.thinking_high())));
+                        spans.push(Span::styled(
+                            format!("  {badge}{pad}"),
+                            Style::default().fg(theme.thinking_high()),
+                        ));
                     }
                     if !item.detail.is_empty() {
-                        spans.push(Span::styled(format!("  {}", item.detail), Style::default().fg(theme.muted())));
+                        spans.push(Span::styled(
+                            format!("  {}", item.detail),
+                            Style::default().fg(theme.muted()),
+                        ));
                     }
                     Line::from(spans)
                 }

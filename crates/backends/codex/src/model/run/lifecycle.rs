@@ -119,16 +119,21 @@ pub(super) struct CompactionOutcome {
 
 fn post_compaction_item(context: Option<String>) -> Option<ResponseItem> {
     (!crate::sim::mutated(crate::sim::Mutation::PostCompactionContextDropped))
-        .then(|| context.as_deref().filter(|t| !t.is_empty()).map(context_notice))
+        .then(|| {
+            context
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(context_notice)
+        })
         .flatten()
 }
 
 impl ModelRun {
     fn compaction_boundary(&self, factory: &ResponsesAttemptFactory, step_id: &str) -> String {
-        let op = self
-            .execution_steps
-            .as_ref()
-            .map_or_else(|| factory.profile().turn_id(), |s| s.operation_id().to_owned());
+        let op = self.execution_steps.as_ref().map_or_else(
+            || factory.profile().turn_id(),
+            |s| s.operation_id().to_owned(),
+        );
         format!("{}:{op}:{step_id}", self.events.request_id())
     }
 
@@ -140,7 +145,10 @@ impl ModelRun {
         ))
     }
 
-    pub(super) fn compaction_effort(&self, reasoning: &crate::reasoning::ReasoningState) -> CompactionEffort {
+    pub(super) fn compaction_effort(
+        &self,
+        reasoning: &crate::reasoning::ReasoningState,
+    ) -> CompactionEffort {
         let supported = self.config.supports_reasoning_effort_updates(self.model);
         let request = reasoning.request_effort(self.model, self.thinking, supported);
         let current = reasoning.effective_effort(self.model, self.thinking, supported);
@@ -174,11 +182,15 @@ impl ModelRun {
             if active_tokens < limit {
                 return Ok(false);
             }
-            if self.x.turn_compaction == TurnCompaction::AwaitingRelief && !crate::sim::mutated(crate::sim::Mutation::CompactionUnbounded) {
+            if self.x.turn_compaction == TurnCompaction::AwaitingRelief
+                && !crate::sim::mutated(crate::sim::Mutation::CompactionUnbounded)
+            {
                 return Err(crate::error::CompactionStalled.into_error());
             }
         }
-        if self.x.before_compaction.is_some() && !crate::sim::mutated(crate::sim::Mutation::PreCompactionSnapshotStale) {
+        if self.x.before_compaction.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::PreCompactionSnapshotStale)
+        {
             Self::publish_fork_snapshot(session, fork_snapshots, self.global_instructions.as_ref());
         }
         let outcome = self
@@ -192,8 +204,13 @@ impl ModelRun {
                 None,
             )
             .await?;
-        self.apply_compaction(session, phase, matches!(phase, CompactionPhase::PreTurn), outcome)
-            .await?;
+        self.apply_compaction(
+            session,
+            phase,
+            matches!(phase, CompactionPhase::PreTurn),
+            outcome,
+        )
+        .await?;
         self.x.turn_compaction = TurnCompaction::AwaitingRelief;
         Ok(true)
     }
@@ -206,19 +223,32 @@ impl ModelRun {
         outcome: CompactionOutcome,
     ) -> Result<()> {
         let prefix = session.factory.profile().prefix();
-        session.conversation.managed.observe_server_reasoning(outcome.server_reasoning_included);
+        session
+            .conversation
+            .managed
+            .observe_server_reasoning(outcome.server_reasoning_included);
         match phase {
             CompactionPhase::PreTurn => {
-                session.conversation.install_pre_turn_compaction(outcome.item, prefix);
+                session
+                    .conversation
+                    .install_pre_turn_compaction(outcome.item, prefix);
             }
             CompactionPhase::MidTurn => {
-                let snapshot = session.context.snapshot().ok_or(NanocodeError::InvalidAttemptState {
-                    detail: "mid-turn compaction is missing its context snapshot",
-                })?;
+                let snapshot =
+                    session
+                        .context
+                        .snapshot()
+                        .ok_or(NanocodeError::InvalidAttemptState {
+                            detail: "mid-turn compaction is missing its context snapshot",
+                        })?;
                 let budget = self.turn_budget(&session.conversation, BudgetPhase::Compact)?;
                 session.conversation.install_mid_turn_compaction(
                     outcome.item,
-                    developer_context(&self.config, self.thinking, session.tools.contains("spawn_agent")),
+                    developer_context(
+                        &self.config,
+                        self.thinking,
+                        session.tools.contains("spawn_agent"),
+                    ),
                     snapshot.full_item(),
                     prefix,
                 );
@@ -232,7 +262,11 @@ impl ModelRun {
             self.execution_steps.as_ref(),
             session.factory.profile().logical_turn(),
             self.x.defaults,
-            &sent_history(&session.conversation.managed.generation_request(), self.model, &self.config),
+            &sent_history(
+                &session.conversation.managed.generation_request(),
+                self.model,
+                &self.config,
+            ),
             pre_turn_fact,
             self.model.as_str(),
             &outcome.status,
@@ -258,10 +292,15 @@ impl ModelRun {
     }
 
     pub(super) fn sends_warmup(&self) -> bool {
-        !matches!(self.config.responses_transport, ResponsesTransport::Https) && self.config.websocket_warmup
+        !matches!(self.config.responses_transport, ResponsesTransport::Https)
+            && self.config.websocket_warmup
     }
 
-    pub(super) async fn perform_warmup(&mut self, factory: &ResponsesAttemptFactory, request_effort: Thinking) -> Result<WarmupOutcome> {
+    pub(super) async fn perform_warmup(
+        &mut self,
+        factory: &ResponsesAttemptFactory,
+        request_effort: Thinking,
+    ) -> Result<WarmupOutcome> {
         if !self.sends_warmup() {
             return Ok(WarmupOutcome {
                 baseline_established: false,
@@ -281,7 +320,11 @@ impl ModelRun {
         if let Some(content) = serialize_trace_content(factory.profile().prefix()) {
             record_span_content(&span, "model.input", &content);
         }
-        let shared = self.execution_steps.is_none().then(|| self.prompt_cache.shared().cloned()).flatten();
+        let shared = self
+            .execution_steps
+            .is_none()
+            .then(|| self.prompt_cache.shared().cloned())
+            .flatten();
         let mut shared_prefix_warmed = false;
         let outcome = if let Some(cache) = shared {
             match cache.entry(self.model, factory.profile()).await {
@@ -289,7 +332,8 @@ impl ModelRun {
                     let mut execution = None;
                     entry
                         .get_or_try_init(|| async {
-                            execution = Some(self.execute_warmup(factory, &span, request_effort).await?);
+                            execution =
+                                Some(self.execute_warmup(factory, &span, request_effort).await?);
                             Ok(())
                         })
                         .await
@@ -330,21 +374,25 @@ impl ModelRun {
                 server_reasoning_included: false,
             });
         }
-        let (response_id, source, attempt, connection_generation, usage, server_reasoning_included) = if let Some(exec) = execution {
-            if let Some(usage) = &exec.usage {
-                self.stats.warmup_usage.add(usage, self.model, self.service_tier);
-            }
-            (
-                exec.transport_continuation_valid.then_some(exec.response_id),
-                "response",
-                Some(exec.attempt),
-                Some(exec.connection_generation),
-                exec.usage,
-                exec.server_reasoning_included,
-            )
-        } else {
-            (None, "shared_prefix", None, None, None, false)
-        };
+        let (response_id, source, attempt, connection_generation, usage, server_reasoning_included) =
+            if let Some(exec) = execution {
+                if let Some(usage) = &exec.usage {
+                    self.stats
+                        .warmup_usage
+                        .add(usage, self.model, self.service_tier);
+                }
+                (
+                    exec.transport_continuation_valid
+                        .then_some(exec.response_id),
+                    "response",
+                    Some(exec.attempt),
+                    Some(exec.connection_generation),
+                    exec.usage,
+                    exec.server_reasoning_included,
+                )
+            } else {
+                (None, "shared_prefix", None, None, None, false)
+            };
         span.record("warmup.source", source);
         if let Some(usage) = &usage {
             record_usage(&span, usage, self.model, self.service_tier);
@@ -360,7 +408,8 @@ impl ModelRun {
         set_opt(&mut payload, "response_id", response_id.as_deref());
         set_opt(&mut payload, "attempt", attempt);
         set_opt(&mut payload, "connection_generation", connection_generation);
-        self.events.emit(AgentEventKind::ModelWarmupCompleted, payload)?;
+        self.events
+            .emit(AgentEventKind::ModelWarmupCompleted, payload)?;
         Ok(WarmupOutcome {
             baseline_established: true,
             response_id,
@@ -375,7 +424,9 @@ impl ModelRun {
         request_effort: Thinking,
     ) -> Result<Option<WarmupExecution>> {
         if let Some(steps) = &self.execution_steps
-            && let ExecutionStep::Replay(output) = steps.begin::<_, Option<WarmupExecution>>("warmup", "warmup", &()).await?
+            && let ExecutionStep::Replay(output) = steps
+                .begin::<_, Option<WarmupExecution>>("warmup", "warmup", &())
+                .await?
         {
             return Ok(output);
         }
@@ -388,7 +439,9 @@ impl ModelRun {
             Ok(success) => success,
             Err(error) => {
                 let error = NanocodeError::from(error);
-                if !error.responses_error().is_some_and(ResponsesError::is_misalignment_policy_violation)
+                if !error
+                    .responses_error()
+                    .is_some_and(ResponsesError::is_misalignment_policy_violation)
                     && let Some(steps) = &self.execution_steps
                 {
                     steps.complete("warmup", &None::<WarmupExecution>).await?;
@@ -396,8 +449,11 @@ impl ModelRun {
                 return Err(error);
             }
         };
-        let (attempt, connection_generation, server_reasoning_included) =
-            (success.attempt(), success.connection_generation(), success.server_reasoning_included());
+        let (attempt, connection_generation, server_reasoning_included) = (
+            success.attempt(),
+            success.connection_generation(),
+            success.server_reasoning_included(),
+        );
         let ResponsesOutput::Warmup(response) = success.into_output() else {
             span.record("status", "failed");
             span.record("otel.status_code", "ERROR");
@@ -441,8 +497,13 @@ impl ModelRun {
                 self.provider_session_id.to_string(),
                 history.full(),
             );
-            if let Some(receipt) =
-                begin_non_tool_step::<_, CompactionReceipt>(self.execution_steps.as_ref(), &pre_step, "before_compaction", &request).await?
+            if let Some(receipt) = begin_non_tool_step::<_, CompactionReceipt>(
+                self.execution_steps.as_ref(),
+                &pre_step,
+                "before_compaction",
+                &request,
+            )
+            .await?
             {
                 receipt.validate()?;
             } else {
@@ -453,9 +514,14 @@ impl ModelRun {
                 }
             }
         }
-        history.fit_context_window(factory.profile().prefix(), self.config.context_window_tokens);
+        history.fit_context_window(
+            factory.profile().prefix(),
+            self.config.context_window_tokens,
+        );
         if effort.update {
-            history.push(ResponseItem::configuration_update(model.wire_thinking(effort.effort)));
+            history.push(ResponseItem::configuration_update(
+                model.wire_thinking(effort.effort),
+            ));
         }
         let history = sent_history(&history, model, &self.config);
         let started_at = Instant::now();
@@ -470,11 +536,15 @@ impl ModelRun {
             }),
         )?;
         let after_step = format!("after-{step_id}");
-        let after_req = self.x.after_compaction.as_ref().map(|_| AfterCompactionRequest {
-            boundary_id: self.compaction_boundary(factory, &after_step),
-            session_id: self.events.request_id().to_owned(),
-            root_session_id: self.provider_session_id.to_string(),
-        });
+        let after_req = self
+            .x
+            .after_compaction
+            .as_ref()
+            .map(|_| AfterCompactionRequest {
+                boundary_id: self.compaction_boundary(factory, &after_step),
+                session_id: self.events.request_id().to_owned(),
+                root_session_id: self.provider_session_id.to_string(),
+            });
         let mut local = instructions.is_some() || !compaction::remote_compaction(model.as_str());
         let build = |h: &RequestHistory, use_local: bool| {
             let trigger = if use_local {
@@ -490,9 +560,20 @@ impl ModelRun {
             } else {
                 compaction::trigger()
             };
-            factory.compaction(after_model_call_index, h, trigger, model, effort.request, service_tier)
+            factory.compaction(
+                after_model_call_index,
+                h,
+                trigger,
+                model,
+                effort.request,
+                service_tier,
+            )
         };
-        let span = compaction_span(after_model_call_index, build(&history, local).input_item_count(), effort.effort);
+        let span = compaction_span(
+            after_model_call_index,
+            build(&history, local).input_item_count(),
+            effort.effort,
+        );
         let trace = trace_content_enabled().then(|| span.clone());
         let images = self.x.images.clone();
         let execution_steps = self.execution_steps.clone();

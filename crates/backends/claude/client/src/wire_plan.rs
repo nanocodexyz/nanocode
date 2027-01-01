@@ -132,7 +132,10 @@ impl PlannedMessage {
         }
         let (mut out, mut from) = (String::with_capacity(self.length as usize), 0);
         for s in self.splices.iter() {
-            let (Some(kept), true) = (json.get(from..s.start as usize), json.is_char_boundary(s.end as usize)) else {
+            let (Some(kept), true) = (
+                json.get(from..s.start as usize),
+                json.is_char_boundary(s.end as usize),
+            ) else {
                 return Err(ClaudeError::Protocol(format!(
                     "message record {} does not split at its indexed tool results",
                     self.key
@@ -164,7 +167,11 @@ pub struct RecordBatch {
 pub trait RecordSource: Send + Sync {
     fn batch_bytes(&self) -> u64;
     fn hold(&self, bytes: u64) -> BoxFuture<'_, Result<Hold, ClaudeError>>;
-    fn read(&self, keys: Vec<Arc<str>>, bytes: u64) -> BoxFuture<'_, Result<RecordBatch, ClaudeError>>;
+    fn read(
+        &self,
+        keys: Vec<Arc<str>>,
+        bytes: u64,
+    ) -> BoxFuture<'_, Result<RecordBatch, ClaudeError>>;
 }
 pub(crate) enum Item {
     Bytes(Arc<str>),
@@ -218,9 +225,11 @@ fn held(bytes: Held, hold: Option<Arc<Hold>>) -> Bytes {
     Bytes::from_owner(Guarded(bytes, hold))
 }
 fn push_lits(ready: &mut VecDeque<Bytes>, lits: [(&str, Kind); 3]) {
-    lits.into_iter().filter(|(t, _)| !t.is_empty()).for_each(|(t, _)| {
-        ready.push_back(Bytes::copy_from_slice(t.as_bytes()));
-    });
+    lits.into_iter()
+        .filter(|(t, _)| !t.is_empty())
+        .for_each(|(t, _)| {
+            ready.push_back(Bytes::copy_from_slice(t.as_bytes()));
+        });
 }
 impl Plan {
     pub(crate) fn new(parts: Parts) -> Self {
@@ -264,13 +273,20 @@ impl Plan {
         Some(s..s + r.get().len())
     }
     pub(crate) fn resolved(&self) -> bool {
-        self.parts.messages.iter().all(|i| !matches!(i, Item::Planned(_)))
+        self.parts
+            .messages
+            .iter()
+            .all(|i| !matches!(i, Item::Planned(_)))
     }
     fn literals(&self) -> ([(&str, Kind); 3], [(&str, Kind); 3]) {
         let sys = self.parts.system.as_ref().map_or("", Raw::get);
         let tools = self.parts.tools.as_ref().map_or("", Raw::get);
         (
-            [(&self.parts.head, Kind::Literal), (sys, Kind::System), (OPEN, Kind::Literal)],
+            [
+                (&self.parts.head, Kind::Literal),
+                (sys, Kind::System),
+                (OPEN, Kind::Literal),
+            ],
             [
                 (&self.parts.middle, Kind::Literal),
                 (tools, Kind::Tools),
@@ -284,15 +300,26 @@ impl Plan {
     }
     pub(crate) fn pieces(&self) -> impl Iterator<Item = (&str, Kind)> {
         let (o, c) = self.literals();
-        let msgs = self.parts.messages.iter().enumerate().flat_map(|(at, item)| {
-            let json = match item {
-                Item::Bytes(j) => &**j,
-                Item::Slice(j) => j.as_str(),
-                Item::Planned(_) => "",
-            };
-            (at > 0).then_some((SEP, Kind::Message)).into_iter().chain(once((json, Kind::Message)))
-        });
-        o.into_iter().chain(msgs).chain(c).filter(|(p, k)| !p.is_empty() || *k == Kind::Message)
+        let msgs = self
+            .parts
+            .messages
+            .iter()
+            .enumerate()
+            .flat_map(|(at, item)| {
+                let json = match item {
+                    Item::Bytes(j) => &**j,
+                    Item::Slice(j) => j.as_str(),
+                    Item::Planned(_) => "",
+                };
+                (at > 0)
+                    .then_some((SEP, Kind::Message))
+                    .into_iter()
+                    .chain(once((json, Kind::Message)))
+            });
+        o.into_iter()
+            .chain(msgs)
+            .chain(c)
+            .filter(|(p, k)| !p.is_empty() || *k == Kind::Message)
     }
     pub(crate) fn whole(&self) -> &str {
         self.whole.get_or_init(|| {
@@ -338,7 +365,11 @@ impl Plan {
         assert_eq!(body.len(), self.length);
         String::from_utf8(body).map_err(|e| ClaudeError::Protocol(e.to_string()))
     }
-    async fn push_batch(&self, at: usize, ready: &mut VecDeque<Bytes>) -> Result<usize, ClaudeError> {
+    async fn push_batch(
+        &self,
+        at: usize,
+        ready: &mut VecDeque<Bytes>,
+    ) -> Result<usize, ClaudeError> {
         let limit = self.parts.source.as_ref().map_or(0, |s| s.batch_bytes());
         let (mut res, mut keys, mut bytes) = (Vec::new(), Vec::new(), 0_u64);
         for item in &self.parts.messages[at..] {
@@ -362,7 +393,13 @@ impl Plan {
             (Vec::new().into_iter(), None)
         } else {
             let wanted = keys.len();
-            let b = self.parts.source.as_ref().expect("source").read(keys, bytes).await?;
+            let b = self
+                .parts
+                .source
+                .as_ref()
+                .expect("source")
+                .read(keys, bytes)
+                .await?;
             if b.records.len() != wanted {
                 return Err(ClaudeError::Protocol(format!(
                     "reading {wanted} message records returned {}",
@@ -378,7 +415,10 @@ impl Plan {
             let chunk = match item {
                 Item::Bytes(j) => held(Held::Shared(Arc::clone(j)), None),
                 Item::Slice(j) => held(Held::Slice(j.clone()), None),
-                Item::Planned(p) => p.written(r.or_else(|| recs.next()).expect("slot filled"), hold.clone())?,
+                Item::Planned(p) => p.written(
+                    r.or_else(|| recs.next()).expect("slot filled"),
+                    hold.clone(),
+                )?,
             };
             ready.push_back(chunk);
         }
@@ -407,7 +447,14 @@ impl Opening {
             return Ok(Some(first));
         }
         let cap = self.chunk_bytes.min(self.plan.length);
-        let hold = self.plan.parts.source.as_ref().expect("source").hold(cap as u64).await?;
+        let hold = self
+            .plan
+            .parts
+            .source
+            .as_ref()
+            .expect("source")
+            .hold(cap as u64)
+            .await?;
         let (mut joined, mut len) = (Vec::with_capacity(cap), first.len());
         joined.extend_from_slice(&first);
         drop(first);
@@ -462,7 +509,11 @@ impl BodySource for Source {
         self.0.length() as u64
     }
     fn open(&self) -> BodyChunks {
-        Box::pin(self.0.open().map(|c| c.map_err(|e| LayerError::new(e.to_string()))))
+        Box::pin(
+            self.0
+                .open()
+                .map(|c| c.map_err(|e| LayerError::new(e.to_string()))),
+        )
     }
 }
 impl fmt::Debug for Plan {

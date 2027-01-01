@@ -1,6 +1,10 @@
 use super::{
-    AttachmentCallOutcome, AttachmentError, AttachmentEvent, AttachmentMetadata, AttachmentStatus, extract_bearer_auth, now_ms,
-    protocol::{self, AttachmentCall, CommandStatus, DiagnosticStage, EndpointFrame, ReceiptTiming, RunnerFrame},
+    AttachmentCallOutcome, AttachmentError, AttachmentEvent, AttachmentMetadata, AttachmentStatus,
+    extract_bearer_auth, now_ms,
+    protocol::{
+        self, AttachmentCall, CommandStatus, DiagnosticStage, EndpointFrame, ReceiptTiming,
+        RunnerFrame,
+    },
     transport_err, valid_safe_identifier,
 };
 use crate::prepared::{PreparedToolCall, PreparedToolError, PreparedToolRuntime};
@@ -11,7 +15,8 @@ pub(crate) use nanocode_tool_host::attachment::ATTACHMENT_REVOKED_REASON;
 use nanocode_trace::{Instrument as _, Span, debug, info, info_span, warn};
 use nanocode_url::Url;
 use nanocode_websocket::{
-    CloseCode, CloseFrame, Connector, IntoClientRequest, MaybeTlsStream, Message, Utf8Bytes, WebSocketStream, client_async_tls_with_config, server,
+    CloseCode, CloseFrame, Connector, IntoClientRequest, MaybeTlsStream, Message, Utf8Bytes,
+    WebSocketStream, client_async_tls_with_config, server,
 };
 use serde_json::{Value, json};
 use std::{
@@ -34,7 +39,9 @@ pub(crate) async fn tls_connector<T>(req: &Request<T>) -> std::io::Result<Connec
     if req.uri().scheme_str() != Some("wss") {
         return Ok(Connector::Plain);
     }
-    Ok(Connector::Rustls(nanocode_tls::native_client_config().await?))
+    Ok(Connector::Rustls(
+        nanocode_tls::native_client_config().await?,
+    ))
 }
 pub(crate) struct Config {
     pub(crate) endpoint: Url,
@@ -56,14 +63,21 @@ impl Failure {
     pub(crate) fn delay(self, backoff: &mut Duration, outage: Option<Instant>) -> Duration {
         let cap = match self {
             Self::Transport => MAX_TRANSPORT_BACKOFF,
-            Self::Service { .. } if outage.is_some_and(|s| s.elapsed() < FAST_SERVICE_WINDOW) => MAX_SERVICE_BACKOFF,
+            Self::Service { .. } if outage.is_some_and(|s| s.elapsed() < FAST_SERVICE_WINDOW) => {
+                MAX_SERVICE_BACKOFF
+            }
             Self::Service { .. } => MAX_TRANSPORT_BACKOFF,
             Self::Rejected { .. } => MAX_REJECTED_BACKOFF,
         };
         let scheduled = (*backoff).min(cap);
         *backoff = (scheduled * 2).min(cap);
         match self {
-            Self::Service { retry_after: Some(a) } | Self::Rejected { retry_after: Some(a) } => scheduled.max(a),
+            Self::Service {
+                retry_after: Some(a),
+            }
+            | Self::Rejected {
+                retry_after: Some(a),
+            } => scheduled.max(a),
             _ => scheduled,
         }
     }
@@ -72,7 +86,10 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 fn pending_counts(journal: &HashMap<Box<str>, RetainedCall>) -> (usize, usize) {
-    let running = journal.values().filter(|c| matches!(c.progress, Progress::Running(_))).count();
+    let running = journal
+        .values()
+        .filter(|c| matches!(c.progress, Progress::Running(_)))
+        .count();
     let receipts = journal.values().filter(|c| c.receipt().is_some()).count();
     (running, receipts)
 }
@@ -88,7 +105,8 @@ pub(crate) async fn run(
     let mut active: Vec<JoinHandle<()>> = Vec::new();
     let mut journal: HashMap<Box<str>, RetainedCall> = HashMap::new();
     let (completed_tx, mut completed_rx) = mpsc::unbounded_channel::<Completion>();
-    let (mut backoff, mut attempt, mut prev_delay) = (INITIAL_TRANSPORT_BACKOFF, 0_u64, Duration::ZERO);
+    let (mut backoff, mut attempt, mut prev_delay) =
+        (INITIAL_TRANSPORT_BACKOFF, 0_u64, Duration::ZERO);
     let mut service_outage: Option<Instant> = None;
     let terminal = loop {
         attempt = attempt.saturating_add(1);
@@ -131,9 +149,13 @@ pub(crate) async fn run(
                 );
                 socket
             }
-            Ok(Err(nanocode_websocket::Error::Http(r))) if matches!(r.status().as_u16(), 401 | 403) => {
+            Ok(Err(nanocode_websocket::Error::Http(r)))
+                if matches!(r.status().as_u16(), 401 | 403) =>
+            {
                 span.in_scope(|| warn!(target: T, stage = "attachment.socket.rejected", reason_code = "authentication_rejected", pending_calls = active.len(), "attachment connection rejected"));
-                break Err(AttachmentError::Authentication("endpoint rejected the bearer credential".into()));
+                break Err(AttachmentError::Authentication(
+                    "endpoint rejected the bearer credential".into(),
+                ));
             }
             Ok(Err(nanocode_websocket::Error::Http(r))) if r.status().as_u16() == 410 => {
                 span.in_scope(|| warn!(target: T, stage = "attachment.socket.rejected", reason_code = "attachment_revoked", pending_calls = active.len(), "attachment permanently revoked"));
@@ -154,7 +176,12 @@ pub(crate) async fn run(
                     _ => (Failure::Transport, None),
                 };
                 let outage_ms = if matches!(failure, Failure::Service { .. }) {
-                    Some(service_outage.get_or_insert_with(Instant::now).elapsed().as_millis() as u64)
+                    Some(
+                        service_outage
+                            .get_or_insert_with(Instant::now)
+                            .elapsed()
+                            .as_millis() as u64,
+                    )
                 } else {
                     service_outage = None;
                     None
@@ -167,7 +194,12 @@ pub(crate) async fn run(
                     Failure::Transport => "connect_failure",
                 };
                 let retry_after_ms = match failure {
-                    Failure::Service { retry_after: Some(a) } | Failure::Rejected { retry_after: Some(a) } => Some(a.as_millis() as u64),
+                    Failure::Service {
+                        retry_after: Some(a),
+                    }
+                    | Failure::Rejected {
+                        retry_after: Some(a),
+                    } => Some(a.as_millis() as u64),
                     _ => None,
                 };
                 span.in_scope(|| {
@@ -209,12 +241,16 @@ pub(crate) async fn run(
             commands: &mut commands,
         };
         let end = sess.run().instrument(span.clone()).await;
-        if matches!(*status.borrow(), AttachmentStatus::Ready) && connected_at.elapsed() >= STABLE_CONNECTION {
+        if matches!(*status.borrow(), AttachmentStatus::Ready)
+            && connected_at.elapsed() >= STABLE_CONNECTION
+        {
             backoff = INITIAL_TRANSPORT_BACKOFF;
         }
         let delay = matches!(
             end,
-            ConnectionEnd::Failed(_) | ConnectionEnd::Disconnected | ConnectionEnd::HeartbeatTimeout
+            ConnectionEnd::Failed(_)
+                | ConnectionEnd::Disconnected
+                | ConnectionEnd::HeartbeatTimeout
         )
         .then(|| Failure::Transport.delay(&mut backoff, None));
         span.in_scope(|| {
@@ -232,10 +268,17 @@ pub(crate) async fn run(
             ConnectionEnd::DetachFailed(e) => break Err(e),
             ConnectionEnd::Rejected(reason) => {
                 let _ = status.send(AttachmentStatus::Fenced);
-                emit(&events, AttachmentEvent::Fenced { reason: reason.clone() });
+                emit(
+                    &events,
+                    AttachmentEvent::Fenced {
+                        reason: reason.clone(),
+                    },
+                );
                 break Err(AttachmentError::Fenced(reason));
             }
-            ConnectionEnd::Failed(_) | ConnectionEnd::Disconnected | ConnectionEnd::HeartbeatTimeout => {
+            ConnectionEnd::Failed(_)
+            | ConnectionEnd::Disconnected
+            | ConnectionEnd::HeartbeatTimeout => {
                 let _ = status.send(AttachmentStatus::Disconnected);
                 let delay = delay.unwrap_or(MAX_TRANSPORT_BACKOFF);
                 emit(
@@ -253,7 +296,10 @@ pub(crate) async fn run(
         }
     };
     let _ = status.send(
-        if matches!(terminal, Err(AttachmentError::Authentication(_) | AttachmentError::Fenced(_))) {
+        if matches!(
+            terminal,
+            Err(AttachmentError::Authentication(_) | AttachmentError::Fenced(_))
+        ) {
             AttachmentStatus::Fenced
         } else {
             AttachmentStatus::Disconnected
@@ -262,27 +308,43 @@ pub(crate) async fn run(
     shutdown_calls(&mut active).await;
     runtime.shutdown().await;
     if terminal.is_ok() {
-        emit(&events, AttachmentEvent::Detached { reason: "closed".into() });
+        emit(
+            &events,
+            AttachmentEvent::Detached {
+                reason: "closed".into(),
+            },
+        );
     }
     let _ = closed.send(Some(terminal));
 }
 async fn dial_ws(
     req: Request<()>,
     started: Instant,
-) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response<Option<Vec<u8>>>), nanocode_websocket::Error> {
+) -> Result<
+    (
+        WebSocketStream<MaybeTlsStream<TcpStream>>,
+        Response<Option<Vec<u8>>>,
+    ),
+    nanocode_websocket::Error,
+> {
     let connector = tls_connector(&req).await?;
     info!(target: T, stage = "attachment.socket.trust", elapsed_ms = ms(started.elapsed()), "attachment TLS trust ready");
-    let host = req
-        .uri()
-        .host()
-        .ok_or(nanocode_websocket::Error::Url(nanocode_websocket::UrlError::NoHostName))?;
+    let host = req.uri().host().ok_or(nanocode_websocket::Error::Url(
+        nanocode_websocket::UrlError::NoHostName,
+    ))?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let port = req
         .uri()
         .port_u16()
-        .unwrap_or(if matches!(connector, Connector::Rustls(_)) { 443 } else { 80 });
+        .unwrap_or(if matches!(connector, Connector::Rustls(_)) {
+            443
+        } else {
+            80
+        });
     let t = Instant::now();
-    let addrs: Vec<_> = nanocode_executor::lookup_host((host, port)).await?.collect();
+    let addrs: Vec<_> = nanocode_executor::lookup_host((host, port))
+        .await?
+        .collect();
     info!(target: T, stage = "attachment.socket.resolved", duration_ms = ms(t.elapsed()), elapsed_ms = ms(started.elapsed()), "attachment address resolved");
     let t = Instant::now();
     let stream = TcpStream::connect(addrs.as_slice()).await?;
@@ -297,9 +359,18 @@ async fn dial_ws(
     );
     upgraded
 }
-fn build_request(config: &Config, conn_id: &str, runtime_id: &str) -> Result<Request<()>, AttachmentError> {
-    let mut req = config.endpoint.as_str().into_client_request().map_err(transport_err)?;
-    let mut auth = HeaderValue::from_str(&config.authorization).map_err(|_| AttachmentError::Authentication("invalid bearer credential".into()))?;
+fn build_request(
+    config: &Config,
+    conn_id: &str,
+    runtime_id: &str,
+) -> Result<Request<()>, AttachmentError> {
+    let mut req = config
+        .endpoint
+        .as_str()
+        .into_client_request()
+        .map_err(transport_err)?;
+    let mut auth = HeaderValue::from_str(&config.authorization)
+        .map_err(|_| AttachmentError::Authentication("invalid bearer credential".into()))?;
     auth.set_sensitive(true);
     req.headers_mut().insert(header::AUTHORIZATION, auth);
     req.headers_mut().insert(
@@ -307,7 +378,10 @@ fn build_request(config: &Config, conn_id: &str, runtime_id: &str) -> Result<Req
         HeaderValue::from_str(conn_id).map_err(|_| transport_err("invalid connection identity"))?,
     );
     if config.endpoint.path() == "/v1/account/tool-host"
-        && let Some(m) = config.metadata.as_ref().and_then(AttachmentMetadata::attached_machine)
+        && let Some(m) = config
+            .metadata
+            .as_ref()
+            .and_then(AttachmentMetadata::attached_machine)
     {
         req.headers_mut().insert(
             "x-nanocode-hand-machine-id",
@@ -315,7 +389,8 @@ fn build_request(config: &Config, conn_id: &str, runtime_id: &str) -> Result<Req
         );
         req.headers_mut().insert(
             "x-nanocode-hand-runtime-id",
-            HeaderValue::from_str(runtime_id).map_err(|_| transport_err("invalid runtime identity"))?,
+            HeaderValue::from_str(runtime_id)
+                .map_err(|_| transport_err("invalid runtime identity"))?,
         );
     }
     Ok(req)
@@ -323,7 +398,9 @@ fn build_request(config: &Config, conn_id: &str, runtime_id: &str) -> Result<Req
 fn safe_uuid(value: &str) -> Option<String> {
     nanocode_platform::Uuid::parse_str(value)
         .ok()
-        .filter(|id| id.get_version_num() == 4 && id.get_variant() == nanocode_platform::Variant::Rfc9562)
+        .filter(|id| {
+            id.get_version_num() == 4 && id.get_variant() == nanocode_platform::Variant::Rfc9562
+        })
         .map(|id| id.to_string())
 }
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
@@ -332,7 +409,10 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         return Some(Duration::from_secs(secs));
     }
     let at = nanocode_platform::parse_http_date(val).ok()?;
-    Some(at.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO))
+    Some(
+        at.duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO),
+    )
 }
 async fn wait_backoff(commands: &mut mpsc::Receiver<Command>, delay: Duration) -> bool {
     nanocode_sync::select! {
@@ -361,8 +441,14 @@ impl ConnectionEnd {
     }
 }
 enum Completion {
-    Diagnostic { call_id: Box<str>, timing: Arc<Atom<CallClock>> },
-    Result { call_id: Box<str>, outcome: Value },
+    Diagnostic {
+        call_id: Box<str>,
+        timing: Arc<Atom<CallClock>>,
+    },
+    Result {
+        call_id: Box<str>,
+        outcome: Value,
+    },
 }
 #[derive(Clone)]
 struct CallClock {
@@ -387,7 +473,9 @@ impl CallClock {
         }))
     }
     fn snapshot(&self, now: Instant) -> ReceiptTiming {
-        let started = self.execution_started.unwrap_or(self.task_started.unwrap_or(now));
+        let started = self
+            .execution_started
+            .unwrap_or(self.task_started.unwrap_or(now));
         let finished = self.execution_finished.unwrap_or(now);
         let queued = self.result_queued.unwrap_or(now);
         let diff = |a: Instant, b: Instant| ms(a.saturating_duration_since(b));
@@ -404,7 +492,11 @@ impl CallClock {
             } else {
                 0.0
             },
-            result_queue_ms: if self.result_queued.is_some() { diff(now, queued) } else { 0.0 },
+            result_queue_ms: if self.result_queued.is_some() {
+                diff(now, queued)
+            } else {
+                0.0
+            },
             host_elapsed_ms: diff(now, self.received),
         }
     }
@@ -424,7 +516,11 @@ impl RetainedCall {
         if let Progress::Settled(r) = &self.progress {
             return Ok(r.clone());
         }
-        let receipt = Utf8Bytes::from(encode_result(&self.identity.call_id, outcome, &self.timing)?);
+        let receipt = Utf8Bytes::from(encode_result(
+            &self.identity.call_id,
+            outcome,
+            &self.timing,
+        )?);
         self.progress = Progress::Settled(receipt.clone());
         let span = self.timing.read(|c| c.span.clone());
         span.in_scope(|| info!(target: T, stage = "attachment.result_retained", transport_call_id = self.identity.call_id.as_ref(), "attachment terminal receipt retained"));
@@ -477,7 +573,12 @@ struct CallEvents {
     started_at: Instant,
 }
 impl CallEvents {
-    fn begin(events: &mpsc::Sender<AttachmentEvent>, call_id: Box<str>, name: Box<str>, attachment_id: Option<&str>) -> Self {
+    fn begin(
+        events: &mpsc::Sender<AttachmentEvent>,
+        call_id: Box<str>,
+        name: Box<str>,
+        attachment_id: Option<&str>,
+    ) -> Self {
         let span = info_span!(
             target: T, "attachment.call", otel.kind = "server",
             otel.status_code = nanocode_trace::field::Empty, attachment.id = nanocode_trace::field::Empty,
@@ -487,7 +588,9 @@ impl CallEvents {
         if let Some(id) = attachment_id {
             span.record("attachment.id", id);
         }
-        span.in_scope(|| info!(target: T, stage = "attachment.call.started", "attachment call started"));
+        span.in_scope(
+            || info!(target: T, stage = "attachment.call.started", "attachment call started"),
+        );
         emit(
             events,
             AttachmentEvent::CallStarted {
@@ -514,7 +617,10 @@ impl CallEvents {
         );
         self.span.record("duration_ns", dur);
         self.span.in_scope(|| {
-            if matches!(outcome, AttachmentCallOutcome::Unavailable | AttachmentCallOutcome::Ambiguous) {
+            if matches!(
+                outcome,
+                AttachmentCallOutcome::Unavailable | AttachmentCallOutcome::Ambiguous
+            ) {
                 warn!(target: T, stage = "attachment.call.completed", "attachment call completed");
             } else {
                 info!(target: T, stage = "attachment.call.completed", "attachment call completed");
@@ -547,18 +653,27 @@ struct ExecutionPhase<'a> {
     call_id: &'a str,
 }
 impl<'a> ExecutionPhase<'a> {
-    fn start(timing: &'a Arc<Atom<CallClock>>, completed: &'a mpsc::UnboundedSender<Completion>, call_id: &'a str) -> Self {
+    fn start(
+        timing: &'a Arc<Atom<CallClock>>,
+        completed: &'a mpsc::UnboundedSender<Completion>,
+        call_id: &'a str,
+    ) -> Self {
         let now = Instant::now();
         timing.update(|c| c.execution_started = Some(now));
-        let p = Self { timing, completed, call_id };
+        let p = Self {
+            timing,
+            completed,
+            call_id,
+        };
         p.record(DiagnosticStage::ExecutionStarted);
         p
     }
     fn record(&self, stage: DiagnosticStage) {
         let c = self.timing.get();
         let elapsed_ms = ms(c.received.elapsed()).min(9_007_199_254_740_991.0);
-        c.span
-            .in_scope(|| info!(target: T, stage = stage.name(), elapsed_ms, "attachment execution phase"));
+        c.span.in_scope(
+            || info!(target: T, stage = stage.name(), elapsed_ms, "attachment execution phase"),
+        );
         let _ = self.completed.send(Completion::Diagnostic {
             call_id: self.call_id.into(),
             timing: self.timing.clone(),
@@ -597,7 +712,13 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
         }
         Ok(())
     }
-    fn spawn_call(&mut self, id: CallIdentity, timing: Arc<Atom<CallClock>>, tool_timeout: u64, call_events: CallEvents) -> AbortHandle {
+    fn spawn_call(
+        &mut self,
+        id: CallIdentity,
+        timing: Arc<Atom<CallClock>>,
+        tool_timeout: u64,
+        call_events: CallEvents,
+    ) -> AbortHandle {
         let runtime = Arc::clone(self.runtime);
         let task_span = call_events.span.clone();
         let completed = self.completed_tx.clone();
@@ -611,7 +732,10 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
                 timing.update(|c| c.task_started = Some(started));
                 let remaining = id.deadline_at.saturating_sub(now_ms());
                 let (outcome, observed) = if remaining == 0 {
-                    (unavailable("tool deadline elapsed before execution"), AttachmentCallOutcome::Unavailable)
+                    (
+                        unavailable("tool deadline elapsed before execution"),
+                        AttachmentCallOutcome::Unavailable,
+                    )
                 } else {
                     let call = PreparedToolCall {
                         model: id.model.to_string(),
@@ -620,7 +744,9 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
                         call_id: id.call_id.to_string(),
                         name: id.name.to_string(),
                         input: id.input.clone(),
-                        output_token_budget: if id.output_token_budget == protocol::JSON_SAFE_INTEGER_MAX {
+                        output_token_budget: if id.output_token_budget
+                            == protocol::JSON_SAFE_INTEGER_MAX
+                        {
                             crate::contract::DEFAULT_TOOL_OUTPUT_TOKENS
                         } else {
                             id.output_token_budget as usize
@@ -630,17 +756,42 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
                         let _phase = ExecutionPhase::start(&timing, &completed, &id.call_id);
                         runtime.execute(call).await
                     };
-                    match nanocode_platform::timeout(Duration::from_millis(remaining.min(tool_timeout)), exec).await {
+                    match nanocode_platform::timeout(
+                        Duration::from_millis(remaining.min(tool_timeout)),
+                        exec,
+                    )
+                    .await
+                    {
                         Ok(Ok(out)) => match serde_json::to_value(out) {
-                            Ok(val) if serde_json::to_vec(&val).is_ok_and(|b| b.len() as u64 <= id.output_byte_budget) => {
-                                (json!({"status": "completed", "output": val}), AttachmentCallOutcome::Completed)
+                            Ok(val)
+                                if serde_json::to_vec(&val)
+                                    .is_ok_and(|b| b.len() as u64 <= id.output_byte_budget) =>
+                            {
+                                (
+                                    json!({"status": "completed", "output": val}),
+                                    AttachmentCallOutcome::Completed,
+                                )
                             }
-                            Ok(_) => bounded_completed_failure("tool output exceeded byte budget", id.output_byte_budget),
-                            Err(_) => (ambiguous("tool output could not be encoded"), AttachmentCallOutcome::Ambiguous),
+                            Ok(_) => bounded_completed_failure(
+                                "tool output exceeded byte budget",
+                                id.output_byte_budget,
+                            ),
+                            Err(_) => (
+                                ambiguous("tool output could not be encoded"),
+                                AttachmentCallOutcome::Ambiguous,
+                            ),
                         },
-                        Ok(Err(e @ PreparedToolError::InvalidOutput(_))) => (ambiguous(&e.to_string()), AttachmentCallOutcome::Ambiguous),
-                        Ok(Err(e)) => (unavailable(&e.to_string()), AttachmentCallOutcome::Unavailable),
-                        Err(_) => (ambiguous("tool deadline elapsed"), AttachmentCallOutcome::Ambiguous),
+                        Ok(Err(e @ PreparedToolError::InvalidOutput(_))) => {
+                            (ambiguous(&e.to_string()), AttachmentCallOutcome::Ambiguous)
+                        }
+                        Ok(Err(e)) => (
+                            unavailable(&e.to_string()),
+                            AttachmentCallOutcome::Unavailable,
+                        ),
+                        Err(_) => (
+                            ambiguous("tool deadline elapsed"),
+                            AttachmentCallOutcome::Ambiguous,
+                        ),
                     }
                 };
                 if let Some(call) = events.call.take() {
@@ -675,7 +826,11 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
                 .as_ref()
                 .and_then(AttachmentMetadata::attached_machine)
                 .map(|m| Cow::Borrowed(std::slice::from_ref(m))),
-            attachment_id: self.config.metadata.as_ref().map(|m| m.attachment_id().into()),
+            attachment_id: self
+                .config
+                .metadata
+                .as_ref()
+                .map(|m| m.attachment_id().into()),
         };
         if let Err(e) = send_frame(&mut self.socket, &catalog_frame, true).await {
             return ConnectionEnd::Failed(e);
@@ -685,7 +840,11 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
         match next_handshake_frame(&mut self.socket, self.commands).await {
             Ok(EndpointFrame::Ready {}) => {}
             Ok(f) => {
-                return reject(&mut self.socket, format!("expected ready after catalog, received {}", f.kind())).await;
+                return reject(
+                    &mut self.socket,
+                    format!("expected ready after catalog, received {}", f.kind()),
+                )
+                .await;
             }
             Err(ConnectionEnd::Rejected(r)) => return reject(&mut self.socket, r).await,
             Err(end) => return end,
@@ -709,7 +868,10 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
                 return ConnectionEnd::Failed(e);
             }
         }
-        let mut heartbeat = nanocode_platform::interval_at(nanocode_platform::now() + protocol::HEARTBEAT_INTERVAL, protocol::HEARTBEAT_INTERVAL);
+        let mut heartbeat = nanocode_platform::interval_at(
+            nanocode_platform::now() + protocol::HEARTBEAT_INTERVAL,
+            protocol::HEARTBEAT_INTERVAL,
+        );
         heartbeat.set_missed_tick_behavior(nanocode_platform::MissedTickBehavior::Delay);
         let mut pong_timeout = nanocode_platform::Sleep::after(PONG_TIMEOUT);
         let mut ping: Option<(Vec<u8>, Instant)> = None;
@@ -823,8 +985,12 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
         }
         let end = if drain != Drain::Attached {
             match end {
-                ConnectionEnd::Disconnected => ConnectionEnd::DetachFailed(transport_err("websocket disconnected while draining")),
-                ConnectionEnd::HeartbeatTimeout => ConnectionEnd::DetachFailed(transport_err(HEARTBEAT_TIMEOUT_REASON)),
+                ConnectionEnd::Disconnected => ConnectionEnd::DetachFailed(transport_err(
+                    "websocket disconnected while draining",
+                )),
+                ConnectionEnd::HeartbeatTimeout => {
+                    ConnectionEnd::DetachFailed(transport_err(HEARTBEAT_TIMEOUT_REASON))
+                }
                 ConnectionEnd::Failed(e) => ConnectionEnd::DetachFailed(e),
                 other => other,
             }
@@ -840,7 +1006,11 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
         }
         end
     }
-    async fn handle_frame(&mut self, frame: EndpointFrame, drain: &mut Drain) -> Option<ConnectionEnd> {
+    async fn handle_frame(
+        &mut self,
+        frame: EndpointFrame,
+        drain: &mut Drain,
+    ) -> Option<ConnectionEnd> {
         match frame {
             EndpointFrame::Call(AttachmentCall {
                 session_id,
@@ -855,7 +1025,9 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
             }) => {
                 let timing = CallClock::received();
                 if *drain == Drain::Acknowledged {
-                    return Some(ConnectionEnd::Rejected("call received after drain barrier".into()));
+                    return Some(ConnectionEnd::Rejected(
+                        "call received after drain barrier".into(),
+                    ));
                 }
                 let identity = CallIdentity {
                     session_id: session_id.clone().into(),
@@ -870,7 +1042,9 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
                 };
                 if let Some(retained) = self.journal.get(call_id.as_str()) {
                     if retained.identity != identity {
-                        return Some(ConnectionEnd::Rejected("call identity conflicts with retained command".into()));
+                        return Some(ConnectionEnd::Rejected(
+                            "call identity conflicts with retained command".into(),
+                        ));
                     }
                     let sent = match retained.receipt() {
                         Some(r) => send_retained(&mut self.socket, retained, r, true).await,
@@ -901,7 +1075,10 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
                     self.events,
                     call_id.clone().into(),
                     name.clone().into(),
-                    self.config.metadata.as_ref().map(AttachmentMetadata::attachment_id),
+                    self.config
+                        .metadata
+                        .as_ref()
+                        .map(AttachmentMetadata::attachment_id),
                 );
                 let tool_timeout = self.runtime.timeout_ms(&name).unwrap_or(0);
                 self.active.retain(|t| !t.is_finished());
@@ -924,12 +1101,24 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
                         Err(e) => return Some(ConnectionEnd::Failed(e)),
                     };
                     self.journal.insert(call_id.clone().into(), retained);
-                    if let Err(e) = send_retained(&mut self.socket, &self.journal[call_id.as_str()], &receipt, false).await {
+                    if let Err(e) = send_retained(
+                        &mut self.socket,
+                        &self.journal[call_id.as_str()],
+                        &receipt,
+                        false,
+                    )
+                    .await
+                    {
                         return Some(ConnectionEnd::Failed(e));
                     }
                     return None;
                 }
-                let task = self.spawn_call(identity.clone(), Arc::clone(&timing), tool_timeout, call_events);
+                let task = self.spawn_call(
+                    identity.clone(),
+                    Arc::clone(&timing),
+                    tool_timeout,
+                    call_events,
+                );
                 self.journal.insert(
                     call_id.into(),
                     RetainedCall {
@@ -944,9 +1133,13 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
                 turn_id,
                 hook_event_name,
             } => {
-                if nanocode_platform::timeout(Duration::from_secs(5), self.runtime.end_turn(&session_id, &turn_id, &hook_event_name))
-                    .await
-                    .is_err()
+                if nanocode_platform::timeout(
+                    Duration::from_secs(5),
+                    self.runtime
+                        .end_turn(&session_id, &turn_id, &hook_event_name),
+                )
+                .await
+                .is_err()
                 {
                     warn!(target: T, "turn cleanup timed out; not retried");
                 }
@@ -967,7 +1160,9 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
                         if call.timing.read(|c| c.result_queued.is_some()) {
                             return None;
                         }
-                        if let Err(e) = call.finish(&ambiguous("tool execution was cancelled after dispatch")) {
+                        if let Err(e) =
+                            call.finish(&ambiguous("tool execution was cancelled after dispatch"))
+                        {
                             return Some(ConnectionEnd::Failed(e));
                         }
                     }
@@ -981,7 +1176,11 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
             EndpointFrame::Ack { call_id } => {
                 let (pc, pr) = pending_counts(self.journal);
                 info!(target: T, stage = "attachment.result_ack_received", transport_call_id = call_id.as_str(), pending_calls = pc, pending_receipts = pr, "attachment receipt acknowledgement received");
-                if self.journal.get(call_id.as_str()).is_some_and(|c| c.receipt().is_some()) {
+                if self
+                    .journal
+                    .get(call_id.as_str())
+                    .is_some_and(|c| c.receipt().is_some())
+                {
                     self.journal.remove(call_id.as_str());
                 }
             }
@@ -1021,7 +1220,9 @@ impl<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin> Session<'_, S>
             }
             EndpointFrame::Draining {} => {
                 if *drain != Drain::Requested {
-                    return Some(ConnectionEnd::Rejected("unexpected draining acknowledgement".into()));
+                    return Some(ConnectionEnd::Rejected(
+                        "unexpected draining acknowledgement".into(),
+                    ));
                 }
                 let (pc, pr) = pending_counts(self.journal);
                 info!(target: T, stage = "attachment.draining", pending_calls = pc, pending_receipts = pr, "attachment drain barrier acknowledged");
@@ -1062,19 +1263,28 @@ async fn incoming_frame<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Un
         info!(target: T, stage = "attachment.socket.close_received", close_code = f.as_ref().map(|f| u16::from(f.code)), reason_code = "remote_close", "attachment close received");
     }
     match incoming {
-        Some(Ok(Message::Text(text))) => EndpointFrame::parse(&text).map(Some).map_err(|r| ConnectionEnd::Rejected(r.into())),
+        Some(Ok(Message::Text(text))) => EndpointFrame::parse(&text)
+            .map(Some)
+            .map_err(|r| ConnectionEnd::Rejected(r.into())),
         Some(Ok(Message::Ping(p))) => {
-            socket.send(Message::Pong(p)).await.map_err(|e| ConnectionEnd::Failed(transport_err(e)))?;
+            socket
+                .send(Message::Pong(p))
+                .await
+                .map_err(|e| ConnectionEnd::Failed(transport_err(e)))?;
             Ok(None)
         }
         Some(Ok(Message::Pong(_))) => Ok(None),
-        Some(Ok(Message::Close(Some(f)))) if f.code == CloseCode::Policy => Err(ConnectionEnd::Rejected(if f.reason.is_empty() {
-            "endpoint rejected the attachment".into()
-        } else {
-            f.reason.to_string().into()
-        })),
+        Some(Ok(Message::Close(Some(f)))) if f.code == CloseCode::Policy => {
+            Err(ConnectionEnd::Rejected(if f.reason.is_empty() {
+                "endpoint rejected the attachment".into()
+            } else {
+                f.reason.to_string().into()
+            }))
+        }
         Some(Ok(Message::Close(_))) | None => Err(ConnectionEnd::Disconnected),
-        Some(Ok(_)) => Err(ConnectionEnd::Rejected("endpoint sent a non-text frame".into())),
+        Some(Ok(_)) => Err(ConnectionEnd::Rejected(
+            "endpoint sent a non-text frame".into(),
+        )),
         Some(Err(e)) => Err(ConnectionEnd::Failed(transport_err(e))),
     }
 }
@@ -1086,10 +1296,15 @@ async fn reject<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin>(
     policy_close(socket, &reason).await;
     ConnectionEnd::Rejected(reason)
 }
-async fn policy_close<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin>(socket: &mut WebSocketStream<S>, reason: &str) {
+async fn policy_close<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    reason: &str,
+) {
     warn!(target: T, stage = "attachment.socket.close_sent", close_code = u16::from(CloseCode::Policy), reason_code = "protocol_rejected", "attachment close sent");
     let r = bounded(reason);
-    let r = r.get(..r.len().min(123)).unwrap_or("attachment protocol violation");
+    let r = r
+        .get(..r.len().min(123))
+        .unwrap_or("attachment protocol violation");
     let _ = socket
         .close(Some(CloseFrame {
             code: CloseCode::Policy,
@@ -1117,7 +1332,8 @@ async fn send_diagnostics<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + 
                 && c.diagnostics_sent & (1 << i) == 0
             {
                 c.diagnostics_sent |= 1 << i;
-                let elapsed_ms = ms(at.saturating_duration_since(c.received)).min(9_007_199_254_740_991.0);
+                let elapsed_ms =
+                    ms(at.saturating_duration_since(c.received)).min(9_007_199_254_740_991.0);
                 pending.push((stage, elapsed_ms, c.span.clone()));
             }
         }
@@ -1125,8 +1341,13 @@ async fn send_diagnostics<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + 
     });
     let count = phases.len();
     for (stage, elapsed_ms, span) in phases {
-        if matches!(stage, DiagnosticStage::Received | DiagnosticStage::ResultPrepared) {
-            span.in_scope(|| info!(target: T, stage = stage.name(), elapsed_ms, "attachment execution phase"));
+        if matches!(
+            stage,
+            DiagnosticStage::Received | DiagnosticStage::ResultPrepared
+        ) {
+            span.in_scope(
+                || info!(target: T, stage = stage.name(), elapsed_ms, "attachment execution phase"),
+            );
         }
         send_frame(
             socket,
@@ -1155,7 +1376,10 @@ async fn send_retained<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unp
     let cid = call.identity.call_id.as_ref();
     info!(target: T, stage = "attachment.result_send_started", transport_call_id = cid, replayed, elapsed_ms = ms(started.duration_since(received)), "attachment terminal transmission started");
     send_diagnostics(socket, cid, &call.timing, true).await?;
-    socket.feed(Message::Text(receipt.clone())).await.map_err(transport_err)?;
+    socket
+        .feed(Message::Text(receipt.clone()))
+        .await
+        .map_err(transport_err)?;
     let flush_started = Instant::now();
     info!(target: T, stage = "attachment.result_flush_started", transport_call_id = cid, replayed, feed_ms = ms(flush_started.duration_since(started)), elapsed_ms = ms(flush_started.duration_since(received)), "attachment terminal flush started");
     socket.flush().await.map_err(transport_err)?;
@@ -1168,7 +1392,11 @@ async fn send_retained<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unp
     );
     Ok(())
 }
-fn encode_result(call_id: &str, outcome: &Value, clock: &Arc<Atom<CallClock>>) -> Result<String, AttachmentError> {
+fn encode_result(
+    call_id: &str,
+    outcome: &Value,
+    clock: &Arc<Atom<CallClock>>,
+) -> Result<String, AttachmentError> {
     let started = Instant::now();
     let mut timing = clock.read(|c| c.snapshot(started));
     let mut text = serde_json::to_string(&RunnerFrame::Result {
@@ -1186,13 +1414,21 @@ fn encode_result(call_id: &str, outcome: &Value, clock: &Arc<Atom<CallClock>>) -
     text.push('}');
     Ok(text)
 }
-async fn send_frame<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin, F: serde::Serialize>(
+async fn send_frame<
+    S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin,
+    F: serde::Serialize,
+>(
     socket: &mut WebSocketStream<S>,
     frame: &F,
     flush: bool,
 ) -> Result<(), AttachmentError> {
     let msg = Message::Text(serde_json::to_string(frame).map_err(transport_err)?.into());
-    if flush { socket.send(msg).await } else { socket.feed(msg).await }.map_err(transport_err)
+    if flush {
+        socket.send(msg).await
+    } else {
+        socket.feed(msg).await
+    }
+    .map_err(transport_err)
 }
 fn unavailable(msg: &str) -> Value {
     json!({"status": "unavailable", "message": bounded(msg)})
@@ -1203,9 +1439,15 @@ fn ambiguous(msg: &str) -> Value {
 fn bounded_completed_failure(msg: &str, byte_budget: u64) -> (Value, AttachmentCallOutcome) {
     let out = json!({"output": bounded(msg), "success": false, "structured_result": null, "metadata": null, "process_trace": null});
     if serde_json::to_vec(&out).is_ok_and(|b| b.len() as u64 <= byte_budget) {
-        (json!({"status": "completed", "output": out}), AttachmentCallOutcome::Completed)
+        (
+            json!({"status": "completed", "output": out}),
+            AttachmentCallOutcome::Completed,
+        )
     } else {
-        (ambiguous("tool output exceeded byte budget"), AttachmentCallOutcome::Ambiguous)
+        (
+            ambiguous("tool output exceeded byte budget"),
+            AttachmentCallOutcome::Ambiguous,
+        )
     }
 }
 fn bounded(msg: &str) -> &str {
@@ -1239,20 +1481,32 @@ async fn accept_runner(
     listener: &TcpListener,
     authorization: &str,
     events: &mpsc::Sender<AttachmentEvent>,
-) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response<Option<Vec<u8>>>), nanocode_websocket::Error> {
+) -> Result<
+    (
+        WebSocketStream<MaybeTlsStream<TcpStream>>,
+        Response<Option<Vec<u8>>>,
+    ),
+    nanocode_websocket::Error,
+> {
     loop {
         let (stream, _) = listener.accept().await?;
         stream.set_nodelay(true)?;
         let auth = |req: &server::Request, mut res: server::Response| {
             let (bearer, protocol) = extract_bearer_auth(req.headers());
             let expected = authorization.strip_prefix("Bearer ");
-            if req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) == Some(authorization)
+            if req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                == Some(authorization)
                 || protocol.is_some() && protocol == expected
                 || bearer.is_some() && bearer == expected
             {
                 if protocol.is_some() {
-                    res.headers_mut()
-                        .insert(header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("bearer"));
+                    res.headers_mut().insert(
+                        header::SEC_WEBSOCKET_PROTOCOL,
+                        HeaderValue::from_static("bearer"),
+                    );
                 }
                 Ok(res)
             } else {

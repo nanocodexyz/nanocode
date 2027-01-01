@@ -22,11 +22,17 @@ const SECTIONS: [&str; 6] = [
 ];
 fn section(command: &str) -> &'static str {
     match command {
-        "/new" | "/clear" | "/reset" | "/resume" | "/sessions" | "/fork" | "/rename" | "/compact" | "/reload" | "/quit" | "/exit" => SECTIONS[0],
-        "/model" | "/harness" | "/thinking" | "/effort" | "/fast" | "/ultrafast" | "/default" | "/hands" => SECTIONS[1],
-        "/agents" | "/agent" | "/stop" | "/btw" | "/collapse" | "/split" | "/close" | "/zoom" => SECTIONS[2],
+        "/new" | "/clear" | "/reset" | "/resume" | "/sessions" | "/fork" | "/rename"
+        | "/compact" | "/reload" | "/quit" | "/exit" => SECTIONS[0],
+        "/model" | "/harness" | "/thinking" | "/effort" | "/fast" | "/ultrafast" | "/default"
+        | "/hands" => SECTIONS[1],
+        "/agents" | "/agent" | "/stop" | "/btw" | "/collapse" | "/split" | "/close" | "/zoom" => {
+            SECTIONS[2]
+        }
         "/login" | "/provider" | "/wallet" | "/pass" => SECTIONS[5],
-        "/image" | "/img" | "/images" | "/paste" | "/detach" | "/copy" | "/skills" | "/mcp" => SECTIONS[4],
+        "/image" | "/img" | "/images" | "/paste" | "/detach" | "/copy" | "/skills" | "/mcp" => {
+            SECTIONS[4]
+        }
         _ => SECTIONS[3],
     }
 }
@@ -52,15 +58,30 @@ pub enum Field {
 }
 impl Field {
     const INFO: [(Self, &'static str, &'static str); 6] = [
-        (Self::Model, "model", "the harness, model, thinking level and speed tier"),
-        (Self::Context, "context", "input tokens of the latest model call"),
-        (Self::Tokens, "tokens", "input, output and cached tokens this session"),
+        (
+            Self::Model,
+            "model",
+            "the harness, model, thinking level and speed tier",
+        ),
+        (
+            Self::Context,
+            "context",
+            "input tokens of the latest model call",
+        ),
+        (
+            Self::Tokens,
+            "tokens",
+            "input, output and cached tokens this session",
+        ),
         (Self::Cost, "cost", "what this session's turns cost"),
         (Self::Session, "session", "the end of the session id"),
         (Self::Workspace, "workspace", "the workspace path"),
     ];
     fn name(self) -> &'static str {
-        Self::INFO.iter().find(|(f, _, _)| *f == self).map_or("", |(_, n, _)| n)
+        Self::INFO
+            .iter()
+            .find(|(f, _, _)| *f == self)
+            .map_or("", |(_, n, _)| n)
     }
 }
 #[derive(Clone, serde::Deserialize)]
@@ -104,9 +125,12 @@ pub struct Style {
 }
 pub async fn style(home: &Path) -> Result<Style> {
     let path = home.join("tui.json");
-    let (read, path) = nanocode_platform::spawn_blocking(move || (std::fs::read(&path), path)).await?;
+    let (read, path) =
+        nanocode_platform::spawn_blocking(move || (std::fs::read(&path), path)).await?;
     match read {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?),
+        Ok(bytes) => {
+            Ok(serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Style::default()),
         Err(error) => Err(format!("{}: {error}", path.display()).into()),
     }
@@ -138,7 +162,11 @@ pub async fn last_session(host: &crate::host::Host) -> LastSession {
         return LastSession::NotChecked;
     };
     let latest = match store
-        .brief_page(Some(host.config.workspace.as_path()), 1, crate::sessions::user_facing)
+        .brief_page(
+            Some(host.config.workspace.as_path()),
+            1,
+            crate::sessions::user_facing,
+        )
         .await
     {
         Ok(page) => page.into_iter().next(),
@@ -148,7 +176,13 @@ pub async fn last_session(host: &crate::host::Host) -> LastSession {
         return LastSession::Settled;
     };
     match store.turns(&latest.session_id).await {
-        Ok(turns) if turns.iter().any(|t| t.status == nanocode::durability::TurnStatus::Pending) => LastSession::Interrupted,
+        Ok(turns)
+            if turns
+                .iter()
+                .any(|t| t.status == nanocode::durability::TurnStatus::Pending) =>
+        {
+            LastSession::Interrupted
+        }
         Ok(_) => LastSession::Settled,
         Err(error) => LastSession::Unreadable(error.to_string()),
     }
@@ -166,15 +200,23 @@ impl App {
         match last {
             LastSession::Interrupted => self.trace(INTERRUPTED_TURN),
             LastSession::Unreadable(error) => {
-                self.notice(NoticeLevel::Warning, format!("could not read the last session's turns: {error}"));
+                self.notice(
+                    NoticeLevel::Warning,
+                    format!("could not read the last session's turns: {error}"),
+                );
             }
             LastSession::NotChecked | LastSession::Settled => {}
         }
     }
     pub(crate) fn open_help(&mut self) {
         let extra = self.host.config.clients.panel_command();
-        let listed: Vec<_> = COMMANDS.iter().copied().chain(extra.map(|(cmd, about)| (cmd, "", about))).collect();
-        let mut items = vec![PickerItem::choice("keyboard shortcuts").detail("F1 · every key binding")];
+        let listed: Vec<_> = COMMANDS
+            .iter()
+            .copied()
+            .chain(extra.map(|(cmd, about)| (cmd, "", about)))
+            .collect();
+        let mut items =
+            vec![PickerItem::choice("keyboard shortcuts").detail("F1 · every key binding")];
         let mut entries = vec![Some(HelpEntry::Keys)];
         for name in SECTIONS {
             items.push(PickerItem::header(name));
@@ -189,9 +231,9 @@ impl App {
                 entries.push(Some(HelpEntry::Command(command, usage.is_empty())));
             }
         }
-        let picker = Picker::new("Help", items)
-            .filterable()
-            .footer("type to filter commands, descriptions and sections · enter run or fill in · esc close");
+        let picker = Picker::new("Help", items).filterable().footer(
+            "type to filter commands, descriptions and sections · enter run or fill in · esc close",
+        );
         self.overlay = Some(Overlay::Picker(PickerPurpose::Help(entries), picker));
     }
     pub(crate) fn help_picked(&mut self, entry: &HelpEntry) {
@@ -202,7 +244,10 @@ impl App {
         }
     }
     pub(crate) fn open_login(&mut self) {
-        let items = PROVIDERS.iter().map(|(n, a)| PickerItem::choice(*n).detail(*a)).collect();
+        let items = PROVIDERS
+            .iter()
+            .map(|(n, a)| PickerItem::choice(*n).detail(*a))
+            .collect();
         self.overlay = Some(Overlay::Picker(
             PickerPurpose::Login,
             Picker::new("Sign in", items).footer("enter signs in · esc cancel"),
@@ -217,9 +262,17 @@ impl App {
         let path = self.home.join(crate::MCP_CONFIG_FILE);
         let names: Vec<_> = self.host.config.clients.mcp_server_names().collect();
         let report = if names.is_empty() {
-            format!("no MCP servers; add them under mcpServers in {} and restart", path.display())
+            format!(
+                "no MCP servers; add them under mcpServers in {} and restart",
+                path.display()
+            )
         } else {
-            format!("{} MCP server(s) from {}: {}", names.len(), path.display(), names.join(", "))
+            format!(
+                "{} MCP server(s) from {}: {}",
+                names.len(),
+                path.display(),
+                names.join(", ")
+            )
         };
         self.notice(NoticeLevel::Info, report);
     }
@@ -232,7 +285,10 @@ impl App {
         self.interrupt_shells();
         self.new_session();
         if shells > 0 {
-            self.notice(NoticeLevel::Info, format!("stopped {shells} shell command(s)"));
+            self.notice(
+                NoticeLevel::Info,
+                format!("stopped {shells} shell command(s)"),
+            );
         }
     }
     pub(crate) fn attach_image(&mut self, argument: &str) {
@@ -262,7 +318,12 @@ impl App {
                 self.flash("no pending images; /image <path> or /paste attaches one");
             }
             "" => {
-                let listed = self.attachments.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+                let listed = self
+                    .attachments
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 self.notice(
                     NoticeLevel::Info,
                     format!(
@@ -282,7 +343,11 @@ impl App {
         if !cap.service_tiers().any(|offered| offered == tier) {
             self.notice(
                 NoticeLevel::Error,
-                format!("{} does not offer the {} tier", self.route.label(&self.model), tier.as_str()),
+                format!(
+                    "{} does not offer the {} tier",
+                    self.route.label(&self.model),
+                    tier.as_str()
+                ),
             );
             return;
         }
@@ -294,7 +359,11 @@ impl App {
             "off" => self.switch_tier(nanocode::ServiceTier::Standard),
             "" | "status" => {
                 let on = self.tier == nanocode::ServiceTier::Ultrafast;
-                self.trace(format!("ultrafast is {} · tier {}", if on { "on" } else { "off" }, self.tier.as_str()));
+                self.trace(format!(
+                    "ultrafast is {} · tier {}",
+                    if on { "on" } else { "off" },
+                    self.tier.as_str()
+                ));
             }
             other => self.notice(
                 NoticeLevel::Error,
@@ -304,8 +373,14 @@ impl App {
     }
     pub(crate) fn status_report(&mut self) {
         let session = self.session_id().unwrap_or_else(|| "not started".into());
-        let store = if self.host.config.store.is_some() { "durable" } else { "ephemeral" };
-        let title = self.title().map_or_else(String::new, |t| format!("title {t}\n"));
+        let store = if self.host.config.store.is_some() {
+            "durable"
+        } else {
+            "ephemeral"
+        };
+        let title = self
+            .title()
+            .map_or_else(String::new, |t| format!("title {t}\n"));
         let route = self
             .host
             .config
@@ -326,7 +401,10 @@ impl App {
         );
     }
     pub(crate) fn version(&mut self) {
-        self.notice(NoticeLevel::Info, format!("nanocode {}", env!("CARGO_PKG_VERSION")));
+        self.notice(
+            NoticeLevel::Info,
+            format!("nanocode {}", env!("CARGO_PKG_VERSION")),
+        );
     }
     pub(crate) fn vim_command(&mut self, argument: &str) {
         let wanted = match parse_toggle("/vim", argument) {
@@ -358,9 +436,13 @@ impl App {
             let items = Field::INFO
                 .iter()
                 .map(|&(field, name, about)| {
-                    PickerItem::choice(name)
-                        .detail(about)
-                        .badge(if self.slash.statusline.shown(field) { "on" } else { "off" })
+                    PickerItem::choice(name).detail(about).badge(
+                        if self.slash.statusline.shown(field) {
+                            "on"
+                        } else {
+                            "off"
+                        },
+                    )
                 })
                 .collect();
             self.overlay = Some(Overlay::Picker(
@@ -418,7 +500,9 @@ impl App {
                 terminal.set_notifications(next);
                 self.flash(match next {
                     Notifications::Off => "sound off: no bell or notification when a turn ends",
-                    Notifications::Bell => "sound on: the bell rings when a turn ends while you are away",
+                    Notifications::Bell => {
+                        "sound on: the bell rings when a turn ends while you are away"
+                    }
                     _ => "sound on: a notification or bell when a turn ends while you are away",
                 });
             }

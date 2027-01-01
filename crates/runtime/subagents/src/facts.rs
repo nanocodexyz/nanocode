@@ -5,8 +5,8 @@ use std::{
 
 use nanocode_agent_core::usage::{AgentUsage, UsdAmount, usd_number};
 use nanocode_durability_core::{
-    AgentMessageInput, Append, Decision, Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker, Outcome, Replay, StoreError, StoreFuture,
-    StoredFact, TurnStatus, Value,
+    AgentMessageInput, Append, Decision, Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker,
+    Outcome, Replay, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -153,11 +153,15 @@ pub struct Tree {
 
 impl Tree {
     pub fn is_delivered(&self, from: &str, call: &str) -> bool {
-        self.delivered.iter().any(|(_, sender, id)| sender == from && id == call)
+        self.delivered
+            .iter()
+            .any(|(_, sender, id)| sender == from && id == call)
     }
 
     pub fn undelivered(&self) -> impl Iterator<Item = &Sent> {
-        self.sends.iter().filter(|s| s.acknowledged && !self.is_delivered(&s.parent, &s.call))
+        self.sends
+            .iter()
+            .filter(|s| s.acknowledged && !self.is_delivered(&s.parent, &s.call))
     }
 }
 
@@ -240,11 +244,17 @@ pub(crate) async fn record_settled(
     local: bool,
 ) -> Result<(), StoreError> {
     let turn = if status.is_some() {
-        format!("{REMOTE_CALLS}:settled:{revision}:{}", usage.completed_turns)
+        format!(
+            "{REMOTE_CALLS}:settled:{revision}:{}",
+            usage.completed_turns
+        )
     } else {
         format!("{REMOTE_CALLS}:settled:usage:{}", usage.completed_turns)
     };
-    let status = status.map(serde_json::to_value).transpose().map_err(|e| invalid("does not encode", e))?;
+    let status = status
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| invalid("does not encode", e))?;
     let record = raw(&SettledRecord {
         revision,
         status,
@@ -254,25 +264,52 @@ pub(crate) async fn record_settled(
     append_once(logs, child, &turn, record).await
 }
 
-pub(crate) async fn record_dispatched(logs: &dyn FactLogs, child: &str, request_id: &str) -> Result<(), StoreError> {
-    append_once(logs, child, &format!("{REMOTE_CALLS}:dispatched:{request_id}"), raw(&request_id)?).await
+pub(crate) async fn record_dispatched(
+    logs: &dyn FactLogs,
+    child: &str,
+    request_id: &str,
+) -> Result<(), StoreError> {
+    append_once(
+        logs,
+        child,
+        &format!("{REMOTE_CALLS}:dispatched:{request_id}"),
+        raw(&request_id)?,
+    )
+    .await
 }
 
-pub(crate) async fn record_dropped(logs: &dyn FactLogs, child: &str, id: u64) -> Result<(), StoreError> {
+pub(crate) async fn record_dropped(
+    logs: &dyn FactLogs,
+    child: &str,
+    id: u64,
+) -> Result<(), StoreError> {
     if child.is_empty() {
         return Ok(());
     }
-    append_once(logs, child, &format!("{REMOTE_CALLS}:dropped:{id}"), raw(&id)?).await
+    append_once(
+        logs,
+        child,
+        &format!("{REMOTE_CALLS}:dropped:{id}"),
+        raw(&id)?,
+    )
+    .await
 }
 
-async fn append_recorded(log: &dyn FactLog, turn: &str, value: Box<RawValue>) -> Result<(), StoreError> {
+async fn append_recorded(
+    log: &dyn FactLog,
+    turn: &str,
+    value: Box<RawValue>,
+) -> Result<(), StoreError> {
     let closed = raw(&())?;
     for attempt in 0..2 {
         let (replay, head) = log.replay_head("", 0).await?;
         if recorded(&replay, turn) {
             return Ok(());
         }
-        match log.append(head, recording(turn, value.clone(), closed.clone())?).await {
+        match log
+            .append(head, recording(turn, value.clone(), closed.clone())?)
+            .await
+        {
             Ok(_) => return Ok(()),
             Err(StoreError::NotCommitted(_)) if attempt == 0 => {}
             Err(error) => return Err(error),
@@ -281,7 +318,12 @@ async fn append_recorded(log: &dyn FactLog, turn: &str, value: Box<RawValue>) ->
     Ok(())
 }
 
-async fn append_once(logs: &dyn FactLogs, child: &str, turn: &str, value: Box<RawValue>) -> Result<(), StoreError> {
+async fn append_once(
+    logs: &dyn FactLogs,
+    child: &str,
+    turn: &str,
+    value: Box<RawValue>,
+) -> Result<(), StoreError> {
     let log = logs.scoped(&remote_calls_state(child), false);
     append_recorded(&*log, turn, value).await
 }
@@ -304,7 +346,12 @@ impl Ledger {
             .facts
             .iter()
             .filter_map(|(_, fact)| match fact {
-                Fact::Input(input) => input.turn.strip_prefix(SPAWNS)?.strip_prefix(':')?.parse::<u64>().ok(),
+                Fact::Input(input) => input
+                    .turn
+                    .strip_prefix(SPAWNS)?
+                    .strip_prefix(':')?
+                    .parse::<u64>()
+                    .ok(),
                 _ => None,
             })
             .max()
@@ -327,9 +374,15 @@ impl Ledger {
     }
 
     pub(crate) async fn record(&self, spawns: &[Spawn]) -> Result<(), StoreError> {
-        assert!(!spawns.is_empty(), "a spawn record names at least one child");
         assert!(
-            spawns.iter().enumerate().all(|(i, s)| s.call == self.call(i as u64)),
+            !spawns.is_empty(),
+            "a spawn record names at least one child"
+        );
+        assert!(
+            spawns
+                .iter()
+                .enumerate()
+                .all(|(i, s)| s.call == self.call(i as u64)),
             "a spawn record names its children by their place in it"
         );
         append_recorded(&*self.log, &format!("{SPAWNS}:{}", self.op), raw(&spawns)?).await
@@ -341,7 +394,11 @@ fn recorded(replay: &Replay, turn: &str) -> bool {
     facts.any(|(_, fact)| matches!(fact, Fact::Input(input) if input.turn == turn))
 }
 
-fn recording(turn: &str, value: Box<RawValue>, closed: Box<RawValue>) -> Result<Append, StoreError> {
+fn recording(
+    turn: &str,
+    value: Box<RawValue>,
+    closed: Box<RawValue>,
+) -> Result<Append, StoreError> {
     let input = stored(prompted(turn, value)?);
     let turn = turn.to_owned();
     Ok(Box::new(move |unseen, sink| {
@@ -369,7 +426,12 @@ fn raw<T: Serialize>(value: &T) -> Result<Box<RawValue>, StoreError> {
     serde_json::value::to_raw_value(value).map_err(|error| invalid("does not encode", error))
 }
 
-fn make_input(turn: &str, kind: InputKind, value: Box<RawValue>, metadata: Box<RawValue>) -> Input<Box<RawValue>> {
+fn make_input(
+    turn: &str,
+    kind: InputKind,
+    value: Box<RawValue>,
+    metadata: Box<RawValue>,
+) -> Input<Box<RawValue>> {
     Input {
         turn: turn.to_owned(),
         kind,
@@ -382,7 +444,11 @@ fn make_input(turn: &str, kind: InputKind, value: Box<RawValue>, metadata: Box<R
     }
 }
 
-pub fn started(of: &ChildOf, turn: &str, prompt: Box<RawValue>) -> Result<Input<Box<RawValue>>, StoreError> {
+pub fn started(
+    of: &ChildOf,
+    turn: &str,
+    prompt: Box<RawValue>,
+) -> Result<Input<Box<RawValue>>, StoreError> {
     Ok(make_input(turn, InputKind::Prompt, prompt, raw(of)?))
 }
 
@@ -439,11 +505,15 @@ pub fn stored(input: Input<Box<RawValue>>) -> StoredFact {
 
 pub async fn append(log: &dyn FactLog, after: u64, fact: StoredFact) -> Result<u64, StoreError> {
     let retried = fact.clone();
-    match log.append(after, Box::new(move |_, sink| sink.append(fact))).await {
+    match log
+        .append(after, Box::new(move |_, sink| sink.append(fact)))
+        .await
+    {
         Ok(seq) => Ok(seq),
         Err(StoreError::NotCommitted(_)) => {
             let (_, head) = log.replay_head("", 0).await?;
-            log.append(head, Box::new(move |_, sink| sink.append(retried))).await
+            log.append(head, Box::new(move |_, sink| sink.append(retried)))
+                .await
         }
         Err(error) => Err(error),
     }
@@ -489,8 +559,16 @@ struct Session {
 }
 
 impl Session {
-    fn read(replay: &Replay, calls: &dyn Calls, state: &str, tree: &mut Tree) -> Result<Self, StoreError> {
-        let mut values = Values { replay, blobs: Vec::new() };
+    fn read(
+        replay: &Replay,
+        calls: &dyn Calls,
+        state: &str,
+        tree: &mut Tree,
+    ) -> Result<Self, StoreError> {
+        let mut values = Values {
+            replay,
+            blobs: Vec::new(),
+        };
         let mut session = Self::default();
         for (_, fact) in &replay.facts {
             session.apply_fact(fact, &mut values, calls, state, tree)?;
@@ -499,7 +577,9 @@ impl Session {
     }
 
     fn answers(&self, call: &str) -> bool {
-        self.sends.iter().any(|(id, _)| id == call) || self.spawns.iter().any(|(id, _)| id == call) || self.submits.iter().any(|(id, _)| id == call)
+        self.sends.iter().any(|(id, _)| id == call)
+            || self.spawns.iter().any(|(id, _)| id == call)
+            || self.submits.iter().any(|(id, _)| id == call)
     }
 
     fn called(&mut self, id: String, tool: &str, input: Vec<u8>) {
@@ -511,11 +591,18 @@ impl Session {
         }
     }
 
-    fn answered(&mut self, call: &str, bytes: &[u8], revision: u64, messages: &mut u64) -> Result<(), StoreError> {
+    fn answered(
+        &mut self,
+        call: &str,
+        bytes: &[u8],
+        revision: u64,
+        messages: &mut u64,
+    ) -> Result<(), StoreError> {
         if self.sends.iter().any(|(id, _)| id == call) {
             if let Ok(posted) = serde_json::from_slice::<Posted>(bytes) {
                 *messages = (*messages).max(posted.message_id.value());
-                self.sent.insert(call.to_owned(), (Some(posted.message_id), posted.thread_id));
+                self.sent
+                    .insert(call.to_owned(), (Some(posted.message_id), posted.thread_id));
             } else if mutated(Mutation::FactsRefusedSendReplayed) {
                 self.sent.insert(call.to_owned(), (None, None));
             }
@@ -528,11 +615,11 @@ impl Session {
             && !mutated(Mutation::FactsSettledUnsubmitted)
             && let Some((_, input)) = self.submits.iter().find(|(id, _)| id == call)
         {
-            let submitted: Submitted = serde_json::from_slice(input).map_err(|e| invalid("holds a submit_result it cannot read", e))?;
+            let submitted: Submitted = serde_json::from_slice(input)
+                .map_err(|e| invalid("holds a submit_result it cannot read", e))?;
             self.output = match (receipt.decoded_json_text, submitted.output) {
-                (true, serde_json::Value::String(text)) => {
-                    serde_json::from_str(&text).map_err(|e| invalid("holds a decoded result it cannot read", e))?
-                }
+                (true, serde_json::Value::String(text)) => serde_json::from_str(&text)
+                    .map_err(|e| invalid("holds a decoded result it cannot read", e))?,
                 (_, output) => output,
             };
             self.submitted = Some(revision);
@@ -551,24 +638,40 @@ impl Session {
         match fact {
             Fact::Marker(Marker::Blob { digest, .. }) => values.blobs.push(*digest),
             Fact::Input(input) => {
-                if !matches!(input.kind, InputKind::Harness) && self.inputs.iter().all(|(turn, _)| *turn != input.turn) {
-                    self.inputs
-                        .push((input.turn.clone(), values.get(&input.value)?.get().as_bytes().to_vec()));
+                if !matches!(input.kind, InputKind::Harness)
+                    && self.inputs.iter().all(|(turn, _)| *turn != input.turn)
+                {
+                    self.inputs.push((
+                        input.turn.clone(),
+                        values.get(&input.value)?.get().as_bytes().to_vec(),
+                    ));
                 }
                 self.turns.insert(input.turn.clone());
                 match &input.kind {
                     InputKind::Prompt if self.child.is_none() => {
-                        self.child = serde_json::from_str::<ChildOf>(values.get(&input.metadata)?.get()).ok();
+                        self.child =
+                            serde_json::from_str::<ChildOf>(values.get(&input.metadata)?.get())
+                                .ok();
                     }
                     InputKind::AgentMessage(message) => {
-                        if let AgentMessageInput { from, message_id: Some(id) } = &**message {
-                            let sends = serde_json::from_str::<Sends>(values.get(&input.metadata)?.get()).map_or_else(
-                                |_| vec![(from.clone(), id.clone())],
-                                |sends| {
-                                    tree.messages = sends.ids.iter().copied().fold(tree.messages, u64::max);
-                                    sends.sends
-                                },
-                            );
+                        if let AgentMessageInput {
+                            from,
+                            message_id: Some(id),
+                        } = &**message
+                        {
+                            let sends =
+                                serde_json::from_str::<Sends>(values.get(&input.metadata)?.get())
+                                    .map_or_else(
+                                        |_| vec![(from.clone(), id.clone())],
+                                        |sends| {
+                                            tree.messages = sends
+                                                .ids
+                                                .iter()
+                                                .copied()
+                                                .fold(tree.messages, u64::max);
+                                            sends.sends
+                                        },
+                                    );
                             for (from, call) in sends {
                                 tree.delivered.insert((state.to_owned(), from, call));
                             }
@@ -578,7 +681,9 @@ impl Session {
                 }
             }
             Fact::Decision(Decision::Backend(body)) => {
-                if calls.compaction_for(state, body) && !mutated(Mutation::FactsCompactionReadAsModelOut) {
+                if calls.compaction_for(state, body)
+                    && !mutated(Mutation::FactsCompactionReadAsModelOut)
+                {
                     self.compacting = true;
                 }
             }
@@ -621,7 +726,13 @@ async fn probe_holds(probe: Option<&dyn Probe>, state: &str) -> Result<bool, Sto
     }
 }
 
-async fn session_of(logs: &dyn FactLogs, calls: &dyn Calls, probe: Option<&dyn Probe>, state: &str, tree: &mut Tree) -> Result<Session, StoreError> {
+async fn session_of(
+    logs: &dyn FactLogs,
+    calls: &dyn Calls,
+    probe: Option<&dyn Probe>,
+    state: &str,
+    tree: &mut Tree,
+) -> Result<Session, StoreError> {
     let mut session = if probe_holds(probe, state).await? {
         let replay = logs.scoped(state, false).replay().await?;
         Session::read(&replay, calls, state, tree)?
@@ -638,7 +749,12 @@ async fn session_of(logs: &dyn FactLogs, calls: &dyn Calls, probe: Option<&dyn P
     Ok(session)
 }
 
-fn merge_remote(state: &str, session: &mut Session, recorded: &Session, tree: &mut Tree) -> Result<(), StoreError> {
+fn merge_remote(
+    state: &str,
+    session: &mut Session,
+    recorded: &Session,
+    tree: &mut Tree,
+) -> Result<(), StoreError> {
     let mut answers = Vec::new();
     let mut has_remote_facts = false;
     let settled_prefix = format!("{REMOTE_CALLS}:settled:");
@@ -649,8 +765,14 @@ fn merge_remote(state: &str, session: &mut Session, recorded: &Session, tree: &m
             continue;
         }
         has_remote_facts |= !turn.starts_with(&settled_prefix);
-        if let Some(id) = turn.strip_prefix(&dropped_prefix).and_then(|id| id.parse::<u64>().ok()) {
-            tree.dispatched.entry(state.to_owned()).or_default().insert(id);
+        if let Some(id) = turn
+            .strip_prefix(&dropped_prefix)
+            .and_then(|id| id.parse::<u64>().ok())
+        {
+            tree.dispatched
+                .entry(state.to_owned())
+                .or_default()
+                .insert(id);
         } else if let Some(request_id) = turn.strip_prefix(&dispatched_prefix) {
             if !request_id.starts_with("subagent-steer:") {
                 session.turns.insert(request_id.to_owned());
@@ -662,18 +784,26 @@ fn merge_remote(state: &str, session: &mut Session, recorded: &Session, tree: &m
                 .or_default()
                 .extend(ids.iter().map(|id| id.value()));
         } else if turn.starts_with(&settled_prefix) {
-            let settled: SettledRecord = serde_json::from_slice(value).map_err(|e| invalid("holds a settled status it cannot read", e))?;
-            if !mutated(Mutation::FactsUsageDropped) && settled.usage.completed_turns >= session.usage.completed_turns {
+            let settled: SettledRecord = serde_json::from_slice(value)
+                .map_err(|e| invalid("holds a settled status it cannot read", e))?;
+            if !mutated(Mutation::FactsUsageDropped)
+                && settled.usage.completed_turns >= session.usage.completed_turns
+            {
                 session.usage = settled.usage;
             }
             if let Some(status) = settled.status {
                 has_remote_facts |= !settled.local;
-                if session.settled.as_ref().is_none_or(|(rev, _)| *rev <= settled.revision) {
+                if session
+                    .settled
+                    .as_ref()
+                    .is_none_or(|(rev, _)| *rev <= settled.revision)
+                {
                     session.settled = Some((settled.revision, status));
                 }
             }
         } else {
-            let call: RemoteCall = serde_json::from_slice(value).map_err(|e| invalid("holds a remote call it cannot read", e))?;
+            let call: RemoteCall = serde_json::from_slice(value)
+                .map_err(|e| invalid("holds a remote call it cannot read", e))?;
             match (call.input, call.output) {
                 (Some(input), None) if !session.answers(&call.id) => {
                     session.called(call.id, &call.tool, input.get().as_bytes().to_vec());
@@ -693,7 +823,13 @@ fn merge_remote(state: &str, session: &mut Session, recorded: &Session, tree: &m
     Ok(())
 }
 
-pub async fn rebuild(logs: &dyn FactLogs, calls: &dyn Calls, probe: Option<&dyn Probe>, root: &str, cuts: bool) -> Result<Tree, StoreError> {
+pub async fn rebuild(
+    logs: &dyn FactLogs,
+    calls: &dyn Calls,
+    probe: Option<&dyn Probe>,
+    root: &str,
+    cuts: bool,
+) -> Result<Tree, StoreError> {
     Ok(rebuild_for(logs, calls, probe, root, cuts, None).await?.0)
 }
 
@@ -736,7 +872,9 @@ pub(crate) async fn rebuild_for(
             }
             let state = child_state(&parent, &call);
             if let (Some(moved), Some(id)) = (moved, reported)
-                && !moved.get(&id).is_some_and(|s| s == &state || mutated(Mutation::FactsReopenByNumber))
+                && !moved
+                    .get(&id)
+                    .is_some_and(|s| s == &state || mutated(Mutation::FactsReopenByNumber))
             {
                 continue;
             }
@@ -753,10 +891,14 @@ pub(crate) async fn rebuild_for(
                 }
             }
             let dispatched = cuts && child.dispatched.contains(&task);
-            let started = child.child.is_some() || (dispatched && !mutated(Mutation::FactsCutRerun));
+            let started =
+                child.child.is_some() || (dispatched && !mutated(Mutation::FactsCutRerun));
             let of = match (child.child, reported) {
                 (Some(of), Some(id)) if of.agent_id != id || of.parent != parent => {
-                    return Err(invalid("names a child that is not the one its parent spawned", &state));
+                    return Err(invalid(
+                        "names a child that is not the one its parent spawned",
+                        &state,
+                    ));
                 }
                 (Some(of), _) => of,
                 (None, Some(agent_id)) => ChildOf {
@@ -772,9 +914,23 @@ pub(crate) async fn rebuild_for(
                 continue;
             }
             parents.push(state.clone());
-            let open = child.inputs.iter().rev().find(|(turn, _)| !child.closed.contains(turn)).cloned();
-            let cut = dispatched && (child.settled.is_none() || open.as_ref().is_some_and(|(turn, _)| child.dispatched.contains(turn)));
-            let assign = dispatched && child.submitted.is_none() && child.dispatched.iter().all(|turn| !child.closed.contains(turn));
+            let open = child
+                .inputs
+                .iter()
+                .rev()
+                .find(|(turn, _)| !child.closed.contains(turn))
+                .cloned();
+            let cut = dispatched
+                && (child.settled.is_none()
+                    || open
+                        .as_ref()
+                        .is_some_and(|(turn, _)| child.dispatched.contains(turn)));
+            let assign = dispatched
+                && child.submitted.is_none()
+                && child
+                    .dispatched
+                    .iter()
+                    .all(|turn| !child.closed.contains(turn));
             if !child.usage.is_empty() {
                 usage.insert(state.clone(), child.usage);
             }
@@ -807,8 +963,12 @@ fn taken(tree: &mut Tree) {
         .iter()
         .filter_map(|sent| {
             let id = sent.id?;
-            let agent = serde_json::from_slice::<serde_json::Value>(&sent.input).ok()?["agent_id"].as_u64()?;
-            let child = tree.children.iter().find(|c| c.of.agent_id.get() == agent)?;
+            let agent = serde_json::from_slice::<serde_json::Value>(&sent.input).ok()?["agent_id"]
+                .as_u64()?;
+            let child = tree
+                .children
+                .iter()
+                .find(|c| c.of.agent_id.get() == agent)?;
             tree.dispatched
                 .get(&child.state)?
                 .contains(&id.value())
@@ -836,9 +996,11 @@ async fn spawned(
         if !session.closed.contains(turn) {
             continue;
         }
-        let recorded: Vec<Spawn> = serde_json::from_slice(value).map_err(|e| invalid("holds a spawn record it cannot read", e))?;
+        let recorded: Vec<Spawn> = serde_json::from_slice(value)
+            .map_err(|e| invalid("holds a spawn record it cannot read", e))?;
         for spawn in recorded {
-            let input = serde_json::to_vec(&spawn).map_err(|e| invalid("does not encode a spawn record", e))?;
+            let input = serde_json::to_vec(&spawn)
+                .map_err(|e| invalid("does not encode a spawn record", e))?;
             spawned.push((
                 spawn.call,
                 input,
@@ -859,7 +1021,9 @@ pub fn recovered(tree: &Tree, parent: &str, tool: &str, call: &str) -> Option<Re
                 .iter()
                 .find(|c| c.started && c.of.parent == parent && c.of.call == call)
                 .filter(|_| !mutated(Mutation::FactsSpawnUnprobed))
-                .map_or(Recovered::NotDispatched, |c| Recovered::Started(c.of.agent_id)),
+                .map_or(Recovered::NotDispatched, |c| {
+                    Recovered::Started(c.of.agent_id)
+                }),
         ),
         SEND => Some(if tree.is_delivered(parent, call) {
             Recovered::Delivered

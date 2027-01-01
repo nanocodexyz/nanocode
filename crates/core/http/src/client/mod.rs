@@ -22,8 +22,8 @@ use crate::{
     types::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
         header::{
-            ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Entry, HOST, LOCATION, PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING,
-            USER_AGENT,
+            ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Entry, HOST, LOCATION,
+            PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, USER_AGENT,
         },
         impl_simple_error,
     },
@@ -184,7 +184,10 @@ impl Error {
     pub fn is_timeout(&self) -> bool {
         let mut source = self.source();
         while let Some(e) = source {
-            if e.is::<TimedOut>() || e.downcast_ref::<io::Error>().is_some_and(|io| io.kind() == io::ErrorKind::TimedOut) {
+            if e.is::<TimedOut>()
+                || e.downcast_ref::<io::Error>()
+                    .is_some_and(|io| io.kind() == io::ErrorKind::TimedOut)
+            {
                 return true;
             }
             source = e.source();
@@ -241,7 +244,10 @@ impl fmt::Display for Error {
 
 impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.inner.source.as_deref().map(|s| s as &(dyn StdError + 'static))
+        self.inner
+            .source
+            .as_deref()
+            .map(|s| s as &(dyn StdError + 'static))
     }
 }
 
@@ -322,7 +328,10 @@ fn is_open(connection: &mut Connection) -> bool {
     )
 }
 
-async fn timeout_at<F: Future>(deadline: Instant, future: F) -> std::result::Result<F::Output, nanocode_platform::Elapsed> {
+async fn timeout_at<F: Future>(
+    deadline: Instant,
+    future: F,
+) -> std::result::Result<F::Output, nanocode_platform::Elapsed> {
     timeout(deadline.saturating_duration_since(now()), future).await
 }
 
@@ -430,8 +439,11 @@ impl ClientBuilder {
                 }
             };
             if order.iter().any(|(existing, _)| *existing == parsed) {
-                self.error
-                    .get_or_insert_with(|| Error::builder(connect::invalid_input(format!("duplicate HTTP/1 header name {name:?}"))));
+                self.error.get_or_insert_with(|| {
+                    Error::builder(connect::invalid_input(format!(
+                        "duplicate HTTP/1 header name {name:?}"
+                    )))
+                });
                 return self;
             }
             order.push((parsed, name.to_owned()));
@@ -541,7 +553,9 @@ impl ClientBuilder {
     }
 
     pub fn resolve_to_addrs(mut self, domain: &str, addresses: &[SocketAddr]) -> Self {
-        self.config.resolved.push((domain.to_ascii_lowercase(), addresses.to_vec()));
+        self.config
+            .resolved
+            .push((domain.to_ascii_lowercase(), addresses.to_vec()));
         self
     }
 }
@@ -573,7 +587,9 @@ struct Outgoing {
 impl Client {
     #[must_use]
     pub fn new() -> Self {
-        ClientBuilder::new().build().expect("the default HTTP client builds")
+        ClientBuilder::new()
+            .build()
+            .expect("the default HTTP client builds")
     }
 
     pub fn builder() -> ClientBuilder {
@@ -605,7 +621,10 @@ impl Client {
     }
 
     pub fn request<U: IntoUrl>(&self, method: Method, url: U) -> RequestBuilder {
-        RequestBuilder::new(self.clone(), url.into_url().map(|u| Request::new(method, u)))
+        RequestBuilder::new(
+            self.clone(),
+            url.into_url().map(|u| Request::new(method, u)),
+        )
     }
 
     pub fn execute(&self, request: Request) -> Pending {
@@ -613,7 +632,10 @@ impl Client {
         Box::pin(async move { client.run(request).await })
     }
 
-    pub fn preconnect<U: IntoUrl>(&self, url: U) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+    pub fn preconnect<U: IntoUrl>(
+        &self,
+        url: U,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
         let client = self.clone();
         let url = url.into_url();
         Box::pin(async move {
@@ -634,8 +656,13 @@ impl Client {
             "http" if !cfg.https_only => false,
             _ => return Err(Error::builder(BadScheme)),
         };
-        let host = url.host_str().ok_or_else(|| Error::builder("URL has no host"))?.to_owned();
-        let port = url.port_or_known_default().ok_or_else(|| Error::builder("URL has no port"))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| Error::builder("URL has no host"))?
+            .to_owned();
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| Error::builder("URL has no port"))?;
         let proxy = if cfg.proxies {
             Proxy::from_env(&host, port, secure).map_err(Error::builder)?
         } else {
@@ -690,7 +717,9 @@ impl Client {
             }
             let status = response.status();
             let next = match status {
-                StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND if outgoing.method == Method::POST => {
+                StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND
+                    if outgoing.method == Method::POST =>
+                {
                     outgoing.method = Method::GET;
                     drop_payload_headers(&mut outgoing.headers);
                     Some(Body::empty())
@@ -702,7 +731,10 @@ impl Client {
                     drop_payload_headers(&mut outgoing.headers);
                     Some(Body::empty())
                 }
-                StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => replay,
+                StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT => replay,
                 _ => return Ok(response),
             };
             let Some(next) = next else {
@@ -744,11 +776,19 @@ impl Client {
         }
     }
 
-    async fn send(&self, outgoing: &Outgoing, mut headers: HeaderMap, body: Body) -> Result<Response> {
+    async fn send(
+        &self,
+        outgoing: &Outgoing,
+        mut headers: HeaderMap,
+        body: Body,
+    ) -> Result<Response> {
         let cfg = &self.inner.config;
         let url = &outgoing.url;
         let (key, proxy) = self.destination(url)?;
-        let forwards = !key.secure && proxy.as_ref().is_some_and(|p| matches!(p.scheme, ProxyScheme::Http | ProxyScheme::Https));
+        let forwards = !key.secure
+            && proxy
+                .as_ref()
+                .is_some_and(|p| matches!(p.scheme, ProxyScheme::Http | ProxyScheme::Https));
         if forwards
             && let Some(auth) = proxy.as_ref().and_then(|p| p.auth.as_ref())
             && !headers.contains_key(PROXY_AUTHORIZATION)
@@ -757,7 +797,11 @@ impl Client {
             value.set_sensitive(true);
             headers.insert(PROXY_AUTHORIZATION, value);
         }
-        let target = if forwards { absolute_form(url, &key.host) } else { origin_form(url) };
+        let target = if forwards {
+            absolute_form(url, &key.host)
+        } else {
+            origin_form(url)
+        };
         if let Entry::Vacant(entry) = headers.entry(HOST) {
             let value = match url.port() {
                 Some(port) => format!("{}:{port}", key.host),
@@ -766,11 +810,18 @@ impl Client {
             entry.insert(HeaderValue::from_str(&value).map_err(Error::builder)?);
         }
         let mut body = Payload::new(body, &outgoing.method, &mut headers);
-        let head = wire::request_head_with_order(&outgoing.method, &target, &headers, &cfg.http1_header_order);
+        let head = wire::request_head_with_order(
+            &outgoing.method,
+            &target,
+            &headers,
+            &cfg.http1_header_order,
+        );
         let reusable = wire::keeps_alive(Version::HTTP_11, &headers);
         let idempotent = outgoing.method.is_idempotent();
         for attempt in 1..=ATTEMPTS_MAX {
-            let pooled = (attempt == 1).then(|| self.inner.pool.checkout(&key)).flatten();
+            let pooled = (attempt == 1)
+                .then(|| self.inner.pool.checkout(&key))
+                .flatten();
             let reused = pooled.is_some();
             let mut conn = match pooled {
                 Some(conn) => conn,
@@ -783,7 +834,10 @@ impl Client {
                 Err(e) if e.is_body() => return Err(e),
                 Err(e) => Some(e),
             };
-            let head = match (self.response_head(&mut conn, outgoing.deadline).await, written) {
+            let head = match (
+                self.response_head(&mut conn, outgoing.deadline).await,
+                written,
+            ) {
                 (Ok(head), _) => head,
                 (Err(_), Some(e)) => return Err(e),
                 (Err(WireError::Closed { partial: false }), None) if retry && idempotent => {
@@ -791,9 +845,14 @@ impl Client {
                 }
                 (Err(e), None) => return Err(Error::request(e)),
             };
-            let framing = wire::response_framing(&outgoing.method, head.status, &head.headers).map_err(Error::request)?;
-            let upgraded = head.status == StatusCode::SWITCHING_PROTOCOLS || (outgoing.method == Method::CONNECT && head.status.is_success());
-            let keep = reusable && !upgraded && framing != Framing::Close && wire::keeps_alive(head.version, &head.headers);
+            let framing = wire::response_framing(&outgoing.method, head.status, &head.headers)
+                .map_err(Error::request)?;
+            let upgraded = head.status == StatusCode::SWITCHING_PROTOCOLS
+                || (outgoing.method == Method::CONNECT && head.status.is_success());
+            let keep = reusable
+                && !upgraded
+                && framing != Framing::Close
+                && wire::keeps_alive(head.version, &head.headers);
             let incoming = Incoming {
                 reader: BodyReader::new(conn, framing),
                 reuse: keep.then(|| (Arc::clone(&self.inner.pool), key.clone())),
@@ -802,7 +861,13 @@ impl Client {
                 buffered: VecDeque::new(),
                 failed: None,
             };
-            return Ok(Response::incoming(head.status, head.version, head.headers, url.clone(), incoming));
+            return Ok(Response::incoming(
+                head.status,
+                head.version,
+                head.headers,
+                url.clone(),
+                incoming,
+            ));
         }
         unreachable!("the last attempt returns")
     }
@@ -816,34 +881,50 @@ impl Client {
             .map(|(_, addrs)| {
                 addrs
                     .iter()
-                    .map(|a| if a.port() == 0 { SocketAddr::new(a.ip(), key.port) } else { *a })
+                    .map(|a| {
+                        if a.port() == 0 {
+                            SocketAddr::new(a.ip(), key.port)
+                        } else {
+                            *a
+                        }
+                    })
                     .collect()
             })
             .unwrap_or_default();
         let ua = cfg.headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-        let connecting: Pin<Box<dyn Future<Output = io::Result<wire::Io>> + Send + '_>> = match &cfg.connector {
-            Some(connector) => connector.connect(&key.host, key.port, key.secure),
-            None => Box::pin(async move {
-                let roots = match &self.inner.roots {
-                    Some(roots) => Some(roots.configs().await?),
-                    None => None,
-                };
-                let target = connect::Handshake {
-                    alpn: Alpn::Http1,
-                    roots: roots.as_deref(),
-                };
-                connect::stream_with(&key.host, key.port, key.secure, proxy, &resolved, ua, target).await
-            }),
-        };
+        let connecting: Pin<Box<dyn Future<Output = io::Result<wire::Io>> + Send + '_>> =
+            match &cfg.connector {
+                Some(connector) => connector.connect(&key.host, key.port, key.secure),
+                None => Box::pin(async move {
+                    let roots = match &self.inner.roots {
+                        Some(roots) => Some(roots.configs().await?),
+                        None => None,
+                    };
+                    let target = connect::Handshake {
+                        alpn: Alpn::Http1,
+                        roots: roots.as_deref(),
+                    };
+                    connect::stream_with(
+                        &key.host, key.port, key.secure, proxy, &resolved, ua, target,
+                    )
+                    .await
+                }),
+            };
         let stream = match cfg.connect_timeout {
-            Some(limit) => timeout(limit, connecting).await.map_err(|_| Error::connect(TimedOut))?,
+            Some(limit) => timeout(limit, connecting)
+                .await
+                .map_err(|_| Error::connect(TimedOut))?,
             None => connecting.await,
         }
         .map_err(Error::connect)?;
         Ok(Connection::new(stream))
     }
 
-    async fn response_head(&self, connection: &mut Connection, deadline: Option<Instant>) -> std::result::Result<wire::ResponseHead, WireError> {
+    async fn response_head(
+        &self,
+        connection: &mut Connection,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<wire::ResponseHead, WireError> {
         let cfg = &self.inner.config;
         loop {
             let read = connection.response_head();
@@ -851,9 +932,9 @@ impl Client {
                 Some(limit) => {
                     let limit = now() + limit;
                     let limit = deadline.map_or(limit, |d| d.min(limit));
-                    timeout_at(limit, read)
-                        .await
-                        .map_err(|_| WireError::Io(io::Error::new(io::ErrorKind::TimedOut, TimedOut)))?
+                    timeout_at(limit, read).await.map_err(|_| {
+                        WireError::Io(io::Error::new(io::ErrorKind::TimedOut, TimedOut))
+                    })?
                 }
                 None => read.await,
             }?;
@@ -904,7 +985,9 @@ impl Payload {
                 Encoding::Chunked
             }
         };
-        let declared = matches!(encoding, Encoding::Length).then(|| declared.or(length)).flatten();
+        let declared = matches!(encoding, Encoding::Length)
+            .then(|| declared.or(length))
+            .flatten();
         Self {
             body,
             encoding,
@@ -914,7 +997,10 @@ impl Payload {
     }
 
     const fn replayable(&self) -> bool {
-        matches!(self.body, request::BodyParts::Bytes(_) | request::BodyParts::Source(_))
+        matches!(
+            self.body,
+            request::BodyParts::Bytes(_) | request::BodyParts::Source(_)
+        )
     }
 
     async fn write(&mut self, connection: &mut Connection, head: &[u8]) -> Result<()> {
@@ -938,11 +1024,25 @@ impl Payload {
             }
             (request::BodyParts::Source(source), encoding) => {
                 let chunks = source.open().map(|c| c.map_err(Error::body));
-                return write_chunks(connection, head, chunks, matches!(encoding, Encoding::Chunked), self.declared).await;
+                return write_chunks(
+                    connection,
+                    head,
+                    chunks,
+                    matches!(encoding, Encoding::Chunked),
+                    self.declared,
+                )
+                .await;
             }
             (request::BodyParts::Stream(stream, _), encoding) => {
                 let chunks = stream.map(|c| c.map_err(Error::body));
-                return write_chunks(connection, head, chunks, matches!(encoding, Encoding::Chunked), self.declared).await;
+                return write_chunks(
+                    connection,
+                    head,
+                    chunks,
+                    matches!(encoding, Encoding::Chunked),
+                    self.declared,
+                )
+                .await;
             }
         };
         written.map_err(Error::request)?;
@@ -970,7 +1070,11 @@ async fn write_chunks(
         if declared.is_some_and(|d| total > d) {
             return Err(Error::body("body length differs from content-length"));
         }
-        let framed = if chunked { wire::chunk(&chunk) } else { Vec::new() };
+        let framed = if chunked {
+            wire::chunk(&chunk)
+        } else {
+            Vec::new()
+        };
         let payload = if chunked { &framed[..] } else { &chunk[..] };
         let pending = head.take().unwrap_or_default();
         connection
@@ -985,13 +1089,20 @@ async fn write_chunks(
         return Err(Error::body("body length differs from content-length"));
     }
     if chunked {
-        connection.write_all(wire::LAST_CHUNK).await.map_err(Error::request)?;
+        connection
+            .write_all(wire::LAST_CHUNK)
+            .await
+            .map_err(Error::request)?;
     }
     connection.flush().await.map_err(Error::request)
 }
 
 fn origin_form(url: &Url) -> String {
-    let path = if url.path().is_empty() { "/" } else { url.path() };
+    let path = if url.path().is_empty() {
+        "/"
+    } else {
+        url.path()
+    };
     match url.query() {
         Some(q) => format!("{path}?{q}"),
         None => path.to_owned(),
@@ -1007,7 +1118,12 @@ fn absolute_form(url: &Url, host: &str) -> String {
 }
 
 fn drop_payload_headers(headers: &mut HeaderMap) {
-    for name in [CONTENT_TYPE, CONTENT_LENGTH, CONTENT_ENCODING, TRANSFER_ENCODING] {
+    for name in [
+        CONTENT_TYPE,
+        CONTENT_LENGTH,
+        CONTENT_ENCODING,
+        TRANSFER_ENCODING,
+    ] {
         headers.remove(name);
     }
 }
@@ -1016,7 +1132,10 @@ fn remove_sensitive_headers(headers: &mut HeaderMap, next: &Url, previous: &[Url
     let Some(prev) = previous.last() else {
         return;
     };
-    if next.host_str() != prev.host_str() || next.port_or_known_default() != prev.port_or_known_default() || next.scheme() != prev.scheme() {
+    if next.host_str() != prev.host_str()
+        || next.port_or_known_default() != prev.port_or_known_default()
+        || next.scheme() != prev.scheme()
+    {
         for name in [
             "authorization",
             "cookie",

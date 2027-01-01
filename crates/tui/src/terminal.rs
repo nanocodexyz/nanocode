@@ -265,7 +265,13 @@ impl TerminalSession {
         }
         let mut lead = Vec::new();
         if !self.scrollback.is_empty() {
-            scroll_off(&mut lead, &self.scrollback, area, self.monochrome, self.truecolor);
+            scroll_off(
+                &mut lead,
+                &self.scrollback,
+                area,
+                self.monochrome,
+                self.truecolor,
+            );
             shift(&mut self.previous, self.scrollback.len());
             self.scrollback.clear();
             self.selection = None;
@@ -318,7 +324,8 @@ impl TerminalSession {
         span.record("frame.changed_cells", changed_cells);
         drop(diff_encode);
         span.record("frame.bytes", self.bytes.len());
-        nanocode_trace::info_span!("tui.terminal.write", bytes = self.bytes.len()).in_scope(|| execute(&mut self.output, &self.bytes))?;
+        nanocode_trace::info_span!("tui.terminal.write", bytes = self.bytes.len())
+            .in_scope(|| execute(&mut self.output, &self.bytes))?;
         self.stats.frames += 1;
         self.stats.bytes += self.bytes.len() as u64;
         if self.stale {
@@ -351,12 +358,15 @@ impl TerminalSession {
             }
         }
         self.bytes.clear();
-        self.bytes.extend_from_slice(ansi::BEGIN_SYNCHRONIZED_UPDATE.as_bytes());
+        self.bytes
+            .extend_from_slice(ansi::BEGIN_SYNCHRONIZED_UPDATE.as_bytes());
         let previous = &self.previous;
         let synchronized = ansi::draw(
             &mut self.bytes,
             previous,
-            self.spinners.iter().filter_map(|p| previous.cell(*p).map(|c| (p.x, p.y, c))),
+            self.spinners
+                .iter()
+                .filter_map(|p| previous.cell(*p).map(|c| (p.x, p.y, c))),
             self.monochrome,
         );
         if let Some(pos) = self.cursor {
@@ -385,12 +395,26 @@ impl TerminalSession {
         let kept = lines.len().min(usize::from(rows.saturating_sub(1)));
         let (scrolled, kept) = lines.split_at(lines.len() - kept);
         self.bytes.clear();
-        self.bytes.extend_from_slice(ansi::BEGIN_SYNCHRONIZED_UPDATE.as_bytes());
-        scroll_off(&mut self.bytes, scrolled, Rect::new(0, 0, columns, rows), self.monochrome, self.truecolor);
-        paint(&mut self.bytes, kept, columns, self.monochrome, self.truecolor);
+        self.bytes
+            .extend_from_slice(ansi::BEGIN_SYNCHRONIZED_UPDATE.as_bytes());
+        scroll_off(
+            &mut self.bytes,
+            scrolled,
+            Rect::new(0, 0, columns, rows),
+            self.monochrome,
+            self.truecolor,
+        );
+        paint(
+            &mut self.bytes,
+            kept,
+            columns,
+            self.monochrome,
+            self.truecolor,
+        );
         ansi::move_to(&mut self.bytes, 0, kept.len() as u16);
         self.bytes.extend_from_slice(ansi::CLEAR_BELOW.as_bytes());
-        self.bytes.extend_from_slice(ansi::END_SYNCHRONIZED_UPDATE.as_bytes());
+        self.bytes
+            .extend_from_slice(ansi::END_SYNCHRONIZED_UPDATE.as_bytes());
         execute(&mut self.output, &self.bytes)
     }
     pub fn suspend(&mut self) -> io::Result<()> {
@@ -446,9 +470,17 @@ impl TerminalSession {
                     sel.highlight(&mut screen);
                 }
                 self.selection = Selection::begin(&self.regions, pos, screen);
-                if visible { SelectionEvent::Changed } else { SelectionEvent::Ignored }
+                if visible {
+                    SelectionEvent::Changed
+                } else {
+                    SelectionEvent::Ignored
+                }
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.selection.as_mut().is_some_and(|s| s.extend(pos)) => SelectionEvent::Changed,
+            MouseEventKind::Drag(MouseButton::Left)
+                if self.selection.as_mut().is_some_and(|s| s.extend(pos)) =>
+            {
+                SelectionEvent::Changed
+            }
             MouseEventKind::Up(_) => match self.selection.take() {
                 Some(sel) if sel.active() => {
                     let text = sel.text();
@@ -482,7 +514,11 @@ impl TerminalSession {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()?;
-            let written = child.stdin.take().expect("pbcopy stdin").write_all(text.as_bytes());
+            let written = child
+                .stdin
+                .take()
+                .expect("pbcopy stdin")
+                .write_all(text.as_bytes());
             let output = child.wait_with_output()?;
             if !output.status.success() {
                 return Err(io::Error::other(format!(
@@ -497,19 +533,34 @@ impl TerminalSession {
         ansi::copy_to_clipboard(&mut bytes, text);
         execute(&mut self.output, &bytes)
     }
-    pub fn report_status(&mut self, app: &str, status: ProgramStatus, title: Option<&str>) -> io::Result<()> {
+    pub fn report_status(
+        &mut self,
+        app: &str,
+        status: ProgramStatus,
+        title: Option<&str>,
+    ) -> io::Result<()> {
         self.report_status_with_message(app, status, ansi::reportable_title(title), "")
     }
     pub fn supports_program_status(&self) -> bool {
         self.phase == Phase::Active && PROGRAM_STATUS.load(Ordering::Acquire)
     }
-    pub fn report_status_with_message(&mut self, app: &str, status: ProgramStatus, title: Option<&str>, message: &str) -> io::Result<()> {
+    pub fn report_status_with_message(
+        &mut self,
+        app: &str,
+        status: ProgramStatus,
+        title: Option<&str>,
+        message: &str,
+    ) -> io::Result<()> {
         if !self.supports_program_status() {
             return Ok(());
         }
         self.take_repaint();
         let record = ProgramStatusRecord::new(status, title.unwrap_or_default(), message);
-        if self.status.as_ref().is_some_and(|(a, r)| a == app && *r == record) {
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|(a, r)| a == app && *r == record)
+        {
             return Ok(());
         }
         let mut bytes = Vec::new();
@@ -518,7 +569,10 @@ impl TerminalSession {
         self.status = Some((app.to_owned(), record));
         Ok(())
     }
-    pub fn report_status_children(&mut self, mut children: BTreeMap<String, ProgramStatusRecord>) -> io::Result<()> {
+    pub fn report_status_children(
+        &mut self,
+        mut children: BTreeMap<String, ProgramStatusRecord>,
+    ) -> io::Result<()> {
         if !self.supports_program_status() {
             return Ok(());
         }
@@ -530,12 +584,16 @@ impl TerminalSession {
                 limit = ansi::PROGRAM_STATUS_MAX_RECORDS - 1,
                 "OSC 7501 child record limit exceeded"
             );
-            children = children.into_iter().take(ansi::PROGRAM_STATUS_MAX_RECORDS - 1).collect();
+            children = children
+                .into_iter()
+                .take(ansi::PROGRAM_STATUS_MAX_RECORDS - 1)
+                .collect();
         }
         let cleared_ancestor = |id: &str| {
             id.match_indices('/').any(|(sep, _)| {
-                id.get(..sep)
-                    .is_some_and(|anc| self.status_children.contains_key(anc) && !children.contains_key(anc))
+                id.get(..sep).is_some_and(|anc| {
+                    self.status_children.contains_key(anc) && !children.contains_key(anc)
+                })
             })
         };
         let mut bytes = Vec::new();
@@ -556,7 +614,10 @@ impl TerminalSession {
         Ok(())
     }
     pub fn set_window_title(&mut self, title: &str) -> io::Result<()> {
-        if title.is_empty() || title.chars().any(char::is_control) || self.window_title.as_deref() == Some(title) {
+        if title.is_empty()
+            || title.chars().any(char::is_control)
+            || self.window_title.as_deref() == Some(title)
+        {
             return Ok(());
         }
         self.window_title = Some(title.to_owned());
@@ -565,14 +626,25 @@ impl TerminalSession {
     pub const fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
     }
-    pub fn notify(&mut self, app: &str, status: ProgramStatus, title: Option<&str>) -> io::Result<()> {
+    pub fn notify(
+        &mut self,
+        app: &str,
+        status: ProgramStatus,
+        title: Option<&str>,
+    ) -> io::Result<()> {
         let previous = std::mem::replace(&mut self.attention, status);
-        if previous == status || self.focused || matches!(status, ProgramStatus::Idle | ProgramStatus::Working) {
+        if previous == status
+            || self.focused
+            || matches!(status, ProgramStatus::Idle | ProgramStatus::Working)
+        {
             return Ok(());
         }
         let alert = match self.options.notifications {
             Notifications::Off => return Ok(()),
-            Notifications::Auto if self.supports_program_status() && std::env::var("TERM_PROGRAM").as_deref() == Ok("rex") => {
+            Notifications::Auto
+                if self.supports_program_status()
+                    && std::env::var("TERM_PROGRAM").as_deref() == Ok("rex") =>
+            {
                 return Ok(());
             }
             Notifications::Auto => auto_alert(),
@@ -642,8 +714,15 @@ fn encode_frame<'cell>(
     let mut changed_cells = 0;
     let mut updates = updates.inspect(|_| changed_cells += 1).peekable();
     let has_updates = updates.peek().is_some();
-    let style_changed = cursor_style != shown_style || (stale && cursor_style != CursorStyle::Default);
-    if !stale && lead.is_empty() && scroll.is_none() && !has_updates && cursor == shown && !style_changed {
+    let style_changed =
+        cursor_style != shown_style || (stale && cursor_style != CursorStyle::Default);
+    if !stale
+        && lead.is_empty()
+        && scroll.is_none()
+        && !has_updates
+        && cursor == shown
+        && !style_changed
+    {
         return None;
     }
     bytes.clear();
@@ -700,7 +779,9 @@ fn scroll(previous: &mut Buffer, current: &Buffer, changed: &mut Vec<usize>) -> 
             } else {
                 ((top, top + lines), (bottom - 1 - lines, bottom - 1))
             };
-            if row(previous, width, first.0) == row(current, width, first.1) || row(previous, width, last.0) == row(current, width, last.1) {
+            if row(previous, width, first.0) == row(current, width, first.1)
+                || row(previous, width, last.0) == row(current, width, last.1)
+            {
                 let kept = span
                     - lines
                     - (top..bottom - lines)
@@ -776,7 +857,9 @@ fn apply_color_profile(buffer: &mut Buffer, mono: bool, tc: bool) {
 }
 fn shift(buffer: &mut Buffer, lines: usize) {
     let length = buffer.content.len();
-    let moved = lines.saturating_mul(usize::from(buffer.area.width)).min(length);
+    let moved = lines
+        .saturating_mul(usize::from(buffer.area.width))
+        .min(length);
     buffer.content.rotate_left(moved);
     buffer.content[length - moved..].fill(Cell::EMPTY);
 }
@@ -798,7 +881,9 @@ fn auto_alert() -> Alert {
     let term = std::env::var("TERM").unwrap_or_default();
     if PROGRAM_STATUS.load(Ordering::Acquire) || program == "ghostty" || term == "xterm-ghostty" {
         Alert::Osc777
-    } else if ["iTerm.app", "WezTerm", "WarpTerminal"].contains(&program.as_str()) || term == "xterm-kitty" {
+    } else if ["iTerm.app", "WezTerm", "WarpTerminal"].contains(&program.as_str())
+        || term == "xterm-kitty"
+    {
         Alert::Osc9
     } else {
         Alert::Bell
@@ -836,11 +921,19 @@ const fn ansi256(r: u8, g: u8, b: u8) -> u8 {
         }
     }
     const fn dist(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
-        let (dr, dg, db) = (a.0.abs_diff(b.0) as u32, a.1.abs_diff(b.1) as u32, a.2.abs_diff(b.2) as u32);
+        let (dr, dg, db) = (
+            a.0.abs_diff(b.0) as u32,
+            a.1.abs_diff(b.1) as u32,
+            a.2.abs_diff(b.2) as u32,
+        );
         dr * dr + dg * dg + db * db
     }
     let (ri, gi, bi) = (level(r), level(g), level(b));
-    let cube = (LEVELS[ri as usize], LEVELS[gi as usize], LEVELS[bi as usize]);
+    let cube = (
+        LEVELS[ri as usize],
+        LEVELS[gi as usize],
+        LEVELS[bi as usize],
+    );
     let avg = (r as u32 + g as u32 + b as u32) / 3;
     let gray_i = if avg > 238 {
         23
@@ -857,7 +950,9 @@ const fn ansi256(r: u8, g: u8, b: u8) -> u8 {
     }
 }
 const fn modes(o: TerminalOptions) -> u8 {
-    (if o.alternate_screen { ALTERNATE } else { 0 }) | (if o.mouse_capture { MOUSE } else { 0 }) | (if o.keyboard_enhancement { KEYBOARD } else { 0 })
+    (if o.alternate_screen { ALTERNATE } else { 0 })
+        | (if o.mouse_capture { MOUSE } else { 0 })
+        | (if o.keyboard_enhancement { KEYBOARD } else { 0 })
 }
 #[cfg(unix)]
 #[derive(Clone, Copy)]

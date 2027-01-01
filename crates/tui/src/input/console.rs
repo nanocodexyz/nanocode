@@ -40,7 +40,8 @@ impl Reader {
     }
     fn push_char(&mut self, character: char) {
         let mut encoded = [0; 4];
-        self.bytes.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+        self.bytes
+            .extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
     }
     fn fill(&mut self) -> io::Result<Option<Chunk>> {
         self.bytes.clear();
@@ -101,7 +102,9 @@ impl EventStream {
             }
             if self.resized {
                 self.resized = false;
-                return Poll::Ready(Some(terminal::size().map(|(columns, rows)| Event::Resize(columns, rows))));
+                return Poll::Ready(Some(
+                    terminal::size().map(|(columns, rows)| Event::Resize(columns, rows)),
+                ));
             }
             match std::mem::replace(&mut self.state, State::Ended) {
                 State::Idle(mut reader) => {
@@ -119,7 +122,9 @@ impl EventStream {
                         }
                     };
                     let Ok((reader, filled)) = joined else {
-                        return Poll::Ready(Some(Err(io::Error::other("the console input reader stopped"))));
+                        return Poll::Ready(Some(Err(io::Error::other(
+                            "the console input reader stopped",
+                        ))));
                     };
                     match filled {
                         Ok(Some(chunk)) => {

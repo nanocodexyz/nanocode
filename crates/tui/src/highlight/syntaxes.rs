@@ -92,7 +92,10 @@ impl Reader {
         self.pos == self.bytes.len()
     }
     fn read_bytes(&mut self, len: usize) -> &'static [u8] {
-        let end = self.pos.checked_add(len).expect("embedded syntax slice overflows usize");
+        let end = self
+            .pos
+            .checked_add(len)
+            .expect("embedded syntax slice overflows usize");
         assert!(end <= self.bytes.len(), "embedded syntax data is truncated");
         let slice = &self.bytes[self.pos..end];
         self.pos = end;
@@ -102,7 +105,10 @@ impl Reader {
         self.read_bytes(1)[0]
     }
     fn read_u16(&mut self) -> u16 {
-        let bytes: [u8; 2] = self.read_bytes(2).try_into().expect("two bytes convert into u16");
+        let bytes: [u8; 2] = self
+            .read_bytes(2)
+            .try_into()
+            .expect("two bytes convert into u16");
         u16::from_le_bytes(bytes)
     }
     fn read_varuint(&mut self) -> u32 {
@@ -185,7 +191,11 @@ impl Reader {
             tag => panic!("unknown embedded clear_scopes tag {tag}"),
         };
         let prototype = (flags & CONTEXT_PROTOTYPE != 0).then(|| self.read_varuint());
-        let patterns = if flags & CONTEXT_PATTERNS != 0 { self.read_list() } else { List::EMPTY };
+        let patterns = if flags & CONTEXT_PATTERNS != 0 {
+            self.read_list()
+        } else {
+            List::EMPTY
+        };
         Context {
             meta_scope,
             meta_content_scope,
@@ -198,8 +208,16 @@ impl Reader {
     fn read_match(&mut self) -> MatchPattern {
         let flags = self.read_u8();
         let regex = self.read_varuint();
-        let scope = if flags & MATCH_SCOPE != 0 { self.read_list() } else { List::EMPTY };
-        let captures = if flags & MATCH_CAPTURES != 0 { self.read_list() } else { List::EMPTY };
+        let scope = if flags & MATCH_SCOPE != 0 {
+            self.read_list()
+        } else {
+            List::EMPTY
+        };
+        let captures = if flags & MATCH_CAPTURES != 0 {
+            self.read_list()
+        } else {
+            List::EMPTY
+        };
         let operation = match (flags >> MATCH_OP_SHIFT) & MATCH_OP_MASK {
             OP_NONE => Operation::None,
             OP_POP => Operation::Pop,
@@ -220,8 +238,16 @@ impl Reader {
 }
 fn decode() -> Tables {
     let mut reader = Reader::new(DATA);
-    assert_eq!(reader.read_bytes(MAGIC.len()), MAGIC, "embedded syntax magic header mismatch");
-    assert_eq!(reader.read_u8(), VERSION, "embedded syntax version mismatch");
+    assert_eq!(
+        reader.read_bytes(MAGIC.len()),
+        MAGIC,
+        "embedded syntax magic header mismatch"
+    );
+    assert_eq!(
+        reader.read_u8(),
+        VERSION,
+        "embedded syntax version mismatch"
+    );
     let atoms = reader.read_table(Reader::read_str);
     let scopes = reader.read_table(Reader::read_scope);
     let regexes = reader.read_table(Reader::read_str);
@@ -231,7 +257,9 @@ fn decode() -> Tables {
         let name = reader.read_str();
         let ext_len = reader.read_varuint();
         let file_extensions = List::new(ext_offset, ext_len);
-        ext_offset = ext_offset.checked_add(ext_len).expect("embedded syntax extension count overflows u32");
+        ext_offset = ext_offset
+            .checked_add(ext_len)
+            .expect("embedded syntax extension count overflows u32");
         let start = reader.read_varuint();
         Syntax {
             name,

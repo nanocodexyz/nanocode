@@ -3,7 +3,11 @@ use std::path::{Component, Path, PathBuf};
 
 pub fn resolve_workspace_path(root: &Path, input: &str) -> PathBuf {
     let raw = Path::new(input);
-    let base = if raw.is_absolute() { raw.to_path_buf() } else { root.join(raw) };
+    let base = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
     normalize_lexical(&base)
 }
 
@@ -20,7 +24,11 @@ fn normalize_lexical(path: &Path) -> PathBuf {
             other => out.push(other),
         }
     }
-    if out.as_os_str().is_empty() { PathBuf::from(".") } else { out }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
 }
 
 pub fn is_within_root(root: &Path, path: &Path) -> bool {
@@ -196,12 +204,26 @@ pub struct ReadWindow {
     pub truncated_bytes: bool,
 }
 
-pub fn read_numbered_lines(content: &str, offset_1based: usize, limit: usize, max_bytes: usize, max_line_chars: Option<usize>) -> ReadWindow {
+pub fn read_numbered_lines(
+    content: &str,
+    offset_1based: usize,
+    limit: usize,
+    max_bytes: usize,
+    max_line_chars: Option<usize>,
+) -> ReadWindow {
     let lines: Vec<&str> = content.split('\n').collect();
     let total_lines = lines.len();
-    let start = if offset_1based == 0 { 0 } else { offset_1based.saturating_sub(1) };
+    let start = if offset_1based == 0 {
+        0
+    } else {
+        offset_1based.saturating_sub(1)
+    };
     let end = (start + limit).min(total_lines);
-    let width = if end == 0 { 1 } else { end.ilog10() as usize + 1 };
+    let width = if end == 0 {
+        1
+    } else {
+        end.ilog10() as usize + 1
+    };
     let mut out = String::new();
     let mut bytes_used = 0usize;
     let mut truncated_bytes = false;
@@ -264,22 +286,35 @@ fn normalize_line_endings(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-pub fn apply_text_edit(content: &str, old: &str, new: &str, replace_all: bool) -> Result<(String, usize), EditError> {
+pub fn apply_text_edit(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<(String, usize), EditError> {
     let norm_content = normalize_line_endings(content);
     let norm_old = normalize_line_endings(old);
     if norm_old.is_empty() {
         return Err(EditError::NotFound);
     }
-    let positions: Vec<usize> = norm_content.match_indices(&norm_old).map(|(i, _)| i).collect();
+    let positions: Vec<usize> = norm_content
+        .match_indices(&norm_old)
+        .map(|(i, _)| i)
+        .collect();
     if positions.is_empty() {
         return Err(EditError::NotFound);
     }
     if !replace_all && positions.len() > 1 {
         return Err(EditError::Ambiguous(positions.len()));
     }
-    let uses_crlf = matches!((content.find("\r\n"), content.find('\n')), (Some(c), Some(l)) if c <= l);
+    let uses_crlf =
+        matches!((content.find("\r\n"), content.find('\n')), (Some(c), Some(l)) if c <= l);
     let norm_new = normalize_line_endings(new);
-    let replacement = if uses_crlf { norm_new.replace('\n', "\r\n") } else { norm_new };
+    let replacement = if uses_crlf {
+        norm_new.replace('\n', "\r\n")
+    } else {
+        norm_new
+    };
     let mut result = String::with_capacity(norm_content.len());
     let mut last = 0;
     let mut count = 0usize;
@@ -299,7 +334,12 @@ pub fn apply_text_edit(content: &str, old: &str, new: &str, replace_all: bool) -
     Ok((result, count))
 }
 
-pub fn unified_diff_snippet(old: &str, new: &str, context_lines: usize, max_lines: usize) -> String {
+pub fn unified_diff_snippet(
+    old: &str,
+    new: &str,
+    context_lines: usize,
+    max_lines: usize,
+) -> String {
     let old_lines: Vec<&str> = old.split('\n').collect();
     let new_lines: Vec<&str> = new.split('\n').collect();
     let old_len = old_lines.len();
@@ -331,7 +371,14 @@ pub fn unified_diff_snippet(old: &str, new: &str, context_lines: usize, max_line
             }
         }
         let end_line = (diffs[end_diff].0 + context_lines + 1).min(max_i);
-        let _ = writeln!(out, "@@ -{},{} +{},{} @@", start + 1, end_line - start, start + 1, end_line - start);
+        let _ = writeln!(
+            out,
+            "@@ -{},{} +{},{} @@",
+            start + 1,
+            end_line - start,
+            start + 1,
+            end_line - start
+        );
         lines_emitted += 1;
         for line_idx in start..end_line {
             if lines_emitted >= max_lines {
@@ -370,7 +417,10 @@ pub struct DirEntryInfo {
     pub size: u64,
 }
 
-pub fn list_dir_sorted(path: &Path, max_entries: usize) -> std::io::Result<(Vec<DirEntryInfo>, bool)> {
+pub fn list_dir_sorted(
+    path: &Path,
+    max_entries: usize,
+) -> std::io::Result<(Vec<DirEntryInfo>, bool)> {
     let mut entries = Vec::new();
     let mut overflow = false;
     for entry in std::fs::read_dir(path)? {

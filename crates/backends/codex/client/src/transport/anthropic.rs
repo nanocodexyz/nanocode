@@ -14,20 +14,24 @@ use super::http::map_http_error;
 use super::{
     GatewayHeader, OutgoingRequest, RetryAfter, freeform,
     host::HostConnectRequest,
-    http::{Frames, HttpMetadata, Request, ResponsesHttpStream, Route, StreamBody, map_host_error_with, stream_stalled, wrap_received},
+    http::{
+        Frames, HttpMetadata, Request, ResponsesHttpStream, Route, StreamBody, map_host_error_with,
+        stream_stalled, wrap_received,
+    },
     idle::STREAM_IDLE_TIMEOUT,
     wire::{
-        CHAT_COMPACTION_PREFIX, COMPACTION_INSTRUCTIONS, agent_envelope, declared_tools, extract_message_text, non_empty_str, parse_data_image,
-        parse_input_history, reject_request, response_json, str_of, str_or, usage_json,
+        CHAT_COMPACTION_PREFIX, COMPACTION_INSTRUCTIONS, agent_envelope, declared_tools,
+        extract_message_text, non_empty_str, parse_data_image, parse_input_history, reject_request,
+        response_json, str_of, str_or, usage_json,
     },
 };
 use crate::client::{OpenAiAuthMode, OpenAiAuthSnapshot, ResponsesError, socket::ReceivedText};
 
 const ANTHROPIC_API_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-const ANTHROPIC_API_KEY_BETAS: &str =
-    "interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,prompt-caching-scope-2026-01-05";
-const CLAUDE_CODE_SYSTEM_PREAMBLE: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+const ANTHROPIC_API_KEY_BETAS: &str = "interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,prompt-caching-scope-2026-01-05";
+const CLAUDE_CODE_SYSTEM_PREAMBLE: &str =
+    "You are Claude Code, Anthropic's official CLI for Claude.";
 const THINKING_PREFIX: &str = "nc_anthropic_thinking:";
 const COMPACTION_PREFIX: &str = "nc_anthropic_compaction:";
 const CACHE_LIFETIME_MS: u64 = 5 * 60 * 1000;
@@ -46,23 +50,28 @@ fn session_cache_ttl_state(session_id: &str, now_ms: u64) -> bool {
     if session_id.is_empty() {
         return false;
     }
-    SESSIONS.get_or_init(|| nanocode_sync::Atom::new(BTreeMap::new())).update(|map| {
-        if let Some((last_ms, one_hour)) = map.get_mut(session_id) {
-            if *last_ms > 0 && now_ms.saturating_sub(*last_ms) > CACHE_LIFETIME_MS {
-                *one_hour = true;
+    SESSIONS
+        .get_or_init(|| nanocode_sync::Atom::new(BTreeMap::new()))
+        .update(|map| {
+            if let Some((last_ms, one_hour)) = map.get_mut(session_id) {
+                if *last_ms > 0 && now_ms.saturating_sub(*last_ms) > CACHE_LIFETIME_MS {
+                    *one_hour = true;
+                }
+                let upgraded = *one_hour;
+                *last_ms = now_ms;
+                return upgraded;
             }
-            let upgraded = *one_hour;
-            *last_ms = now_ms;
-            return upgraded;
-        }
-        if map.len() >= SESSION_CACHE_TRACKER_CAP
-            && let Some(oldest) = map.iter().min_by_key(|(_, (ts, _))| *ts).map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
-        }
-        map.insert(session_id.to_owned(), (now_ms, false));
-        false
-    })
+            if map.len() >= SESSION_CACHE_TRACKER_CAP
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+            map.insert(session_id.to_owned(), (now_ms, false));
+            false
+        })
 }
 
 fn is_local_compaction_item(item: Option<&Value>) -> bool {
@@ -103,9 +112,15 @@ pub(crate) fn normalize_model(model: &str) -> String {
 
 pub(crate) fn is_claude_5_model(model: &str) -> bool {
     let norm = normalize_model(model).to_ascii_lowercase();
-    ["claude-opus-5", "claude-sonnet-5", "claude-fable-5", "claude-haiku-5", "claude-mythos-5"]
-        .iter()
-        .any(|p| norm.starts_with(p))
+    [
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-fable-5",
+        "claude-haiku-5",
+        "claude-mythos-5",
+    ]
+    .iter()
+    .any(|p| norm.starts_with(p))
 }
 
 pub(crate) fn default_context_window_tokens(model: &str) -> Option<u64> {
@@ -113,16 +128,23 @@ pub(crate) fn default_context_window_tokens(model: &str) -> Option<u64> {
         return None;
     }
     let norm = normalize_model(model).to_ascii_lowercase();
-    let big = is_claude_5_model(&norm) || norm.starts_with("claude-opus-4-8") || norm.starts_with("claude-opus-4-7");
+    let big = is_claude_5_model(&norm)
+        || norm.starts_with("claude-opus-4-8")
+        || norm.starts_with("claude-opus-4-7");
     Some(if big { 1_000_000 } else { 200_000 })
 }
 
 fn default_max_tokens(model: &str) -> u64 {
     let norm = normalize_model(model).to_ascii_lowercase();
     if is_claude_5_model(&norm)
-        || ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6"]
-            .iter()
-            .any(|p| norm.starts_with(p))
+        || [
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+        ]
+        .iter()
+        .any(|p| norm.starts_with(p))
     {
         128_000
     } else if ["claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5"]
@@ -195,7 +217,11 @@ pub fn endpoint_url(api_base_url: &str, subscription: bool) -> String {
     url
 }
 
-fn refuse_cross_vendor(api_base_url: &str, auth: &OpenAiAuthSnapshot, model: &str) -> Result<(), ResponsesError> {
+fn refuse_cross_vendor(
+    api_base_url: &str,
+    auth: &OpenAiAuthSnapshot,
+    model: &str,
+) -> Result<(), ResponsesError> {
     if crate::sim::mutated(crate::sim::Mutation::AnthropicFirstPartyRetarget) {
         return Ok(());
     }
@@ -219,7 +245,8 @@ pub(super) fn is_openai_default_url(url: &str) -> bool {
     if let Ok(uri) = url.parse::<nanocode_http::types::Uri>()
         && let Some(host) = uri.host()
     {
-        return host.eq_ignore_ascii_case("api.openai.com") || host.eq_ignore_ascii_case("chatgpt.com");
+        return host.eq_ignore_ascii_case("api.openai.com")
+            || host.eq_ignore_ascii_case("chatgpt.com");
     }
     let lower = url.to_ascii_lowercase();
     lower.contains("api.openai.com") || lower.contains("chatgpt.com")
@@ -235,7 +262,10 @@ struct TranslatedRequest {
     compact: bool,
 }
 
-pub fn translate_request(responses_json: &str, subscription: bool) -> Result<TranslatedAnthropicRequest, ResponsesError> {
+pub fn translate_request(
+    responses_json: &str,
+    subscription: bool,
+) -> Result<TranslatedAnthropicRequest, ResponsesError> {
     translate_request_with_cache_ttl(responses_json, subscription, false)
 }
 
@@ -248,16 +278,26 @@ pub fn translate_request_with_cache_ttl(
     Ok((t.body, t.freeform_names, t.call_id_map))
 }
 
-fn translate_request_internal(responses_json: &str, subscription: bool, cache_one_hour: bool) -> Result<TranslatedRequest, ResponsesError> {
-    let root: Value = serde_json::from_str(responses_json).map_err(ResponsesError::EncodeRequest)?;
-    let body = root
-        .as_object()
-        .ok_or_else(|| reject_request("invalid_request", "expected a Responses request JSON object"))?;
+fn translate_request_internal(
+    responses_json: &str,
+    subscription: bool,
+    cache_one_hour: bool,
+) -> Result<TranslatedRequest, ResponsesError> {
+    let root: Value =
+        serde_json::from_str(responses_json).map_err(ResponsesError::EncodeRequest)?;
+    let body = root.as_object().ok_or_else(|| {
+        reject_request(
+            "invalid_request",
+            "expected a Responses request JSON object",
+        )
+    })?;
     let model = normalize_model(str_of(&root, "model").unwrap_or("claude-opus-5-5"));
     let (input_items, compact) = parse_input_history(body, "expected array or string for input")?;
     let summarizing = compact || is_local_compaction_item(input_items.last());
-    let extended_retention = !crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped)
-        && str_of(&root, "prompt_cache_retention") == Some(crate::client::PromptCacheRetention::Extended24h.as_str());
+    let extended_retention =
+        !crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped)
+            && str_of(&root, "prompt_cache_retention")
+                == Some(crate::client::PromptCacheRetention::Extended24h.as_str());
     let cache_control = cache_control_value(cache_one_hour || extended_retention);
 
     let mut system_blocks = Vec::new();
@@ -274,7 +314,11 @@ fn translate_request_internal(responses_json: &str, subscription: bool, cache_on
 
     let mut freeform_names = HashSet::new();
     let mut tools = Vec::new();
-    collect_tools(&declared_tools(body, &input_items), &mut tools, &mut freeform_names);
+    collect_tools(
+        &declared_tools(body, &input_items),
+        &mut tools,
+        &mut freeform_names,
+    );
 
     let mut effort = extract_effort(root.pointer("/reasoning/effort"));
     let mut ids = CallIdMapper::default();
@@ -303,17 +347,27 @@ fn translate_request_internal(responses_json: &str, subscription: bool, cache_on
                         }
                     }
                     "assistant" => {
-                        push_blocks(&mut messages, "assistant", convert_content(content, false, true));
+                        push_blocks(
+                            &mut messages,
+                            "assistant",
+                            convert_content(content, false, true),
+                        );
                     }
                     _ => push_blocks(&mut messages, "user", convert_content(content, true, false)),
                 }
             }
             "agent_message" => {
                 let text = extract_plain_text(item.get("content").unwrap_or(&Value::Null));
-                push_blocks(&mut messages, "user", vec![json!({ "type": "text", "text": agent_envelope(item, text) })]);
+                push_blocks(
+                    &mut messages,
+                    "user",
+                    vec![json!({ "type": "text", "text": agent_envelope(item, text) })],
+                );
             }
             "reasoning" => {
-                if let Some(raw) = str_of(item, "encrypted_content").and_then(|s| s.strip_prefix(THINKING_PREFIX)) {
+                if let Some(raw) =
+                    str_of(item, "encrypted_content").and_then(|s| s.strip_prefix(THINKING_PREFIX))
+                {
                     push_blocks(&mut messages, "assistant", parse_thinking_blocks(raw));
                 }
             }
@@ -331,16 +385,21 @@ fn translate_request_internal(responses_json: &str, subscription: bool, cache_on
                 push_blocks(
                     &mut messages,
                     "assistant",
-                    vec![json!({ "type": "tool_use", "id": safe_id, "name": name, "input": input })],
+                    vec![
+                        json!({ "type": "tool_use", "id": safe_id, "name": name, "input": input }),
+                    ],
                 );
             }
             "function_call_output" | "custom_tool_call_output" => {
                 let safe_id = ids.map_id(str_or(item, "call_id"));
-                let content = convert_tool_result_content(item.get("output").unwrap_or(&Value::Null));
+                let content =
+                    convert_tool_result_content(item.get("output").unwrap_or(&Value::Null));
                 push_blocks(
                     &mut messages,
                     "user",
-                    vec![json!({ "type": "tool_result", "tool_use_id": safe_id, "content": content })],
+                    vec![
+                        json!({ "type": "tool_result", "tool_use_id": safe_id, "content": content }),
+                    ],
                 );
             }
             "compaction" => {
@@ -348,7 +407,9 @@ fn translate_request_internal(responses_json: &str, subscription: bool, cache_on
                     push_blocks(
                         &mut messages,
                         "user",
-                        vec![json!({ "type": "text", "text": format!("Summary of the earlier conversation:\n{summary}") })],
+                        vec![
+                            json!({ "type": "text", "text": format!("Summary of the earlier conversation:\n{summary}") }),
+                        ],
                     );
                 }
             }
@@ -360,7 +421,9 @@ fn translate_request_internal(responses_json: &str, subscription: bool, cache_on
         push_blocks(
             &mut messages,
             "user",
-            vec![json!({ "type": "text", "text": format!("{COMPACTION_INSTRUCTIONS}\n\nProduce the continuation summary now.") })],
+            vec![
+                json!({ "type": "text", "text": format!("{COMPACTION_INSTRUCTIONS}\n\nProduce the continuation summary now.") }),
+            ],
         );
     }
 
@@ -399,8 +462,14 @@ fn translate_request_internal(responses_json: &str, subscription: bool, cache_on
     );
     let thinking_enabled = effort.as_deref().is_some_and(|v| v != "none");
     if thinking_enabled && let Some(effort_value) = effort {
-        out.insert("thinking".to_owned(), json!({ "type": "adaptive", "display": "omitted" }));
-        out.insert("output_config".to_owned(), json!({ "effort": effort_value }));
+        out.insert(
+            "thinking".to_owned(),
+            json!({ "type": "adaptive", "display": "omitted" }),
+        );
+        out.insert(
+            "output_config".to_owned(),
+            json!({ "effort": effort_value }),
+        );
         out.insert(
             "context_management".to_owned(),
             json!({ "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }] }),
@@ -428,7 +497,11 @@ fn translate_request_internal(responses_json: &str, subscription: bool, cache_on
     })
 }
 
-fn push_blocks(messages: &mut Vec<(&'static str, Vec<Value>)>, role: &'static str, blocks: Vec<Value>) {
+fn push_blocks(
+    messages: &mut Vec<(&'static str, Vec<Value>)>,
+    role: &'static str,
+    blocks: Vec<Value>,
+) {
     if blocks.is_empty() {
         return;
     }
@@ -443,7 +516,11 @@ fn push_blocks(messages: &mut Vec<(&'static str, Vec<Value>)>, role: &'static st
 
 fn finalize_messages(messages: &mut Vec<(&'static str, Vec<Value>)>) {
     for (role, content) in messages.iter_mut() {
-        if *role == "user" && content.iter().any(|b| str_of(b, "type") == Some("tool_result")) {
+        if *role == "user"
+            && content
+                .iter()
+                .any(|b| str_of(b, "type") == Some("tool_result"))
+        {
             let (mut results, others): (Vec<_>, Vec<_>) = std::mem::take(content)
                 .into_iter()
                 .partition(|b| str_of(b, "type") == Some("tool_result"));
@@ -453,11 +530,18 @@ fn finalize_messages(messages: &mut Vec<(&'static str, Vec<Value>)>) {
     }
     messages.retain(|(_, content)| !content.is_empty());
     if messages.first().is_none_or(|(role, _)| *role != "user") {
-        messages.insert(0, ("user", vec![json!({ "type": "text", "text": "Continue." })]));
+        messages.insert(
+            0,
+            ("user", vec![json!({ "type": "text", "text": "Continue." })]),
+        );
     }
 }
 
-fn apply_message_cache_control(messages: &mut [(&'static str, Vec<Value>)], subscription: bool, cache_control: &Value) {
+fn apply_message_cache_control(
+    messages: &mut [(&'static str, Vec<Value>)],
+    subscription: bool,
+    cache_control: &Value,
+) {
     let mark = |content: &mut [Value]| {
         for block in content.iter_mut().rev() {
             let eligible = match str_of(block, "type") {
@@ -472,10 +556,16 @@ fn apply_message_cache_control(messages: &mut [(&'static str, Vec<Value>)], subs
         }
         false
     };
-    let Some(last) = messages.iter_mut().enumerate().rev().find_map(|(i, (_, c))| mark(c).then_some(i)) else {
+    let Some(last) = messages
+        .iter_mut()
+        .enumerate()
+        .rev()
+        .find_map(|(i, (_, c))| mark(c).then_some(i))
+    else {
         return;
     };
-    if !subscription && !crate::sim::mutated(crate::sim::Mutation::AnthropicSingleMessageBreakpoint) {
+    if !subscription && !crate::sim::mutated(crate::sim::Mutation::AnthropicSingleMessageBreakpoint)
+    {
         let _ = messages[..last].iter_mut().rev().any(|(_, c)| mark(c));
     }
 }
@@ -496,15 +586,19 @@ fn collect_tools(sources: &[&Value], tools: &mut Vec<Value>, freeform_names: &mu
                 };
                 let (description, input_schema) = if kind == "custom" {
                     freeform_names.insert(name.to_owned());
-                    let fmt = tool
-                        .get("format")
-                        .and_then(|f| non_empty_str(f, "definition").map(|d| (str_of(f, "syntax").unwrap_or("grammar"), d)));
+                    let fmt = tool.get("format").and_then(|f| {
+                        non_empty_str(f, "definition")
+                            .map(|d| (str_of(f, "syntax").unwrap_or("grammar"), d))
+                    });
                     (
                         freeform::custom_description(str_of(tool, "description"), fmt),
                         freeform::input_parameters(),
                     )
                 } else {
-                    (str_or(tool, "description").to_owned(), normalize_input_schema(tool.get("parameters")))
+                    (
+                        str_or(tool, "description").to_owned(),
+                        normalize_input_schema(tool.get("parameters")),
+                    )
                 };
                 let def = json!({ "name": name, "description": description, "input_schema": input_schema });
                 if let Some(&existing) = positions.get(name) {
@@ -530,7 +624,9 @@ fn normalize_input_schema(parameters: Option<&Value>) -> Value {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         schema.insert("type".to_owned(), json!("object"));
     }
-    schema.entry("properties".to_owned()).or_insert_with(|| json!({}));
+    schema
+        .entry("properties".to_owned())
+        .or_insert_with(|| json!({}));
     crate::client::responses::canonicalize_json_value(Value::Object(schema))
 }
 
@@ -556,7 +652,11 @@ fn translate_tool_choice(choice: &Value, thinking: bool) -> Option<Value> {
 
 fn extract_effort(value: Option<&Value>) -> Option<String> {
     let raw = value.and_then(Value::as_str)?.trim().to_ascii_lowercase();
-    matches!(raw.as_str(), "none" | "low" | "medium" | "high" | "xhigh" | "max").then_some(raw)
+    matches!(
+        raw.as_str(),
+        "none" | "low" | "medium" | "high" | "xhigh" | "max"
+    )
+    .then_some(raw)
 }
 
 fn extract_plain_text(content: &Value) -> String {
@@ -581,9 +681,15 @@ fn convert_content(content: &Value, allow_media: bool, allow_refusal: bool) -> V
         Value::Array(parts) => parts
             .iter()
             .filter_map(|part| match str_or(part, "type") {
-                "input_text" | "text" | "output_text" => non_empty_str(part, "text").map(|t| json!({ "type": "text", "text": t })),
-                "refusal" if allow_refusal => non_empty_str(part, "refusal").map(|t| json!({ "type": "text", "text": t })),
-                "input_image" if allow_media => str_of(part, "image_url").and_then(convert_image_block),
+                "input_text" | "text" | "output_text" => {
+                    non_empty_str(part, "text").map(|t| json!({ "type": "text", "text": t }))
+                }
+                "refusal" if allow_refusal => {
+                    non_empty_str(part, "refusal").map(|t| json!({ "type": "text", "text": t }))
+                }
+                "input_image" if allow_media => {
+                    str_of(part, "image_url").and_then(convert_image_block)
+                }
                 "input_file" if allow_media => Some(convert_file_block(part)),
                 _ => None,
             })
@@ -611,11 +717,18 @@ fn convert_tool_result_content(output: &Value) -> Value {
 fn convert_file_block(part: &Value) -> Value {
     let file_data = str_or(part, "file_data");
     let filename = str_of(part, "filename");
-    let source = match file_data.strip_prefix("data:").and_then(|rest| rest.split_once(";base64,")) {
+    let source = match file_data
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+    {
         Some(_) if crate::sim::mutated(crate::sim::Mutation::AnthropicFileDropped) => None,
-        Some(("application/pdf", data)) => Some(json!({ "type": "base64", "media_type": "application/pdf", "data": data })),
+        Some(("application/pdf", data)) => {
+            Some(json!({ "type": "base64", "media_type": "application/pdf", "data": data }))
+        }
         Some(_) => None,
-        None if file_data.starts_with("https://") || file_data.starts_with("http://") => Some(json!({ "type": "url", "url": file_data })),
+        None if file_data.starts_with("https://") || file_data.starts_with("http://") => {
+            Some(json!({ "type": "url", "url": file_data }))
+        }
         None => None,
     };
     match (source, filename) {
@@ -632,13 +745,22 @@ fn convert_file_block(part: &Value) -> Value {
 
 fn convert_image_block(url: &str) -> Option<Value> {
     if let Some((mime, data)) = parse_data_image(url) {
-        let media_type = if mime == "image/jpg" { "image/jpeg" } else { mime.as_str() };
+        let media_type = if mime == "image/jpg" {
+            "image/jpeg"
+        } else {
+            mime.as_str()
+        };
         return Some(json!({
             "type": "image",
             "source": { "type": "base64", "media_type": media_type, "data": data }
         }));
     }
-    let http = url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) || url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    let http = url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || url
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
     http.then(|| json!({ "type": "image", "source": { "type": "url", "url": url } }))
 }
 
@@ -700,19 +822,20 @@ impl CallIdMapper {
             return existing.clone();
         }
         let valid_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-        let mut candidate = if !original.is_empty() && original.len() <= 64 && original.bytes().all(valid_char) {
-            original.to_owned()
-        } else {
-            let mut s: String = original
-                .bytes()
-                .take(56)
-                .map(|b| if valid_char(b) { char::from(b) } else { '_' })
-                .collect();
-            if s.is_empty() {
-                s.push_str("toolu_0");
-            }
-            s
-        };
+        let mut candidate =
+            if !original.is_empty() && original.len() <= 64 && original.bytes().all(valid_char) {
+                original.to_owned()
+            } else {
+                let mut s: String = original
+                    .bytes()
+                    .take(56)
+                    .map(|b| if valid_char(b) { char::from(b) } else { '_' })
+                    .collect();
+                if s.is_empty() {
+                    s.push_str("toolu_0");
+                }
+                s
+            };
         while self.used.contains(&candidate) {
             self.counter += 1;
             let suffix = format!("_{}", self.counter);
@@ -720,8 +843,10 @@ impl CallIdMapper {
             candidate = format!("{}{suffix}", candidate.get(..limit).unwrap_or("toolu"));
         }
         self.used.insert(candidate.clone());
-        self.original_to_safe.insert(original.to_owned(), candidate.clone());
-        self.safe_to_original.insert(candidate.clone(), original.to_owned());
+        self.original_to_safe
+            .insert(original.to_owned(), candidate.clone());
+        self.safe_to_original
+            .insert(candidate.clone(), original.to_owned());
         candidate
     }
 }
@@ -743,7 +868,10 @@ pub(super) async fn send(
     if !session_id.is_empty() && nanocode_http::types::HeaderValue::from_str(session_id).is_ok() {
         headers.push(GatewayHeader::plain("x-claude-code-session-id", session_id));
     }
-    headers.push(GatewayHeader::plain("anthropic-beta", ANTHROPIC_API_KEY_BETAS));
+    headers.push(GatewayHeader::plain(
+        "anthropic-beta",
+        ANTHROPIC_API_KEY_BETAS,
+    ));
     if auth.sends_bearer() {
         headers.push(GatewayHeader::secret("x-api-key", auth.bearer()));
     }
@@ -751,9 +879,17 @@ pub(super) async fn send(
     let payload = std::mem::take(&mut translated.body);
     let body = match route {
         Route::Host(host) => {
-            let connect = HostConnectRequest::new_with_thread_id(&endpoint, auth.bearer(), None, false, session_id, req.thread_id, None)
-                .with_plain_headers()
-                .with_headers(&headers);
+            let connect = HostConnectRequest::new_with_thread_id(
+                &endpoint,
+                auth.bearer(),
+                None,
+                false,
+                session_id,
+                req.thread_id,
+                None,
+            )
+            .with_plain_headers()
+            .with_headers(&headers);
             let response = host
                 .http(connect, &payload)
                 .await
@@ -770,7 +906,9 @@ pub(super) async fn send(
                 builder = builder.header(h.name(), h.value());
             }
             let http_req = builder.body(payload).build().map_err(map_http_error)?;
-            execute_native(client, layer, http_req, false, anthropic_http_rejected).await?.0
+            execute_native(client, layer, http_req, false, anthropic_http_rejected)
+                .await?
+                .0
         }
     };
     Ok((
@@ -791,7 +929,12 @@ fn is_context_window_error_body(body: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn anthropic_http_rejected(status: u16, body: String, retry_after: Option<RetryAfter>, should_retry: Option<bool>) -> ResponsesError {
+fn anthropic_http_rejected(
+    status: u16,
+    body: String,
+    retry_after: Option<RetryAfter>,
+    should_retry: Option<bool>,
+) -> ResponsesError {
     if status == 400 && is_context_window_error_body(&body) {
         return ResponsesError::ContextWindowExceeded { event: body };
     }
@@ -833,7 +976,12 @@ impl ActiveBlock {
 
     fn text_delta(&self, text: &str) -> Value {
         match self.content {
-            BlockContent::Thinking { .. } => self.event("response.reasoning_summary_text.delta", "summary_index", "delta", text),
+            BlockContent::Thinking { .. } => self.event(
+                "response.reasoning_summary_text.delta",
+                "summary_index",
+                "delta",
+                text,
+            ),
             _ => self.event("response.output_text.delta", "content_index", "delta", text),
         }
     }
@@ -936,7 +1084,9 @@ impl AnthropicStream {
             let frame = if self.done {
                 self.frames.buffered()?
             } else {
-                self.frames.next(STREAM_IDLE_TIMEOUT, stream_stalled).await?
+                self.frames
+                    .next(STREAM_IDLE_TIMEOUT, stream_stalled)
+                    .await?
             };
             match frame {
                 Some(frame) => self.handle_sse_frame(&frame)?,
@@ -959,7 +1109,15 @@ impl AnthropicStream {
             return;
         }
         self.created_emitted = true;
-        let resp = response_json(&self.response_id, &self.model, "in_progress", Vec::new(), Value::Null, None, None);
+        let resp = response_json(
+            &self.response_id,
+            &self.model,
+            "in_progress",
+            Vec::new(),
+            Value::Null,
+            None,
+            None,
+        );
         self.emit(json!({ "type": "response.created", "response": resp }));
     }
 
@@ -970,7 +1128,11 @@ impl AnthropicStream {
             "content_block_start" => self.on_content_block_start(&event),
             "content_block_delta" => self.on_content_block_delta(&event),
             "content_block_stop" => {
-                if let Some(block) = event.get("index").and_then(Value::as_u64).and_then(|i| self.active.remove(&i)) {
+                if let Some(block) = event
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|i| self.active.remove(&i))
+                {
                     self.finalize_block(block);
                 }
             }
@@ -999,7 +1161,10 @@ impl AnthropicStream {
 
     fn on_content_block_start(&mut self, event: &Value) {
         self.ensure_created();
-        let (Some(index), Some(block)) = (event.get("index").and_then(Value::as_u64), event.get("content_block")) else {
+        let (Some(index), Some(block)) = (
+            event.get("index").and_then(Value::as_u64),
+            event.get("content_block"),
+        ) else {
             return;
         };
         let (item_id, content) = match str_or(block, "type") {
@@ -1010,14 +1175,24 @@ impl AnthropicStream {
                     signature: str_or(block, "signature").to_owned(),
                 },
             ),
-            "redacted_thinking" => (new_id("rs"), BlockContent::RedactedThinking(str_or(block, "data").to_owned())),
-            "text" => (new_id("msg"), BlockContent::Text(str_or(block, "text").to_owned())),
+            "redacted_thinking" => (
+                new_id("rs"),
+                BlockContent::RedactedThinking(str_or(block, "data").to_owned()),
+            ),
+            "text" => (
+                new_id("msg"),
+                BlockContent::Text(str_or(block, "text").to_owned()),
+            ),
             "tool_use" => {
-                let raw_id = non_empty_str(block, "id").map_or_else(|| new_id("call"), str::to_owned);
+                let raw_id =
+                    non_empty_str(block, "id").map_or_else(|| new_id("call"), str::to_owned);
                 let call_id = self.call_id_map.get(&raw_id).cloned().unwrap_or(raw_id);
                 let name = str_or(block, "name").to_owned();
                 let freeform = self.freeform_names.contains(&name);
-                let initial_input = block.get("input").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())).cloned();
+                let initial_input = block
+                    .get("input")
+                    .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                    .cloned();
                 (
                     new_id(if freeform { "ctc" } else { "fc" }),
                     BlockContent::ToolUse {
@@ -1051,7 +1226,12 @@ impl AnthropicStream {
             BlockContent::Text(_) => json!({
                 "type": "message", "id": id, "role": "assistant", "status": "in_progress", "content": [],
             }),
-            BlockContent::ToolUse { freeform, call_id, name, .. } => {
+            BlockContent::ToolUse {
+                freeform,
+                call_id,
+                name,
+                ..
+            } => {
                 let (kind, field) = if *freeform {
                     ("custom_tool_call", "input")
                 } else {
@@ -1110,8 +1290,12 @@ impl AnthropicStream {
             })
         };
         let item = match content {
-            BlockContent::Thinking { thinking, signature } => {
-                let raw = json!({ "type": "thinking", "thinking": thinking, "signature": signature });
+            BlockContent::Thinking {
+                thinking,
+                signature,
+            } => {
+                let raw =
+                    json!({ "type": "thinking", "thinking": thinking, "signature": signature });
                 let summary = if thinking.is_empty() {
                     json!([])
                 } else {
@@ -1128,7 +1312,10 @@ impl AnthropicStream {
                 }
                 reasoning(raw, summary)
             }
-            BlockContent::RedactedThinking(data) => reasoning(json!({ "type": "redacted_thinking", "data": data }), json!([])),
+            BlockContent::RedactedThinking(data) => reasoning(
+                json!({ "type": "redacted_thinking", "data": data }),
+                json!([]),
+            ),
             BlockContent::Text(text) => {
                 let part = json!({ "type": "output_text", "text": text, "annotations": [] });
                 if !self.compact {
@@ -1172,7 +1359,12 @@ impl AnthropicStream {
                         unwrap_freeform_input(&raw_args),
                     )
                 } else {
-                    ("function_call", "arguments", "response.function_call_arguments.done", raw_args)
+                    (
+                        "function_call",
+                        "arguments",
+                        "response.function_call_arguments.done",
+                        raw_args,
+                    )
                 };
                 if !self.compact {
                     if freeform && !value.is_empty() {
@@ -1212,7 +1404,10 @@ impl AnthropicStream {
         if let Some(v) = usage.get("input_tokens").and_then(Value::as_u64) {
             self.uncached_input_tokens = v;
         }
-        if let Some(v) = usage.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+        if let Some(v) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+        {
             self.cache_creation_input_tokens = v;
         }
         if let Some(v) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
@@ -1257,16 +1452,37 @@ impl AnthropicStream {
         } else {
             std::mem::take(&mut self.completed_output)
         };
-        let has_tool = output
-            .iter()
-            .any(|i| matches!(str_of(i, "type"), Some("function_call" | "custom_tool_call")));
+        let has_tool = output.iter().any(|i| {
+            matches!(
+                str_of(i, "type"),
+                Some("function_call" | "custom_tool_call")
+            )
+        });
         let (event_type, status, reason, end_turn) = match self.stop_reason.as_deref() {
-            Some("max_tokens") => ("response.incomplete", "incomplete", Some("max_output_tokens"), false),
-            Some("refusal") => ("response.incomplete", "incomplete", Some("content_filter"), false),
+            Some("max_tokens") => (
+                "response.incomplete",
+                "incomplete",
+                Some("max_output_tokens"),
+                false,
+            ),
+            Some("refusal") => (
+                "response.incomplete",
+                "incomplete",
+                Some("content_filter"),
+                false,
+            ),
             Some("pause_turn") => ("response.completed", "completed", None, false),
             _ => ("response.completed", "completed", None, !has_tool),
         };
-        let resp = response_json(&self.response_id, &self.model, status, output, usage, Some(end_turn), reason);
+        let resp = response_json(
+            &self.response_id,
+            &self.model,
+            status,
+            output,
+            usage,
+            Some(end_turn),
+            reason,
+        );
         self.emit(json!({ "type": event_type, "response": resp }));
     }
 
@@ -1297,7 +1513,9 @@ fn map_sse_error(event: &Value) -> ResponsesError {
     let kind = str_of(error, "type").unwrap_or("api_error");
     let message = str_of(error, "message").unwrap_or("Anthropic stream error");
     if kind == "invalid_request_error" && is_context_window_error_body(message) {
-        return ResponsesError::ContextWindowExceeded { event: event.to_string() };
+        return ResponsesError::ContextWindowExceeded {
+            event: event.to_string(),
+        };
     }
     let (status, code) = match kind {
         "overloaded_error" => (Some(529u16), "server_is_overloaded"),

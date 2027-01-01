@@ -13,12 +13,19 @@ use nanocode_websocket::{
 
 use super::deflate::InflateStream;
 
-pub async fn connect_async(request: Request) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response)> {
+pub async fn connect_async(
+    request: Request,
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response)> {
     let stream = connect_stream(request.uri()).await?;
     client_async_with_config(request, stream, None).await
 }
 
-pub(crate) async fn connect_deflate(request: Request) -> Result<(WebSocketStream<InflateStream<MaybeTlsStream<TcpStream>>>, Response)> {
+pub(crate) async fn connect_deflate(
+    request: Request,
+) -> Result<(
+    WebSocketStream<InflateStream<MaybeTlsStream<TcpStream>>>,
+    Response,
+)> {
     let stream = connect_stream(request.uri()).await?;
     client_async_with_config(request, InflateStream::new(stream), None).await
 }
@@ -32,15 +39,21 @@ async fn connect_stream(uri: &Uri) -> Result<MaybeTlsStream<TcpStream>> {
         Some("wss") => true,
         Some("ws") => false,
         _ => {
-            return Err(Error::Io(connect::invalid_input("unsupported WebSocket URL scheme")));
+            return Err(Error::Io(connect::invalid_input(
+                "unsupported WebSocket URL scheme",
+            )));
         }
     };
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let proxy = proxy(&host, port, secure).map_err(Error::Io)?;
     let socket = match &proxy {
         Some(proxy) => {
-            let mut socket = connect::tcp(&proxy.host, proxy.port, &[]).await.map_err(Error::Io)?;
-            connect::tunnel(&mut socket, proxy, &host, port, None).await.map_err(Error::Io)?;
+            let mut socket = connect::tcp(&proxy.host, proxy.port, &[])
+                .await
+                .map_err(Error::Io)?;
+            connect::tunnel(&mut socket, proxy, &host, port, None)
+                .await
+                .map_err(Error::Io)?;
             socket
         }
         None => connect::tcp(&host, port, &[]).await.map_err(Error::Io)?,
@@ -48,7 +61,11 @@ async fn connect_stream(uri: &Uri) -> Result<MaybeTlsStream<TcpStream>> {
     if !secure {
         return Ok(MaybeTlsStream::Plain(socket));
     }
-    Ok(MaybeTlsStream::Rustls(connect::tls(socket, &host, Alpn::None).await.map_err(Error::Io)?))
+    Ok(MaybeTlsStream::Rustls(
+        connect::tls(socket, &host, Alpn::None)
+            .await
+            .map_err(Error::Io)?,
+    ))
 }
 
 fn proxy(host: &str, port: u16, secure: bool) -> io::Result<Option<Proxy>> {

@@ -43,7 +43,11 @@ const ANTIGRAVITY_MODELS: [&str; 13] = [
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 ];
-fn remote_group(title: String, route: Route, res: Result<Vec<(ModelSelection, Option<String>)>, String>) -> Group {
+fn remote_group(
+    title: String,
+    route: Route,
+    res: Result<Vec<(ModelSelection, Option<String>)>, String>,
+) -> Group {
     let (models, note) = match res {
         Ok(m) => (m, None),
         Err(n) => (Vec::new(), Some(n)),
@@ -51,7 +55,10 @@ fn remote_group(title: String, route: Route, res: Result<Vec<(ModelSelection, Op
     Group {
         title,
         note,
-        models: models.into_iter().map(|(m, about)| (route, m, about)).collect(),
+        models: models
+            .into_iter()
+            .map(|(m, about)| (route, m, about))
+            .collect(),
     }
 }
 pub fn catalog(clients: &ModelClients) -> Vec<Group> {
@@ -64,7 +71,11 @@ pub fn catalog(clients: &ModelClients) -> Vec<Group> {
         {
             let (models, note) = match clients.codex_models() {
                 Some(Ok(served)) => (
-                    served.iter().copied().map(|m| (Route::Native, ModelSelection::Codex(m), None)).collect(),
+                    served
+                        .iter()
+                        .copied()
+                        .map(|m| (Route::Native, ModelSelection::Codex(m), None))
+                        .collect(),
                     None,
                 ),
                 Some(Err(n)) => (Vec::new(), Some(n)),
@@ -88,7 +99,11 @@ pub fn catalog(clients: &ModelClients) -> Vec<Group> {
     groups.push(Group {
         title: "Offline · local Metal inference".to_owned(),
         note: None,
-        models: vec![(Route::Offline, crate::offline::model(), Some("Qwen4-35B-A3B local".to_owned()))],
+        models: vec![(
+            Route::Offline,
+            crate::offline::model(),
+            Some("Qwen4-35B-A3B local".to_owned()),
+        )],
     });
     if let Some(go) = clients.opencode_go_models() {
         groups.push(remote_group(
@@ -98,7 +113,11 @@ pub fn catalog(clients: &ModelClients) -> Vec<Group> {
         ));
     }
     if let Some(or) = clients.openrouter_models() {
-        groups.push(remote_group(format!("OpenRouter · {}", OpenRouter::ABOUT), Route::OpenRouter, or.group()));
+        groups.push(remote_group(
+            format!("OpenRouter · {}", OpenRouter::ABOUT),
+            Route::OpenRouter,
+            or.group(),
+        ));
     }
     groups
 }
@@ -142,23 +161,31 @@ pub(crate) fn completions(clients: &ModelClients, partial: &str) -> Vec<(String,
         })
         .collect();
     if tempo.is_some() && !browsing {
-        words.push((Tempo::PREFIX.to_owned(), "Browse paid Tempo models".to_owned()));
+        words.push((
+            Tempo::PREFIX.to_owned(),
+            "Browse paid Tempo models".to_owned(),
+        ));
     }
     words
 }
 fn builtin_group(family: &HarnessFamily, clients: &ModelClients) -> Group {
     let mut title = family_label(family).to_owned();
     let (models, note) = match family {
-        f if *f == HarnessFamily::Codex && !clients.has_native_openai() => match clients.codex_models() {
-            Some(Ok(served)) => {
-                if let Some(url) = clients.codex_listing_url() {
-                    title = format!("{title} · listed by {}", listing_host(url));
+        f if *f == HarnessFamily::Codex && !clients.has_native_openai() => {
+            match clients.codex_models() {
+                Some(Ok(served)) => {
+                    if let Some(url) = clients.codex_listing_url() {
+                        title = format!("{title} · listed by {}", listing_host(url));
+                    }
+                    (
+                        served.iter().copied().map(ModelSelection::Codex).collect(),
+                        None,
+                    )
                 }
-                (served.iter().copied().map(ModelSelection::Codex).collect(), None)
+                Some(Err(n)) => (Vec::new(), Some(n)),
+                None => (f.models().collect(), None),
             }
-            Some(Err(n)) => (Vec::new(), Some(n)),
-            None => (f.models().collect(), None),
-        },
+        }
         f if *f == HarnessFamily::Claude && clients.has_custom_claude_endpoint() => {
             title.push_str(" · built-in catalogue");
             (
@@ -171,7 +198,10 @@ fn builtin_group(family: &HarnessFamily, clients: &ModelClients) -> Group {
     Group {
         title,
         note,
-        models: models.into_iter().map(|m| (Route::Native, m, None)).collect(),
+        models: models
+            .into_iter()
+            .map(|m| (Route::Native, m, None))
+            .collect(),
     }
 }
 fn listing_host(url: &str) -> String {
@@ -179,7 +209,10 @@ fn listing_host(url: &str) -> String {
         .ok()
         .and_then(|u| {
             let host = u.host_str()?;
-            Some(u.port().map_or_else(|| host.to_owned(), |p| format!("{host}:{p}")))
+            Some(
+                u.port()
+                    .map_or_else(|| host.to_owned(), |p| format!("{host}:{p}")),
+            )
         })
         .unwrap_or_else(|| "configured endpoint".to_owned())
 }
@@ -201,14 +234,19 @@ pub fn features(model: &ModelSelection) -> String {
         .collect::<Vec<_>>()
         .join(" · ")
 }
-pub(crate) fn model_picker(current: &ModelSelection, route: Route, menu: Menu<'_>) -> (Picker, Vec<Choice>) {
+pub(crate) fn model_picker(
+    current: &ModelSelection,
+    route: Route,
+    menu: Menu<'_>,
+) -> (Picker, Vec<Choice>) {
     let (mut items, mut choices, mut footer) = (Vec::new(), Vec::new(), Vec::new());
     let groups = match menu {
         Menu::Main(config) => {
             let mut groups = catalog(&config.clients);
             if let Some(gw) = &config.gateway {
                 for g in &mut groups {
-                    g.models.retain(|(r, m, _)| *r != Route::Native || gw.serves(m));
+                    g.models
+                        .retain(|(r, m, _)| *r != Route::Native || gw.serves(m));
                 }
             }
             groups
@@ -224,7 +262,9 @@ pub(crate) fn model_picker(current: &ModelSelection, route: Route, menu: Menu<'_
         choices.push(Choice::Header);
         for (offered, model, about) in group.models {
             let detail = match offered {
-                Route::Tempo | Route::Boundless => about.unwrap_or_else(|| "price unavailable".to_owned()),
+                Route::Tempo | Route::Boundless => {
+                    about.unwrap_or_else(|| "price unavailable".to_owned())
+                }
                 _ => model_detail(&model, about),
             };
             let feat = features(&model);
@@ -262,8 +302,15 @@ pub(crate) fn model_picker(current: &ModelSelection, route: Route, menu: Menu<'_
             ("Tempo models · paid with Tempo ID".to_owned(), "back")
         }
     };
-    footer.push(format!("type to filter · tab next group · enter select · esc {escape}"));
-    (Picker::new(title, items).filterable().footer(footer.join(" · ")), choices)
+    footer.push(format!(
+        "type to filter · tab next group · enter select · esc {escape}"
+    ));
+    (
+        Picker::new(title, items)
+            .filterable()
+            .footer(footer.join(" · ")),
+        choices,
+    )
 }
 fn model_detail(model: &ModelSelection, about: Option<String>) -> String {
     let thinking = model
@@ -273,7 +320,8 @@ fn model_detail(model: &ModelSelection, about: Option<String>) -> String {
         .collect::<Vec<_>>()
         .join("/");
     let ag = model.family().as_str() == nanocode::antigravity::FAMILY;
-    let known = ag || model.as_codex().is_some_and(|m| !m.is_custom()) || model.as_claude().is_some();
+    let known =
+        ag || model.as_codex().is_some_and(|m| !m.is_custom()) || model.as_claude().is_some();
     [
         (!ag && model.display_name() != model.as_str()).then(|| model.display_name().to_owned()),
         about,
@@ -284,7 +332,10 @@ fn model_detail(model: &ModelSelection, about: Option<String>) -> String {
     .collect::<Vec<_>>()
     .join(" · ")
 }
-pub fn harness_picker(current: &HarnessFamily, target: impl Fn(&HarnessFamily) -> String) -> Picker {
+pub fn harness_picker(
+    current: &HarnessFamily,
+    target: impl Fn(&HarnessFamily) -> String,
+) -> Picker {
     let items = HarnessFamily::builtin()
         .into_iter()
         .map(|f| {
@@ -305,7 +356,9 @@ pub fn harness_at(index: usize) -> Option<HarnessFamily> {
 }
 fn titled(model: &ModelSelection, route: Route) -> String {
     match route {
-        Route::Native if model.family().as_str() == nanocode::antigravity::FAMILY => model.to_string(),
+        Route::Native if model.family().as_str() == nanocode::antigravity::FAMILY => {
+            model.to_string()
+        }
         Route::Native => model.display_name().to_owned(),
         route => route.label(model),
     }
@@ -316,17 +369,27 @@ pub fn thinking_picker(model: &ModelSelection, route: Route, current: Thinking) 
         .thinking()
         .map(|t| {
             let item = PickerItem::choice(t.as_str()).current(t == current);
-            if t == caps.default_thinking() { item.detail("default") } else { item }
+            if t == caps.default_thinking() {
+                item.detail("default")
+            } else {
+                item
+            }
         })
         .collect();
     Picker::new(format!("Thinking · {}", titled(model, route)), items).footer(PICKER_FOOTER)
 }
 pub fn thinking_at(model: &ModelSelection, picker: &Picker, index: usize) -> Option<Thinking> {
     let label = &picker.items().get(index)?.label;
-    model.capabilities(ModelTransport::Native).thinking().find(|t| t.as_str() == label)
+    model
+        .capabilities(ModelTransport::Native)
+        .thinking()
+        .find(|t| t.as_str() == label)
 }
 pub fn tier_options(model: &ModelSelection) -> Vec<ServiceTier> {
-    model.capabilities(ModelTransport::Native).service_tiers().collect()
+    model
+        .capabilities(ModelTransport::Native)
+        .service_tiers()
+        .collect()
 }
 pub fn tier_picker(model: &ModelSelection, tiers: &[ServiceTier], current: ServiceTier) -> Picker {
     let items = tiers
@@ -337,7 +400,9 @@ pub fn tier_picker(model: &ModelSelection, tiers: &[ServiceTier], current: Servi
                 ServiceTier::Fast | ServiceTier::Priority => "priority processing",
                 ServiceTier::Ultrafast => "lowest latency",
             };
-            PickerItem::choice(t.as_str()).detail(detail).current(*t == current)
+            PickerItem::choice(t.as_str())
+                .detail(detail)
+                .current(*t == current)
         })
         .collect();
     Picker::new(format!("Speed · {model}"), items).footer(PICKER_FOOTER)
@@ -352,8 +417,16 @@ pub const fn thinking_color(thinking: Thinking, theme: &Theme) -> nanocode_tui::
         Thinking::Max | Thinking::Ultra | Thinking::Persistent => theme.thinking_max(),
     }
 }
-pub fn thinking_dial(model: &ModelSelection, route: Route, current: Thinking, theme: &Theme) -> Option<(EffortDial, Vec<Thinking>)> {
-    let levels: Vec<_> = model.capabilities(ModelTransport::Native).thinking().collect();
+pub fn thinking_dial(
+    model: &ModelSelection,
+    route: Route,
+    current: Thinking,
+    theme: &Theme,
+) -> Option<(EffortDial, Vec<Thinking>)> {
+    let levels: Vec<_> = model
+        .capabilities(ModelTransport::Native)
+        .thinking()
+        .collect();
     let selected = levels.iter().position(|l| *l == current).unwrap_or(0);
     let dial = EffortDial::new(
         format!("Thinking · {}", titled(model, route)),

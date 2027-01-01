@@ -42,7 +42,9 @@ impl TurnSpans {
     }
     pub fn event(&mut self, event: &AgentEvent, session_id: Option<&str>) {
         if self.turn.is_none() {
-            if event.kind != AgentEventKind::RunStarted || !nanocode_trace::enabled!(target: "nanocode", nanocode_trace::Level::INFO) {
+            if event.kind != AgentEventKind::RunStarted
+                || !nanocode_trace::enabled!(target: "nanocode", nanocode_trace::Level::INFO)
+            {
                 return;
             }
             let span = self.begin(&event.request_id, session_id);
@@ -97,7 +99,10 @@ impl TurnSpans {
                     let usage = &payload["usage"];
                     span.record("usage.input_tokens", usage["input_tokens"].as_u64());
                     span.record("usage.output_tokens", usage["output_tokens"].as_u64());
-                    span.record("usage.cached_tokens", usage["input_tokens_details"]["cached_tokens"].as_u64());
+                    span.record(
+                        "usage.cached_tokens",
+                        usage["input_tokens_details"]["cached_tokens"].as_u64(),
+                    );
                     if event.kind == AgentEventKind::ModelCallFailed {
                         span.record("otel.status_code", "ERROR");
                     }
@@ -126,7 +131,10 @@ impl TurnSpans {
             }
             AgentEventKind::ToolResult => {
                 let payload = payload(event);
-                if let Some(span) = payload["call_id"].as_str().and_then(|call_id| self.tools.remove(call_id)) {
+                if let Some(span) = payload["call_id"]
+                    .as_str()
+                    .and_then(|call_id| self.tools.remove(call_id))
+                {
                     let status = payload["status"].as_str().unwrap_or_default();
                     span.record("tool.status", status);
                     span.record("tool.duration_ns", payload["duration_ns"].as_u64());

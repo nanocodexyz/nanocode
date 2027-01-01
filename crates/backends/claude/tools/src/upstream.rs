@@ -97,7 +97,10 @@ pub fn tools() -> &'static [Tool] {
 }
 
 pub fn tool(name: &str) -> &'static Tool {
-    tools().iter().find(|t| t.name == name).expect("verified upstream Claude tool name")
+    tools()
+        .iter()
+        .find(|t| t.name == name)
+        .expect("verified upstream Claude tool name")
 }
 
 pub fn tool_value(name: &str) -> Value {

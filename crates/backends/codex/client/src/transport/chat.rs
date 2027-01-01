@@ -13,10 +13,14 @@ use super::{
     endpoint::ApiFormat,
     freeform,
     host::HostTransport,
-    http::{Frames, HttpMetadata, Request, ResponsesHttpStream, StreamBody, map_host_error, wrap_received},
+    http::{
+        Frames, HttpMetadata, Request, ResponsesHttpStream, StreamBody, map_host_error,
+        wrap_received,
+    },
     wire::{
-        CHAT_COMPACTION_PREFIX, COMPACTION_INSTRUCTIONS, agent_envelope, declared_tools, extract_message_text, fields, non_empty_str,
-        parse_data_image, parse_input_history, reject_request, response_json, str_of, str_or, usage_json,
+        CHAT_COMPACTION_PREFIX, COMPACTION_INSTRUCTIONS, agent_envelope, declared_tools,
+        extract_message_text, fields, non_empty_str, parse_data_image, parse_input_history,
+        reject_request, response_json, str_of, str_or, usage_json,
     },
 };
 #[cfg(not(target_family = "wasm"))]
@@ -76,13 +80,19 @@ impl ChatGateway {
     pub fn workers_ai(account_id: impl Into<String>) -> Self {
         Self::new(
             Provider::WorkersAi,
-            format!("https://api.cloudflare.com/client/v4/accounts/{}/ai/v1", account_id.into().trim()),
+            format!(
+                "https://api.cloudflare.com/client/v4/accounts/{}/ai/v1",
+                account_id.into().trim()
+            ),
         )
     }
 
     #[must_use]
     pub fn custom(base_url: impl Into<String>) -> Self {
-        Self::new(Provider::Custom, base_url.into().trim().trim_end_matches('/'))
+        Self::new(
+            Provider::Custom,
+            base_url.into().trim().trim_end_matches('/'),
+        )
     }
 
     #[must_use]
@@ -102,12 +112,16 @@ impl ChatGateway {
     }
 
     pub(crate) fn wire_model_is_valid(&self) -> bool {
-        self.wire_model.as_deref().is_none_or(|model| match self.provider {
-            Provider::OpenRouter => Self::is_valid_wire_model(model),
-            Provider::OpenCodeGo => valid_slug_part(model, false) && model.len() <= 128,
-            Provider::WorkersAi => model.strip_prefix("@cf/").is_some_and(Self::is_valid_wire_model),
-            Provider::Custom => Self::is_valid_custom_model(model),
-        })
+        self.wire_model
+            .as_deref()
+            .is_none_or(|model| match self.provider {
+                Provider::OpenRouter => Self::is_valid_wire_model(model),
+                Provider::OpenCodeGo => valid_slug_part(model, false) && model.len() <= 128,
+                Provider::WorkersAi => model
+                    .strip_prefix("@cf/")
+                    .is_some_and(Self::is_valid_wire_model),
+                Provider::Custom => Self::is_valid_custom_model(model),
+            })
     }
 
     pub(crate) const fn wire_model_rule(&self) -> &'static str {
@@ -115,12 +129,18 @@ impl ChatGateway {
             Provider::OpenRouter => "the gateway model ID must be an OpenRouter vendor/model slug",
             Provider::WorkersAi => "the gateway model ID must be a Workers AI @cf/vendor/model ID",
             Provider::OpenCodeGo => "the gateway model ID must be an OpenCode Go model ID",
-            Provider::Custom => "the custom endpoint model ID must be 1 to 256 bytes without whitespace or control characters",
+            Provider::Custom => {
+                "the custom endpoint model ID must be 1 to 256 bytes without whitespace or control characters"
+            }
         }
     }
 
     fn is_valid_custom_model(model: &str) -> bool {
-        !model.is_empty() && model.len() <= 256 && !model.chars().any(|c| c.is_whitespace() || c.is_ascii_control())
+        !model.is_empty()
+            && model.len() <= 256
+            && !model
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_ascii_control())
     }
 
     pub(crate) const fn allows_keyless_auth(&self) -> bool {
@@ -130,9 +150,9 @@ impl ChatGateway {
     #[must_use]
     pub fn is_valid_wire_model(model: &str) -> bool {
         model.len() <= 128
-            && model
-                .split_once('/')
-                .is_some_and(|(vendor, name)| valid_slug_part(vendor, false) && valid_slug_part(name, true))
+            && model.split_once('/').is_some_and(|(vendor, name)| {
+                valid_slug_part(vendor, false) && valid_slug_part(name, true)
+            })
     }
 
     pub(crate) fn api_base_url_rule(&self, url: &str) -> &'static str {
@@ -166,7 +186,9 @@ impl ChatGateway {
     pub(crate) fn http_client() -> nanocode_http::Client {
         nanocode_http::Client::builder()
             .redirect(nanocode_http::redirect::Policy::none())
-            .default_headers(nanocode_http::accept_encoding(nanocode_http::header::HeaderMap::new()))
+            .default_headers(nanocode_http::accept_encoding(
+                nanocode_http::header::HeaderMap::new(),
+            ))
             .build()
             .unwrap_or_else(|_| nanocode_http::client())
     }
@@ -191,7 +213,13 @@ impl ChatGateway {
     pub const fn serves(model: Model) -> bool {
         matches!(
             model,
-            Model::Glm53 | Model::Astra63 | Model::Astra62 | Model::Astra | Model::Kimi | Model::Mimo | Model::Custom(_)
+            Model::Glm53
+                | Model::Astra63
+                | Model::Astra62
+                | Model::Astra
+                | Model::Kimi
+                | Model::Mimo
+                | Model::Custom(_)
         )
     }
 
@@ -200,16 +228,23 @@ impl ChatGateway {
         match self.provider {
             Provider::OpenRouter => Self::serves(model),
             Provider::WorkersAi => matches!(model, Model::Glm53 | Model::Custom(_)),
-            Provider::OpenCodeGo => matches!(model, Model::Glm53 | Model::Kimi | Model::Mimo | Model::Custom(_)),
+            Provider::OpenCodeGo => matches!(
+                model,
+                Model::Glm53 | Model::Kimi | Model::Mimo | Model::Custom(_)
+            ),
             Provider::Custom => true,
         }
     }
 
     const fn served_models(&self) -> &'static str {
         match self.provider {
-            Provider::OpenRouter => "this gateway serves GLM-5.3, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6 Astra, Kimi K3 and MiMo only",
+            Provider::OpenRouter => {
+                "this gateway serves GLM-5.3, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6 Astra, Kimi K3 and MiMo only"
+            }
             Provider::WorkersAi => "Workers AI serves GLM-5.3 only",
-            Provider::OpenCodeGo => "OpenCode Go's Chat Completions route serves GLM-5.3, Kimi K3, MiMo and the open models it lists",
+            Provider::OpenCodeGo => {
+                "OpenCode Go's Chat Completions route serves GLM-5.3, Kimi K3, MiMo and the open models it lists"
+            }
             Provider::Custom => "the custom endpoint needs a model ID",
         }
     }
@@ -239,11 +274,17 @@ impl ChatGateway {
             Provider::Custom => ApiFormat::OpenAiChat
                 .endpoint(api_base_url)
                 .map_err(|e| reject_request("invalid_endpoint", e.detail())),
-            _ => Ok(format!("{}/chat/completions", api_base_url.trim_end_matches('/'))),
+            _ => Ok(format!(
+                "{}/chat/completions",
+                api_base_url.trim_end_matches('/')
+            )),
         }
     }
 
-    fn prepare(&self, request: &str) -> Result<(String, ChatStream, bool, Option<GatewayHeader>), ResponsesError> {
+    fn prepare(
+        &self,
+        request: &str,
+    ) -> Result<(String, ChatStream, bool, Option<GatewayHeader>), ResponsesError> {
         let body: Value = serde_json::from_str(request).map_err(ResponsesError::EncodeRequest)?;
         let affinity_name = match self.provider {
             Provider::WorkersAi => Some("x-session-affinity"),
@@ -317,9 +358,16 @@ impl ChatGateway {
             };
             let code_u16 = status.as_u16();
             let (code, message) = if (300..400).contains(&code_u16) {
-                ("provider_redirect", "the gateway answered with a redirect, which is refused")
+                (
+                    "provider_redirect",
+                    "the gateway answered with a redirect, which is refused",
+                )
             } else {
-                ("provider_rejected", said.as_deref().unwrap_or("the gateway rejected the request"))
+                (
+                    "provider_rejected",
+                    said.as_deref()
+                        .unwrap_or("the gateway rejected the request"),
+                )
             };
             return Err(ResponsesError::HttpRejected {
                 status: code_u16,
@@ -329,7 +377,9 @@ impl ChatGateway {
             });
         }
         if compact {
-            let completion: Value = stall(self.stall_timeout, response.json()).await?.map_err(map_http_error)?;
+            let completion: Value = stall(self.stall_timeout, response.json())
+                .await?
+                .map_err(map_http_error)?;
             stream.compaction(&completion)?;
             return Ok((ResponsesHttpStream::chat(stream), HttpMetadata::EMPTY));
         }
@@ -346,8 +396,9 @@ impl ChatGateway {
         let endpoint = self.endpoint(req.api_base_url)?;
         let auth = req.auth;
         let headers = if self.provider == Provider::Custom {
-            auth.sends_bearer()
-                .then(|| GatewayHeader::secret("authorization", &format!("Bearer {}", auth.bearer())))
+            auth.sends_bearer().then(|| {
+                GatewayHeader::secret("authorization", &format!("Bearer {}", auth.bearer()))
+            })
         } else {
             affinity
         };
@@ -355,16 +406,23 @@ impl ChatGateway {
         if self.provider == Provider::Custom {
             connect = connect.with_plain_headers();
         }
-        let mut resp_body = stall(self.stall_timeout, host.http(connect.with_headers(headers.as_slice()), &body))
-            .await?
-            .map_err(map_host_error)?
-            .body;
+        let mut resp_body = stall(
+            self.stall_timeout,
+            host.http(connect.with_headers(headers.as_slice()), &body),
+        )
+        .await?
+        .map_err(map_host_error)?
+        .body;
         if compact {
             let mut bytes = Vec::new();
-            while let Some(chunk) = stall(self.stall_timeout, resp_body.next()).await?.map_err(map_host_error)? {
+            while let Some(chunk) = stall(self.stall_timeout, resp_body.next())
+                .await?
+                .map_err(map_host_error)?
+            {
                 bytes.extend(chunk);
             }
-            let completion: Value = serde_json::from_slice(&bytes).map_err(|_| invalid("completion_json"))?;
+            let completion: Value =
+                serde_json::from_slice(&bytes).map_err(|_| invalid("completion_json"))?;
             stream.compaction(&completion)?;
             return Ok((ResponsesHttpStream::chat(stream), HttpMetadata::EMPTY));
         }
@@ -407,7 +465,9 @@ impl ChatGateway {
             chat.insert("reasoning".to_owned(), json!({ "effort": effort }));
         }
         chat.insert("provider".to_owned(), json!({ "require_parameters": true }));
-        if !(chat.get("parallel_tool_calls") == Some(&Value::Bool(false)) && chat.contains_key("tools")) {
+        if !(chat.get("parallel_tool_calls") == Some(&Value::Bool(false))
+            && chat.contains_key("tools"))
+        {
             chat.remove("parallel_tool_calls");
         }
     }
@@ -416,17 +476,22 @@ impl ChatGateway {
 fn valid_slug_part(part: &str, colon: bool) -> bool {
     !part.is_empty()
         && !part.starts_with(['.', ':', '-'])
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') || (colon && b == b':'))
+        && part.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') || (colon && b == b':')
+        })
 }
 
 fn prepare_compaction(chat: &mut Map<String, Value>) {
     let rewrites_system = crate::sim::mutated(crate::sim::Mutation::ChatCompactionRewritesSystem);
     if let Some(Value::Array(messages)) = chat.get_mut("messages") {
         if rewrites_system {
-            messages.insert(0, json!({ "role": "system", "content": COMPACTION_INSTRUCTIONS }));
-            messages.push(json!({ "role": "user", "content": "Produce the continuation summary now." }));
+            messages.insert(
+                0,
+                json!({ "role": "system", "content": COMPACTION_INSTRUCTIONS }),
+            );
+            messages.push(
+                json!({ "role": "user", "content": "Produce the continuation summary now." }),
+            );
         } else {
             messages.push(json!({
                 "role": "user",
@@ -443,13 +508,22 @@ fn prepare_compaction(chat: &mut Map<String, Value>) {
         return;
     }
     chat.remove("response_format");
-    if chat.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) {
+    if chat
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty())
+    {
         chat.insert("tool_choice".to_owned(), json!("none"));
     }
 }
 
-async fn stall<T>(timeout: Duration, read: impl std::future::Future<Output = T>) -> Result<T, ResponsesError> {
-    nanocode_platform::timeout(timeout, read).await.map_err(|_| stalled(timeout))
+async fn stall<T>(
+    timeout: Duration,
+    read: impl std::future::Future<Output = T>,
+) -> Result<T, ResponsesError> {
+    nanocode_platform::timeout(timeout, read)
+        .await
+        .map_err(|_| stalled(timeout))
 }
 
 fn stalled(timeout: Duration) -> ResponsesError {
@@ -496,15 +570,29 @@ struct Registry {
 }
 
 impl Registry {
-    fn register(&mut self, tool: &Value, namespace: Option<&str>, description: &str) -> Result<(), ResponsesError> {
+    fn register(
+        &mut self,
+        tool: &Value,
+        namespace: Option<&str>,
+        description: &str,
+    ) -> Result<(), ResponsesError> {
         let raw_kind = str_or(tool, "type");
         if raw_kind == "namespace" {
             if namespace.is_some() {
-                return Err(reject_request("unsupported_tool", "nested tool namespaces are unsupported"));
+                return Err(reject_request(
+                    "unsupported_tool",
+                    "nested tool namespaces are unsupported",
+                ));
             }
-            let name = str_of(tool, "name").filter(|n| *n != crate::client::responses::DEFAULT_FUNCTION_NAMESPACE);
+            let name = str_of(tool, "name")
+                .filter(|n| *n != crate::client::responses::DEFAULT_FUNCTION_NAMESPACE);
             let desc = str_or(tool, "description");
-            for child in tool.get("tools").and_then(Value::as_array).into_iter().flatten() {
+            for child in tool
+                .get("tools")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
                 self.register(child, name, desc)?;
             }
             return Ok(());
@@ -514,16 +602,24 @@ impl Registry {
             "custom" => ToolKind::Custom,
             "tool_search" => ToolKind::ToolSearch,
             other => {
-                return Err(reject_request("unsupported_tool", format!("unsupported tool type {other}")));
+                return Err(reject_request(
+                    "unsupported_tool",
+                    format!("unsupported tool type {other}"),
+                ));
             }
         };
         if kind == ToolKind::ToolSearch && str_of(tool, "execution") != Some("client") {
-            return Err(reject_request("unsupported_tool", "tool search must use client execution"));
+            return Err(reject_request(
+                "unsupported_tool",
+                "tool search must use client execution",
+            ));
         }
         let name = if kind == ToolKind::ToolSearch {
             "tool_search"
         } else {
-            str_of(tool, "name").ok_or_else(|| reject_request("unsupported_tool", "tool definitions require a name"))?
+            str_of(tool, "name").ok_or_else(|| {
+                reject_request("unsupported_tool", "tool definitions require a name")
+            })?
         };
         let identity = (namespace.map(str::to_owned), name.to_owned());
         let index = *self.by_identity.entry(identity).or_insert_with(|| {
@@ -537,7 +633,8 @@ impl Registry {
             });
             idx
         });
-        let mut lines = vec![namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}.{name}"))];
+        let mut lines =
+            vec![namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}.{name}"))];
         for text in [description, str_or(tool, "description")] {
             if !text.is_empty() {
                 lines.push(text.to_owned());
@@ -549,7 +646,10 @@ impl Registry {
         if let Some(format) = tool.get("format")
             && let Some(def) = str_of(format, "definition")
         {
-            lines.push(freeform::grammar_hint(str_of(format, "syntax").unwrap_or("grammar"), def));
+            lines.push(freeform::grammar_hint(
+                str_of(format, "syntax").unwrap_or("grammar"),
+                def,
+            ));
         }
         let parameters = if kind == ToolKind::Custom {
             freeform::input_parameters()
@@ -561,7 +661,10 @@ impl Registry {
         let mut function = fields([
             ("name", Value::String(self.entries[index].alias.clone())),
             ("description", Value::String(lines.join("\n"))),
-            ("parameters", crate::client::responses::canonicalize_json_value(parameters)),
+            (
+                "parameters",
+                crate::client::responses::canonicalize_json_value(parameters),
+            ),
         ]);
         if kind == ToolKind::Function && tool.get("strict") == Some(&Value::Bool(true)) {
             function.insert("strict".to_owned(), Value::Bool(true));
@@ -569,7 +672,11 @@ impl Registry {
         let definition = json!({ "type": "function", "function": function });
         let entry = &mut self.entries[index];
         if entry.declared {
-            if let Some(slot) = self.definitions.iter_mut().find(|v| v["function"]["name"] == entry.alias.as_str()) {
+            if let Some(slot) = self
+                .definitions
+                .iter_mut()
+                .find(|v| v["function"]["name"] == entry.alias.as_str())
+            {
                 *slot = definition;
             }
         } else {
@@ -598,13 +705,20 @@ impl Registry {
     }
 
     fn resolve(&self, returned: &str) -> Option<&ToolEntry> {
-        if let Some(entry) = self.entries.iter().find(|e| e.declared && e.alias == returned) {
-            return Some(entry);
-        }
-        let mut matches = self
+        if let Some(entry) = self
             .entries
             .iter()
-            .filter(|e| e.declared && (returned == e.name || e.namespace.as_deref().is_some_and(|ns| returned == format!("{ns}.{}", e.name))));
+            .find(|e| e.declared && e.alias == returned)
+        {
+            return Some(entry);
+        }
+        let mut matches = self.entries.iter().filter(|e| {
+            e.declared
+                && (returned == e.name
+                    || e.namespace
+                        .as_deref()
+                        .is_some_and(|ns| returned == format!("{ns}.{}", e.name)))
+        });
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
     }
@@ -666,9 +780,9 @@ fn effort(model: Model, value: Option<&Value>) -> Result<Option<String>, Respons
     let Some(value) = value else {
         return Ok(None);
     };
-    let s = value
-        .as_str()
-        .ok_or_else(|| reject_request("unsupported_reasoning", "reasoning effort must be a string"))?;
+    let s = value.as_str().ok_or_else(|| {
+        reject_request("unsupported_reasoning", "reasoning effort must be a string")
+    })?;
     let ok = match model {
         Model::Kimi => matches!(s, "low" | "high"),
         Model::Custom(_) => matches!(s, "none" | "low" | "medium" | "high"),
@@ -688,17 +802,27 @@ pub fn translate_for_sim(body: &Value, model: Model) -> Result<Value, ResponsesE
     translate(body, model).map(|(chat, _, _, _)| Value::Object(chat))
 }
 
-fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry, Option<Value>, bool), ResponsesError> {
+fn translate(
+    root: &Value,
+    model: Model,
+) -> Result<(Map<String, Value>, Registry, Option<Value>, bool), ResponsesError> {
     let body = root
         .as_object()
         .ok_or_else(|| reject_request("invalid_request", "expected a Responses request object"))?;
-    if body.get("previous_response_id").is_some_and(|v| !v.is_null()) {
+    if body
+        .get("previous_response_id")
+        .is_some_and(|v| !v.is_null())
+    {
         return Err(reject_request(
             "unsupported_continuation",
             "previous_response_id is unsupported; send the complete Responses history",
         ));
     }
-    if body.get("context_management").and_then(Value::as_array).is_some_and(|v| !v.is_empty()) {
+    if body
+        .get("context_management")
+        .and_then(Value::as_array)
+        .is_some_and(|v| !v.is_empty())
+    {
         return Err(reject_request(
             "unsupported_compaction",
             "provider compaction is unsupported; supply portable text history",
@@ -715,7 +839,11 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
     }
     let supports_vision = vision(model);
     let mut pending_images: Vec<Value> = Vec::new();
-    let (mut pending, mut seen_call_ids, mut answered) = (HashSet::<String>::new(), HashSet::<String>::new(), HashSet::<String>::new());
+    let (mut pending, mut seen_call_ids, mut answered) = (
+        HashSet::<String>::new(),
+        HashSet::<String>::new(),
+        HashSet::<String>::new(),
+    );
     let mut reasoning_effort = effort(model, root.pointer("/reasoning/effort"))?;
 
     for item in &history {
@@ -736,7 +864,10 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
                 }
                 let role = str_or(item, "role");
                 if !matches!(role, "user" | "assistant" | "system" | "developer") {
-                    return Err(reject_request("invalid_history", format!("unsupported message role {role}")));
+                    return Err(reject_request(
+                        "invalid_history",
+                        format!("unsupported message role {role}"),
+                    ));
                 }
                 let raw = item.get("content").unwrap_or(&Value::Null);
                 let content = if supports_vision && role == "user" {
@@ -745,9 +876,11 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
                     Value::String(text_content(raw, false, model)?)
                 };
                 if role == "assistant"
-                    && let Some(prev) = messages
-                        .last_mut()
-                        .filter(|p| p["role"] == "assistant" && p["content"].is_null() && p.get("tool_calls").is_none())
+                    && let Some(prev) = messages.last_mut().filter(|p| {
+                        p["role"] == "assistant"
+                            && p["content"].is_null()
+                            && p.get("tool_calls").is_none()
+                    })
                 {
                     prev["content"] = content;
                 } else {
@@ -780,7 +913,10 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
             }
             "function_call" | "custom_tool_call" | "tool_search_call" => {
                 if non_empty_str(item, "encrypted_function_args").is_some() {
-                    return Err(reject_request("invalid_history", "encrypted function arguments cannot be replayed"));
+                    return Err(reject_request(
+                        "invalid_history",
+                        "encrypted function arguments cannot be replayed",
+                    ));
                 }
                 let name = if kind == "tool_search_call" {
                     "tool_search"
@@ -790,7 +926,9 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
                 let alias = registry.history_alias(str_of(item, "namespace"), name);
                 let call_id = non_empty_str(item, "call_id")
                     .filter(|id| !seen_call_ids.contains(*id))
-                    .ok_or_else(|| reject_request("invalid_history", "missing or duplicate tool call ID"))?
+                    .ok_or_else(|| {
+                        reject_request("invalid_history", "missing or duplicate tool call ID")
+                    })?
                     .to_owned();
                 if !pending.is_empty() && messages.last().is_none_or(|p| p["role"] != "assistant") {
                     return Err(reject_request(
@@ -811,11 +949,15 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
                     "function": { "name": alias, "arguments": arguments },
                 });
                 match messages.last_mut() {
-                    Some(prev) if prev["role"] == "assistant" => match prev.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                        Some(calls) => calls.push(call),
-                        None => prev["tool_calls"] = json!([call]),
-                    },
-                    _ => messages.push(json!({ "role": "assistant", "content": null, "tool_calls": [call] })),
+                    Some(prev) if prev["role"] == "assistant" => {
+                        match prev.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                            Some(calls) => calls.push(call),
+                            None => prev["tool_calls"] = json!([call]),
+                        }
+                    }
+                    _ => messages.push(
+                        json!({ "role": "assistant", "content": null, "tool_calls": [call] }),
+                    ),
                 }
             }
             "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
@@ -824,9 +966,19 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
                 if !pending.remove(call_id) {
                     let earlier = answered
                         .contains(call_id)
-                        .then(|| messages.iter_mut().rev().find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id))
+                        .then(|| {
+                            messages
+                                .iter_mut()
+                                .rev()
+                                .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+                        })
                         .flatten()
-                        .ok_or_else(|| reject_request("invalid_history", "tool output has no matching call in full history"))?;
+                        .ok_or_else(|| {
+                            reject_request(
+                                "invalid_history",
+                                "tool output has no matching call in full history",
+                            )
+                        })?;
                     let more = text_content(output, true, model)?;
                     earlier["content"] = Value::String(match earlier["content"].as_str() {
                         Some(t) if !t.is_empty() => format!("{t}\n{more}"),
@@ -837,7 +989,9 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
                 answered.insert(call_id.to_owned());
                 if kind == "tool_search_output" {
                     let content = json!({ "tools": item.get("tools") }).to_string();
-                    messages.push(json!({ "role": "tool", "tool_call_id": call_id, "content": content }));
+                    messages.push(
+                        json!({ "role": "tool", "tool_call_id": call_id, "content": content }),
+                    );
                 } else if supports_vision && output.is_array() {
                     let parts = vision_content(output, true, model)?;
                     let slice = parts.as_array().map_or(&[][..], Vec::as_slice);
@@ -847,8 +1001,13 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
                         .filter_map(|p| p["text"].as_str())
                         .collect::<Vec<_>>()
                         .join("\n");
-                    messages.push(json!({ "role": "tool", "tool_call_id": call_id, "content": text }));
-                    let images: Vec<Value> = slice.iter().filter(|p| p["type"] == "image_url").cloned().collect();
+                    messages
+                        .push(json!({ "role": "tool", "tool_call_id": call_id, "content": text }));
+                    let images: Vec<Value> = slice
+                        .iter()
+                        .filter(|p| p["type"] == "image_url")
+                        .cloned()
+                        .collect();
                     if !images.is_empty() {
                         let mut content = vec![json!({
                             "type": "text",
@@ -859,7 +1018,9 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
                     }
                 } else {
                     let content = text_content(output, true, model)?;
-                    messages.push(json!({ "role": "tool", "tool_call_id": call_id, "content": content }));
+                    messages.push(
+                        json!({ "role": "tool", "tool_call_id": call_id, "content": content }),
+                    );
                 }
                 if pending.is_empty() {
                     messages.append(&mut pending_images);
@@ -885,18 +1046,27 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
                 ));
             }
             other => {
-                return Err(reject_request("invalid_history", format!("unsupported history item {other}")));
+                return Err(reject_request(
+                    "invalid_history",
+                    format!("unsupported history item {other}"),
+                ));
             }
         }
     }
     if !pending.is_empty() {
-        return Err(reject_request("invalid_history", "full history contains tool calls without outputs"));
+        return Err(reject_request(
+            "invalid_history",
+            "full history contains tool calls without outputs",
+        ));
     }
 
     let mut chat = Map::new();
     chat.insert("messages".to_owned(), Value::Array(messages));
     if !registry.definitions.is_empty() {
-        chat.insert("tools".to_owned(), Value::Array(registry.definitions.clone()));
+        chat.insert(
+            "tools".to_owned(),
+            Value::Array(registry.definitions.clone()),
+        );
     }
     for field in ["temperature", "top_p", "parallel_tool_calls"] {
         if let Some(v) = body.get(field).filter(|v| !v.is_null()) {
@@ -925,7 +1095,10 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
                 if let Some(inner) = schema.get_mut("schema") {
                     *inner = crate::client::responses::canonicalize_json_value(inner.take());
                 }
-                chat.insert("response_format".to_owned(), json!({ "type": "json_schema", "json_schema": schema }));
+                chat.insert(
+                    "response_format".to_owned(),
+                    json!({ "type": "json_schema", "json_schema": schema }),
+                );
             }
             _ => {
                 return Err(reject_request(
@@ -938,19 +1111,31 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
     let tool_choice = body.get("tool_choice").filter(|v| !v.is_null()).cloned();
     if let Some(choice) = &tool_choice {
         let wire = match choice {
-            Value::String(c) if matches!(c.as_str(), "auto" | "none" | "required") => Value::String(c.clone()),
+            Value::String(c) if matches!(c.as_str(), "auto" | "none" | "required") => {
+                Value::String(c.clone())
+            }
             Value::Object(c) => {
-                let name = c
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .or_else(|| (c.get("type").and_then(Value::as_str) == Some("tool_search")).then_some("tool_search"));
+                let name = c.get("name").and_then(Value::as_str).or_else(|| {
+                    (c.get("type").and_then(Value::as_str) == Some("tool_search"))
+                        .then_some("tool_search")
+                });
                 let entry = name
-                    .and_then(|n| registry.by_identity(c.get("namespace").and_then(Value::as_str), n))
-                    .ok_or_else(|| reject_request("unsupported_tool_choice", "tool_choice refers to an unavailable tool"))?;
+                    .and_then(|n| {
+                        registry.by_identity(c.get("namespace").and_then(Value::as_str), n)
+                    })
+                    .ok_or_else(|| {
+                        reject_request(
+                            "unsupported_tool_choice",
+                            "tool_choice refers to an unavailable tool",
+                        )
+                    })?;
                 json!({ "type": "function", "function": { "name": entry.alias } })
             }
             _ => {
-                return Err(reject_request("unsupported_tool_choice", "unsupported tool_choice"));
+                return Err(reject_request(
+                    "unsupported_tool_choice",
+                    "unsupported tool_choice",
+                ));
             }
         };
         chat.insert("tool_choice".to_owned(), wire);
@@ -959,10 +1144,9 @@ fn translate(root: &Value, model: Model) -> Result<(Map<String, Value>, Registry
 }
 
 fn merge_reasoning_message(messages: &mut Vec<Value>, text: String, details: Option<Value>) {
-    if let Some(prev) = messages
-        .last_mut()
-        .filter(|p| p["role"] == "assistant" && p["content"].is_null() && p.get("tool_calls").is_none())
-        && let Some(prev) = prev.as_object_mut()
+    if let Some(prev) = messages.last_mut().filter(|p| {
+        p["role"] == "assistant" && p["content"].is_null() && p.get("tool_calls").is_none()
+    }) && let Some(prev) = prev.as_object_mut()
     {
         if !text.is_empty() {
             match prev.get_mut("reasoning_content") {
@@ -977,7 +1161,9 @@ fn merge_reasoning_message(messages: &mut Vec<Value>, text: String, details: Opt
         }
         if let Some(next_details) = details {
             match (prev.get_mut("reasoning_details"), next_details) {
-                (Some(Value::Array(existing)), Value::Array(mut next)) => existing.append(&mut next),
+                (Some(Value::Array(existing)), Value::Array(mut next)) => {
+                    existing.append(&mut next)
+                }
                 (_, next_details) => {
                     prev.insert("reasoning_details".to_owned(), next_details);
                 }
@@ -1038,10 +1224,14 @@ fn omitted_tool_content(kind: &str, part: &Value, model: Model, supports_vision:
             "[Image omitted: {name} cannot view images. The image remains in the session.              For visual inspection, delegate to an available vision-capable subagent and ask it to return text.              Do not infer image contents or repeat the same screenshot call to view it.]"
         ),
         "input_image" if part.get("file_id").is_some() && part.get("image_url").is_none() => {
-            format!("[Image omitted: {name} chat transport does not support image file references.]")
+            format!(
+                "[Image omitted: {name} chat transport does not support image file references.]"
+            )
         }
         "input_image" => {
-            format!("[Image omitted: {name} chat transport does not support this image format or URL.]")
+            format!(
+                "[Image omitted: {name} chat transport does not support this image format or URL.]"
+            )
         }
         "encrypted_content" => {
             format!("[Encrypted content omitted: {name} does not support encrypted tool output.]")
@@ -1055,14 +1245,21 @@ fn omitted_tool_content(kind: &str, part: &Value, model: Model, supports_vision:
 }
 
 fn normalize_image_url(url: &str) -> Option<String> {
-    if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+    if url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         return Some(url.to_owned());
     }
     let (mime, data) = parse_data_image(url)?;
     Some(format!("data:{mime};base64,{data}"))
 }
 
-fn text_content(content: &Value, tool_output: bool, model: Model) -> Result<String, ResponsesError> {
+fn text_content(
+    content: &Value,
+    tool_output: bool,
+    model: Model,
+) -> Result<String, ResponsesError> {
     match content {
         Value::String(text) => Ok(text.clone()),
         Value::Array(parts) => {
@@ -1070,7 +1267,9 @@ fn text_content(content: &Value, tool_output: bool, model: Model) -> Result<Stri
             for part in parts {
                 let kind = str_or(part, "type");
                 match (kind, str_of(part, "text")) {
-                    ("input_text" | "output_text" | "text", Some(text)) => texts.push(text.to_owned()),
+                    ("input_text" | "output_text" | "text", Some(text)) => {
+                        texts.push(text.to_owned())
+                    }
                     _ if tool_output || kind == "input_file" => {
                         texts.push(omitted_tool_content(kind, part, model, false));
                     }
@@ -1092,17 +1291,25 @@ fn unsupported_content(model: Model) -> ResponsesError {
                 model.as_str()
             )
         } else {
-            "This message requires text content; the supplied content type is unsupported.".to_owned()
+            "This message requires text content; the supplied content type is unsupported."
+                .to_owned()
         },
     )
 }
 
-fn vision_content(content: &Value, tool_output: bool, model: Model) -> Result<Value, ResponsesError> {
+fn vision_content(
+    content: &Value,
+    tool_output: bool,
+    model: Model,
+) -> Result<Value, ResponsesError> {
     let parts = match content {
         Value::String(_) => return Ok(content.clone()),
         Value::Array(parts) => parts,
         _ => {
-            return Err(reject_request("unsupported_content", "expected text or image content"));
+            return Err(reject_request(
+                "unsupported_content",
+                "expected text or image content",
+            ));
         }
     };
     let mut out = Vec::with_capacity(parts.len());
@@ -1124,7 +1331,10 @@ fn vision_content(content: &Value, tool_output: bool, model: Model) -> Result<Va
                 out.push(json!({ "type": "text", "text": omitted_tool_content(kind, part, model, true) }));
                 continue;
             }
-            return Err(reject_request("unsupported_content", "unsupported image content"));
+            return Err(reject_request(
+                "unsupported_content",
+                "unsupported image content",
+            ));
         };
         let mut image = json!({ "url": url });
         if let Some(d) = detail {
@@ -1136,7 +1346,10 @@ fn vision_content(content: &Value, tool_output: bool, model: Model) -> Result<Va
 }
 
 fn decode_reasoning(value: Option<&Value>, model: Model) -> Result<Option<Value>, ResponsesError> {
-    let Some(encoded) = value.and_then(Value::as_str).and_then(|v| v.strip_prefix(REASONING_PREFIX)) else {
+    let Some(encoded) = value
+        .and_then(Value::as_str)
+        .and_then(|v| v.strip_prefix(REASONING_PREFIX))
+    else {
         return Ok(None);
     };
     let refused = || reject_request("invalid_history", "invalid reasoning replay");
@@ -1145,7 +1358,9 @@ fn decode_reasoning(value: Option<&Value>, model: Model) -> Result<Option<Value>
     }
     let parsed: Value = serde_json::from_str(encoded).map_err(|_| refused())?;
     let details = parsed.get("details").and_then(Value::as_array);
-    if str_of(&parsed, "model") != Some(model.as_str()) || details.is_none_or(|d| d.iter().any(|x| !x.is_object())) {
+    if str_of(&parsed, "model") != Some(model.as_str())
+        || details.is_none_or(|d| d.iter().any(|x| !x.is_object()))
+    {
         return Err(refused());
     }
     Ok(parsed.get("details").cloned())
@@ -1185,7 +1400,10 @@ fn reasoning_text(message: &Value) -> Result<String, ResponsesError> {
     }
     let mut visible = String::new();
     if let Some(details) = message.get("reasoning_details").filter(|v| !v.is_null()) {
-        for detail in details.as_array().ok_or_else(|| invalid("reasoning_details"))? {
+        for detail in details
+            .as_array()
+            .ok_or_else(|| invalid("reasoning_details"))?
+        {
             if !detail.is_object() {
                 return Err(invalid("reasoning_details"));
             }
@@ -1265,14 +1483,25 @@ impl ChatStream {
     }
 
     fn emit(&mut self, kind: &str, mut body: Map<String, Value>) {
-        let mut event = fields([("type", json!(kind)), ("sequence_number", json!(self.sequence))]);
+        let mut event = fields([
+            ("type", json!(kind)),
+            ("sequence_number", json!(self.sequence)),
+        ]);
         self.sequence += 1;
         event.append(&mut body);
         self.queue.push_back(Value::Object(event).to_string());
     }
 
     fn created(&mut self) {
-        let resp = response_json(&self.id, self.model.as_str(), "in_progress", Vec::new(), Value::Null, Some(false), None);
+        let resp = response_json(
+            &self.id,
+            self.model.as_str(),
+            "in_progress",
+            Vec::new(),
+            Value::Null,
+            Some(false),
+            None,
+        );
         self.emit("response.created", fields([("response", resp)]));
     }
 
@@ -1308,7 +1537,10 @@ impl ChatStream {
                     json!({ "type": "reasoning_text", "text": "" }),
                 )
             };
-            self.emit("response.output_item.added", fields([("output_index", json!(index)), ("item", item)]));
+            self.emit(
+                "response.output_item.added",
+                fields([("output_index", json!(index)), ("item", item)]),
+            );
             self.emit(
                 "response.content_part.added",
                 fields([
@@ -1349,7 +1581,11 @@ impl ChatStream {
             return Err(invalid("chat_provider_error"));
         }
         let Some(choices) = value.get("choices") else {
-            return match (&self.finish_reason, value.get("response"), value.get("usage").filter(|u| u.is_object())) {
+            return match (
+                &self.finish_reason,
+                value.get("response"),
+                value.get("usage").filter(|u| u.is_object()),
+            ) {
                 (Some(_), Some(r), Some(usage)) if r == "" => {
                     self.usage = Some(usage.clone());
                     Ok(())
@@ -1357,7 +1593,10 @@ impl ChatStream {
                 _ => Err(invalid("chat_envelope")),
             };
         };
-        let choices = choices.as_array().filter(|c| c.len() <= 1).ok_or_else(|| invalid("chat_envelope"))?;
+        let choices = choices
+            .as_array()
+            .filter(|c| c.len() <= 1)
+            .ok_or_else(|| invalid("chat_envelope"))?;
         if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
             self.usage = Some(usage.clone());
         }
@@ -1370,8 +1609,15 @@ impl ChatStream {
         if choice.get("index").is_some_and(|i| i != 0) {
             return Err(invalid("chat_choice_index"));
         }
-        let part = choice.get("delta").filter(|p| p.is_object()).ok_or_else(|| invalid("chat_delta"))?;
-        if part.get("refusal").is_some_and(|v| !v.is_null() && v != "") || part.get("role").is_some_and(|r| !r.is_null() && r != "assistant") {
+        let part = choice
+            .get("delta")
+            .filter(|p| p.is_object())
+            .ok_or_else(|| invalid("chat_delta"))?;
+        if part.get("refusal").is_some_and(|v| !v.is_null() && v != "")
+            || part
+                .get("role")
+                .is_some_and(|r| !r.is_null() && r != "assistant")
+        {
             return Err(invalid("chat_delta"));
         }
         if let Some(finish) = &self.finish_reason {
@@ -1379,7 +1625,9 @@ impl ChatStream {
                 p.iter().all(|(f, v)| match f.as_str() {
                     "role" => v.is_null() || v == "assistant",
                     "content" | "reasoning_content" | "reasoning" => v.is_null() || v == "",
-                    "reasoning_details" | "tool_calls" => v.is_null() || v.as_array().is_some_and(Vec::is_empty),
+                    "reasoning_details" | "tool_calls" => {
+                        v.is_null() || v.as_array().is_some_and(Vec::is_empty)
+                    }
                     _ => false,
                 })
             });
@@ -1389,7 +1637,10 @@ impl ChatStream {
             return Ok(());
         }
         if let Some(content) = part.get("content").filter(|v| !v.is_null()) {
-            let text = content.as_str().ok_or_else(|| invalid("text_type"))?.to_owned();
+            let text = content
+                .as_str()
+                .ok_or_else(|| invalid("text_type"))?
+                .to_owned();
             self.delta("message", &text)?;
         }
         let reasoning = reasoning_text(part)?;
@@ -1403,7 +1654,10 @@ impl ChatStream {
             self.reasoning_details.extend(details.iter().cloned());
         }
         if let Some(fragments) = part.get("tool_calls").filter(|v| !v.is_null()) {
-            for fragment in fragments.as_array().ok_or_else(|| invalid("tool_calls_type"))? {
+            for fragment in fragments
+                .as_array()
+                .ok_or_else(|| invalid("tool_calls_type"))?
+            {
                 self.tool_fragment(fragment)?;
             }
         }
@@ -1424,22 +1678,38 @@ impl ChatStream {
             .and_then(|i| usize::try_from(i).ok())
             .filter(|&i| i < MAX_TOOL_FRAGMENTS)
             .ok_or_else(|| invalid("tool_fragment_index"))?;
-        if fragment.get("type").is_some_and(|k| !k.is_null() && k != "function") {
+        if fragment
+            .get("type")
+            .is_some_and(|k| !k.is_null() && k != "function")
+        {
             return Err(invalid("tool_fragment_type"));
         }
         let mut added = 0;
         let call = self.calls.entry(index).or_default();
         if let Some(id) = fragment.get("id").filter(|id| !id.is_null()) {
-            let id = id.as_str().filter(|id| !id.is_empty()).ok_or_else(|| invalid("tool_fragment_id"))?;
+            let id = id
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| invalid("tool_fragment_id"))?;
             if call.id.as_deref().is_some_and(|cur| cur != id) {
                 return Err(invalid("tool_fragment_id_changed"));
             }
             call.id = Some(id.to_owned());
         }
         for (field, is_name) in [("name", true), ("arguments", false)] {
-            if let Some(val) = fragment.get("function").and_then(|f| f.get(field)).filter(|v| !v.is_null()) {
-                let s = val.as_str().ok_or_else(|| invalid("tool_fragment_field_type"))?;
-                let target = if is_name { &mut call.name } else { &mut call.arguments };
+            if let Some(val) = fragment
+                .get("function")
+                .and_then(|f| f.get(field))
+                .filter(|v| !v.is_null())
+            {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| invalid("tool_fragment_field_type"))?;
+                let target = if is_name {
+                    &mut call.name
+                } else {
+                    &mut call.arguments
+                };
                 target.push_str(s);
                 added += s.len();
                 if target.len() > MAX_REASONING_LENGTH {
@@ -1451,7 +1721,10 @@ impl ChatStream {
     }
 
     fn complete(&mut self) -> Result<(), ResponsesError> {
-        let finish = self.finish_reason.clone().ok_or_else(|| invalid("terminal_missing"))?;
+        let finish = self
+            .finish_reason
+            .clone()
+            .ok_or_else(|| invalid("terminal_missing"))?;
         let tool_calls: Vec<Value> = std::mem::take(&mut self.calls)
             .into_values()
             .map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } }))
@@ -1468,15 +1741,24 @@ impl ChatStream {
             "tool_calls": tool_calls,
         });
         if !self.reasoning_details.is_empty() {
-            message["reasoning_details"] = Value::Array(std::mem::take(&mut self.reasoning_details));
+            message["reasoning_details"] =
+                Value::Array(std::mem::take(&mut self.reasoning_details));
         }
         let completion = json!({
             "choices": [{ "message": message, "finish_reason": finish }],
             "usage": self.usage.take(),
         });
-        let mut response = normalize(&completion, &self.registry, self.model, self.tool_choice.as_ref())?;
+        let mut response = normalize(
+            &completion,
+            &self.registry,
+            self.model,
+            self.tool_choice.as_ref(),
+        )?;
         response["id"] = json!(self.id);
-        let mut produced = response["output"].as_array_mut().map(std::mem::take).unwrap_or_default();
+        let mut produced = response["output"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
         let mut output = Vec::with_capacity(produced.len());
         for live in &self.live {
             let index = produced
@@ -1498,11 +1780,19 @@ impl ChatStream {
     }
 
     fn compaction(&mut self, completion: &Value) -> Result<(), ResponsesError> {
-        let mut response = normalize(completion, &Registry::default(), self.model, Some(&json!("none")))?;
+        let mut response = normalize(
+            completion,
+            &Registry::default(),
+            self.model,
+            Some(&json!("none")),
+        )?;
         let summary = response["output"]
             .as_array()
             .map_or_else(String::new, |items| extract_message_text(items));
-        if response["status"] != "completed" || summary.trim().is_empty() || summary.len() > MAX_SUMMARY_LENGTH {
+        if response["status"] != "completed"
+            || summary.trim().is_empty()
+            || summary.len() > MAX_SUMMARY_LENGTH
+        {
             return Err(invalid("compaction_summary"));
         }
         response["id"] = json!(self.id);
@@ -1521,7 +1811,12 @@ impl ChatStream {
     }
 
     fn finish_response(&mut self, response: Value) {
-        for (index, item) in response["output"].as_array().into_iter().flatten().enumerate() {
+        for (index, item) in response["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             self.finish_item(index, item);
         }
         let terminal = if response["status"] == "incomplete" {
@@ -1557,20 +1852,32 @@ impl ChatStream {
             ])
         };
         match kind {
-            "message" | "reasoning" if item["content"].as_array().is_some_and(|p| !p.is_empty()) => {
+            "message" | "reasoning"
+                if item["content"].as_array().is_some_and(|p| !p.is_empty()) =>
+            {
                 let part = &item["content"][0];
                 let text = &part["text"];
                 let content = |field, value| detail("content_index", json!(0), field, value);
-                let stem = if kind == "message" { "output_text" } else { "reasoning_text" };
+                let stem = if kind == "message" {
+                    "output_text"
+                } else {
+                    "reasoning_text"
+                };
                 if !live {
                     let mut empty = json!({ "type": stem, "text": "" });
                     if kind == "message" {
                         empty["annotations"] = json!([]);
                     }
                     self.emit("response.content_part.added", content("part", empty));
-                    self.emit(&format!("response.{stem}.delta"), content("delta", text.clone()));
+                    self.emit(
+                        &format!("response.{stem}.delta"),
+                        content("delta", text.clone()),
+                    );
                 }
-                self.emit(&format!("response.{stem}.done"), content("text", text.clone()));
+                self.emit(
+                    &format!("response.{stem}.done"),
+                    content("text", text.clone()),
+                );
                 self.emit("response.content_part.done", content("part", part.clone()));
             }
             "function_call" | "custom_tool_call" => {
@@ -1579,7 +1886,8 @@ impl ChatStream {
                 } else {
                     ("function_call_arguments", "arguments")
                 };
-                let call = |key| detail("call_id", item["call_id"].clone(), key, item[field].clone());
+                let call =
+                    |key| detail("call_id", item["call_id"].clone(), key, item[field].clone());
                 self.emit(&format!("response.{stem}.delta"), call("delta"));
                 self.emit(&format!("response.{stem}.done"), call(field));
             }
@@ -1609,12 +1917,22 @@ impl ChatStream {
     }
 }
 
-fn normalize(result: &Value, registry: &Registry, model: Model, tool_choice: Option<&Value>) -> Result<Value, ResponsesError> {
-    let choice = result.get("choices").and_then(Value::as_array).and_then(|c| c.first());
+fn normalize(
+    result: &Value,
+    registry: &Registry,
+    model: Model,
+    tool_choice: Option<&Value>,
+) -> Result<Value, ResponsesError> {
+    let choice = result
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first());
     let finish = choice
         .and_then(|c| str_of(c, "finish_reason"))
         .filter(|r| matches!(*r, "stop" | "tool_calls" | "length" | "content_filter"));
-    let message = choice.and_then(|c| c.get("message")).filter(|m| m.is_object());
+    let message = choice
+        .and_then(|c| c.get("message"))
+        .filter(|m| m.is_object());
     let (Some(finish), Some(message)) = (finish, message) else {
         return Err(invalid("normalize_completion"));
     };
@@ -1632,7 +1950,10 @@ fn normalize(result: &Value, registry: &Registry, model: Model, tool_choice: Opt
         Some(Value::Array(c)) => c,
         Some(_) => return Err(invalid("normalize_tool_calls")),
     };
-    if message.get("refusal").is_some_and(|r| !r.is_null() && r != "") {
+    if message
+        .get("refusal")
+        .is_some_and(|r| !r.is_null() && r != "")
+    {
         return Err(invalid("normalize_refusal"));
     }
     let incomplete = matches!(finish, "length" | "content_filter");
@@ -1677,19 +1998,32 @@ fn normalize(result: &Value, registry: &Registry, model: Model, tool_choice: Opt
     if tool_choice.is_some_and(|c| c == "none") && !calls.is_empty() {
         return Err(invalid("normalize_tool_forbidden"));
     }
-    if finish == "stop" && (tool_choice.is_some_and(|c| c == "required") || forced.is_some()) && calls.is_empty() {
+    if finish == "stop"
+        && (tool_choice.is_some_and(|c| c == "required") || forced.is_some())
+        && calls.is_empty()
+    {
         return Err(invalid("normalize_tool_required"));
     }
     let mut call_ids = HashSet::new();
     for call in calls {
-        if call.get("type").is_some_and(|k| !k.is_null() && k != "function") {
+        if call
+            .get("type")
+            .is_some_and(|k| !k.is_null() && k != "function")
+        {
             return Err(invalid("normalize_tool_type"));
         }
-        let returned = call.pointer("/function/name").and_then(Value::as_str).unwrap_or_default();
-        let entry = registry.resolve(returned).or_else(|| registry.repair(returned));
+        let returned = call
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let entry = registry
+            .resolve(returned)
+            .or_else(|| registry.repair(returned));
         if let Some(forced) = forced {
             let name = str_of(forced, "name").unwrap_or("tool_search");
-            if entry.is_none_or(|e| e.name != name || e.namespace.as_deref() != str_of(forced, "namespace")) {
+            if entry.is_none_or(|e| {
+                e.name != name || e.namespace.as_deref() != str_of(forced, "namespace")
+            }) {
                 return Err(invalid("normalize_forced_tool"));
             }
         }
@@ -1730,11 +2064,16 @@ fn normalize(result: &Value, registry: &Registry, model: Model, tool_choice: Opt
                 item["input"] = json!(custom_input(&args_text));
             }
             ToolKind::Function => {
-                let exact = serde_json::from_str::<Value>(&args_text).ok().filter(Value::is_object);
+                let exact = serde_json::from_str::<Value>(&args_text)
+                    .ok()
+                    .filter(Value::is_object);
                 let unchanged = exact.is_some();
-                let args = match exact.or_else(|| repair_arguments(&args_text).map(repair_decoded)) {
+                let args = match exact.or_else(|| repair_arguments(&args_text).map(repair_decoded))
+                {
                     Some(Value::Object(mut map)) => {
-                        let conformed = registry.parameters(&entry.alias).is_some_and(|p| repair_conform(&mut map, p));
+                        let conformed = registry
+                            .parameters(&entry.alias)
+                            .is_some_and(|p| repair_conform(&mut map, p));
                         if unchanged && !conformed {
                             args_text
                         } else {
@@ -1759,7 +2098,10 @@ fn normalize(result: &Value, registry: &Registry, model: Model, tool_choice: Opt
         .map(|u| {
             let num = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
             let (input, output) = (num("/prompt_tokens"), num("/completion_tokens"));
-            let total = u.get("total_tokens").and_then(Value::as_u64).unwrap_or(input + output);
+            let total = u
+                .get("total_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(input + output);
             let mut mapped = usage_json(
                 input,
                 output,
@@ -1777,11 +2119,19 @@ fn normalize(result: &Value, registry: &Registry, model: Model, tool_choice: Opt
     Ok(response_json(
         &new_id("resp"),
         model.as_str(),
-        if incomplete { "incomplete" } else { "completed" },
+        if incomplete {
+            "incomplete"
+        } else {
+            "completed"
+        },
         output,
         usage,
         Some(!incomplete && call_ids.is_empty()),
-        incomplete.then_some(if finish == "length" { "max_output_tokens" } else { "content_filter" }),
+        incomplete.then_some(if finish == "length" {
+            "max_output_tokens"
+        } else {
+            "content_filter"
+        }),
     ))
 }
 
@@ -1792,14 +2142,20 @@ fn reported_cost(usage: &Value) -> Option<Value> {
         Some((f * 1e9).round() as u64)
     };
     let charged = usd(usage.get("cost")?)?;
-    let upstream = usage.pointer("/cost_details/upstream_inference_cost").and_then(usd).unwrap_or(0);
+    let upstream = usage
+        .pointer("/cost_details/upstream_inference_cost")
+        .and_then(usd)
+        .unwrap_or(0);
     let total = if usage.get("is_byok") == Some(&Value::Bool(true)) {
         charged.saturating_add(upstream)
     } else {
         charged
     };
     let mut cost = json!({ "usd": UsdAmount::from_nano_usd(total).decimal() });
-    if let Some(prompt) = usage.pointer("/cost_details/upstream_inference_prompt_cost").and_then(usd) {
+    if let Some(prompt) = usage
+        .pointer("/cost_details/upstream_inference_prompt_cost")
+        .and_then(usd)
+    {
         let input = if upstream == 0 {
             prompt.min(total)
         } else {
@@ -1814,7 +2170,10 @@ fn reported_cost(usage: &Value) -> Option<Value> {
 
 fn repair_arguments(text: &str) -> Option<Value> {
     let trimmed = text.trim();
-    let trimmed = match trimmed.strip_prefix("```").and_then(|r| r.strip_suffix("```")) {
+    let trimmed = match trimmed
+        .strip_prefix("```")
+        .and_then(|r| r.strip_suffix("```"))
+    {
         Some(body) => match body.split_once('\n') {
             Some((tag, inner)) if !tag.trim_start().starts_with(['{', '[']) => inner.trim(),
             _ => body.trim(),
@@ -1888,7 +2247,11 @@ fn repair_name(returned: &str) -> &str {
     let t = returned.trim();
     let t = t.strip_prefix("functions.").unwrap_or(t);
     match t.rsplit_once(':') {
-        Some((name, idx)) if !name.is_empty() && !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some((name, idx))
+            if !name.is_empty() && !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            name
+        }
         _ => t,
     }
 }
@@ -1940,13 +2303,18 @@ fn relax_json(text: &str) -> String {
                     '\n' => out.push_str("\\n"),
                     '\r' => out.push_str("\\r"),
                     '\t' => out.push_str("\\t"),
-                    ch if u32::from(ch) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
+                    ch if u32::from(ch) < 0x20 => {
+                        out.push_str(&format!("\\u{:04x}", u32::from(ch)))
+                    }
                     ch => out.push(ch),
                 }
                 i += 1;
             }
         } else if c == ',' {
-            if !matches!(chars[i + 1..].iter().find(|c| !c.is_whitespace()), None | Some('}' | ']')) {
+            if !matches!(
+                chars[i + 1..].iter().find(|c| !c.is_whitespace()),
+                None | Some('}' | ']')
+            ) {
                 out.push(',');
             }
             i += 1;

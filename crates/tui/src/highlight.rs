@@ -20,7 +20,9 @@ pub struct Assets {
 }
 pub fn assets() -> &'static Assets {
     static ASSETS: OnceLock<Assets> = OnceLock::new();
-    ASSETS.get_or_init(|| Assets { syntaxes: SyntaxSet::load() })
+    ASSETS.get_or_init(|| Assets {
+        syntaxes: SyntaxSet::load(),
+    })
 }
 pub fn prewarm() {
     static START: Once = Once::new();
@@ -38,9 +40,21 @@ pub fn theme() -> &'static Theme {
             &[
                 (&["comment"], Color::DarkGray, Some(FontStyle::ITALIC)),
                 (&["string"], Color::Green, None),
-                (&["constant.numeric", "constant.language", "constant.character"], Color::Magenta, None),
+                (
+                    &[
+                        "constant.numeric",
+                        "constant.language",
+                        "constant.character",
+                    ],
+                    Color::Magenta,
+                    None,
+                ),
                 (&["keyword", "storage"], Color::Blue, Some(FontStyle::BOLD)),
-                (&["entity.name.function", "support.function"], Color::Cyan, None),
+                (
+                    &["entity.name.function", "support.function"],
+                    Color::Cyan,
+                    None,
+                ),
                 (
                     &[
                         "entity.name.type",
@@ -53,7 +67,11 @@ pub fn theme() -> &'static Theme {
                     Color::Yellow,
                     None,
                 ),
-                (&["variable.parameter"], Color::Reset, Some(FontStyle::ITALIC)),
+                (
+                    &["variable.parameter"],
+                    Color::Reset,
+                    Some(FontStyle::ITALIC),
+                ),
                 (&["invalid"], Color::Red, Some(FontStyle::UNDERLINE)),
             ],
         )
@@ -83,7 +101,11 @@ fn highlightable(syntaxes: &SyntaxSet, syntax: Option<&'static Syntax>) -> &'sta
         .filter(|s| !matches!(s.name, "Markdown" | "MultiMarkdown"))
         .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
 }
-pub fn line(highlighter: &mut HighlightLines<'_>, text: &str, syntaxes: &SyntaxSet) -> Vec<Span<'static>> {
+pub fn line(
+    highlighter: &mut HighlightLines<'_>,
+    text: &str,
+    syntaxes: &SyntaxSet,
+) -> Vec<Span<'static>> {
     let mut start = 0;
     runs(highlighter, text, syntaxes)
         .into_iter()
@@ -94,7 +116,11 @@ pub fn line(highlighter: &mut HighlightLines<'_>, text: &str, syntaxes: &SyntaxS
         })
         .collect()
 }
-pub(crate) fn runs(highlighter: &mut HighlightLines<'_>, text: &str, syntaxes: &SyntaxSet) -> Vec<(Style, usize)> {
+pub(crate) fn runs(
+    highlighter: &mut HighlightLines<'_>,
+    text: &str,
+    syntaxes: &SyntaxSet,
+) -> Vec<(Style, usize)> {
     let line = format!("{text}\n");
     let Ok(regions) = highlighter.highlight_line(&line, syntaxes) else {
         return vec![(code_style(), text.len())];
@@ -118,7 +144,11 @@ pub(crate) fn runs(highlighter: &mut HighlightLines<'_>, text: &str, syntaxes: &
         }
         prev_ok = ok;
     }
-    if out.is_empty() { vec![(code_style(), 0)] } else { out }
+    if out.is_empty() {
+        vec![(code_style(), 0)]
+    } else {
+        out
+    }
 }
 pub fn code_style() -> Style {
     Style::default().fg(Color::Reset)

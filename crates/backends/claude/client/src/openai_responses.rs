@@ -1,17 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use nanocode_http::types::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use nanocode_http::types::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT,
+};
 use serde_json::{Value, json};
 
 use crate::{
-    ClaudeError, ClaudeStream, ContentBlock, ContentDelta, EventDecoder, FIRST_PARTY_HOST, Frame, HEDGE_HEADER, MessageChange, MessageResponse,
-    RawInput, Role, SseState, StopReason, StreamEvent, Usage, UsageDelta, proto, sim, transport::HttpResponse,
+    ClaudeError, ClaudeStream, ContentBlock, ContentDelta, EventDecoder, FIRST_PARTY_HOST, Frame,
+    HEDGE_HEADER, MessageChange, MessageResponse, RawInput, Role, SseState, StopReason,
+    StreamEvent, Usage, UsageDelta, proto, sim, transport::HttpResponse,
 };
 
 const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 const REASONING_SIGNATURE_PREFIX: &str = "nc_openai_reasoning:";
 const PROMPT_CACHE_KEY_MAX: usize = 64;
-const SERVER_TOOL_PREFIXES: [&str; 6] = ["web_search_", "web_fetch_", "tool_search_", "code_execution_", "bash_", "text_editor_"];
+const SERVER_TOOL_PREFIXES: [&str; 6] = [
+    "web_search_",
+    "web_fetch_",
+    "tool_search_",
+    "code_execution_",
+    "bash_",
+    "text_editor_",
+];
 
 fn str_of<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
@@ -48,35 +58,57 @@ fn short_hash(s: &str) -> String {
 pub fn is_openai_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     let name = lower.strip_prefix("openai/").unwrap_or(&lower);
-    let deny = ["claude", "opus", "sonnet", "haiku", "fable", "mythos", "@cf/"];
+    let deny = [
+        "claude", "opus", "sonnet", "haiku", "fable", "mythos", "@cf/",
+    ];
     let allow = ["gpt-", "o1", "o3", "o4", "codex"];
     !deny.iter().any(|p| name.starts_with(p)) && allow.iter().any(|p| name.starts_with(p))
 }
 #[must_use]
-pub fn endpoint_url(configured: &str, model: &str, subscription: bool) -> Result<String, ClaudeError> {
+pub fn endpoint_url(
+    configured: &str,
+    model: &str,
+    subscription: bool,
+) -> Result<String, ClaudeError> {
     let trimmed = configured.trim();
     let host = if trimmed.is_empty() {
         Some(FIRST_PARTY_HOST.to_owned())
     } else {
-        nanocode_url::Url::parse(trimmed).ok().and_then(|u| u.host_str().map(str::to_owned))
+        nanocode_url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
     };
-    let first_party = host.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(FIRST_PARTY_HOST));
+    let first_party = host
+        .as_deref()
+        .is_some_and(|h| h.eq_ignore_ascii_case(FIRST_PARTY_HOST));
     if (first_party || subscription) && !sim::mutated(sim::Mutation::OpenAiFirstPartyRetarget) {
         let h = host.as_deref().unwrap_or(trimmed);
         return Err(proto(format!(
             "{model} is an OpenAI model, which this Claude client for {h} does not serve: set OPENAI_API_KEY (or OPENAI_BASE_URL) or switch to the Codex harness"
         )));
     }
-    let base = trimmed.strip_suffix("?beta=true").unwrap_or(trimmed).trim_end_matches('/');
+    let base = trimmed
+        .strip_suffix("?beta=true")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
     Ok(if base.ends_with("/responses") {
         base.to_owned()
     } else {
-        format!("{}/responses", base.strip_suffix("/messages").unwrap_or(base))
+        format!(
+            "{}/responses",
+            base.strip_suffix("/messages").unwrap_or(base)
+        )
     })
 }
-pub fn build_request_body(messages_json: &[u8], session_id: &str, streaming: bool) -> Result<Vec<u8>, ClaudeError> {
+pub fn build_request_body(
+    messages_json: &[u8],
+    session_id: &str,
+    streaming: bool,
+) -> Result<Vec<u8>, ClaudeError> {
     let Value::Object(mut req) = serde_json::from_slice::<Value>(messages_json)? else {
-        return Err(proto("OpenAI Responses request source must be a JSON object"));
+        return Err(proto(
+            "OpenAI Responses request source must be a JSON object",
+        ));
     };
     let model = match req.remove("model") {
         Some(Value::String(m)) if !m.trim().is_empty() => m,
@@ -84,7 +116,10 @@ pub fn build_request_body(messages_json: &[u8], session_id: &str, streaming: boo
     };
     let instructions = extract_instructions(req.remove("system").as_ref());
     let raw_msgs = req.remove("messages");
-    let msgs = raw_msgs.as_ref().and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let msgs = raw_msgs
+        .as_ref()
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
     let input = translate_messages(msgs, &model)?;
     drop(raw_msgs);
     let tools = translate_tools(req.remove("tools").as_ref());
@@ -94,15 +129,26 @@ pub fn build_request_body(messages_json: &[u8], session_id: &str, streaming: boo
     let gpt6 = tail.starts_with("gpt-6") || tail.starts_with("gpt-daybreak");
     let verb = gpt6 || tail.starts_with("gpt-5");
     let ext_cache = req.get("cache_control").and_then(|v| str_of(v, "ttl")) == Some("1h")
-        && ["gpt-4.1", "gpt-5.1", "gpt-5.2", "gpt-5.3", "gpt-5.4", "gpt-6", "gpt-daybreak"]
-            .iter()
-            .any(|p| tail.starts_with(p));
+        && [
+            "gpt-4.1",
+            "gpt-5.1",
+            "gpt-5.2",
+            "gpt-5.3",
+            "gpt-5.4",
+            "gpt-6",
+            "gpt-daybreak",
+        ]
+        .iter()
+        .any(|p| tail.starts_with(p));
     let effort = (!thinking_off)
         .then(|| req.get("output_config").and_then(|c| str_of(c, "effort")))
         .flatten()
         .filter(|e| matches!(*e, "low" | "medium" | "high" | "xhigh" | "max"))
         .map(str::to_owned);
-    let max_tokens = req.get("max_tokens").and_then(Value::as_u64).filter(|&n| n > 0);
+    let max_tokens = req
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
     drop(req);
     let mut body = json!({ "model": model, "input": input, "store": false, "stream": streaming });
     if !thinking_off {
@@ -140,16 +186,24 @@ pub fn wire_headers(mut headers: HeaderMap, hedge: bool) -> Result<HeaderMap, Cl
     if !headers.contains_key(AUTHORIZATION)
         && let Some(api_key) = headers.remove("x-api-key")
     {
-        let key = api_key.to_str().map_err(|_| proto("invalid x-api-key header value"))?.trim();
+        let key = api_key
+            .to_str()
+            .map_err(|_| proto("invalid x-api-key header value"))?
+            .trim();
         if !key.is_empty() {
-            let mut v = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| proto("invalid OpenAI authorization header"))?;
+            let mut v = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| proto("invalid OpenAI authorization header"))?;
             v.set_sensitive(true);
             headers.insert(AUTHORIZATION, v);
         }
     } else {
         headers.remove("x-api-key");
     }
-    let drop_keys: Vec<_> = headers.keys().filter(|n| n.as_str().starts_with("anthropic-")).cloned().collect();
+    let drop_keys: Vec<_> = headers
+        .keys()
+        .filter(|n| n.as_str().starts_with("anthropic-"))
+        .cloned()
+        .collect();
     drop_keys.into_iter().for_each(|name| {
         headers.remove(&name);
     });
@@ -157,11 +211,18 @@ pub fn wire_headers(mut headers: HeaderMap, hedge: bool) -> Result<HeaderMap, Cl
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers
         .entry(USER_AGENT)
-        .or_insert(HeaderValue::from_static(concat!("nanocode/", env!("CARGO_PKG_VERSION"))));
+        .or_insert(HeaderValue::from_static(concat!(
+            "nanocode/",
+            env!("CARGO_PKG_VERSION")
+        )));
     hedge.then(|| headers.insert(HEDGE_HEADER, HeaderValue::from_static("1")));
     Ok(headers)
 }
-pub fn stream_response(mut response: HttpResponse, credentials: Vec<String>, fallback_model: String) -> Result<ClaudeStream, ClaudeError> {
+pub fn stream_response(
+    mut response: HttpResponse,
+    credentials: Vec<String>,
+    fallback_model: String,
+) -> Result<ClaudeStream, ClaudeError> {
     let events = response.take_events();
     let sse = SseState::new(response.bytes_stream(), credentials, events);
     Ok(sse.stream(StreamState {
@@ -180,7 +241,9 @@ fn extract_instructions(system: Option<&Value>) -> String {
     match system {
         Some(Value::String(t)) => add(t),
         Some(Value::Array(bs)) => {
-            bs.iter().filter_map(|b| str_of(b, "text")).for_each(|t| add(t));
+            bs.iter()
+                .filter_map(|b| str_of(b, "text"))
+                .for_each(|t| add(t));
         }
         _ => {}
     }
@@ -203,7 +266,9 @@ fn translate_messages(messages: &[Value], model: &str) -> Result<Vec<Value>, Cla
 fn push_system_message(input: &mut Vec<Value>, content: Option<&Value>) {
     let mut items = Vec::new();
     match content {
-        Some(Value::String(t)) if !t.is_empty() => items.push(json!({ "type": "input_text", "text": t })),
+        Some(Value::String(t)) if !t.is_empty() => {
+            items.push(json!({ "type": "input_text", "text": t }))
+        }
         Some(Value::Array(bs)) => {
             bs.iter()
                 .filter(|b| str_of(b, "type") == Some("text"))
@@ -243,7 +308,9 @@ fn push_user_message(input: &mut Vec<Value>, content: Option<&Value>, detail: &s
                     }
                     "tool_result" => {
                         if !pending.is_empty() {
-                            input.push(json!({ "role": "user", "content": std::mem::take(&mut pending) }));
+                            input.push(
+                                json!({ "role": "user", "content": std::mem::take(&mut pending) }),
+                            );
                         }
                         let out = translate_tool_result(b.get("content"), detail);
                         let call_id = str_of(b, "tool_use_id").unwrap_or_default();
@@ -259,14 +326,19 @@ fn push_user_message(input: &mut Vec<Value>, content: Option<&Value>, detail: &s
         _ => {}
     }
 }
-fn push_assistant_message(input: &mut Vec<Value>, mi: usize, content: Option<&Value>) -> Result<(), ClaudeError> {
+fn push_assistant_message(
+    input: &mut Vec<Value>,
+    mi: usize,
+    content: Option<&Value>,
+) -> Result<(), ClaudeError> {
     match content {
         Some(Value::String(t)) if !t.is_empty() => input.push(assistant_text(mi, 0, t)),
         Some(Value::Array(bs)) => {
             for (bi, b) in bs.iter().enumerate() {
                 match str_of(b, "type").unwrap_or_default() {
                     "thinking" => {
-                        if let Some(raw) = str_of(b, "signature").and_then(|s| s.strip_prefix(REASONING_SIGNATURE_PREFIX))
+                        if let Some(raw) = str_of(b, "signature")
+                            .and_then(|s| s.strip_prefix(REASONING_SIGNATURE_PREFIX))
                             && let Some(item) = sanitize_reasoning(raw)
                         {
                             input.push(item);
@@ -340,22 +412,39 @@ fn sanitize_reasoning(raw: &str) -> Option<Value> {
     if !matches!(obj.get("summary"), Some(Value::Array(_))) {
         obj.insert("summary".into(), Value::Array(Vec::new()));
     }
-    if obj.get("encrypted_content").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
-        if obj.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+    if obj
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        if obj
+            .get("id")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
             obj.remove("id");
         }
         return Some(item);
     }
     obj.remove("encrypted_content");
     obj.remove("id");
-    let has = |k: &str| obj.get(k).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let has = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    };
     (has("summary") || has("content")).then_some(item)
 }
 fn uniquify_id(item: &mut Value, seen: &mut BTreeSet<String>, counter: &mut usize) {
     let Some(obj) = item.as_object_mut() else {
         return;
     };
-    let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned) else {
+    let Some(id) = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
         return;
     };
     if seen.insert(id.clone()) {
@@ -364,7 +453,10 @@ fn uniquify_id(item: &mut Value, seen: &mut BTreeSet<String>, counter: &mut usiz
     loop {
         *counter += 1;
         let suffix = format!("_{}", *counter);
-        let mut p: String = id.chars().take(64usize.saturating_sub(suffix.len())).collect();
+        let mut p: String = id
+            .chars()
+            .take(64usize.saturating_sub(suffix.len()))
+            .collect();
         while p.ends_with('_') {
             p.pop();
         }
@@ -381,7 +473,9 @@ fn uniquify_id(item: &mut Value, seen: &mut BTreeSet<String>, counter: &mut usiz
 }
 fn flush_synth(pending: &mut Vec<String>, out: &mut Vec<Value>) {
     for cid in pending.drain(..) {
-        out.push(json!({ "type": "function_call_output", "call_id": cid, "output": "(no output)" }));
+        out.push(
+            json!({ "type": "function_call_output", "call_id": cid, "output": "(no output)" }),
+        );
     }
 }
 fn reconcile_input_items(input: Vec<Value>) -> Vec<Value> {
@@ -406,7 +500,11 @@ fn reconcile_input_items(input: Vec<Value>) -> Vec<Value> {
             _ => {}
         }
     }
-    let (mut out, mut seen_ids, mut seen_c) = (Vec::with_capacity(input.len()), BTreeSet::new(), BTreeSet::new());
+    let (mut out, mut seen_ids, mut seen_c) = (
+        Vec::with_capacity(input.len()),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
     let (mut ctr, mut synth) = (0, Vec::new());
     for (idx, mut item) in input.into_iter().enumerate() {
         let kind = str_of(&item, "type").unwrap_or("").to_owned();
@@ -563,7 +661,11 @@ impl EventDecoder for StreamState {
             message: "OpenAI Responses returned an empty 200 stream".to_owned(),
         }
     }
-    fn decode(&mut self, sse: &SseState, frame: &Frame) -> Result<Option<StreamEvent>, ClaudeError> {
+    fn decode(
+        &mut self,
+        sse: &SseState,
+        frame: &Frame,
+    ) -> Result<Option<StreamEvent>, ClaudeError> {
         let raw = sse.frame_data(frame)?.trim();
         if !raw.is_empty() && raw != "[DONE]" {
             self.handle_event(raw)?;
@@ -583,7 +685,11 @@ impl StreamState {
         }
         self.started = true;
         let model = self.response_model.clone();
-        let model = if model.is_empty() { self.fallback_model.clone() } else { model };
+        let model = if model.is_empty() {
+            self.fallback_model.clone()
+        } else {
+            model
+        };
         let message = MessageResponse {
             id: self.response_id.clone(),
             role: Role::Assistant,
@@ -594,18 +700,23 @@ impl StreamState {
             usage: Usage::default(),
             container: None,
         };
-        self.pending.push_back(StreamEvent::MessageStart { message });
+        self.pending
+            .push_back(StreamEvent::MessageStart { message });
     }
     fn alloc(&mut self, content_block: ContentBlock) -> usize {
         self.ensure_started();
         let index = self.next_block;
         self.next_block = index.saturating_add(1);
         self.open_blocks.insert(index);
-        self.pending.push_back(StreamEvent::ContentBlockStart { index, content_block });
+        self.pending.push_back(StreamEvent::ContentBlockStart {
+            index,
+            content_block,
+        });
         index
     }
     fn emit_delta(&mut self, index: usize, delta: ContentDelta) {
-        self.pending.push_back(StreamEvent::ContentBlockDelta { index, delta });
+        self.pending
+            .push_back(StreamEvent::ContentBlockDelta { index, delta });
     }
     fn emit_text(&mut self, text: &str) {
         if text.is_empty() {
@@ -616,7 +727,12 @@ impl StreamState {
             self.active_text = Some(i);
             i
         });
-        self.emit_delta(idx, ContentDelta::TextDelta { text: text.to_owned() });
+        self.emit_delta(
+            idx,
+            ContentDelta::TextDelta {
+                text: text.to_owned(),
+            },
+        );
     }
     fn ensure_thinking(&mut self) -> usize {
         self.active_thinking.unwrap_or_else(|| {
@@ -647,20 +763,26 @@ impl StreamState {
         self.saw_tool_use = true;
         self.active_tool = Some(idx);
         oi.map(|o| self.tool_by_output.insert(o, idx));
-        iid.filter(|s| !s.is_empty()).map(|s| self.tool_by_item.insert(s.to_owned(), idx));
+        iid.filter(|s| !s.is_empty())
+            .map(|s| self.tool_by_item.insert(s.to_owned(), idx));
         idx
     }
     fn close_block(&mut self, idx: usize) {
         if !self.open_blocks.remove(&idx) {
             return;
         }
-        [&mut self.active_text, &mut self.active_thinking, &mut self.active_tool]
-            .iter_mut()
-            .filter(|s| ***s == Some(idx))
-            .for_each(|s| **s = None);
+        [
+            &mut self.active_text,
+            &mut self.active_thinking,
+            &mut self.active_tool,
+        ]
+        .iter_mut()
+        .filter(|s| ***s == Some(idx))
+        .for_each(|s| **s = None);
         self.tool_by_output.retain(|_, b| *b != idx);
         self.tool_by_item.retain(|_, b| *b != idx);
-        self.pending.push_back(StreamEvent::ContentBlockStop { index: idx });
+        self.pending
+            .push_back(StreamEvent::ContentBlockStop { index: idx });
     }
     fn find_tool(&self, oi: Option<u64>, iid: Option<&str>) -> Option<usize> {
         oi.and_then(|i| self.tool_by_output.get(&i).copied())
@@ -675,10 +797,17 @@ impl StreamState {
                 self.update_meta(ev.get("response"));
                 self.ensure_started();
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning_summary.delta" | "response.reasoning_text.delta" => {
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary.delta"
+            | "response.reasoning_text.delta" => {
                 if let Some(t) = non_empty(&ev, "delta") {
                     let i = self.ensure_thinking();
-                    self.emit_delta(i, ContentDelta::ThinkingDelta { thinking: t.to_owned() });
+                    self.emit_delta(
+                        i,
+                        ContentDelta::ThinkingDelta {
+                            thinking: t.to_owned(),
+                        },
+                    );
                 }
             }
             "response.output_text.delta" => {
@@ -731,10 +860,16 @@ impl StreamState {
             }
             "response.function_call_arguments.delta" => {
                 if let Some(d) = non_empty(&ev, "delta")
-                    && let Some(i) = self.find_tool(u64_of(&ev, "output_index"), str_of(&ev, "item_id"))
+                    && let Some(i) =
+                        self.find_tool(u64_of(&ev, "output_index"), str_of(&ev, "item_id"))
                 {
                     self.tool_emitted_args.insert(i);
-                    self.emit_delta(i, ContentDelta::InputJsonDelta { partial_json: d.to_owned() });
+                    self.emit_delta(
+                        i,
+                        ContentDelta::InputJsonDelta {
+                            partial_json: d.to_owned(),
+                        },
+                    );
                 }
             }
             "response.output_item.done" => {
@@ -742,7 +877,9 @@ impl StreamState {
                     self.emit_done_item(u64_of(&ev, "output_index"), item)?;
                 }
             }
-            "response.completed" | "response.done" | "response.incomplete" => self.handle_completed(&ev)?,
+            "response.completed" | "response.done" | "response.incomplete" => {
+                self.handle_completed(&ev)?
+            }
             "response.failed" | "error" => return Err(extract_stream_error(&ev)),
             _ => {}
         }
@@ -756,18 +893,28 @@ impl StreamState {
                 {
                     return Ok(());
                 }
-                let sig = format!("{REASONING_SIGNATURE_PREFIX}{}", serde_json::to_string(item)?);
+                let sig = format!(
+                    "{REASONING_SIGNATURE_PREFIX}{}",
+                    serde_json::to_string(item)?
+                );
                 let i = self.ensure_thinking();
                 self.emit_delta(i, ContentDelta::SignatureDelta { signature: sig });
                 self.close_block(i);
             }
             Some("function_call") => {
-                let i = self.find_tool(oi, str_of(item, "id")).unwrap_or_else(|| self.open_tool(oi, item));
+                let i = self
+                    .find_tool(oi, str_of(item, "id"))
+                    .unwrap_or_else(|| self.open_tool(oi, item));
                 if !self.tool_emitted_args.contains(&i)
                     && let Some(a) = non_empty(item, "arguments")
                 {
                     self.tool_emitted_args.insert(i);
-                    self.emit_delta(i, ContentDelta::InputJsonDelta { partial_json: a.to_owned() });
+                    self.emit_delta(
+                        i,
+                        ContentDelta::InputJsonDelta {
+                            partial_json: a.to_owned(),
+                        },
+                    );
                 }
                 self.close_block(i);
             }
@@ -817,7 +964,9 @@ impl StreamState {
         for i in self.open_blocks.iter().copied().collect::<Vec<_>>() {
             self.close_block(i);
         }
-        let reason = resp.and_then(|v| v.get("incomplete_details")).and_then(|d| str_of(d, "reason"));
+        let reason = resp
+            .and_then(|v| v.get("incomplete_details"))
+            .and_then(|d| str_of(d, "reason"));
         let stop = if self.saw_refusal || reason == Some("content_filter") {
             StopReason::Refusal
         } else if reason == Some("max_output_tokens") {
@@ -867,7 +1016,10 @@ fn extract_stream_error(event: &Value) -> ClaudeError {
         .and_then(|r| r.get("error"))
         .or_else(|| event.get("error"))
         .unwrap_or(event);
-    let kind = match str_of(err, "code").or_else(|| str_of(err, "type")).unwrap_or("api_error") {
+    let kind = match str_of(err, "code")
+        .or_else(|| str_of(err, "type"))
+        .unwrap_or("api_error")
+    {
         "rate_limit_exceeded" => "rate_limit_error",
         "server_error" => "api_error",
         other => other,

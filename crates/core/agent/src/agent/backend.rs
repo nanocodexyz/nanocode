@@ -61,7 +61,11 @@ impl TranscriptBuilder {
         if self.messages.is_empty() {
             return Vec::new();
         }
-        if self.messages.first().is_some_and(|(role, _)| *role == PromptMessageRole::Assistant) {
+        if self
+            .messages
+            .first()
+            .is_some_and(|(role, _)| *role == PromptMessageRole::Assistant)
+        {
             self.messages.insert(
                 0,
                 (
@@ -70,7 +74,11 @@ impl TranscriptBuilder {
                 ),
             );
         }
-        if self.messages.last().is_some_and(|(role, _)| *role == PromptMessageRole::User) {
+        if self
+            .messages
+            .last()
+            .is_some_and(|(role, _)| *role == PromptMessageRole::User)
+        {
             self.messages.push((
                 PromptMessageRole::Assistant,
                 "[No assistant reply was recorded after the message above.]".to_owned(),
@@ -124,7 +132,11 @@ pub struct ContinuationAhead {
 impl ContinuationAhead {
     #[must_use]
     pub const fn new(operation_id: String, key: String, cursor: serde_json::Value) -> Self {
-        Self { operation_id, key, cursor }
+        Self {
+            operation_id,
+            key,
+            cursor,
+        }
     }
 
     #[must_use]
@@ -186,17 +198,28 @@ pub enum BackendPromptRoute {
 }
 
 pub trait ChildJournalStore: Send + Sync + 'static {
-    fn pending_turn(&self, _session_id: String) -> BackendFuture<std::io::Result<Option<(String, serde_json::Value)>>> {
+    fn pending_turn(
+        &self,
+        _session_id: String,
+    ) -> BackendFuture<std::io::Result<Option<(String, serde_json::Value)>>> {
         Box::pin(async { Ok(None) })
     }
 
-    fn cancelled_turns(&self, _session_id: String, _operation_ids: Vec<String>) -> BackendFuture<std::io::Result<Vec<String>>> {
+    fn cancelled_turns(
+        &self,
+        _session_id: String,
+        _operation_ids: Vec<String>,
+    ) -> BackendFuture<std::io::Result<Vec<String>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
     fn load(&self) -> BackendFuture<std::io::Result<Option<String>>>;
 
-    fn save(&self, payload: String, records: Vec<(Arc<str>, Arc<str>)>) -> BackendFuture<std::io::Result<()>>;
+    fn save(
+        &self,
+        payload: String,
+        records: Vec<(Arc<str>, Arc<str>)>,
+    ) -> BackendFuture<std::io::Result<()>>;
 
     fn save_deferred(&self) -> BackendFuture<std::io::Result<Option<DeferredJournal>>> {
         Box::pin(async { Ok(None) })
@@ -205,7 +228,10 @@ pub trait ChildJournalStore: Send + Sync + 'static {
     fn load_record(&self, key: String) -> BackendFuture<std::io::Result<String>>;
 
     fn load_records(&self, keys: Vec<String>) -> BackendFuture<std::io::Result<Vec<String>>> {
-        let loads = keys.into_iter().map(|key| self.load_record(key)).collect::<Vec<_>>();
+        let loads = keys
+            .into_iter()
+            .map(|key| self.load_record(key))
+            .collect::<Vec<_>>();
         Box::pin(async move {
             let mut records = Vec::with_capacity(loads.len());
             for load in loads {
@@ -270,7 +296,12 @@ pub trait AgentFactory: Send + Sync + 'static {
         Ok(None)
     }
 
-    fn spawn(&self, parent: AgentHandle, options: SpawnOptions, host_context: Option<Arc<str>>) -> BackendFuture<Result<(Agent, AgentEvents)>>;
+    fn spawn(
+        &self,
+        parent: AgentHandle,
+        options: SpawnOptions,
+        host_context: Option<Arc<str>>,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>>;
 
     fn ensure_available(&self, parent: AgentHandle) -> BackendFuture<Result<()>> {
         let settings = self.settings(parent);
@@ -308,7 +339,10 @@ pub trait AgentFactory: Send + Sync + 'static {
         })
     }
 
-    fn settings(&self, parent: AgentHandle) -> BackendFuture<Result<(crate::ModelSelection, Thinking)>> {
+    fn settings(
+        &self,
+        parent: AgentHandle,
+    ) -> BackendFuture<Result<(crate::ModelSelection, Thinking)>> {
         Box::pin(async move {
             let model = parent.harness_model();
             Ok((model.clone(), model.default_thinking()))
@@ -319,7 +353,11 @@ pub trait AgentFactory: Send + Sync + 'static {
         Box::pin(async { Ok(crate::ReasoningMode::Standard) })
     }
 
-    fn fork(&self, _parent: AgentHandle, _request: ForkRequest) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+    fn fork(
+        &self,
+        _parent: AgentHandle,
+        _request: ForkRequest,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         unsupported("fork")
     }
 
@@ -345,7 +383,12 @@ pub trait AgentFactory: Send + Sync + 'static {
 pub struct CrossHarnessOnly;
 
 impl AgentFactory for CrossHarnessOnly {
-    fn spawn(&self, _parent: AgentHandle, _options: SpawnOptions, _host_context: Option<Arc<str>>) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+    fn spawn(
+        &self,
+        _parent: AgentHandle,
+        _options: SpawnOptions,
+        _host_context: Option<Arc<str>>,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         unsupported("same_harness_spawn")
     }
 }
@@ -361,7 +404,9 @@ pub trait SessionDurability: Send + Sync {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TurnAdmission {
     Run,
-    Finished { report: serde_json::Map<String, serde_json::Value> },
+    Finished {
+        report: serde_json::Map<String, serde_json::Value>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -432,11 +477,13 @@ pub enum SteerReceiptStatus {
 #[doc(hidden)]
 pub trait LifecycleBackend: Send + Sync + 'static {
     fn decode_durable_prompt(&self, input: serde_json::Value) -> Result<Prompt> {
-        serde_json::from_value(input).map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+        serde_json::from_value(input)
+            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
     }
 
     fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<serde_json::Value> {
-        serde_json::to_value(prompt).map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+        serde_json::to_value(prompt)
+            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
     }
 
     fn recordable_prompt(&self, prompt: Prompt) -> BackendFuture<Prompt> {
@@ -461,7 +508,12 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>>;
 
-    fn steer_with_id(&self, _key: BackendTurnKey, _id: String, _prompt: Prompt) -> BackendFuture<Result<()>> {
+    fn steer_with_id(
+        &self,
+        _key: BackendTurnKey,
+        _id: String,
+        _prompt: Prompt,
+    ) -> BackendFuture<Result<()>> {
         unsupported("identified_steering")
     }
 
@@ -469,7 +521,11 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         unsupported("identified_steering")
     }
 
-    fn steer_receipt(&self, _id: String, _prompt: Prompt) -> BackendFuture<Result<SteerReceiptStatus>> {
+    fn steer_receipt(
+        &self,
+        _id: String,
+        _prompt: Prompt,
+    ) -> BackendFuture<Result<SteerReceiptStatus>> {
         Box::pin(async { Ok(SteerReceiptStatus::Unknown) })
     }
 
@@ -485,10 +541,20 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
-    fn prefetch_request_ahead(&self, id: String, ahead: BackendFuture<Option<ContinuationAhead>>) -> BackendFuture<Result<Prefetched>> {
+    fn prefetch_request_ahead(
+        &self,
+        id: String,
+        ahead: BackendFuture<Option<ContinuationAhead>>,
+    ) -> BackendFuture<Result<Prefetched>> {
         drop(ahead);
         let reading = self.prefetch_request(id);
-        Box::pin(async move { Ok(if reading.await? { Prefetched::Read } else { Prefetched::Nothing }) })
+        Box::pin(async move {
+            Ok(if reading.await? {
+                Prefetched::Read
+            } else {
+                Prefetched::Nothing
+            })
+        })
     }
 
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>>;
@@ -541,7 +607,11 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         unsupported("title_generation")
     }
 
-    fn generate_title_with_model(&self, _content: String, _model: crate::ModelSelection) -> BackendFuture<Result<Option<String>>> {
+    fn generate_title_with_model(
+        &self,
+        _content: String,
+        _model: crate::ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
         unsupported("title_generation")
     }
 
@@ -568,7 +638,11 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>>;
 
-    fn append_developer_notice(&self, text: String, _prefix: Option<String>) -> BackendFuture<Result<bool>> {
+    fn append_developer_notice(
+        &self,
+        text: String,
+        _prefix: Option<String>,
+    ) -> BackendFuture<Result<bool>> {
         let appended = self.append_developer_message(text);
         Box::pin(async move { appended.await.map(|_| true) })
     }
@@ -577,11 +651,17 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn checkpoint(&self) -> BackendFuture<Result<SessionCheckpoint>>;
 
-    fn settings(&self) -> BackendFuture<Result<(crate::ModelSelection, Thinking, crate::ReasoningMode)>> {
+    fn settings(
+        &self,
+    ) -> BackendFuture<Result<(crate::ModelSelection, Thinking, crate::ReasoningMode)>> {
         let checkpoint = self.checkpoint();
         Box::pin(async move {
             let checkpoint = checkpoint.await?;
-            Ok((checkpoint.model(), checkpoint.thinking(), checkpoint.reasoning_mode()))
+            Ok((
+                checkpoint.model(),
+                checkpoint.thinking(),
+                checkpoint.reasoning_mode(),
+            ))
         })
     }
 
@@ -629,7 +709,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         Box::pin(async { Ok(true) })
     }
 
-    fn reopen(&self, _events: nanocode_types::events::AgentEventPublisher) -> BackendFuture<Result<()>> {
+    fn reopen(
+        &self,
+        _events: nanocode_types::events::AgentEventPublisher,
+    ) -> BackendFuture<Result<()>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -651,10 +734,14 @@ impl BackendRuntime {
     }
 
     #[must_use]
-    pub fn with_agent_id(agent_id: impl Into<Arc<str>>, session_id: impl Into<Arc<str>>) -> (Self, AgentEvents) {
+    pub fn with_agent_id(
+        agent_id: impl Into<Arc<str>>,
+        session_id: impl Into<Arc<str>>,
+    ) -> (Self, AgentEvents) {
         let agent_id = agent_id.into();
         let session_id = session_id.into();
-        let (events, stream) = nanocode_types::events::AgentEventPublisher::channel(session_id.to_string());
+        let (events, stream) =
+            nanocode_types::events::AgentEventPublisher::channel(session_id.to_string());
         (
             Self {
                 lineage: Lineage::root(session_id.as_ref()),

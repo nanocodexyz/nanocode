@@ -3,10 +3,11 @@ use crate::{
     Tool,
     embedded::{CodeModeExecution, CodeModeHostError, CodeModeObserver, HandCalls, HostFuture},
     remote::{
-        CATALOG_HEADER, Carried, HAND_RESTARTED, MessageWriter, NOT_RECEIVED, PEER_CLOSED, REQUEST_IN_USE, RemoteBarrier, RemoteCatalog,
-        RemoteCatalogs, RemoteClient, RemoteContext, RemoteDelivery, RemoteFrame, RemoteLedger, RemoteLink, RemoteOperation, RemoteReply,
-        RemoteRequest, RemoteTransport, SocketMessage, WIRE_CHUNK_BYTES_MAX, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, negotiate_wire,
-        read_held_catalog, websocket,
+        CATALOG_HEADER, Carried, HAND_RESTARTED, MessageWriter, NOT_RECEIVED, PEER_CLOSED,
+        REQUEST_IN_USE, RemoteBarrier, RemoteCatalog, RemoteCatalogs, RemoteClient, RemoteContext,
+        RemoteDelivery, RemoteFrame, RemoteLedger, RemoteLink, RemoteOperation, RemoteReply,
+        RemoteRequest, RemoteTransport, SocketMessage, WIRE_CHUNK_BYTES_MAX, WIRE_HEADER,
+        WIRE_ZSTD_STREAM, WireDecoder, negotiate_wire, read_held_catalog, websocket,
     },
 };
 use nanocode_http::{
@@ -17,7 +18,9 @@ use nanocode_http::{
 };
 use nanocode_io::{AsyncRead, AsyncWrite, ReadBuf};
 use nanocode_sync::{Atom, Duplex, FutureExt, SinkExt, Slot, StreamExt, mpsc, watch};
-use nanocode_websocket::{CloseCode, CloseFrame, Message, WebSocketConfig, accept_hdr_async_with_config, server};
+use nanocode_websocket::{
+    CloseCode, CloseFrame, Message, WebSocketConfig, accept_hdr_async_with_config, server,
+};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -52,17 +55,21 @@ pub struct Refusal {
 type Authorize = Box<dyn Fn(&str, &HeaderMap) -> Result<Binding, Refusal> + Send + Sync>;
 type Admit = Box<dyn Fn(&str, &RemoteCatalog) -> Result<(), String> + Send + Sync>;
 pub type ResolveKey = Arc<dyn Fn() -> HostFuture<'static, Option<String>> + Send + Sync>;
-pub const NOT_CONNECTED: &str = "the session's hand has no live socket; the operation was not dispatched";
-pub const STOPPED_UNATTACHED: &str = "the turn was stopped while its hand was not attached; the operation was not dispatched";
+pub const NOT_CONNECTED: &str =
+    "the session's hand has no live socket; the operation was not dispatched";
+pub const STOPPED_UNATTACHED: &str =
+    "the turn was stopped while its hand was not attached; the operation was not dispatched";
 pub const NOT_RECORDED: &str = "no request was recorded for this call, so it was never dispatched";
-pub const NOT_ANSWERED: &str = "the hand did not answer the recorded request; its outcome is unknown";
+pub const NOT_ANSWERED: &str =
+    "the hand did not answer the recorded request; its outcome is unknown";
 struct Changes {
     count: AtomicU64,
     sender: watch::Sender<u64>,
 }
 impl Changes {
     fn bump(&self) {
-        self.sender.send_replace(self.count.fetch_add(1, Ordering::Relaxed) + 1);
+        self.sender
+            .send_replace(self.count.fetch_add(1, Ordering::Relaxed) + 1);
     }
 }
 struct Wire {
@@ -134,13 +141,22 @@ impl Redial {
             };
             wire.end();
             let mut wires = self.wire.subscribe();
-            let moved = |now: &Option<Arc<Wire>>| now.as_ref().is_none_or(|n| !Arc::ptr_eq(n, &wire));
-            if !matches!(nanocode_platform::timeout(self.grace, wires.wait_for(moved)).await, Ok(Ok(_))) && self.give_up(&wire) {
+            let moved =
+                |now: &Option<Arc<Wire>>| now.as_ref().is_none_or(|n| !Arc::ptr_eq(n, &wire));
+            if !matches!(
+                nanocode_platform::timeout(self.grace, wires.wait_for(moved)).await,
+                Ok(Ok(_))
+            ) && self.give_up(&wire)
+            {
                 return Err(error);
             }
         }
     }
-    async fn send(&self, frames: Vec<(RemoteFrame, Option<String>)>, delivery: RemoteDelivery) -> Result<(), CodeModeHostError> {
+    async fn send(
+        &self,
+        frames: Vec<(RemoteFrame, Option<String>)>,
+        delivery: RemoteDelivery,
+    ) -> Result<(), CodeModeHostError> {
         let Some(wire) = self.current() else {
             return Err(CodeModeHostError::unsent(PEER_CLOSED));
         };
@@ -159,23 +175,46 @@ struct Shared {
     tool_selection: bool,
 }
 impl RemoteLink for Shared {
-    fn send(&self, frames: Vec<RemoteFrame>, delivery: RemoteDelivery) -> HostFuture<'_, Result<(), CodeModeHostError>> {
-        Box::pin(self.redial.send(frames.into_iter().map(|f| (f, None)).collect(), delivery))
+    fn send(
+        &self,
+        frames: Vec<RemoteFrame>,
+        delivery: RemoteDelivery,
+    ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
+        Box::pin(
+            self.redial
+                .send(frames.into_iter().map(|f| (f, None)).collect(), delivery),
+        )
     }
-    fn send_encoded(&self, frames: Vec<(RemoteFrame, Option<String>)>, delivery: RemoteDelivery) -> HostFuture<'_, Result<(), CodeModeHostError>> {
+    fn send_encoded(
+        &self,
+        frames: Vec<(RemoteFrame, Option<String>)>,
+        delivery: RemoteDelivery,
+    ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
         Box::pin(self.redial.send(frames, delivery))
     }
     fn receive(&self) -> HostFuture<'_, Result<Vec<RemoteFrame>, CodeModeHostError>> {
-        Box::pin(self.redial.receive_loop(|g, _| Ok(vec![g]), |w| w.link.receive()))
+        Box::pin(
+            self.redial
+                .receive_loop(|g, _| Ok(vec![g]), |w| w.link.receive()),
+        )
     }
     fn receive_raw(&self) -> Option<HostFuture<'_, Result<Vec<String>, CodeModeHostError>>> {
         Some(Box::pin(self.redial.receive_loop(
-            |g, w| Ok(vec![g.encode(w.link.max_frame_bytes().unwrap_or(usize::MAX))?]),
+            |g, w| {
+                Ok(vec![
+                    g.encode(w.link.max_frame_bytes().unwrap_or(usize::MAX))?,
+                ])
+            },
             |w| match w.link.receive_raw() {
                 Some(raw) => raw,
                 None => Box::pin(async move {
                     let limit = w.link.max_frame_bytes().unwrap_or(usize::MAX);
-                    w.link.receive().await?.into_iter().map(|f| f.encode(limit)).collect()
+                    w.link
+                        .receive()
+                        .await?
+                        .into_iter()
+                        .map(|f| f.encode(limit))
+                        .collect()
                 }),
             },
         )))
@@ -193,7 +232,10 @@ impl RemoteLink for Shared {
         self.caches_local_tools
     }
     fn supports_tool_selection(&self) -> bool {
-        self.tool_selection && !nanocode_tool_host::sim::mutated(nanocode_tool_host::sim::Mutation::AcceptorDropsSelection)
+        self.tool_selection
+            && !nanocode_tool_host::sim::mutated(
+                nanocode_tool_host::sim::Mutation::AcceptorDropsSelection,
+            )
     }
 }
 struct Ledger {
@@ -219,12 +261,22 @@ impl RemoteLedger for Ledger {
     fn sent(&self, req: RemoteRequest) -> HostFuture<'_, Result<(), String>> {
         Box::pin(async move { self.requests.sent(&self.record(req)).await })
     }
-    fn sent_after<'a>(&'a self, req: RemoteRequest, barrier: &'a dyn RemoteBarrier) -> HostFuture<'a, Result<(), String>> {
+    fn sent_after<'a>(
+        &'a self,
+        req: RemoteRequest,
+        barrier: &'a dyn RemoteBarrier,
+    ) -> HostFuture<'a, Result<(), String>> {
         Box::pin(async move { self.requests.sent_after(&self.record(req), barrier).await })
     }
-    fn replied<'a>(&'a self, id: u64, reply: &'a RemoteReply) -> HostFuture<'a, Result<(), String>> {
+    fn replied<'a>(
+        &'a self,
+        id: u64,
+        reply: &'a RemoteReply,
+    ) -> HostFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            self.requests.replied(&self.key, &self.runtime, id, reply).await?;
+            self.requests
+                .replied(&self.key, &self.runtime, id, reply)
+                .await?;
             self.changes.bump();
             Ok(())
         })
@@ -278,7 +330,8 @@ struct Waiting<'a> {
 }
 impl Waiting<'_> {
     fn stopped(&self) -> bool {
-        self.stops.read(|s| s.get(&self.session).is_some_and(|e| e.count != self.count))
+        self.stops
+            .read(|s| s.get(&self.session).is_some_and(|e| e.count != self.count))
     }
 }
 impl Drop for Waiting<'_> {
@@ -408,11 +461,18 @@ impl Acceptor {
     pub fn catalog(&self, key: &str) -> Option<Arc<RemoteCatalog>> {
         self.live(key).map(|(_, c)| c)
     }
-    pub fn encoded_catalog(&self, key: &str, max_frame_bytes: usize) -> Option<Result<Arc<str>, CodeModeHostError>> {
+    pub fn encoded_catalog(
+        &self,
+        key: &str,
+        max_frame_bytes: usize,
+    ) -> Option<Result<Arc<str>, CodeModeHostError>> {
         let catalog = self.catalog(key)?;
         if let Some(text) = self.encoded.read(|enc| {
             enc.get(key)
-                .filter(|(kept, t)| t.len() <= max_frame_bytes && (Arc::ptr_eq(kept, &catalog) || **kept == *catalog))
+                .filter(|(kept, t)| {
+                    t.len() <= max_frame_bytes
+                        && (Arc::ptr_eq(kept, &catalog) || **kept == *catalog)
+                })
                 .map(|(_, t)| Arc::clone(t))
         }) {
             return Some(Ok(text));
@@ -445,8 +505,9 @@ impl Acceptor {
     }
     fn bind(&self, key: &str, client: &RemoteClient) {
         let (hands, adopted) = self.bindings.read(|b| {
-            b.get(key)
-                .map_or((None, Vec::new()), |b| (b.hands.clone(), b.adopted.values().cloned().collect()))
+            b.get(key).map_or((None, Vec::new()), |b| {
+                (b.hands.clone(), b.adopted.values().cloned().collect())
+            })
         });
         if let Some(h) = hands {
             client.route_hands(h);
@@ -461,7 +522,13 @@ impl Acceptor {
             nanocode_trace::warn!(key, "hand attach not queued: attaches_queued_max");
         }
     }
-    fn resume(&self, key: &str, wire: &Arc<Wire>, catalog: &Arc<RemoteCatalog>, socket: u64) -> bool {
+    fn resume(
+        &self,
+        key: &str,
+        wire: &Arc<Wire>,
+        catalog: &Arc<RemoteCatalog>,
+        socket: u64,
+    ) -> bool {
         let Some(resumes) = catalog.resumes() else {
             return false;
         };
@@ -490,7 +557,12 @@ impl Acceptor {
         self.announce(key);
         true
     }
-    pub async fn attach(self: &Arc<Self>, key: String, catalog: RemoteCatalog, socket: impl RemoteLink) -> Result<Attached, String> {
+    pub async fn attach(
+        self: &Arc<Self>,
+        key: String,
+        catalog: RemoteCatalog,
+        socket: impl RemoteLink,
+    ) -> Result<Attached, String> {
         let catalog = Arc::new(catalog);
         let socket_id = self.sockets.fetch_add(1, Ordering::Relaxed) + 1;
         let wire = Arc::new(Wire {
@@ -508,7 +580,9 @@ impl Acceptor {
             return Ok(mk(wire, key));
         }
         let resumes = catalog.resumes().map(str::to_owned);
-        let recorded = resumes.clone().unwrap_or_else(|| nanocode_platform::uuid_v4().to_string());
+        let recorded = resumes
+            .clone()
+            .unwrap_or_else(|| nanocode_platform::uuid_v4().to_string());
         let pending = self.requests.pending(&key, &recorded).await?;
         if self.resume(&key, &wire, &catalog, socket_id) {
             return Ok(mk(wire, key));
@@ -591,30 +665,41 @@ impl Acceptor {
         self.changes.bump();
     }
     fn detach(&self, key: &str, generation: u64) {
-        if let Some(rt) = self
-            .runtimes
-            .update(|r| r.get(key).is_some_and(|rt| rt.generation == generation).then(|| r.remove(key)).flatten())
-        {
+        if let Some(rt) = self.runtimes.update(|r| {
+            r.get(key)
+                .is_some_and(|rt| rt.generation == generation)
+                .then(|| r.remove(key))
+                .flatten()
+        }) {
             rt.redial.close();
         }
         self.changes.bump();
     }
     fn probe(&self, record: &PendingRequest) -> Option<u64> {
         let (client, socket) = self.runtimes.read(|r| {
-            let rt = r.get(&record.key).filter(|rt| rt.recorded.as_ref() == record.runtime)?;
+            let rt = r
+                .get(&record.key)
+                .filter(|rt| rt.recorded.as_ref() == record.runtime)?;
             Some((rt.client.clone(), rt.socket?))
         })?;
         client.probe(record.id).ok()?;
         Some(socket)
     }
-    async fn recover(&self, session_id: &str, call_id: &str) -> Result<Option<Value>, CodeModeHostError> {
+    async fn recover(
+        &self,
+        session_id: &str,
+        call_id: &str,
+    ) -> Result<Option<Value>, CodeModeHostError> {
         let started = nanocode_platform::now();
         let (mut changes, mut away, mut probed, mut request) = (self.changes(), None, None, None);
         let (outcome, result) = loop {
             let record = match self.requests.find(session_id, call_id).await {
                 Ok(Some(rec)) => request.insert(rec),
                 Ok(None) => {
-                    break ("not_recorded", Err(CodeModeHostError::unrecorded(NOT_RECORDED)));
+                    break (
+                        "not_recorded",
+                        Err(CodeModeHostError::unrecorded(NOT_RECORDED)),
+                    );
                 }
                 Err(e) => break ("ledger_error", Err(CodeModeHostError::new(e))),
             };
@@ -625,20 +710,32 @@ impl Acceptor {
                     Err(e) => ("hand_error", Err(e)),
                 };
             }
-            let rt_info = self.runtimes.read(|r| r.get(&record.key).map(|rt| (Arc::clone(&rt.recorded), rt.socket)));
+            let rt_info = self.runtimes.read(|r| {
+                r.get(&record.key)
+                    .map(|rt| (Arc::clone(&rt.recorded), rt.socket))
+            });
             let (deadline, expiry) = match rt_info {
                 Some((rt, socket)) if rt.as_ref() == record.runtime => {
                     away = None;
                     if socket.is_some() && socket != probed {
                         probed = self.probe(record).or(probed);
                     }
-                    (self.options.operation_timeout.map(|t| started + t), "operation_timeout")
+                    (
+                        self.options.operation_timeout.map(|t| started + t),
+                        "operation_timeout",
+                    )
                 }
                 Some(_) => {
-                    break ("runtime_replaced", Err(CodeModeHostError::new(HAND_RESTARTED)));
+                    break (
+                        "runtime_replaced",
+                        Err(CodeModeHostError::new(HAND_RESTARTED)),
+                    );
                 }
                 None => (
-                    Some(*away.get_or_insert_with(nanocode_platform::now) + self.options.reconnect_grace),
+                    Some(
+                        *away.get_or_insert_with(nanocode_platform::now)
+                            + self.options.reconnect_grace,
+                    ),
                     "reconnect_grace_elapsed",
                 ),
             };
@@ -655,14 +752,20 @@ impl Acceptor {
         nanocode_trace::info!(
             stage = "hand.request.recovery",
             hand = request.as_ref().map(|r| r.key.as_str()),
-            runtime_scope = request.as_ref().map(|r| nanocode_trace::field::display(runtime_scope(&r.runtime))),
+            runtime_scope = request
+                .as_ref()
+                .map(|r| nanocode_trace::field::display(runtime_scope(&r.runtime))),
             request_id = request.as_ref().map(|r| r.id),
             outcome,
             "hand request recovery completed"
         );
         result
     }
-    pub async fn serve<H: FnMut(Request) -> F, F: Future<Output = Reply>>(self: &Arc<Self>, io: Box<dyn Duplex>, other: H) {
+    pub async fn serve<H: FnMut(Request) -> F, F: Future<Output = Reply>>(
+        self: &Arc<Self>,
+        io: Box<dyn Duplex>,
+        other: H,
+    ) {
         let mut conn = wire::Connection::new(io);
         let deadline = self.options.head_timeout;
         let Ok(Ok(head)) = nanocode_platform::timeout(deadline, conn.request_head()).await else {
@@ -672,8 +775,13 @@ impl Acceptor {
         let mut replay = wire::request_head(&head.method, &head.target, &head.headers);
         replay.extend_from_slice(&unread);
         let io = Replayed { io, unread: replay };
-        let upgrade = head.headers.get(header::UPGRADE).and_then(|v| v.to_str().ok());
-        if head.target == self.options.path && upgrade.is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
+        let upgrade = head
+            .headers
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok());
+        if head.target == self.options.path
+            && upgrade.is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        {
             if let Err(error) = self.upgrade(io).await {
                 nanocode_trace::warn!(%error, "hand socket ended");
             }
@@ -692,7 +800,10 @@ impl Acceptor {
     }
     async fn upgrade(self: &Arc<Self>, io: Replayed) -> Result<(), String> {
         let (mut bound, mut offered, mut zstd) = (None, None, false);
-        let callback = |req: &server::Request, mut res: server::Response| match (self.authorize)(req.uri().path(), req.headers()) {
+        let callback = |req: &server::Request, mut res: server::Response| match (self.authorize)(
+            req.uri().path(),
+            req.headers(),
+        ) {
             Ok(binding) => {
                 bound = Some(binding);
                 if let Some(d) = req.headers().get(CATALOG_HEADER)
@@ -701,8 +812,11 @@ impl Acceptor {
                     res.headers_mut().insert(CATALOG_HEADER, d.clone());
                     offered = Some(lease);
                 }
-                if negotiate_wire(req.headers().get(WIRE_HEADER).and_then(|v| v.to_str().ok())) == Some(WIRE_ZSTD_STREAM) {
-                    res.headers_mut().insert(WIRE_HEADER, HeaderValue::from_static(WIRE_ZSTD_STREAM));
+                if negotiate_wire(req.headers().get(WIRE_HEADER).and_then(|v| v.to_str().ok()))
+                    == Some(WIRE_ZSTD_STREAM)
+                {
+                    res.headers_mut()
+                        .insert(WIRE_HEADER, HeaderValue::from_static(WIRE_ZSTD_STREAM));
                     zstd = true;
                 }
                 Ok(res)
@@ -722,7 +836,9 @@ impl Acceptor {
         let socket = accept_hdr_async_with_config(io, callback, Some(config))
             .await
             .map_err(|e| e.to_string())?;
-        let key = bound.ok_or("a handshake that passed names its binding")?.key;
+        let key = bound
+            .ok_or("a handshake that passed names its binding")?
+            .key;
         let (mut sink, stream) = socket.split();
         let mut stream = stream.map(|m| m.map(WsFrame));
         let mut decoder = zstd.then(|| WireDecoder::new(limit));
@@ -742,9 +858,15 @@ impl Acceptor {
                 }
             }
         };
-        let (catalog, _lease) = read_held_catalog(first, self.options.catalog_timeout, limit, &self.catalogs, offered)
-            .await
-            .map_err(|e| format!("hand {key}: {e}"))?;
+        let (catalog, _lease) = read_held_catalog(
+            first,
+            self.options.catalog_timeout,
+            limit,
+            &self.catalogs,
+            offered,
+        )
+        .await
+        .map_err(|e| format!("hand {key}: {e}"))?;
         if let Err(reason) = (self.admit)(&key, &catalog) {
             let close = CloseFrame {
                 code: CloseCode::Policy,
@@ -753,9 +875,17 @@ impl Acceptor {
             drop(sink.send(Message::Close(Some(close))).await);
             return Err(format!("hand {key} refused: {reason}"));
         }
-        let sink = sink.with(|f: WsFrame| std::future::ready(Ok::<_, nanocode_websocket::Error>(f.0)));
-        let (writer, writing): (MessageWriter<WsFrame>, Pin<Box<dyn Future<Output = ()> + Send>>) = if zstd {
-            let (w, f) = MessageWriter::new_bounded(sink, |b| WsFrame(Message::Binary(b)), limit.min(WIRE_CHUNK_BYTES_MAX));
+        let sink =
+            sink.with(|f: WsFrame| std::future::ready(Ok::<_, nanocode_websocket::Error>(f.0)));
+        let (writer, writing): (
+            MessageWriter<WsFrame>,
+            Pin<Box<dyn Future<Output = ()> + Send>>,
+        ) = if zstd {
+            let (w, f) = MessageWriter::new_bounded(
+                sink,
+                |b| WsFrame(Message::Binary(b)),
+                limit.min(WIRE_CHUNK_BYTES_MAX),
+            );
             (w, Box::pin(f))
         } else {
             let (w, f) = MessageWriter::new_text(sink);
@@ -786,7 +916,11 @@ struct Replayed {
     unread: Vec<u8>,
 }
 impl AsyncRead for Replayed {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         if self.unread.is_empty() {
             return Pin::new(&mut self.io).poll_read(cx, buf);
         }
@@ -797,7 +931,11 @@ impl AsyncRead for Replayed {
     }
 }
 impl AsyncWrite for Replayed {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         Pin::new(&mut self.io).poll_write(cx, b)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -839,7 +977,9 @@ impl AcceptorRoute {
         Some(k)
     }
     fn bound(&self, key: &str, change: impl Fn(&mut Bound)) {
-        self.acceptor.bindings.update(|b| change(b.entry(key.to_owned()).or_default()));
+        self.acceptor
+            .bindings
+            .update(|b| change(b.entry(key.to_owned()).or_default()));
     }
     fn unadopt(&self, op: &RemoteOperation) {
         if let RemoteOperation::Cancel { session_id } = op
@@ -859,7 +999,12 @@ impl AcceptorRoute {
             .ok_or_else(|| CodeModeHostError::unsent(NOT_CONNECTED))
     }
     async fn attached(&self, op: &RemoteOperation) -> Result<RemoteClient, CodeModeHostError> {
-        if let RemoteOperation::Cancel { session_id } | RemoteOperation::CancelTurn { session_id, turn_id: None } = op {
+        if let RemoteOperation::Cancel { session_id }
+        | RemoteOperation::CancelTurn {
+            session_id,
+            turn_id: None,
+        } = op
+        {
             self.acceptor.stops.update(|s| {
                 if let Some(e) = s.get_mut(session_id) {
                     e.count += 1;
@@ -868,9 +1013,9 @@ impl AcceptorRoute {
             return self.client().await;
         }
         let session = match op {
-            RemoteOperation::Execute { context, .. } | RemoteOperation::Wait { context, .. } | RemoteOperation::Call { context, .. } => {
-                &context.session_id
-            }
+            RemoteOperation::Execute { context, .. }
+            | RemoteOperation::Wait { context, .. }
+            | RemoteOperation::Call { context, .. } => &context.session_id,
             _ => return self.client().await,
         };
         let count = self.acceptor.stops.update(|s| {
@@ -897,10 +1042,11 @@ impl AcceptorRoute {
                 let live = self.acceptor.live(&key);
                 self.last.set(Some(key.clone()));
                 if let Some(hands) = Option::clone(&self.routed.get()) {
-                    let bound = self
-                        .acceptor
-                        .bindings
-                        .read(|b| b.get(&key).and_then(|e| e.hands.as_ref()).is_some_and(|h| Arc::ptr_eq(h, &hands)));
+                    let bound = self.acceptor.bindings.read(|b| {
+                        b.get(&key)
+                            .and_then(|e| e.hands.as_ref())
+                            .is_some_and(|h| Arc::ptr_eq(h, &hands))
+                    });
                     if !bound {
                         self.bound(&key, |e| e.hands = Some(Arc::clone(&hands)));
                     }
@@ -933,7 +1079,8 @@ impl RemoteTransport for AcceptorRoute {
         Box::pin(async move {
             let c = self.attached(&op).await?;
             self.unadopt(&op);
-            c.request(op, tools, obs.map(|o| o as &mut dyn CodeModeObserver)).await
+            c.request(op, tools, obs.map(|o| o as &mut dyn CodeModeObserver))
+                .await
         })
     }
     fn request_after<'a>(
@@ -946,14 +1093,23 @@ impl RemoteTransport for AcceptorRoute {
         Box::pin(async move {
             self.attached(&op)
                 .await?
-                .request_after(op, tools, obs.map(|o| o as &mut dyn CodeModeObserver), barrier)
+                .request_after(
+                    op,
+                    tools,
+                    obs.map(|o| o as &mut dyn CodeModeObserver),
+                    barrier,
+                )
                 .await
         })
     }
     fn call(&self, op: RemoteOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
         Box::pin(async move { self.attached(&op).await?.call(op).await })
     }
-    fn call_after(&self, op: RemoteOperation, barrier: Arc<dyn RemoteBarrier>) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+    fn call_after(
+        &self,
+        op: RemoteOperation,
+        barrier: Arc<dyn RemoteBarrier>,
+    ) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
         Box::pin(async move { self.attached(&op).await?.call_after(op, barrier).await })
     }
     fn call_output(
@@ -963,8 +1119,13 @@ impl RemoteTransport for AcceptorRoute {
     ) -> HostFuture<'_, Result<crate::ToolOutput, CodeModeHostError>> {
         Box::pin(async move { self.attached(&op).await?.call_output(op, barrier).await })
     }
-    fn recover<'a>(&'a self, ctx: &'a RemoteContext) -> Option<HostFuture<'a, Result<Option<Value>, CodeModeHostError>>> {
-        Some(Box::pin(self.acceptor.recover(&ctx.session_id, &ctx.call_id)))
+    fn recover<'a>(
+        &'a self,
+        ctx: &'a RemoteContext,
+    ) -> Option<HostFuture<'a, Result<Option<Value>, CodeModeHostError>>> {
+        Some(Box::pin(
+            self.acceptor.recover(&ctx.session_id, &ctx.call_id),
+        ))
     }
     fn adopt(&self, ctx: &RemoteContext, tools: Vec<Arc<dyn Tool>>) {
         let Some(key) = self.key() else { return };
@@ -973,7 +1134,8 @@ impl RemoteTransport for AcceptorRoute {
             ..ctx.clone()
         };
         self.bound(&key, |b| {
-            b.adopted.insert(ctx.session_id.clone(), (kept.clone(), tools.clone()));
+            b.adopted
+                .insert(ctx.session_id.clone(), (kept.clone(), tools.clone()));
         });
         if let Ok(c) = self.current() {
             c.adopt(ctx, tools);
@@ -997,7 +1159,11 @@ impl RemoteTransport for AcceptorRoute {
         self.unadopt(&op);
         self.current()?.notify(op)
     }
-    fn detach_turn(&self, session_id: &str, obs: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send)) -> Result<(), CodeModeHostError> {
+    fn detach_turn(
+        &self,
+        session_id: &str,
+        obs: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
+    ) -> Result<(), CodeModeHostError> {
         self.current()?.detach_turn(session_id, obs)
     }
 }

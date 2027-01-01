@@ -1,4 +1,6 @@
-use super::backend::{BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey, LifecycleBackend};
+use super::backend::{
+    BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey, LifecycleBackend,
+};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
 use std::sync::atomic::AtomicBool;
@@ -44,11 +46,22 @@ where
     }
 
     fn title(&self) -> super::backend::BackendFuture<Result<Option<String>>> {
-        Box::pin(async { Err(NanocodeError::UnsupportedCapability { capability: "session_title" }) })
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "session_title",
+            })
+        })
     }
 
-    fn set_title(&self, _title: SessionTitle) -> super::backend::BackendFuture<Result<Option<String>>> {
-        Box::pin(async { Err(NanocodeError::UnsupportedCapability { capability: "session_title" }) })
+    fn set_title(
+        &self,
+        _title: SessionTitle,
+    ) -> super::backend::BackendFuture<Result<Option<String>>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "session_title",
+            })
+        })
     }
 }
 
@@ -61,15 +74,23 @@ pub(super) struct Interrupted {
 impl Interrupted {
     pub(super) fn replace(&self, turns: Vec<InterruptedTurn>) {
         let turns = self.resumable(turns);
-        self.turns.store((!turns.is_empty()).then(|| Resumption::new(turns)));
+        self.turns
+            .store((!turns.is_empty()).then(|| Resumption::new(turns)));
     }
 
     pub(super) fn take_turns(&self) -> Vec<InterruptedTurn> {
-        self.turns.swap(None).map(|resumption| resumption.turns.clone()).unwrap_or_default()
+        self.turns
+            .swap(None)
+            .map(|resumption| resumption.turns.clone())
+            .unwrap_or_default()
     }
 
     pub(super) fn resumable(&self, turns: Vec<InterruptedTurn>) -> Vec<InterruptedTurn> {
-        if self.host_resumes.load(Ordering::Acquire) { Vec::new() } else { turns }
+        if self.host_resumes.load(Ordering::Acquire) {
+            Vec::new()
+        } else {
+            turns
+        }
     }
 
     fn leave_to_host(&self) {
@@ -94,7 +115,8 @@ impl Requests {
     }
 
     pub(super) fn is_cancelled(&self, id: &str) -> bool {
-        !super::backend::sim::mutated(super::backend::sim::Mutation::CancelMarkUnread) && self.cancelled.load().contains(id)
+        !super::backend::sim::mutated(super::backend::sim::Mutation::CancelMarkUnread)
+            && self.cancelled.load().contains(id)
     }
 
     pub(super) fn clear_cancelled(&self, id: &str) {
@@ -135,7 +157,10 @@ impl Drop for RequestClaim {
     fn drop(&mut self) {
         self.requests.active.rcu(|requests| {
             let mut requests = std::collections::HashMap::clone(requests);
-            if requests.get(&self.id).is_some_and(|current| Arc::ptr_eq(current, &self.admitted)) {
+            if requests
+                .get(&self.id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.admitted))
+            {
                 requests.remove(&self.id);
             }
             requests
@@ -165,7 +190,12 @@ impl Resumption {
     }
 }
 
-type Admission<'a> = (Option<RequestClaim>, BackendTurnKey, bool, Option<ResumptionClaim<'a>>);
+type Admission<'a> = (
+    Option<RequestClaim>,
+    BackendTurnKey,
+    bool,
+    Option<ResumptionClaim<'a>>,
+);
 
 struct ResumptionClaim<'a> {
     interrupted: &'a Interrupted,
@@ -176,7 +206,10 @@ struct ResumptionClaim<'a> {
 
 impl Drop for ResumptionClaim<'_> {
     fn drop(&mut self) {
-        let remaining = self.remaining.take().unwrap_or_else(|| self.resumption.turns[self.resumed..].to_vec());
+        let remaining = self
+            .remaining
+            .take()
+            .unwrap_or_else(|| self.resumption.turns[self.resumed..].to_vec());
         let next = (!remaining.is_empty()).then(|| Resumption::new(remaining));
         self.interrupted.turns.rcu(|current| match current {
             Some(current) if Arc::ptr_eq(current, &self.resumption) => next.clone(),
@@ -208,11 +241,19 @@ fn tracked<T: Send + 'static>(
         };
         let settlement = match &outcome {
             Ok(_) => Settlement::Terminal,
-            Err(error) if error.execution_policy_disposition() == Some(crate::ExecutionPolicyDisposition::Retry) => Settlement::Retry,
+            Err(error)
+                if error.execution_policy_disposition()
+                    == Some(crate::ExecutionPolicyDisposition::Retry) =>
+            {
+                Settlement::Retry
+            }
             Err(error) if failure(error).is_some() => Settlement::Terminal,
             Err(_) => Settlement::Interrupted,
         };
-        claim.admitted.settlement.store(settlement as u8, Ordering::Release);
+        claim
+            .admitted
+            .settlement
+            .store(settlement as u8, Ordering::Release);
         drop(sender.send(outcome));
         drop(claim);
     };
@@ -246,7 +287,11 @@ impl Drop for SeedClaim {
     fn drop(&mut self) {
         let completed = self.completed;
         self.seed.rcu(|state| SeedState {
-            transcript: if completed { None } else { state.transcript.clone() },
+            transcript: if completed {
+                None
+            } else {
+                state.transcript.clone()
+            },
             in_flight: false,
         });
     }
@@ -257,32 +302,48 @@ pub(super) enum Begun {
     AlreadyFinished(Option<TurnResult>),
 }
 
-pub(super) async fn begun(turns: &Arc<dyn super::backend::DurableTurns>, id: &str, prompt: &Prompt, queue: bool) -> Result<Begun> {
+pub(super) async fn begun(
+    turns: &Arc<dyn super::backend::DurableTurns>,
+    id: &str,
+    prompt: &Prompt,
+    queue: bool,
+) -> Result<Begun> {
     let admission = match queue {
         true => turns.queue(id.to_owned(), prompt.clone()).await?,
         false => turns.begin(id.to_owned(), prompt.clone()).await?,
     };
     Ok(match admission {
         super::backend::TurnAdmission::Run => Begun::Run(Arc::clone(turns), id.to_owned()),
-        super::backend::TurnAdmission::Finished { report } => Begun::AlreadyFinished(stored_result(id, &report)?),
+        super::backend::TurnAdmission::Finished { report } => {
+            Begun::AlreadyFinished(stored_result(id, &report)?)
+        }
     })
 }
 
-fn stored_result(id: &str, report: &serde_json::Map<String, serde_json::Value>) -> Result<Option<TurnResult>> {
+fn stored_result(
+    id: &str,
+    report: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<TurnResult>> {
     if report.get("status").and_then(serde_json::Value::as_str) != Some("completed") {
         return Ok(None);
     }
     let Some(final_message) = report.get("final_message") else {
         return Ok(None);
     };
-    let final_message = final_message
-        .as_str()
-        .ok_or_else(|| NanocodeError::InvalidCheckpoint(format!("request ID `{id}` stored a final message that is not text")))?;
+    let final_message = final_message.as_str().ok_or_else(|| {
+        NanocodeError::InvalidCheckpoint(format!(
+            "request ID `{id}` stored a final message that is not text"
+        ))
+    })?;
     let usage = report
         .get("usage")
         .map(|usage| serde_json::from_value(usage.clone()))
         .transpose()
-        .map_err(|error| NanocodeError::InvalidCheckpoint(format!("request ID `{id}` stored usage that does not decode: {error}")))?;
+        .map_err(|error| {
+            NanocodeError::InvalidCheckpoint(format!(
+                "request ID `{id}` stored usage that does not decode: {error}"
+            ))
+        })?;
     Ok(Some(TurnResult {
         request_id: Some(id.to_owned()),
         turn_id: None,
@@ -312,7 +373,11 @@ fn finished(id: &str) -> NanocodeError {
     NanocodeError::InvalidRequest(format!("request ID `{id}` already finished"))
 }
 
-async fn refused(durable: Option<&(Arc<dyn super::backend::DurableTurns>, String)>, requests: &Requests, error: NanocodeError) -> NanocodeError {
+async fn refused(
+    durable: Option<&(Arc<dyn super::backend::DurableTurns>, String)>,
+    requests: &Requests,
+    error: NanocodeError,
+) -> NanocodeError {
     let (Some((turns, id)), Some(ending)) = (durable, failure(&error)) else {
         return error;
     };
@@ -328,11 +393,17 @@ async fn refused(durable: Option<&(Arc<dyn super::backend::DurableTurns>, String
 fn failure(error: &NanocodeError) -> Option<super::backend::TurnEnding> {
     match error {
         NanocodeError::TurnCancelled => Some(super::backend::TurnEnding::Cancelled),
-        NanocodeError::AgentStopped | NanocodeError::Shutdown(_) | NanocodeError::TurnStopped | NanocodeError::ExecutionPolicyOwnerStopped => None,
+        NanocodeError::AgentStopped
+        | NanocodeError::Shutdown(_)
+        | NanocodeError::TurnStopped
+        | NanocodeError::ExecutionPolicyOwnerStopped => None,
         error
             if matches!(
                 error.execution_policy_disposition(),
-                Some(crate::ExecutionPolicyDisposition::Retry | crate::ExecutionPolicyDisposition::Reopen)
+                Some(
+                    crate::ExecutionPolicyDisposition::Retry
+                        | crate::ExecutionPolicyDisposition::Reopen
+                )
             ) =>
         {
             None
@@ -410,10 +481,9 @@ impl WeakAgent {
     #[must_use]
     pub fn upgrade(&self) -> Option<Agent> {
         let backend = self.backend.upgrade()?;
-        let events = self
-            .events
-            .upgrade()
-            .unwrap_or_else(|| nanocode_types::events::AgentEventPublisher::channel(self.events.request_id()).0);
+        let events = self.events.upgrade().unwrap_or_else(|| {
+            nanocode_types::events::AgentEventPublisher::channel(self.events.request_id()).0
+        });
         Some(Agent {
             backend,
             events,
@@ -429,20 +499,31 @@ impl WeakAgent {
         })
     }
 
-    pub async fn append_developer_message(&self, text: impl Into<String>) -> Option<Result<AgentSessionContext>> {
+    pub async fn append_developer_message(
+        &self,
+        text: impl Into<String>,
+    ) -> Option<Result<AgentSessionContext>> {
         let backend = self.backend.upgrade()?;
         let text = text.into();
         if text.trim().is_empty() {
-            return Some(Err(NanocodeError::InvalidRequest("developer message must not be empty".to_owned())));
+            return Some(Err(NanocodeError::InvalidRequest(
+                "developer message must not be empty".to_owned(),
+            )));
         }
         Some(backend.append_developer_message(text).await)
     }
 
-    pub async fn append_developer_notice(&self, text: impl Into<String>, prefix: Option<String>) -> Option<Result<bool>> {
+    pub async fn append_developer_notice(
+        &self,
+        text: impl Into<String>,
+        prefix: Option<String>,
+    ) -> Option<Result<bool>> {
         let backend = self.backend.upgrade()?;
         let text = text.into();
         if text.trim().is_empty() {
-            return Some(Err(NanocodeError::InvalidRequest("developer message must not be empty".to_owned())));
+            return Some(Err(NanocodeError::InvalidRequest(
+                "developer message must not be empty".to_owned(),
+            )));
         }
         Some(backend.append_developer_notice(text, prefix).await)
     }
@@ -455,7 +536,10 @@ impl WeakAgent {
 
 impl fmt::Debug for WeakAgent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("WeakAgent").field("live", &self.is_live()).finish()
+        formatter
+            .debug_struct("WeakAgent")
+            .field("live", &self.is_live())
+            .finish()
     }
 }
 
@@ -472,7 +556,11 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
-    pub fn new(session_id: impl Into<Arc<str>>, model: crate::ModelSelection, native: Arc<dyn super::backend::AgentFactory>) -> Self {
+    pub fn new(
+        session_id: impl Into<Arc<str>>,
+        model: crate::ModelSelection,
+        native: Arc<dyn super::backend::AgentFactory>,
+    ) -> Self {
         let session_id: Arc<str> = session_id.into();
         Self {
             root_session_id: Arc::clone(&session_id),
@@ -493,7 +581,9 @@ impl AgentHandle {
     }
 
     pub fn child_journal(&self) -> Option<&super::backend::ChildJournal> {
-        self.child_journal.as_ref().filter(|journal| journal.claim(&self.session_id))
+        self.child_journal
+            .as_ref()
+            .filter(|journal| journal.claim(&self.session_id))
     }
 
     #[must_use]
@@ -543,7 +633,8 @@ impl AgentHandle {
     }
 
     pub fn catalog_model(&self) -> Option<crate::ModelSelection> {
-        (self.model.as_codex().is_some() || self.model.as_claude().is_some()).then(|| self.model.clone())
+        (self.model.as_codex().is_some() || self.model.as_claude().is_some())
+            .then(|| self.model.clone())
     }
 
     pub fn harness_model(&self) -> crate::ModelSelection {
@@ -574,38 +665,69 @@ impl AgentHandle {
         self.spawn_with_host_context(options, None).await
     }
 
-    pub async fn spawn_with_host_context(&self, options: SpawnOptions, host_context: Option<Arc<str>>) -> Result<(Agent, AgentEvents)> {
+    pub async fn spawn_with_host_context(
+        &self,
+        options: SpawnOptions,
+        host_context: Option<Arc<str>>,
+    ) -> Result<(Agent, AgentEvents)> {
         resume::spawn_with_host_context(self, options, host_context).await
     }
 
-    pub async fn respawn_with_host_context(&self, options: SpawnOptions, host_context: Option<Arc<str>>) -> Option<Result<(Agent, AgentEvents)>> {
-        let respawn = self
-            .factory
-            .as_ref()
-            .unwrap_or(&self.native)
-            .respawn(self.clone(), options, host_context)?;
+    pub async fn respawn_with_host_context(
+        &self,
+        options: SpawnOptions,
+        host_context: Option<Arc<str>>,
+    ) -> Option<Result<(Agent, AgentEvents)>> {
+        let respawn = self.factory.as_ref().unwrap_or(&self.native).respawn(
+            self.clone(),
+            options,
+            host_context,
+        )?;
         Some(created(respawn.await).await)
     }
 
-    pub async fn spawn_native_with_host_context(&self, options: SpawnOptions, host_context: Option<Arc<str>>) -> Result<(Agent, AgentEvents)> {
+    pub async fn spawn_native_with_host_context(
+        &self,
+        options: SpawnOptions,
+        host_context: Option<Arc<str>>,
+    ) -> Result<(Agent, AgentEvents)> {
         options.validate_harness()?;
         created(self.native.spawn(self.clone(), options, host_context).await).await
     }
 
-    pub async fn restore_runtime(&self, checkpoint: SessionCheckpoint, host_context: Option<Arc<str>>) -> Result<(Agent, AgentEvents)> {
+    pub async fn restore_runtime(
+        &self,
+        checkpoint: SessionCheckpoint,
+        host_context: Option<Arc<str>>,
+    ) -> Result<(Agent, AgentEvents)> {
         resume::restore_runtime(self, checkpoint, host_context).await
     }
 
-    pub async fn restore_native_runtime(&self, checkpoint: SessionCheckpoint, host_context: Option<Arc<str>>) -> Result<(Agent, AgentEvents)> {
-        created(self.native.restore(self.clone(), checkpoint, host_context).await).await
+    pub async fn restore_native_runtime(
+        &self,
+        checkpoint: SessionCheckpoint,
+        host_context: Option<Arc<str>>,
+    ) -> Result<(Agent, AgentEvents)> {
+        created(
+            self.native
+                .restore(self.clone(), checkpoint, host_context)
+                .await,
+        )
+        .await
     }
 
     pub async fn spawn_many(&self, count: usize) -> Result<Vec<(Agent, AgentEvents)>> {
-        self.spawn_many_observed_with_host_context(count, |_| {}, None).await
+        self.spawn_many_observed_with_host_context(count, |_| {}, None)
+            .await
     }
 
-    pub async fn spawn_many_observed(&self, count: usize, observer: impl Fn(&str) + Send + Sync + 'static) -> Result<Vec<(Agent, AgentEvents)>> {
-        self.spawn_many_observed_with_host_context(count, observer, None).await
+    pub async fn spawn_many_observed(
+        &self,
+        count: usize,
+        observer: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Result<Vec<(Agent, AgentEvents)>> {
+        self.spawn_many_observed_with_host_context(count, observer, None)
+            .await
     }
 
     pub async fn spawn_many_observed_with_host_context(
@@ -633,7 +755,12 @@ impl AgentHandle {
         host_context: Option<Arc<str>>,
     ) -> Result<Vec<(Agent, AgentEvents)>> {
         self.native.ensure_available(self.clone()).await?;
-        created_batch(self.native.spawn_many(self.clone(), count, Arc::new(observer), host_context).await).await
+        created_batch(
+            self.native
+                .spawn_many(self.clone(), count, Arc::new(observer), host_context)
+                .await,
+        )
+        .await
     }
 
     pub async fn fork(&self, request: ForkRequest) -> Result<(Agent, AgentEvents)> {
@@ -651,7 +778,9 @@ pub async fn created(child: Result<(Agent, AgentEvents)>) -> Result<(Agent, Agen
     Ok(child)
 }
 
-pub async fn created_batch(children: Result<Vec<(Agent, AgentEvents)>>) -> Result<Vec<(Agent, AgentEvents)>> {
+pub async fn created_batch(
+    children: Result<Vec<(Agent, AgentEvents)>>,
+) -> Result<Vec<(Agent, AgentEvents)>> {
     let children = children?;
     let mut failure = None;
     for (child, _) in &children {
@@ -748,7 +877,9 @@ impl Agent {
     pub async fn set_title(&self, title: SessionTitle) -> Result<Option<String>> {
         let (SessionTitle::Generated(text) | SessionTitle::Chosen(text)) = &title;
         if text.trim().is_empty() || text.chars().any(char::is_control) {
-            return Err(NanocodeError::InvalidRequest("a session title must be one non-empty line".to_owned()));
+            return Err(NanocodeError::InvalidRequest(
+                "a session title must be one non-empty line".to_owned(),
+            ));
         }
         match &self.ownership {
             Some(durability) => durability.set_title(title).await,
@@ -759,15 +890,23 @@ impl Agent {
     pub async fn generate_title(&self, prompt: impl Into<String>) -> Result<Option<String>> {
         let prompt = prompt.into();
         if prompt.trim().is_empty() {
-            return Err(NanocodeError::InvalidRequest("a title prompt must not be empty".to_owned()));
+            return Err(NanocodeError::InvalidRequest(
+                "a title prompt must not be empty".to_owned(),
+            ));
         }
         self.backend.generate_title(prompt).await
     }
 
-    pub async fn generate_title_with_model(&self, content: impl Into<String>, model: crate::ModelSelection) -> Result<Option<String>> {
+    pub async fn generate_title_with_model(
+        &self,
+        content: impl Into<String>,
+        model: crate::ModelSelection,
+    ) -> Result<Option<String>> {
         let content = content.into();
         if content.trim().is_empty() {
-            return Err(NanocodeError::InvalidRequest("a title prompt must not be empty".to_owned()));
+            return Err(NanocodeError::InvalidRequest(
+                "a title prompt must not be empty".to_owned(),
+            ));
         }
         model.validate()?;
         self.backend.generate_title_with_model(content, model).await
@@ -781,11 +920,17 @@ impl Agent {
     ) -> Result<Option<String>> {
         let content = content.into();
         if content.trim().is_empty() {
-            return Err(NanocodeError::InvalidRequest("a title prompt must not be empty".to_owned()));
+            return Err(NanocodeError::InvalidRequest(
+                "a title prompt must not be empty".to_owned(),
+            ));
         }
         model.validate()?;
-        model.capabilities(crate::ModelTransport::Native).check_thinking(thinking)?;
-        self.backend.generate_title_with_thinking(content, model, thinking).await
+        model
+            .capabilities(crate::ModelTransport::Native)
+            .check_thinking(thinking)?;
+        self.backend
+            .generate_title_with_thinking(content, model, thinking)
+            .await
     }
 
     #[doc(hidden)]
@@ -826,11 +971,19 @@ impl Agent {
         self.backend.is_stopped()
     }
 
-    async fn resume_interrupted<'a>(&'a self, request_id: Option<&'a str>) -> Result<(bool, Option<ResumptionClaim<'a>>)> {
+    async fn resume_interrupted<'a>(
+        &'a self,
+        request_id: Option<&'a str>,
+    ) -> Result<(bool, Option<ResumptionClaim<'a>>)> {
         resume::resume_interrupted(self, request_id).await
     }
 
-    async fn resume_turns(&self, turns: &[InterruptedTurn], request_id: Option<&str>, progress: &mut usize) -> (Result<()>, Vec<InterruptedTurn>) {
+    async fn resume_turns(
+        &self,
+        turns: &[InterruptedTurn],
+        request_id: Option<&str>,
+        progress: &mut usize,
+    ) -> (Result<()>, Vec<InterruptedTurn>) {
         resume::resume_turns(self, turns, request_id, progress).await
     }
 
@@ -852,7 +1005,8 @@ impl Agent {
 
     #[doc(hidden)]
     pub fn requests_settled(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let mut admitted: Vec<Arc<Admitted>> = self.requests.active.load().values().cloned().collect();
+        let mut admitted: Vec<Arc<Admitted>> =
+            self.requests.active.load().values().cloned().collect();
         admitted.sort_by_key(|admitted| admitted.key.0);
         async move {
             for admitted in admitted {
@@ -862,7 +1016,10 @@ impl Agent {
     }
 
     #[doc(hidden)]
-    pub fn active_request_settled(&self, request_id: &str) -> Option<impl std::future::Future<Output = bool> + Send + 'static> {
+    pub fn active_request_settled(
+        &self,
+        request_id: &str,
+    ) -> Option<impl std::future::Future<Output = bool> + Send + 'static> {
         let admitted = self.requests.active.load().get(request_id).cloned()?;
         Some(async move {
             admitted.settled.wait().await;
@@ -873,7 +1030,9 @@ impl Agent {
     #[doc(hidden)]
     pub async fn cancel_request(&self, request_id: &str) -> Result<bool> {
         if request_id.trim().is_empty() {
-            return Err(NanocodeError::InvalidRequest("request ID must not be empty".to_owned()));
+            return Err(NanocodeError::InvalidRequest(
+                "request ID must not be empty".to_owned(),
+            ));
         }
         self.requests.mark_cancelled(request_id);
         let active = self.requests.active.load().get(request_id).cloned();
@@ -940,7 +1099,9 @@ impl Agent {
 
     pub async fn set_harness_model(&self, model: crate::ModelSelection) -> Result<()> {
         if model.family() != self.harness_family() {
-            return Err(NanocodeError::InvalidRequest("model belongs to another harness family".into()));
+            return Err(NanocodeError::InvalidRequest(
+                "model belongs to another harness family".into(),
+            ));
         }
         self.backend.set_harness_model(model).await
     }
@@ -1002,7 +1163,9 @@ impl Agent {
             carried_steers,
             cancel_on_admission,
         } = request.into();
-        prompt.validate().map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+        prompt
+            .validate()
+            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         validate_carried_steers(&carried_steers)?;
         let request_id = self.durable_request_id(request_id);
         let admitted_id = request_id.clone();
@@ -1013,14 +1176,18 @@ impl Agent {
                 Begun::Run(turns, id) => Some((turns, id)),
                 Begun::AlreadyFinished(stored) => {
                     self.requests.clear_cancelled(id);
-                    let rerun = super::backend::sim::mutated(super::backend::sim::Mutation::FinishedRerun);
+                    let rerun =
+                        super::backend::sim::mutated(super::backend::sim::Mutation::FinishedRerun);
                     match stored {
                         Some(stored) if !rerun => {
                             let turn_id = nanocode_platform::uuid_v7().to_string();
                             let (events, event_stream) = self.events.mirrored_channel();
                             drop(events);
                             return Ok(Turn {
-                                result: Self::turn_result(&turn_id, Box::pin(async move { Ok(stored) })),
+                                result: Self::turn_result(
+                                    &turn_id,
+                                    Box::pin(async move { Ok(stored) }),
+                                ),
                                 turn_id,
                                 control: TurnControl {
                                     key,
@@ -1037,7 +1204,10 @@ impl Agent {
             },
             _ => None,
         };
-        let cancel_on_admission = cancel_on_admission || request_id.as_deref().is_some_and(|id| self.is_request_cancelled(id));
+        let cancel_on_admission = cancel_on_admission
+            || request_id
+                .as_deref()
+                .is_some_and(|id| self.is_request_cancelled(id));
         let (events, event_stream) = self.events.mirrored_channel();
         let turn_id = nanocode_platform::uuid_v7().to_string();
         let events = events.with_turn_id(turn_id.clone());
@@ -1063,7 +1233,11 @@ impl Agent {
             key,
             backend: Arc::clone(&self.backend),
         };
-        let late_cancel = (!cancel_on_admission && admitted_id.as_deref().is_some_and(|id| self.is_request_cancelled(id))).then(|| TurnControl {
+        let late_cancel = (!cancel_on_admission
+            && admitted_id
+                .as_deref()
+                .is_some_and(|id| self.is_request_cancelled(id)))
+        .then(|| TurnControl {
             key,
             backend: Arc::clone(&self.backend),
         });
@@ -1103,15 +1277,29 @@ impl Agent {
         result: super::backend::BackendFuture<Result<TurnResult>>,
     ) -> super::backend::BackendFuture<Result<TurnResult>> {
         match durable {
-            Some((turns, id)) if super::backend::sim::mutated(super::backend::sim::Mutation::DroppedUnfinished) => {
-                Box::pin(ended(turns, id, self.settle_seed(claimed, tracked(request, cancel, result))))
+            Some((turns, id))
+                if super::backend::sim::mutated(
+                    super::backend::sim::Mutation::DroppedUnfinished,
+                ) =>
+            {
+                Box::pin(ended(
+                    turns,
+                    id,
+                    self.settle_seed(claimed, tracked(request, cancel, result)),
+                ))
             }
-            Some((turns, id)) => self.settle_seed(claimed, tracked(request, cancel, Box::pin(ended(turns, id, result)))),
+            Some((turns, id)) => self.settle_seed(
+                claimed,
+                tracked(request, cancel, Box::pin(ended(turns, id, result))),
+            ),
             None => self.settle_seed(claimed, tracked(request, cancel, result)),
         }
     }
 
-    fn turn_result(turn_id: &str, result: super::backend::BackendFuture<Result<TurnResult>>) -> super::backend::BackendFuture<Result<TurnResult>> {
+    fn turn_result(
+        turn_id: &str,
+        result: super::backend::BackendFuture<Result<TurnResult>>,
+    ) -> super::backend::BackendFuture<Result<TurnResult>> {
         let turn_id = turn_id.to_owned();
         Box::pin(async move { result.await.map(|result| result.with_turn_id(turn_id)) })
     }
@@ -1128,14 +1316,19 @@ impl Agent {
         self.route_prompt_request(PromptRequest::new(prompt)).await
     }
 
-    pub async fn route_prompt_request(&self, request: impl Into<PromptRequest>) -> Result<PromptRoute> {
+    pub async fn route_prompt_request(
+        &self,
+        request: impl Into<PromptRequest>,
+    ) -> Result<PromptRoute> {
         let PromptRequest {
             prompt,
             request_id,
             carried_steers,
             cancel_on_admission,
         } = request.into();
-        prompt.validate().map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+        prompt
+            .validate()
+            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         if !carried_steers.is_empty() {
             return Err(NanocodeError::InvalidRequest(
                 "carried steers start a new turn: submit them with prompt, not route_prompt".into(),
@@ -1144,45 +1337,66 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let admitted_id = request_id.clone();
         let (request, key, interrupted, resuming) = self.admit(admitted_id.as_deref()).await?;
-        let cancel_on_admission = cancel_on_admission || request_id.as_deref().is_some_and(|id| self.is_request_cancelled(id));
+        let cancel_on_admission = cancel_on_admission
+            || request_id
+                .as_deref()
+                .is_some_and(|id| self.is_request_cancelled(id));
         let submit_directly = interrupted || cancel_on_admission;
         let prompt = self.recordable_prompt(prompt).await?;
         let durable = match (&self.turns, &request_id) {
-            (Some(_), Some(_)) if !submit_directly && super::backend::sim::mutated(super::backend::sim::Mutation::RoutedUnhooked) => None,
-            (Some(turns), Some(id)) if !submit_directly => match turns.queue(id.clone(), prompt.clone()).await {
-                Ok(super::backend::TurnAdmission::Run) => Some(((Arc::clone(turns), id.clone()), true)),
-                Ok(super::backend::TurnAdmission::Finished { report }) if report.get("steered") == Some(&serde_json::Value::Bool(true)) => {
-                    match self.backend.steer_receipt(id.clone(), prompt).await? {
-                        SteerReceiptStatus::Accepted => {
+            (Some(_), Some(_))
+                if !submit_directly
+                    && super::backend::sim::mutated(
+                        super::backend::sim::Mutation::RoutedUnhooked,
+                    ) =>
+            {
+                None
+            }
+            (Some(turns), Some(id)) if !submit_directly => {
+                match turns.queue(id.clone(), prompt.clone()).await {
+                    Ok(super::backend::TurnAdmission::Run) => {
+                        Some(((Arc::clone(turns), id.clone()), true))
+                    }
+                    Ok(super::backend::TurnAdmission::Finished { report })
+                        if report.get("steered") == Some(&serde_json::Value::Bool(true)) =>
+                    {
+                        match self.backend.steer_receipt(id.clone(), prompt).await? {
+                            SteerReceiptStatus::Accepted => {
+                                drop(resuming);
+                                self.requests.clear_cancelled(id);
+                                return Ok(PromptRoute::Steered);
+                            }
+                            SteerReceiptStatus::Different => {
+                                return Err(NanocodeError::InvalidRequest(format!(
+                                    "steering message `{id}` already has different input"
+                                )));
+                            }
+                            _ => {
+                                self.requests.clear_cancelled(id);
+                                return Err(finished(id));
+                            }
+                        }
+                    }
+                    Ok(super::backend::TurnAdmission::Finished { .. }) => {
+                        self.requests.clear_cancelled(id);
+                        return Err(finished(id));
+                    }
+                    Err(error) => {
+                        if self.backend.steer_receipt(id.clone(), prompt).await?
+                            == SteerReceiptStatus::Accepted
+                        {
                             drop(resuming);
                             self.requests.clear_cancelled(id);
                             return Ok(PromptRoute::Steered);
                         }
-                        SteerReceiptStatus::Different => {
-                            return Err(NanocodeError::InvalidRequest(format!(
-                                "steering message `{id}` already has different input"
-                            )));
-                        }
-                        _ => {
-                            self.requests.clear_cancelled(id);
-                            return Err(finished(id));
-                        }
+                        return Err(error);
                     }
                 }
-                Ok(super::backend::TurnAdmission::Finished { .. }) => {
-                    self.requests.clear_cancelled(id);
-                    return Err(finished(id));
-                }
-                Err(error) => {
-                    if self.backend.steer_receipt(id.clone(), prompt).await? == SteerReceiptStatus::Accepted {
-                        drop(resuming);
-                        self.requests.clear_cancelled(id);
-                        return Ok(PromptRoute::Steered);
-                    }
-                    return Err(error);
-                }
-            },
-            (Some(turns), Some(id)) => Some((running(turns, &self.requests, id, &prompt, false).await?, false)),
+            }
+            (Some(turns), Some(id)) => Some((
+                running(turns, &self.requests, id, &prompt, false).await?,
+                false,
+            )),
             _ => None,
         };
         let (events, event_stream) = self.events.mirrored_channel();
@@ -1206,7 +1420,10 @@ impl Agent {
             begun,
         };
         let routed = if submit_directly {
-            self.backend.submit(prompt).await.map(BackendPromptRoute::Started)
+            self.backend
+                .submit(prompt)
+                .await
+                .map(BackendPromptRoute::Started)
         } else {
             self.backend.route(prompt).await
         };
@@ -1217,12 +1434,21 @@ impl Agent {
                     key,
                     backend: Arc::clone(&self.backend),
                 };
-                let late_cancel =
-                    (!cancel_on_admission && admitted_id.as_deref().is_some_and(|id| self.is_request_cancelled(id))).then(|| TurnControl {
-                        key,
-                        backend: Arc::clone(&self.backend),
-                    });
-                let result = self.finishing(durable.map(|(durable, _)| durable), claimed, request, late_cancel, result);
+                let late_cancel = (!cancel_on_admission
+                    && admitted_id
+                        .as_deref()
+                        .is_some_and(|id| self.is_request_cancelled(id)))
+                .then(|| TurnControl {
+                    key,
+                    backend: Arc::clone(&self.backend),
+                });
+                let result = self.finishing(
+                    durable.map(|(durable, _)| durable),
+                    claimed,
+                    request,
+                    late_cancel,
+                    result,
+                );
                 let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
                 Ok(PromptRoute::Started(Turn {
                     result: Self::turn_result(&turn_id, result),
@@ -1256,7 +1482,11 @@ impl Agent {
         self.backend.cancel_active().await
     }
 
-    pub async fn steer_receipt(&self, id: String, prompt: impl Into<Prompt>) -> Result<SteerReceiptStatus> {
+    pub async fn steer_receipt(
+        &self,
+        id: String,
+        prompt: impl Into<Prompt>,
+    ) -> Result<SteerReceiptStatus> {
         self.backend.steer_receipt(id, prompt.into()).await
     }
 
@@ -1297,7 +1527,8 @@ impl Agent {
     }
 
     pub async fn set_fast_mode(&self, enabled: bool) -> Result<()> {
-        self.set_service_tier(ServiceTier::from_fast_mode(enabled)).await
+        self.set_service_tier(ServiceTier::from_fast_mode(enabled))
+            .await
     }
 
     pub async fn set_service_tier(&self, service_tier: ServiceTier) -> Result<()> {
@@ -1311,7 +1542,9 @@ impl Agent {
     pub async fn compact_with(&self, instructions: impl Into<String>) -> Result<()> {
         let instructions = instructions.into();
         if instructions.trim().is_empty() {
-            return Err(NanocodeError::InvalidRequest("compaction instructions must not be empty".to_owned()));
+            return Err(NanocodeError::InvalidRequest(
+                "compaction instructions must not be empty".to_owned(),
+            ));
         }
         self.backend.compact_with(instructions).await
     }
@@ -1320,10 +1553,15 @@ impl Agent {
         self.backend.preconnect().await
     }
 
-    pub async fn append_developer_message(&self, text: impl Into<String>) -> Result<AgentSessionContext> {
+    pub async fn append_developer_message(
+        &self,
+        text: impl Into<String>,
+    ) -> Result<AgentSessionContext> {
         let text = text.into();
         if text.trim().is_empty() {
-            return Err(NanocodeError::InvalidRequest("developer message must not be empty".to_owned()));
+            return Err(NanocodeError::InvalidRequest(
+                "developer message must not be empty".to_owned(),
+            ));
         }
         self.backend.append_developer_message(text).await
     }
@@ -1380,7 +1618,9 @@ impl Agent {
     pub async fn side_question(&self, question: impl Into<String>) -> Result<SideAnswer> {
         let question = question.into();
         if question.trim().is_empty() {
-            return Err(NanocodeError::InvalidRequest("side question must not be empty".to_owned()));
+            return Err(NanocodeError::InvalidRequest(
+                "side question must not be empty".to_owned(),
+            ));
         }
         self.backend.side_question(question).await
     }
@@ -1389,7 +1629,9 @@ impl Agent {
         self.backend.checkpoint().await
     }
 
-    pub async fn settings(&self) -> Result<(crate::ModelSelection, Thinking, crate::ReasoningMode)> {
+    pub async fn settings(
+        &self,
+    ) -> Result<(crate::ModelSelection, Thinking, crate::ReasoningMode)> {
         self.backend.settings().await
     }
 
@@ -1406,7 +1648,9 @@ impl Agent {
     }
 
     #[doc(hidden)]
-    pub async fn persist_created(child: Result<(Self, AgentEvents)>) -> Result<(Self, AgentEvents)> {
+    pub async fn persist_created(
+        child: Result<(Self, AgentEvents)>,
+    ) -> Result<(Self, AgentEvents)> {
         created(child).await
     }
 
@@ -1419,12 +1663,18 @@ impl Agent {
 fn validate_carried_steers(steers: &[(String, Prompt)]) -> Result<()> {
     for (position, (id, prompt)) in steers.iter().enumerate() {
         if id.is_empty() {
-            return Err(NanocodeError::InvalidRequest("steer identity must not be empty".into()));
+            return Err(NanocodeError::InvalidRequest(
+                "steer identity must not be empty".into(),
+            ));
         }
         if steers[..position].iter().any(|(earlier, _)| earlier == id) {
-            return Err(NanocodeError::InvalidRequest(format!("steering message `{id}` is carried twice")));
+            return Err(NanocodeError::InvalidRequest(format!(
+                "steering message `{id}` is carried twice"
+            )));
         }
-        prompt.validate().map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+        prompt
+            .validate()
+            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
     }
     Ok(())
 }

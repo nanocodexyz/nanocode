@@ -12,10 +12,12 @@ use nanocode_sync::SingleFlight;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    OpenAiAuth, OpenAiAuthError, OpenAiAuthFuture, OpenAiAuthMode, OpenAiAuthSnapshot, OpenAiAuthSource, login_required,
+    OpenAiAuth, OpenAiAuthError, OpenAiAuthFuture, OpenAiAuthMode, OpenAiAuthSnapshot,
+    OpenAiAuthSource, login_required,
     oauth::{
-        AUTH_ISSUER, OAUTH_CLIENT_ID, OAuthTokens, chatgpt_snapshot, decode_id_claims, form_encode, is_permanent_refresh_error,
-        jwt_expiration_millis, refresh_error_code, refresh_request, token_endpoint, unix_millis,
+        AUTH_ISSUER, OAUTH_CLIENT_ID, OAuthTokens, chatgpt_snapshot, decode_id_claims, form_encode,
+        is_permanent_refresh_error, jwt_expiration_millis, refresh_error_code, refresh_request,
+        token_endpoint, unix_millis,
     },
 };
 
@@ -44,7 +46,9 @@ impl std::error::Error for SubscriptionHostError {}
 impl SubscriptionHostError {
     #[must_use]
     pub fn new(detail: impl Into<Arc<str>>) -> Self {
-        Self { detail: detail.into() }
+        Self {
+            detail: detail.into(),
+        }
     }
 }
 
@@ -101,7 +105,8 @@ impl SubscriptionHttpRequest {
         client: &nanocode_http::Client,
         timeout: std::time::Duration,
     ) -> Result<SubscriptionHttpResponse, nanocode_http::BoundedError> {
-        let method = nanocode_http::Method::from_bytes(self.method.as_bytes()).map_err(nanocode_http::BoundedError::Method)?;
+        let method = nanocode_http::Method::from_bytes(self.method.as_bytes())
+            .map_err(nanocode_http::BoundedError::Method)?;
         let req = client
             .request(method, &self.url)
             .header("content-type", self.content_type)
@@ -119,14 +124,20 @@ pub struct SubscriptionHttpResponse {
 }
 
 pub trait ChatGptSubscriptionHost: Send + Sync + 'static {
-    fn load<'a>(&'a self, key: &'a str) -> SubscriptionFuture<'a, Result<SubscriptionStoreValue, SubscriptionHostError>>;
+    fn load<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> SubscriptionFuture<'a, Result<SubscriptionStoreValue, SubscriptionHostError>>;
     fn compare_and_swap<'a>(
         &'a self,
         key: &'a str,
         expected_revision: u64,
         payload: &'a str,
     ) -> SubscriptionFuture<'a, Result<SubscriptionCommit, SubscriptionHostError>>;
-    fn request<'a>(&'a self, request: SubscriptionHttpRequest) -> SubscriptionFuture<'a, Result<SubscriptionHttpResponse, SubscriptionHostError>>;
+    fn request<'a>(
+        &'a self,
+        request: SubscriptionHttpRequest,
+    ) -> SubscriptionFuture<'a, Result<SubscriptionHttpResponse, SubscriptionHostError>>;
 }
 
 #[derive(Clone)]
@@ -139,7 +150,12 @@ pub struct ChatGptCredentialSeed {
 
 impl ChatGptCredentialSeed {
     #[must_use]
-    pub fn new(access_token: impl Into<String>, refresh_token: impl Into<String>, account_id: impl Into<String>, fedramp: bool) -> Self {
+    pub fn new(
+        access_token: impl Into<String>,
+        refresh_token: impl Into<String>,
+        account_id: impl Into<String>,
+        fedramp: bool,
+    ) -> Self {
         Self {
             access_token: access_token.into(),
             refresh_token: refresh_token.into(),
@@ -373,12 +389,22 @@ impl ChatGptSubscription {
             {
                 let mut next = credential_from_seed(seed)?;
                 if next.account_id != cred.account_id {
-                    return Err(invalid("credential seed changed the stored ChatGPT account"));
+                    return Err(invalid(
+                        "credential seed changed the stored ChatGPT account",
+                    ));
                 }
                 next.generation = cred.generation.wrapping_add(1);
                 let acct = next.account_id.clone();
-                if matches!(sub.commit(rev, &PersistedState::cred(next)).await?, SubscriptionCommit::Conflict(_)) {
-                    let cur = sub.load().await?.1.credential.ok_or(ChatGptSubscriptionError::Contended)?;
+                if matches!(
+                    sub.commit(rev, &PersistedState::cred(next)).await?,
+                    SubscriptionCommit::Conflict(_)
+                ) {
+                    let cur = sub
+                        .load()
+                        .await?
+                        .1
+                        .credential
+                        .ok_or(ChatGptSubscriptionError::Contended)?;
                     validate_credential(&cur)?;
                     if cur.account_id != acct || cur.refresh_token.trim().is_empty() {
                         return Err(ChatGptSubscriptionError::Contended);
@@ -388,7 +414,11 @@ impl ChatGptSubscription {
             sub.set_authenticated(true);
         } else if let Some(seed) = seed {
             let state = PersistedState::cred(credential_from_seed(seed)?);
-            if matches!(sub.commit(rev, &state).await?, SubscriptionCommit::Conflict(_)) && sub.load().await?.1.credential.is_none() {
+            if matches!(
+                sub.commit(rev, &state).await?,
+                SubscriptionCommit::Conflict(_)
+            ) && sub.load().await?.1.credential.is_none()
+            {
                 return Err(ChatGptSubscriptionError::Contended);
             }
             sub.set_authenticated(true);
@@ -398,7 +428,9 @@ impl ChatGptSubscription {
 
     pub async fn authorization(&self) -> Result<OpenAiAuth, ChatGptSubscriptionError> {
         self.current_snapshot().await?;
-        Ok(OpenAiAuth::managed_chatgpt(Arc::new(SubscriptionAuthSource(self.clone()))))
+        Ok(OpenAiAuth::managed_chatgpt(Arc::new(
+            SubscriptionAuthSource(self.clone()),
+        )))
     }
 
     pub async fn credential(&self) -> Result<ChatGptCredential, ChatGptSubscriptionError> {
@@ -411,7 +443,10 @@ impl ChatGptSubscription {
         })
     }
 
-    pub async fn recover(&self, rejected_revision: u64) -> Result<ChatGptCredential, ChatGptSubscriptionError> {
+    pub async fn recover(
+        &self,
+        rejected_revision: u64,
+    ) -> Result<ChatGptCredential, ChatGptSubscriptionError> {
         self.refresh_if_current(rejected_revision).await?;
         self.credential().await
     }
@@ -446,7 +481,8 @@ impl ChatGptSubscription {
             next_poll_at: now.saturating_add(interval_ms),
             expires_at: now.saturating_add(LOGIN_TTL_MILLIS),
         };
-        self.commit_retry(&PersistedState::pend(pending.clone())).await?;
+        self.commit_retry(&PersistedState::pend(pending.clone()))
+            .await?;
         self.set_authenticated(false);
         Ok(pending_status(&pending, now))
     }
@@ -467,7 +503,10 @@ impl ChatGptSubscription {
             return Ok(pending_status(&pending, now));
         }
         pending.next_poll_at = now.saturating_add(pending.interval_ms);
-        let claimed_rev = match self.commit(rev, &PersistedState::pend(pending.clone())).await? {
+        let claimed_rev = match self
+            .commit(rev, &PersistedState::pend(pending.clone()))
+            .await?
+        {
             SubscriptionCommit::Committed(r) => r,
             SubscriptionCommit::Conflict(_) => {
                 return Ok(self.classify_status(&self.load().await?.1, unix_millis()));
@@ -507,7 +546,10 @@ impl ChatGptSubscription {
             .await?;
         ensure_success(&tok_res, "token exchange")?;
         let cred = credential_from_tokens(decode_response(&tok_res)?, None, 0)?;
-        match self.commit(claimed_rev, &PersistedState::cred(cred.clone())).await? {
+        match self
+            .commit(claimed_rev, &PersistedState::cred(cred.clone()))
+            .await?
+        {
             SubscriptionCommit::Committed(_) => {
                 self.set_authenticated(true);
                 Ok(ChatGptLoginStatus::Authenticated {
@@ -515,7 +557,9 @@ impl ChatGptSubscription {
                     expires_at: cred.expires_at,
                 })
             }
-            SubscriptionCommit::Conflict(_) => Ok(self.classify_status(&self.load().await?.1, unix_millis())),
+            SubscriptionCommit::Conflict(_) => {
+                Ok(self.classify_status(&self.load().await?.1, unix_millis()))
+            }
         }
     }
 
@@ -544,7 +588,10 @@ impl ChatGptSubscription {
     async fn commit_retry(&self, state: &PersistedState) -> Result<(), ChatGptSubscriptionError> {
         for _ in 0..4 {
             let (rev, _) = self.load().await?;
-            if matches!(self.commit(rev, state).await?, SubscriptionCommit::Committed(_)) {
+            if matches!(
+                self.commit(rev, state).await?,
+                SubscriptionCommit::Committed(_)
+            ) {
                 return Ok(());
             }
         }
@@ -553,7 +600,9 @@ impl ChatGptSubscription {
 
     async fn load_credential(&self) -> Result<(u64, StoredCredential), ChatGptSubscriptionError> {
         let (rev, state) = self.load().await?;
-        let cred = state.credential.ok_or(ChatGptSubscriptionError::NotAuthenticated)?;
+        let cred = state
+            .credential
+            .ok_or(ChatGptSubscriptionError::NotAuthenticated)?;
         Ok((rev, cred))
     }
 
@@ -591,22 +640,37 @@ impl ChatGptSubscription {
                 "the stored credential has no refresh token",
             )));
         }
-        let body = serde_json::to_string(&refresh_request(&cur.refresh_token)).map_err(|e| invalid(e.to_string()))?;
-        let res = self.post(token_endpoint(&self.inner.issuer), "application/json", body).await?;
+        let body = serde_json::to_string(&refresh_request(&cur.refresh_token))
+            .map_err(|e| invalid(e.to_string()))?;
+        let res = self
+            .post(token_endpoint(&self.inner.issuer), "application/json", body)
+            .await?;
         if !(200..300).contains(&res.status) {
-            if self.load().await?.1.credential.is_some_and(|c| c.generation != rejected_gen) {
+            if self
+                .load()
+                .await?
+                .1
+                .credential
+                .is_some_and(|c| c.generation != rejected_gen)
+            {
                 return Ok(());
             }
             let code = refresh_error_code(res.body.as_bytes(), false);
             let permanent = is_permanent_refresh_error(res.status, code.as_deref());
-            let detail: Arc<str> = Arc::from(code.unwrap_or_else(|| format!("token endpoint returned HTTP {}", res.status)));
+            let detail: Arc<str> = Arc::from(
+                code.unwrap_or_else(|| format!("token endpoint returned HTTP {}", res.status)),
+            );
             return Err(if permanent {
                 ChatGptSubscriptionError::LoginRequired(detail)
             } else {
                 ChatGptSubscriptionError::Host(detail)
             });
         }
-        let next = credential_from_tokens(decode_response(&res)?, Some(&cur), cur.generation.wrapping_add(1))?;
+        let next = credential_from_tokens(
+            decode_response(&res)?,
+            Some(&cur),
+            cur.generation.wrapping_add(1),
+        )?;
         if next.account_id != cur.account_id {
             return Err(invalid("the refreshed credential changed accounts"));
         }
@@ -631,13 +695,18 @@ impl ChatGptSubscription {
             .await
             .map_err(|e| ChatGptSubscriptionError::Host(e.detail))?;
         let state = match stored.payload {
-            Some(p) => serde_json::from_str(&p).map_err(|e| invalid(format!("host returned malformed state: {e}")))?,
+            Some(p) => serde_json::from_str(&p)
+                .map_err(|e| invalid(format!("host returned malformed state: {e}")))?,
             None => PersistedState::default(),
         };
         Ok((stored.revision, state))
     }
 
-    async fn commit(&self, expected_rev: u64, state: &PersistedState) -> Result<SubscriptionCommit, ChatGptSubscriptionError> {
+    async fn commit(
+        &self,
+        expected_rev: u64,
+        state: &PersistedState,
+    ) -> Result<SubscriptionCommit, ChatGptSubscriptionError> {
         let payload = serde_json::to_string(state).map_err(|e| invalid(e.to_string()))?;
         self.inner
             .host
@@ -646,7 +715,12 @@ impl ChatGptSubscription {
             .map_err(|e| ChatGptSubscriptionError::Host(e.detail))
     }
 
-    async fn post(&self, url: String, content_type: &'static str, body: String) -> Result<SubscriptionHttpResponse, ChatGptSubscriptionError> {
+    async fn post(
+        &self,
+        url: String,
+        content_type: &'static str,
+        body: String,
+    ) -> Result<SubscriptionHttpResponse, ChatGptSubscriptionError> {
         let res = self
             .inner
             .host
@@ -666,7 +740,9 @@ impl ChatGptSubscription {
     }
 
     fn set_authenticated(&self, value: bool) {
-        self.inner.known_authenticated.store(value, Ordering::Relaxed);
+        self.inner
+            .known_authenticated
+            .store(value, Ordering::Relaxed);
     }
 }
 
@@ -685,18 +761,26 @@ impl OpenAiAuthSource for SubscriptionAuthSource {
         Box::pin(async move { self.0.current_snapshot().await.map_err(auth_error) })
     }
 
-    fn recover_unauthorized(&self, rejected: &OpenAiAuthSnapshot) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
+    fn recover_unauthorized(
+        &self,
+        rejected: &OpenAiAuthSnapshot,
+    ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
         let (mode, generation) = (rejected.mode(), rejected.revision());
         Box::pin(async move {
             if mode != OpenAiAuthMode::ChatGpt {
                 return Err(login_required("authorization mode changed"));
             }
-            self.0.refresh_if_current(generation).await.map_err(auth_error)
+            self.0
+                .refresh_if_current(generation)
+                .await
+                .map_err(auth_error)
         })
     }
 }
 
-fn credential_from_seed(seed: ChatGptCredentialSeed) -> Result<StoredCredential, ChatGptSubscriptionError> {
+fn credential_from_seed(
+    seed: ChatGptCredentialSeed,
+) -> Result<StoredCredential, ChatGptSubscriptionError> {
     let cred = StoredCredential {
         expires_at: jwt_expiration_millis(&seed.access_token),
         access_token: seed.access_token,
@@ -720,13 +804,20 @@ fn credential_from_tokens(
         .filter(|v| !v.trim().is_empty())
         .or_else(|| prev.map(|c| c.refresh_token.clone()))
         .unwrap_or_default();
-    let claims = tokens.id_token.as_deref().map(|jwt| decode_id_claims(jwt).map_err(invalid)).transpose()?;
+    let claims = tokens
+        .id_token
+        .as_deref()
+        .map(|jwt| decode_id_claims(jwt).map_err(invalid))
+        .transpose()?;
     let account_id = claims
         .as_ref()
         .and_then(|c| c.account_id.clone())
         .or_else(|| prev.map(|c| c.account_id.clone()))
         .ok_or_else(|| invalid("token response omitted the ChatGPT account ID"))?;
-    let fedramp = claims.and_then(|c| c.fedramp).or_else(|| prev.map(|c| c.fedramp)).unwrap_or(false);
+    let fedramp = claims
+        .and_then(|c| c.fedramp)
+        .or_else(|| prev.map(|c| c.fedramp))
+        .unwrap_or(false);
     let cred = StoredCredential {
         expires_at: jwt_expiration_millis(&access_token),
         access_token,
@@ -747,7 +838,12 @@ fn validate_credential(cred: &StoredCredential) -> Result<(), ChatGptSubscriptio
 }
 
 fn snapshot(cred: &StoredCredential) -> OpenAiAuthSnapshot {
-    chatgpt_snapshot(&cred.access_token, &cred.account_id, cred.fedramp, cred.generation)
+    chatgpt_snapshot(
+        &cred.access_token,
+        &cred.account_id,
+        cred.fedramp,
+        cred.generation,
+    )
 }
 
 fn pending_status(p: &PendingLogin, now: i64) -> ChatGptLoginStatus {
@@ -759,7 +855,10 @@ fn pending_status(p: &PendingLogin, now: i64) -> ChatGptLoginStatus {
     }
 }
 
-fn ensure_success(res: &SubscriptionHttpResponse, op: &str) -> Result<(), ChatGptSubscriptionError> {
+fn ensure_success(
+    res: &SubscriptionHttpResponse,
+    op: &str,
+) -> Result<(), ChatGptSubscriptionError> {
     if (200..300).contains(&res.status) {
         Ok(())
     } else {
@@ -770,8 +869,11 @@ fn ensure_success(res: &SubscriptionHttpResponse, op: &str) -> Result<(), ChatGp
     }
 }
 
-fn decode_response<T: DeserializeOwned>(res: &SubscriptionHttpResponse) -> Result<T, ChatGptSubscriptionError> {
-    serde_json::from_str(&res.body).map_err(|e| invalid(format!("OAuth endpoint returned invalid JSON: {e}")))
+fn decode_response<T: DeserializeOwned>(
+    res: &SubscriptionHttpResponse,
+) -> Result<T, ChatGptSubscriptionError> {
+    serde_json::from_str(&res.body)
+        .map_err(|e| invalid(format!("OAuth endpoint returned invalid JSON: {e}")))
 }
 
 fn required(v: Option<String>, name: &str) -> Result<String, ChatGptSubscriptionError> {
@@ -781,10 +883,14 @@ fn required(v: Option<String>, name: &str) -> Result<String, ChatGptSubscription
 
 fn auth_error(err: ChatGptSubscriptionError) -> OpenAiAuthError {
     match err {
-        ChatGptSubscriptionError::NotAuthenticated => login_required("the hosted subscription is signed out"),
+        ChatGptSubscriptionError::NotAuthenticated => {
+            login_required("the hosted subscription is signed out")
+        }
         ChatGptSubscriptionError::LoginRequired(d) => OpenAiAuthError::LoginRequired(d),
         ChatGptSubscriptionError::Invalid(d) => OpenAiAuthError::Refresh(d),
         ChatGptSubscriptionError::Host(d) => OpenAiAuthError::Unavailable(d),
-        ChatGptSubscriptionError::Contended => OpenAiAuthError::Unavailable(Arc::from("subscription state remained contended")),
+        ChatGptSubscriptionError::Contended => {
+            OpenAiAuthError::Unavailable(Arc::from("subscription state remained contended"))
+        }
     }
 }

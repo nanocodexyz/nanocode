@@ -17,7 +17,10 @@ pub struct Spinner {
 impl Spinner {
     #[must_use]
     pub const fn new(started_at: Instant, interval: Duration) -> Self {
-        Self { started_at, interval }
+        Self {
+            started_at,
+            interval,
+        }
     }
     #[must_use]
     pub const fn started_at(&self) -> Instant {

@@ -19,7 +19,9 @@ impl App {
     pub(crate) fn login(&mut self, argument: &str) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "login", session.id = self.agent.as_ref().map(|a| a.session_id())).entered();
         let trimmed = argument.trim();
-        let (provider, rest) = trimmed.split_once(char::is_whitespace).unwrap_or((trimmed, ""));
+        let (provider, rest) = trimmed
+            .split_once(char::is_whitespace)
+            .unwrap_or((trimmed, ""));
         let (provider, account) = match provider.split_once('@') {
             Some((p, a)) => (p, Some(a.to_owned())),
             None => (provider, None),
@@ -89,7 +91,10 @@ impl App {
         }
     }
     fn login_google(&mut self, code: &str, method: Option<AuthMethod>) {
-        let waiting = self.google_codes.as_ref().and_then(nanocode_sync::mpsc::WeakUnboundedSender::upgrade);
+        let waiting = self
+            .google_codes
+            .as_ref()
+            .and_then(nanocode_sync::mpsc::WeakUnboundedSender::upgrade);
         match (waiting, code.is_empty()) {
             (Some(codes), false) => {
                 drop(codes.send(code.to_owned()));
@@ -128,7 +133,10 @@ impl App {
                     self.notice(NoticeLevel::Info, format!("pass: {reply}"));
                 }
             }
-            None => self.notice(NoticeLevel::Info, "pass: no MPP service can ask for an email pass in this session"),
+            None => self.notice(
+                NoticeLevel::Info,
+                "pass: no MPP service can ask for an email pass in this session",
+            ),
         }
     }
     pub(crate) fn save_defaults(&mut self, argument: &str) {
@@ -146,10 +154,16 @@ impl App {
         } else {
             argument.split_whitespace().map(str::to_owned).collect()
         };
-        let (clients, home, tx) = (self.host.config.clients.clone(), self.home.clone(), self.tx.clone());
+        let (clients, home, tx) = (
+            self.host.config.clients.clone(),
+            self.home.clone(),
+            self.tx.clone(),
+        );
         let task = async move {
             let report = match selection {
-                Some((m, t, tier, r)) => crate::defaults::save_selection(&m, r, t, tier, &clients, &home).await,
+                Some((m, t, tier, r)) => {
+                    crate::defaults::save_selection(&m, r, t, tier, &clients, &home).await
+                }
                 None => crate::defaults::run(&words, &clients, &home).await,
             };
             finish(
@@ -197,12 +211,18 @@ impl Pasting {
         )
     }
 }
-async fn codex(tx: &UnboundedSender<AppEvent>, mut callbacks: Receiver<String>, account: Option<String>) -> Result<String, String> {
+async fn codex(
+    tx: &UnboundedSender<AppEvent>,
+    mut callbacks: Receiver<String>,
+    account: Option<String>,
+) -> Result<String, String> {
     let path = match &account {
         Some(a) => chatgpt_account_file(a).map_err(|e| e.to_string()),
         None => chatgpt_auth_file().map_err(|e| e.to_string()),
     }?;
-    let login = ChatGptLogin::start_with_paste_fallback(path).await.map_err(|e| e.to_string())?;
+    let login = ChatGptLogin::start_with_paste_fallback(path)
+        .await
+        .map_err(|e| e.to_string())?;
     let text = if login.requires_paste() {
         format!(
             "{}\nLocal callback ports are unavailable. After sign-in, copy the localhost address from the browser and paste it here with {} URL.",
@@ -222,9 +242,16 @@ async fn codex(tx: &UnboundedSender<AppEvent>, mut callbacks: Receiver<String>, 
     } else {
         ""
     };
-    Ok(format!("signed in to ChatGPT as {}{extra}", status.email.unwrap_or(status.account_id)))
+    Ok(format!(
+        "signed in to ChatGPT as {}{extra}",
+        status.email.unwrap_or(status.account_id)
+    ))
 }
-async fn claude(tx: &UnboundedSender<AppEvent>, mut callbacks: Receiver<String>, account: Option<String>) -> Result<String, String> {
+async fn claude(
+    tx: &UnboundedSender<AppEvent>,
+    mut callbacks: Receiver<String>,
+    account: Option<String>,
+) -> Result<String, String> {
     let login = match &account {
         Some(a) => ClaudeHomeLogin::start_account_with_paste_fallback(a).await,
         None => ClaudeHomeLogin::start_with_paste_fallback().await,
@@ -258,7 +285,10 @@ async fn google(
     method: Option<AuthMethod>,
     model: String,
     next: String,
-    codes: (UnboundedSender<String>, nanocode_sync::mpsc::UnboundedReceiver<String>),
+    codes: (
+        UnboundedSender<String>,
+        nanocode_sync::mpsc::UnboundedReceiver<String>,
+    ),
 ) -> Result<String, String> {
     let mut report = crate::setup::Report::Notices {
         events: tx.clone(),
@@ -272,11 +302,15 @@ async fn google(
         }
         None => crate::setup::login_config(host.config.google.resolved_config().await?),
     };
-    let account = crate::setup::google(&config, &model, &mut report).await.map_err(|e| e.to_string())?;
+    let account = crate::setup::google(&config, &model, &mut report)
+        .await
+        .map_err(|e| e.to_string())?;
     host.reset_google_connection();
     Ok(match config.method {
         Some(AuthMethod::GoogleAiPlan) => {
-            format!("signed in to the Google AI plan; restart with nanocode -m {model} --google-auth google-ai-plan to use it")
+            format!(
+                "signed in to the Google AI plan; restart with nanocode -m {model} --google-auth google-ai-plan to use it"
+            )
         }
         Some(AuthMethod::Antigravity) => format!(
             "signed in to Antigravity; choose {DEFAULT_MODEL} in /model for a new session; restart with --google-auth antigravity to override another Google route"
@@ -296,7 +330,11 @@ async fn opencode(tx: &UnboundedSender<AppEvent>) -> Result<String, String> {
     send(
         tx,
         NoticeLevel::Info,
-        format!("{}\nCheck that it shows {}", browse("OpenCode sign-in", login.url()), login.user_code()),
+        format!(
+            "{}\nCheck that it shows {}",
+            browse("OpenCode sign-in", login.url()),
+            login.user_code()
+        ),
     );
     login.complete().await?;
     Ok("signed in to OpenCode; restart nanocode to run opencode-go/<model> on your OpenCode Go subscription".to_owned())

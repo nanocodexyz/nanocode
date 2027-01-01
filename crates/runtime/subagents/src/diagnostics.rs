@@ -30,7 +30,12 @@ pub struct CompletionError {
 }
 
 impl CompletionError {
-    pub(crate) const fn new(code: CompletionErrorCode, recoverable: bool, message: &'static str, recovery: &'static str) -> Self {
+    pub(crate) const fn new(
+        code: CompletionErrorCode,
+        recoverable: bool,
+        message: &'static str,
+        recovery: &'static str,
+    ) -> Self {
         Self {
             code,
             recoverable,

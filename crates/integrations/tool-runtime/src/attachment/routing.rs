@@ -1,9 +1,10 @@
 use super::{
-    PATCH_PREFIXES, ProcessRouteStore, RemoteMode, RemoteRunner, RemoteTool, RemoteTools, Runner, RunnerInfo, RunnerPool, RunnerProtocol,
-    RunnerRouting, RunnerServerConfig, RunnerStatus,
+    PATCH_PREFIXES, ProcessRouteStore, RemoteMode, RemoteRunner, RemoteTool, RemoteTools, Runner,
+    RunnerInfo, RunnerPool, RunnerProtocol, RunnerRouting, RunnerServerConfig, RunnerStatus,
 };
 use crate::{
-    DynamicToolProvider, Tool, ToolContext, ToolDefinition, ToolExposure, ToolInput, ToolOutput, ToolResult, ToolSource, ToolsBuilder,
+    DynamicToolProvider, Tool, ToolContext, ToolDefinition, ToolExposure, ToolInput, ToolOutput,
+    ToolResult, ToolSource, ToolsBuilder,
     host::RoutingCatalog,
     remote::{HandRoute, Placement},
 };
@@ -87,7 +88,9 @@ fn collect_routes(base: &[Route], pool: Option<&RunnerPool>) -> Vec<Route> {
 struct AttachmentRouter;
 impl WorkspaceRouter for AttachmentRouter {
     fn catalog_revision(&self, pool: &RunnerRouting) -> Option<u64> {
-        pool.pool().downcast_ref::<RunnerPool>().and_then(RunnerPool::catalog_revision)
+        pool.pool()
+            .downcast_ref::<RunnerPool>()
+            .and_then(RunnerPool::catalog_revision)
     }
     fn route(
         &self,
@@ -117,9 +120,15 @@ impl WorkspaceRouter for AttachmentRouter {
             })
             .collect();
         if let Some(pool) = &pool {
-            catalog.add(Arc::new(pool.code_mode_executors().tool()), ToolExposure::CodeModeOnly);
+            catalog.add(
+                Arc::new(pool.code_mode_executors().tool()),
+                ToolExposure::CodeModeOnly,
+            );
             if pool.model_management_enabled() {
-                catalog.add(Arc::new(RunnerManagement { pool: pool.clone() }), ToolExposure::CodeModeOnly);
+                catalog.add(
+                    Arc::new(RunnerManagement { pool: pool.clone() }),
+                    ToolExposure::CodeModeOnly,
+                );
             }
         }
         let local_names = catalog.names();
@@ -149,14 +158,20 @@ impl WorkspaceRouter for AttachmentRouter {
         catalog.wrap(|tool, def| {
             let name = def.name();
             let routing = classify(&policies, &known, name);
-            let pool_only = matches!(routing, Some(WorkspaceToolRouting::Shell | WorkspaceToolRouting::File));
+            let pool_only = matches!(
+                routing,
+                Some(WorkspaceToolRouting::Shell | WorkspaceToolRouting::File)
+            );
             let routed = routing.is_some_and(|_| pool.is_some() || !pool_only)
                 || (pool.is_some() && name.starts_with("mcp__"))
-                || routes.iter().any(|r| r.tools.iter().any(|t| t.remote_name() == name));
+                || routes
+                    .iter()
+                    .any(|r| r.tools.iter().any(|t| t.remote_name() == name));
             routed.then(|| {
                 Arc::new(RoutedTool {
                     local: Arc::clone(tool),
-                    local_desktop: local_names.contains(name) || providers.iter().any(|p| p.contains(name)),
+                    local_desktop: local_names.contains(name)
+                        || providers.iter().any(|p| p.contains(name)),
                     routes: Arc::clone(&routes),
                     pool: pool.clone(),
                     sessions: Arc::clone(&sessions),
@@ -182,11 +197,19 @@ struct RoutingGuidance {
     patch: Option<Box<str>>,
 }
 impl RoutingGuidance {
-    fn new(policies: &[Arc<dyn CodeModeToolPolicy>], routes: &[Route], local: &HashSet<Box<str>>) -> Self {
+    fn new(
+        policies: &[Arc<dyn CodeModeToolPolicy>],
+        routes: &[Route],
+        local: &HashSet<Box<str>>,
+    ) -> Self {
         let names: BTreeSet<&str> = local
             .iter()
             .map(AsRef::as_ref)
-            .chain(routes.iter().flat_map(|r| r.tools.iter().map(RemoteTool::remote_name)))
+            .chain(
+                routes
+                    .iter()
+                    .flat_map(|r| r.tools.iter().map(RemoteTool::remote_name)),
+            )
             .collect();
         let find = |wanted| {
             names
@@ -200,23 +223,38 @@ impl RoutingGuidance {
         }
     }
 }
-fn classify(policies: &[Arc<dyn CodeModeToolPolicy>], routes: &[Route], name: &str) -> Option<WorkspaceToolRouting> {
-    policies.iter().find_map(|p| p.workspace_routing(name)).or_else(|| {
-        routes
-            .iter()
-            .flat_map(|r| r.tools.iter())
-            .find(|t| t.remote_name() == name)
-            .and_then(RemoteTool::routing)
-    })
+fn classify(
+    policies: &[Arc<dyn CodeModeToolPolicy>],
+    routes: &[Route],
+    name: &str,
+) -> Option<WorkspaceToolRouting> {
+    policies
+        .iter()
+        .find_map(|p| p.workspace_routing(name))
+        .or_else(|| {
+            routes
+                .iter()
+                .flat_map(|r| r.tools.iter())
+                .find(|t| t.remote_name() == name)
+                .and_then(RemoteTool::routing)
+        })
 }
 const fn keeps_own_paths(routing: Option<WorkspaceToolRouting>) -> bool {
     matches!(
         routing,
-        Some(WorkspaceToolRouting::ProcessStart | WorkspaceToolRouting::ProcessInput | WorkspaceToolRouting::Path | WorkspaceToolRouting::Patch)
+        Some(
+            WorkspaceToolRouting::ProcessStart
+                | WorkspaceToolRouting::ProcessInput
+                | WorkspaceToolRouting::Path
+                | WorkspaceToolRouting::Patch
+        )
     )
 }
 fn cua(name: &str) -> bool {
-    matches!(name, "desktop" | "desktop_interrupt" | "mcp__cua_repl__js" | "mcp__cua_repl__js_reset")
+    matches!(
+        name,
+        "desktop" | "desktop_interrupt" | "mcp__cua_repl__js" | "mcp__cua_repl__js_reset"
+    )
 }
 fn normalize(path: &Path) -> Result<PathBuf, ToolError> {
     let mut out = PathBuf::new();
@@ -243,10 +281,18 @@ struct AdvertisedProcessSessions {
     pool: Option<RunnerPool>,
 }
 impl CodeModeToolPolicy for AdvertisedProcessSessions {
-    fn append_observation_content(&self, calls: &[CodeModeToolObservation<'_>], content: &mut Vec<ToolOutputContent>) {
+    fn append_observation_content(
+        &self,
+        calls: &[CodeModeToolObservation<'_>],
+        content: &mut Vec<ToolOutputContent>,
+    ) {
         let routes = collect_routes(&self.routes, self.pool.as_ref());
         let advertised = |name: &str| {
-            if self.local.iter().any(|p| p.workspace_routing(name).is_some()) {
+            if self
+                .local
+                .iter()
+                .any(|p| p.workspace_routing(name).is_some())
+            {
                 return None;
             }
             routes
@@ -267,18 +313,21 @@ impl CodeModeToolPolicy for AdvertisedProcessSessions {
                 Some(WorkspaceToolRouting::ProcessStart) => {}
                 _ => continue,
             }
-            if let Some(id) = obs
-                .process_trace
-                .and_then(|t| t.session_id)
-                .or_else(|| call.structured_result.get("session_id").and_then(Value::as_i64))
-            {
+            if let Some(id) = obs.process_trace.and_then(|t| t.session_id).or_else(|| {
+                call.structured_result
+                    .get("session_id")
+                    .and_then(Value::as_i64)
+            }) {
                 running.insert(id, call.name.as_str());
             }
         }
         for (id, origin) in running {
             let mentioned = content.iter().any(|item| match item {
                 ToolOutputContent::InputText { text } => serde_json::from_str::<Value>(text)
-                    .is_ok_and(|v| v.as_i64() == Some(id) || v.get("session_id").and_then(Value::as_i64) == Some(id)),
+                    .is_ok_and(|v| {
+                        v.as_i64() == Some(id)
+                            || v.get("session_id").and_then(Value::as_i64) == Some(id)
+                    }),
                 _ => false,
             });
             if mentioned {
@@ -294,7 +343,9 @@ impl CodeModeToolPolicy for AdvertisedProcessSessions {
                     .map(RemoteTool::remote_name)
                     .filter(|n| advertised(n) == Some(WorkspaceToolRouting::ProcessInput))
                     .collect();
-                (inputs.len() == 1).then(|| inputs.into_iter().next()).flatten()
+                (inputs.len() == 1)
+                    .then(|| inputs.into_iter().next())
+                    .flatten()
             };
             content.push(ToolOutputContent::InputText {
                 text: match input {
@@ -320,7 +371,11 @@ impl Tool for RemoteOnlyTool {
             .find(|p| p.contains(name))
             .is_some_and(|p| p.supports_parallel_tool_calls(name))
     }
-    fn execute<'a, 'b, 'r>(&'a self, input: ToolInput, context: ToolContext<'b>) -> BoxFuture<'r, ToolResult>
+    fn execute<'a, 'b, 'r>(
+        &'a self,
+        input: ToolInput,
+        context: ToolContext<'b>,
+    ) -> BoxFuture<'r, ToolResult>
     where
         'a: 'r,
         'b: 'r,
@@ -337,7 +392,10 @@ impl Tool for RemoteOnlyTool {
                     return Ok(output);
                 }
             }
-            Err(format!("local workspace does not provide `{name}`; select an attached runner workdir").into())
+            Err(format!(
+                "local workspace does not provide `{name}`; select an attached runner workdir"
+            )
+            .into())
         })
     }
 }
@@ -354,18 +412,33 @@ impl RoutedTool {
     fn snapshot(&self) -> Vec<Route> {
         collect_routes(&self.routes, self.pool.as_ref())
     }
-    async fn check_mount(&self, path: &Path, routes: &[Route], session_id: &str) -> Result<(), ToolError> {
+    async fn check_mount(
+        &self,
+        path: &Path,
+        routes: &[Route],
+        session_id: &str,
+    ) -> Result<(), ToolError> {
         if routes.iter().any(|r| path.starts_with(r.mount())) {
             return Ok(());
         }
         if let Some(name) = self.sessions.known_mount(session_id, path).await? {
-            return Err(format!("runner mount `/{name}` is unavailable; attach that runner before using it").into());
+            return Err(format!(
+                "runner mount `/{name}` is unavailable; attach that runner before using it"
+            )
+            .into());
         }
         Ok(())
     }
-    async fn execute_routes(&self, input: ToolInput, context: ToolContext<'_>, routes: Vec<Route>) -> ToolResult {
+    async fn execute_routes(
+        &self,
+        input: ToolInput,
+        context: ToolContext<'_>,
+        routes: Vec<Route>,
+    ) -> ToolResult {
         if let Some(pool) = &self.pool {
-            self.sessions.remember_mounts(context.session_id(), &pool.reserved_mounts()).await?;
+            self.sessions
+                .remember_mounts(context.session_id(), &pool.reserved_mounts())
+                .await?;
             if let Some(name) = pool.replacement()
                 && !routes.iter().any(|r| r.namespace() == name)
             {
@@ -387,11 +460,12 @@ impl RoutedTool {
                         .ok_or("CUA requires an explicit workdir selecting an attached desktop")?;
                     let path = normalize(Path::new(workdir))?;
                     selected = routes.iter().position(|r| path.starts_with(r.mount()));
-                    let inspect = name == "mcp__cua_repl__js" && value.as_object().is_some_and(|o| o.len() == 1);
+                    let inspect = name == "mcp__cua_repl__js"
+                        && value.as_object().is_some_and(|o| o.len() == 1);
                     if let Some(idx) = selected {
-                        let remote = routes[idx]
-                            .remote(name)
-                            .ok_or_else(|| format!("selected root `{workdir}` has no desktop providing `{name}`"))?;
+                        let remote = routes[idx].remote(name).ok_or_else(|| {
+                            format!("selected root `{workdir}` has no desktop providing `{name}`")
+                        })?;
                         if inspect {
                             let tools: Vec<_> = routes[idx]
                                 .tools
@@ -403,30 +477,46 @@ impl RoutedTool {
                                 .with_structured_result(json!({"workdir": workdir, "definition": remote.native_definition()})));
                         }
                     } else {
-                        self.check_mount(&path, &routes, context.session_id()).await?;
-                        if !self.local_desktop || routes.iter().any(|r| r.mode == RemoteMode::Replace) {
-                            return Err(format!("selected root `{workdir}` has no attached desktop").into());
+                        self.check_mount(&path, &routes, context.session_id())
+                            .await?;
+                        if !self.local_desktop
+                            || routes.iter().any(|r| r.mode == RemoteMode::Replace)
+                        {
+                            return Err(format!(
+                                "selected root `{workdir}` has no attached desktop"
+                            )
+                            .into());
                         }
                         if inspect {
-                            return Ok(ToolOutput::json(&json!({"workdir": workdir, "definition": self.local.definition()})));
+                            return Ok(ToolOutput::json(
+                                &json!({"workdir": workdir, "definition": self.local.definition()}),
+                            ));
                         }
                     }
                 }
                 if self.routing == Some(WorkspaceToolRouting::ProcessInput) {
                     if let Some(session) = value.get("session_id").and_then(Value::as_i64) {
-                        let stored = self.sessions.get(context.session_id(), i32::try_from(session)?).await?;
+                        let stored = self
+                            .sessions
+                            .get(context.session_id(), i32::try_from(session)?)
+                            .await?;
                         selected = if let Some(ns) = &stored.namespace {
                             let idx = routes
                                 .iter()
                                 .position(|r| r.namespace() == &**ns)
                                 .ok_or("process runner is no longer attached")?;
-                            if routes[idx].remote(name).and_then(|t| t.runtime_id()) != stored.runtime_id {
+                            if routes[idx].remote(name).and_then(|t| t.runtime_id())
+                                != stored.runtime_id
+                            {
                                 return Err("process session belongs to a restarted runner".into());
                             }
                             Some(idx)
                         } else {
                             if stored.runtime_id.as_deref() != Some(self.sessions.runtime_id()) {
-                                return Err("local process session belongs to a previous SDK runtime".into());
+                                return Err(
+                                    "local process session belongs to a previous SDK runtime"
+                                        .into(),
+                                );
                             }
                             None
                         };
@@ -434,11 +524,19 @@ impl RoutedTool {
                         value["session_id"] = stored.original.into();
                     }
                 } else {
-                    let key = PATH_KEYS.into_iter().find(|k| value.get(k).is_some()).unwrap_or("workdir");
+                    let key = PATH_KEYS
+                        .into_iter()
+                        .find(|k| value.get(k).is_some())
+                        .unwrap_or("workdir");
                     if let Some(path) = value.get(key).and_then(Value::as_str) {
                         let path = normalize(Path::new(path))?;
-                        self.check_mount(&path, &routes, context.session_id()).await?;
-                        if let Some((idx, mapped)) = routes.iter().enumerate().find_map(|(i, r)| Some((i, r.translate(&path)?))) {
+                        self.check_mount(&path, &routes, context.session_id())
+                            .await?;
+                        if let Some((idx, mapped)) = routes
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, r)| Some((i, r.translate(&path)?)))
+                        {
                             selected = Some(idx);
                             translated = Some(key);
                             value[key] = mapped.into();
@@ -449,7 +547,8 @@ impl RoutedTool {
                     for key in ["path", "file_path", "Path"] {
                         if translated != Some(key)
                             && let Some(path) = value.get(key).and_then(Value::as_str)
-                            && let Some(mapped) = routes[idx].translate(&normalize(Path::new(path))?)
+                            && let Some(mapped) =
+                                routes[idx].translate(&normalize(Path::new(path))?)
                         {
                             value[key] = mapped.into();
                         }
@@ -459,7 +558,8 @@ impl RoutedTool {
                     && let Some(workdir) = value.get("workdir").and_then(Value::as_str)
                     && let Some(cmd) = value.get("command").and_then(Value::as_str)
                 {
-                    value["command"] = format!("cd '{}' && {cmd}", workdir.replace('\'', "'\\''")).into();
+                    value["command"] =
+                        format!("cd '{}' && {cmd}", workdir.replace('\'', "'\\''")).into();
                 }
                 if !keeps_own_paths(self.routing)
                     && let Some(obj) = value.as_object_mut()
@@ -472,10 +572,17 @@ impl RoutedTool {
             ToolInput::Freeform(mut patch) => {
                 let mut machine = None;
                 for line in patch.lines() {
-                    if let Some((_, path)) = PATCH_PREFIXES.iter().find_map(|p| Some((p, line.strip_prefix(p)?))) {
+                    if let Some((_, path)) = PATCH_PREFIXES
+                        .iter()
+                        .find_map(|p| Some((p, line.strip_prefix(p)?)))
+                    {
                         let path = normalize(Path::new(path))?;
-                        self.check_mount(&path, &routes, context.session_id()).await?;
-                        let route = routes.iter().position(|r| path.starts_with(r.mount())).or(selected);
+                        self.check_mount(&path, &routes, context.session_id())
+                            .await?;
+                        let route = routes
+                            .iter()
+                            .position(|r| path.starts_with(r.mount()))
+                            .or(selected);
                         if machine.is_some_and(|prev| prev != route) {
                             return Err("a patch cannot span local and remote workspaces".into());
                         }
@@ -487,7 +594,9 @@ impl RoutedTool {
                     patch = patch
                         .lines()
                         .map(|line| {
-                            if let Some((prefix, path)) = PATCH_PREFIXES.iter().find_map(|p| Some((p, line.strip_prefix(p)?)))
+                            if let Some((prefix, path)) = PATCH_PREFIXES
+                                .iter()
+                                .find_map(|p| Some((p, line.strip_prefix(p)?)))
                                 && let Ok(norm) = normalize(Path::new(path))
                                 && let Some(mapped) = routes[idx].translate(&norm)
                             {
@@ -514,7 +623,8 @@ impl RoutedTool {
             && let ToolOutputBody::Text(text) = &output.output
             && *text == format!("write_stdin failed: Unknown process id {orig}")
         {
-            output.output = ToolOutputBody::Text(format!("write_stdin failed: Unknown process id {session}"));
+            output.output =
+                ToolOutputBody::Text(format!("write_stdin failed: Unknown process id {session}"));
         }
         if matches!(
             self.routing,
@@ -546,7 +656,11 @@ impl RoutedTool {
                 let needle = format!("Process running with session ID {original}\n");
                 output.output = match &output.output {
                     ToolOutputBody::Text(text) if text.contains(&needle) => {
-                        ToolOutputBody::Text(text.replacen(&needle, &format!("Process running with session ID {id}\n"), 1))
+                        ToolOutputBody::Text(text.replacen(
+                            &needle,
+                            &format!("Process running with session ID {id}\n"),
+                            1,
+                        ))
                     }
                     _ => ToolOutputBody::Text(result.to_string()),
                 };
@@ -571,15 +685,20 @@ impl Tool for RoutedTool {
                 .map(|r| format!("{} -> {}", r.mount().display(), r.workspace.display()))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut guidance =
-                format!(" Workspace routing: default cwd executes {default_loc}. Remote mounts: {mounts}. Paths under a mount map to its workspace.");
+            let mut guidance = format!(
+                " Workspace routing: default cwd executes {default_loc}. Remote mounts: {mounts}. Paths under a mount map to its workspace."
+            );
             if let Some(n) = &self.guidance.process_input {
                 guidance.push_str(&format!(" {n} routes by the returned session_id."));
             }
             if let Some(n) = &self.guidance.patch {
-                guidance.push_str(&format!(" {n} routes by absolute file paths; do not mix machines in one patch."));
+                guidance.push_str(&format!(
+                    " {n} routes by absolute file paths; do not mix machines in one patch."
+                ));
             }
-            if let ToolDefinition::Function { description, .. } | ToolDefinition::Custom { description, .. } = &mut def {
+            if let ToolDefinition::Function { description, .. }
+            | ToolDefinition::Custom { description, .. } = &mut def
+            {
                 *description = format!("{description}{guidance}").into();
             }
         }
@@ -590,14 +709,22 @@ impl Tool for RoutedTool {
         {
             let mut schema = parameters.as_value().clone();
             if let Some(obj) = schema.as_object_mut() {
-                if workdir && let Some(props) = obj.entry("properties").or_insert_with(|| json!({})).as_object_mut() {
+                if workdir
+                    && let Some(props) = obj
+                        .entry("properties")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                {
                     props.insert(
                         "workdir".into(),
                         json!({"type": "string", "description": "Logical workspace root selecting the local host or a remote runner."}),
                     );
                 }
                 if cua_tool {
-                    if let Some(req) = obj.entry("required").or_insert_with(|| json!([])).as_array_mut()
+                    if let Some(req) = obj
+                        .entry("required")
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
                         && !req.iter().any(|f| f == "workdir")
                     {
                         req.push("workdir".into());
@@ -621,7 +748,12 @@ impl Tool for RoutedTool {
                 .filter_map(|r| r.remote(&name))
                 .all(|t| t.supports_parallel_tool_calls())
     }
-    fn end_turn<'a, 'b, 'c, 'd, 'r>(&'a self, session_id: &'b str, turn_id: &'c str, hook: &'d str) -> BoxFuture<'r, Result<(), ToolError>>
+    fn end_turn<'a, 'b, 'c, 'd, 'r>(
+        &'a self,
+        session_id: &'b str,
+        turn_id: &'c str,
+        hook: &'d str,
+    ) -> BoxFuture<'r, Result<(), ToolError>>
     where
         'a: 'r,
         'b: 'r,
@@ -638,7 +770,11 @@ impl Tool for RoutedTool {
             Ok(())
         })
     }
-    fn execute<'a, 'b, 'r>(&'a self, input: ToolInput, context: ToolContext<'b>) -> BoxFuture<'r, ToolResult>
+    fn execute<'a, 'b, 'r>(
+        &'a self,
+        input: ToolInput,
+        context: ToolContext<'b>,
+    ) -> BoxFuture<'r, ToolResult>
     where
         'a: 'r,
         'b: 'r,
@@ -665,8 +801,16 @@ impl RunnerProvider {
         let pool = self.pool.routes();
         let mut effective = self.routes.as_ref().clone();
         effective.extend(pool.iter().cloned());
-        let guidance = Arc::new(RoutingGuidance::new(&self.policies, &effective, &self.local_names));
-        Snapshot { pool, effective, guidance }
+        let guidance = Arc::new(RoutingGuidance::new(
+            &self.policies,
+            &effective,
+            &self.local_names,
+        ));
+        Snapshot {
+            pool,
+            effective,
+            guidance,
+        }
     }
     fn definition(&self, s: &Snapshot, name: &str) -> Option<ToolDefinition> {
         self.providers
@@ -712,7 +856,12 @@ impl DynamicToolProvider for RunnerProvider {
         false
     }
     fn contains(&self, name: &str) -> bool {
-        self.providers.iter().any(|p| p.contains(name)) || self.pool.routes().iter().any(|r| r.tools.iter().any(|t| t.remote_name() == name))
+        self.providers.iter().any(|p| p.contains(name))
+            || self
+                .pool
+                .routes()
+                .iter()
+                .any(|r| r.tools.iter().any(|t| t.remote_name() == name))
     }
     fn available_definitions(&self) -> Vec<ToolDefinition> {
         let s = self.snapshot();
@@ -720,12 +869,21 @@ impl DynamicToolProvider for RunnerProvider {
         self.providers
             .iter()
             .flat_map(|p| p.available_definitions())
-            .chain(s.pool.iter().flat_map(|r| r.tools.iter().map(RemoteTool::native_definition)))
+            .chain(
+                s.pool
+                    .iter()
+                    .flat_map(|r| r.tools.iter().map(RemoteTool::native_definition)),
+            )
             .filter(|d| seen.insert(d.name().to_owned()))
             .map(|d| self.routed(d, &s).definition())
             .collect()
     }
-    fn execute<'a, 'b, 'c, 'r>(&'a self, name: &'b str, input: Value, context: ToolContext<'c>) -> BoxFuture<'r, Option<ToolOutput>>
+    fn execute<'a, 'b, 'c, 'r>(
+        &'a self,
+        name: &'b str,
+        input: Value,
+        context: ToolContext<'c>,
+    ) -> BoxFuture<'r, Option<ToolOutput>>
     where
         'a: 'r,
         'b: 'r,
@@ -736,16 +894,26 @@ impl DynamicToolProvider for RunnerProvider {
             let s = self.snapshot();
             let routed = self.routed(self.definition(&s, name)?, &s);
             let res = match serde_json::value::to_raw_value(&input) {
-                Ok(raw) => routed.execute_routes(ToolInput::Function(raw), context, s.effective).await,
+                Ok(raw) => {
+                    routed
+                        .execute_routes(ToolInput::Function(raw), context, s.effective)
+                        .await
+                }
                 Err(e) => Err(e.into()),
             };
             Some(res.unwrap_or_else(|e| ToolOutput::error(e.to_string())))
         })
     }
     fn resumes(&self, name: &str) -> bool {
-        self.local_provider(&self.snapshot(), name).is_some_and(|p| p.resumes(name))
+        self.local_provider(&self.snapshot(), name)
+            .is_some_and(|p| p.resumes(name))
     }
-    fn recover<'a, 'b, 'c, 'r>(&'a self, name: &'b str, mut input: Value, context: ToolContext<'c>) -> BoxFuture<'r, Option<ToolOutput>>
+    fn recover<'a, 'b, 'c, 'r>(
+        &'a self,
+        name: &'b str,
+        mut input: Value,
+        context: ToolContext<'c>,
+    ) -> BoxFuture<'r, Option<ToolOutput>>
     where
         'a: 'r,
         'b: 'r,
@@ -812,7 +980,9 @@ impl RouteOwner {
             }
             self.state = Some(state);
         }
-        self.state.as_mut().ok_or_else(|| "process route session missing".into())
+        self.state
+            .as_mut()
+            .ok_or_else(|| "process route session missing".into())
     }
 }
 struct ProcessRoutes {
@@ -829,7 +999,8 @@ impl ProcessRoutes {
         }
     }
     fn runtime_id(&self) -> &str {
-        self.runtime_id.get_or_init(|| nanocode_platform::uuid_v4().to_string().into())
+        self.runtime_id
+            .get_or_init(|| nanocode_platform::uuid_v4().to_string().into())
     }
     async fn with_session<R: Send + 'static>(
         &self,
@@ -844,18 +1015,27 @@ impl ProcessRoutes {
                     store: self.store.clone(),
                     state: None,
                 })?;
-                self.sessions
-                    .update(|s| s.entry(session_id.to_owned()).or_insert_with(|| a.clone()).clone())
+                self.sessions.update(|s| {
+                    s.entry(session_id.to_owned())
+                        .or_insert_with(|| a.clone())
+                        .clone()
+                })
             }
         };
-        actor.run(f).await.map_err(|_| "process route session stopped")?
+        actor
+            .run(f)
+            .await
+            .map_err(|_| "process route session stopped")?
     }
     async fn remember_mounts(&self, session_id: &str, mounts: &[String]) -> Result<(), ToolError> {
         let mounts = mounts.to_vec();
         self.with_session(session_id, move |owner| {
             Box::pin(async move {
                 let state = owner.load().await?;
-                let added: Vec<_> = mounts.into_iter().filter(|m| !state.mounts.contains(m)).collect();
+                let added: Vec<_> = mounts
+                    .into_iter()
+                    .filter(|m| !state.mounts.contains(m))
+                    .collect();
                 if !added.is_empty() {
                     state.mounts.extend(added.iter().cloned());
                     let val = serde_json::to_value(&*state)?;
@@ -873,7 +1053,11 @@ impl ProcessRoutes {
         })
         .await
     }
-    async fn known_mount(&self, session_id: &str, path: &Path) -> Result<Option<String>, ToolError> {
+    async fn known_mount(
+        &self,
+        session_id: &str,
+        path: &Path,
+    ) -> Result<Option<String>, ToolError> {
         let path = path.to_path_buf();
         self.with_session(session_id, move |owner| {
             Box::pin(async move {
@@ -882,7 +1066,12 @@ impl ProcessRoutes {
                     .mounts
                     .iter()
                     .map(String::as_str)
-                    .chain(state.handles.values().filter_map(|m| m.namespace.as_deref()))
+                    .chain(
+                        state
+                            .handles
+                            .values()
+                            .filter_map(|m| m.namespace.as_deref()),
+                    )
                     .find(|n| path.starts_with(format!("/{n}")))
                     .map(str::to_owned))
             })
@@ -910,7 +1099,10 @@ impl ProcessRoutes {
                 if let Some((id, _)) = state.handles.iter().find(|(_, e)| **e == mapping) {
                     return Ok(*id);
                 }
-                let id = state.next_id.checked_add(1).ok_or("process identifier space exhausted")?;
+                let id = state
+                    .next_id
+                    .checked_add(1)
+                    .ok_or("process identifier space exhausted")?;
                 state.handles.insert(id, mapping);
                 state.next_id = id;
                 let val = serde_json::to_value(&*state)?;
@@ -918,7 +1110,10 @@ impl ProcessRoutes {
                     && let Err(e) = store.save(&owner.session_id, val).await
                 {
                     owner.state.as_mut().expect("loaded").handles.remove(&id);
-                    return Err(format!("process executed but its route could not be persisted: {e}").into());
+                    return Err(format!(
+                        "process executed but its route could not be persisted: {e}"
+                    )
+                    .into());
                 }
                 Ok(id)
             })
@@ -974,7 +1169,11 @@ impl Tool for RunnerManagement {
             }),
         )
     }
-    fn execute<'a, 'b, 'r>(&'a self, input: ToolInput, context: ToolContext<'b>) -> BoxFuture<'r, ToolResult>
+    fn execute<'a, 'b, 'r>(
+        &'a self,
+        input: ToolInput,
+        context: ToolContext<'b>,
+    ) -> BoxFuture<'r, ToolResult>
     where
         'a: 'r,
         'b: 'r,
@@ -1019,7 +1218,8 @@ impl Tool for RunnerManagement {
                     mode,
                     call_timeout_ms,
                 } => {
-                    let mut cfg = RunnerServerConfig::listen(address).session(context.root_session_id());
+                    let mut cfg =
+                        RunnerServerConfig::listen(address).session(context.root_session_id());
                     if let Some(t) = token {
                         cfg = cfg.token(t);
                     }

@@ -8,8 +8,10 @@ use crate::{
     view,
 };
 use nanocode::{
-    AgentStatus, ExecutionPolicyDisposition, ExecutorSelection, ModelSelection, Nanocode, PromptRequest, PromptRoute, Runner, RunnerEvent,
-    RunnerInfo, RunnerProtocol, RunnerServer, RunnerServerConfig, RunnerStatus, ScopedAgentUpdate, ServiceTier, Thinking, TurnControl, TurnResult,
+    AgentStatus, ExecutionPolicyDisposition, ExecutorSelection, ModelSelection, Nanocode,
+    PromptRequest, PromptRoute, Runner, RunnerEvent, RunnerInfo, RunnerProtocol, RunnerServer,
+    RunnerServerConfig, RunnerStatus, ScopedAgentUpdate, ServiceTier, Thinking, TurnControl,
+    TurnResult,
     agent::{
         Agent, AgentEvents,
         events::{AgentEvent, AgentEventKind, SharedTextDelta, TextDeltaRef, TimedAgentEvent},
@@ -27,12 +29,17 @@ use nanocode_tui::{
     composer::{Composer, ComposerAction, EditorMode},
     effort::{DialAction, EffortDial},
     history::History,
-    input::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    input::{
+        Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
     picker::{Picker, PickerAction, PickerItem},
     queue::{Queue, QueueKind, QueueState, QueuedPrompt},
     scheduler::RenderScheduler,
     spinner::{LABEL_TICK, Spinner},
-    terminal::{Blocker, ProgramResume, ProgramStatus, ProgramStatusRecord, SelectionEvent, TerminalSession},
+    terminal::{
+        Blocker, ProgramResume, ProgramStatus, ProgramStatusRecord, SelectionEvent, TerminalSession,
+    },
     theme::Theme,
     transcript::{CellKind, NoticeLevel, ToolStatus, Transcript, TranscriptPolicy},
     tree::{AgentTree, NodeStatus, TreeNode},
@@ -113,7 +120,11 @@ impl Listener {
     }
 }
 fn listeners_of_session(servers: &[RunnerServer], session: &str) -> Vec<Listener> {
-    servers.iter().filter(|s| s.session() == Some(session)).map(Listener::of).collect()
+    servers
+        .iter()
+        .filter(|s| s.session() == Some(session))
+        .map(Listener::of)
+        .collect()
 }
 fn listener_path(home: &Path, session: &str) -> PathBuf {
     home.join("sessions").join(format!("{session}.listeners"))
@@ -137,7 +148,10 @@ fn listener_writer(tx: UnboundedSender<AppEvent>) -> UnboundedSender<(PathBuf, V
                 && tx
                     .send(AppEvent::Notice(
                         NoticeLevel::Error,
-                        format!("could not save runner listeners to {}: {error}", path.display()),
+                        format!(
+                            "could not save runner listeners to {}: {error}",
+                            path.display()
+                        ),
                     ))
                     .is_err()
             {
@@ -168,7 +182,11 @@ async fn restore_listeners_task(runtime: Nanocode, home: PathBuf, session: Strin
     let mut opened = Vec::new();
     let mut failures = Vec::new();
     for listener in &saved {
-        if runtime.runner_servers().iter().any(|s| s.address() == listener.address) {
+        if runtime
+            .runner_servers()
+            .iter()
+            .any(|s| s.address() == listener.address)
+        {
             continue;
         }
         match runtime.listen_for_runners(listener.config(&session)).await {
@@ -186,7 +204,10 @@ async fn restore_listeners_task(runtime: Nanocode, home: PathBuf, session: Strin
 pub(crate) mod reload {
     use super::{App, AppEvent, write_private};
     use crate::host::Result;
-    use nanocode::{ExecutorSelection, ModelSelection, Runner, RunnerSpec, ServiceTier, Thinking, agent::input::Prompt};
+    use nanocode::{
+        ExecutorSelection, ModelSelection, Runner, RunnerSpec, ServiceTier, Thinking,
+        agent::input::Prompt,
+    };
     use nanocode_tui::{
         composer::EditorMode,
         queue::{QueueKind, QueueState, QueuedPrompt},
@@ -238,7 +259,9 @@ pub(crate) mod reload {
                 token: spec.token,
                 name: spec.name,
                 replace: spec.replace,
-                call_timeout_ms: spec.call_timeout.map(|t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX)),
+                call_timeout_ms: spec
+                    .call_timeout
+                    .map(|t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX)),
             }
         }
     }
@@ -251,7 +274,11 @@ pub(crate) mod reload {
             if let Some(ms) = self.call_timeout_ms {
                 r = r.call_timeout(std::time::Duration::from_millis(ms));
             }
-            if self.replace { r.replace() } else { r.alongside() }
+            if self.replace {
+                r.replace()
+            } else {
+                r.alongside()
+            }
         }
     }
     #[derive(Serialize, Deserialize)]
@@ -272,26 +299,38 @@ pub(crate) mod reload {
         All,
     }
     pub(crate) async fn read(path: &std::path::Path) -> Result<State> {
-        Ok(serde_json::from_slice(&nanocode_executor::fs::read(path).await?)?)
+        Ok(serde_json::from_slice(
+            &nanocode_executor::fs::read(path).await?,
+        )?)
     }
     impl App {
         pub(super) fn reload_executor(&self) -> SavedExecutor {
-            match self
-                .agent
-                .as_ref()
-                .map(|a| self.host.runtime.runner_pool().code_mode_executors().selection(a.session_id()))
-            {
-                Some(ExecutorSelection::Executor(name)) => SavedExecutor::Names(vec![name.to_string()]),
+            match self.agent.as_ref().map(|a| {
+                self.host
+                    .runtime
+                    .runner_pool()
+                    .code_mode_executors()
+                    .selection(a.session_id())
+            }) {
+                Some(ExecutorSelection::Executor(name)) => {
+                    SavedExecutor::Names(vec![name.to_string()])
+                }
                 _ => SavedExecutor::Local,
             }
         }
         pub(super) fn request_reload(&mut self, broadcast: bool) {
             if !cfg!(unix) {
-                self.notice(NoticeLevel::Error, "reload is not supported on this platform");
+                self.notice(
+                    NoticeLevel::Error,
+                    "reload is not supported on this platform",
+                );
                 return;
             }
             if self.host.config.store.is_none() {
-                self.notice(NoticeLevel::Warning, "reload requires a saved session; restart without --ephemeral");
+                self.notice(
+                    NoticeLevel::Warning,
+                    "reload requires a saved session; restart without --ephemeral",
+                );
                 return;
             }
             self.reload = true;
@@ -313,12 +352,15 @@ pub(crate) mod reload {
                     .iter()
                     .filter(|i| !(i.kind == QueueKind::Steer && i.state == QueueState::Sent))
                     .map(|item| {
-                        let attachments = self.attachments_by_id.get(&item.id).cloned().unwrap_or_default();
-                        let (prompt, durable) = self
-                            .resumes
+                        let attachments = self
+                            .attachments_by_id
                             .get(&item.id)
                             .cloned()
-                            .unwrap_or_else(|| (crate::extras::prompt_for(&item.text, &attachments), false));
+                            .unwrap_or_default();
+                        let (prompt, durable) =
+                            self.resumes.get(&item.id).cloned().unwrap_or_else(|| {
+                                (crate::extras::prompt_for(&item.text, &attachments), false)
+                            });
                         SavedPrompt {
                             id: item.id.clone(),
                             text: item.text.clone(),
@@ -332,7 +374,10 @@ pub(crate) mod reload {
                 next_local: self.next_local,
                 hold_queue: self.hold_queue,
                 stashed_draft: self.stashed_draft.clone(),
-                pending_switch: self.pending_switch.clone().map(|(m, th, ti, _)| (m, th, ti)),
+                pending_switch: self
+                    .pending_switch
+                    .clone()
+                    .map(|(m, th, ti, _)| (m, th, ti)),
                 theme: self.theme.clone(),
                 side: self.panes.saved(),
                 focus: self.focus,
@@ -362,12 +407,24 @@ pub(crate) mod reload {
                     SavedExecutor::Names(names) => names
                         .into_iter()
                         .next()
-                        .map_or(ExecutorSelection::Local, |n| ExecutorSelection::Executor(n.into())),
+                        .map_or(ExecutorSelection::Local, |n| {
+                            ExecutorSelection::Executor(n.into())
+                        }),
                     SavedExecutor::Local | SavedExecutor::All => ExecutorSelection::Local,
                 };
-                self.host.runtime.runner_pool().code_mode_executors().select(session, Some(selection));
+                self.host
+                    .runtime
+                    .runner_pool()
+                    .code_mode_executors()
+                    .select(session, Some(selection));
             }
-            let registered: Vec<_> = self.host.runtime.list_runners().into_iter().map(|r| r.name).collect();
+            let registered: Vec<_> = self
+                .host
+                .runtime
+                .list_runners()
+                .into_iter()
+                .map(|r| r.name)
+                .collect();
             for hand in state.hands {
                 if hand.name.as_ref().is_some_and(|n| registered.contains(n)) {
                     continue;
@@ -376,7 +433,10 @@ pub(crate) mod reload {
                 let runner = hand.runner();
                 self.spawn_event(async move {
                     let (level, msg) = match runtime.connect_runner(runner).await {
-                        Ok(h) => (NoticeLevel::Info, format!("reconnected hand {}", h.info().name)),
+                        Ok(h) => (
+                            NoticeLevel::Info,
+                            format!("reconnected hand {}", h.info().name),
+                        ),
                         Err(e) => (NoticeLevel::Error, format!("hand reconnection failed: {e}")),
                     };
                     AppEvent::Notice(level, msg)
@@ -390,7 +450,10 @@ pub(crate) mod reload {
             self.next_local = state.next_local;
             self.hold_queue = state.hold_queue;
             self.stashed_draft = state.stashed_draft;
-            self.pending_switch = match (state.pending_switch, crate::host::Route::of(state.pending_provider.as_deref())) {
+            self.pending_switch = match (
+                state.pending_switch,
+                crate::host::Route::of(state.pending_provider.as_deref()),
+            ) {
                 (Some((m, th, ti)), Ok(route)) => Some((m, th, ti, route)),
                 (Some(_), Err(error)) => {
                     self.notice(NoticeLevel::Error, error.to_string());
@@ -403,12 +466,18 @@ pub(crate) mod reload {
             self.reload_focus = state.focus;
             self.resumes = HashMap::new();
             for item in state.prompts {
-                self.attachments_by_id.insert(item.id.clone(), item.attachments);
-                self.resumes.insert(item.id.clone(), (item.prompt, item.durable));
+                self.attachments_by_id
+                    .insert(item.id.clone(), item.attachments);
+                self.resumes
+                    .insert(item.id.clone(), (item.prompt, item.durable));
                 self.queue.push(QueuedPrompt {
                     id: item.id,
                     text: item.text,
-                    kind: if item.steer { QueueKind::Steer } else { QueueKind::FollowUp },
+                    kind: if item.steer {
+                        QueueKind::Steer
+                    } else {
+                        QueueKind::FollowUp
+                    },
                     state: QueueState::Pending,
                 });
             }
@@ -426,8 +495,12 @@ pub(crate) mod reload {
     impl Instance {
         pub(super) fn start(tx: nanocode_sync::mpsc::UnboundedSender<AppEvent>) -> Result<Self> {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            let dir = std::env::temp_dir().join(format!("nanocode-{}", nanocode_platform::unix::user_id()));
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+            let dir = std::env::temp_dir()
+                .join(format!("nanocode-{}", nanocode_platform::unix::user_id()));
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
             if std::fs::metadata(&dir)?.permissions().mode() & 0o077 != 0 {
                 return Err(format!("reload directory {} must be private", dir.display()).into());
             }
@@ -450,16 +523,26 @@ pub(crate) mod reload {
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            drop(tx.send(AppEvent::Notice(NoticeLevel::Error, format!("reload listener: {e}"))));
+                            drop(tx.send(AppEvent::Notice(
+                                NoticeLevel::Error,
+                                format!("reload listener: {e}"),
+                            )));
                             break;
                         }
                     }
                 }
             });
-            Ok(Self { socket, path, listener })
+            Ok(Self {
+                socket,
+                path,
+                listener,
+            })
         }
         pub(super) async fn broadcast(&self) -> Result<()> {
-            let mut entries = nanocode_executor::fs::read_dir(self.path.parent().ok_or("reload socket has no directory")?).await?;
+            let mut entries = nanocode_executor::fs::read_dir(
+                self.path.parent().ok_or("reload socket has no directory")?,
+            )
+            .await?;
             let mut failures = Vec::new();
             while let Some(entry) = entries.next_entry().await? {
                 let path = entry.path();
@@ -468,7 +551,12 @@ pub(crate) mod reload {
                 }
                 match self.socket.send_to(REQUEST, &path).await {
                     Ok(_) => {}
-                    Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) => {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                        ) =>
+                    {
                         if let Err(e) = nanocode_executor::fs::remove_file(&path).await
                             && e.kind() != io::ErrorKind::NotFound
                         {
@@ -717,7 +805,10 @@ pub enum TurnState {
     Idle,
     Starting(Instant),
     External(Instant),
-    Running { control: TurnControl, since: Instant },
+    Running {
+        control: TurnControl,
+        since: Instant,
+    },
 }
 pub(crate) enum Unseen {
     Nothing,
@@ -1147,7 +1238,11 @@ async fn leave_commands(host: &Host) -> bool {
 fn invoked_name() -> String {
     std::env::args_os()
         .next()
-        .and_then(|a| Path::new(&a).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .and_then(|a| {
+            Path::new(&a)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
         .unwrap_or_else(|| "nanocode".to_owned())
 }
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -1180,13 +1275,22 @@ fn session_args(session: Option<&str>) -> Vec<OsString> {
             break;
         }
         let (definition, inline) = if let Some(long) = text.strip_prefix("--") {
-            let (name, value) = long.split_once('=').map_or((long, None), |(n, v)| (n, Some(v)));
-            (crate::cli::COMMAND.arguments().find(|a| a.get_long() == Some(name)), value.is_some())
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            (
+                crate::cli::COMMAND
+                    .arguments()
+                    .find(|a| a.get_long() == Some(name)),
+                value.is_some(),
+            )
         } else if let Some(short) = text.strip_prefix('-').filter(|s| !s.is_empty()) {
             let mut chars = short.chars();
             let flag = chars.next();
             (
-                crate::cli::COMMAND.arguments().find(|a| a.get_short() == flag),
+                crate::cli::COMMAND
+                    .arguments()
+                    .find(|a| a.get_short() == flag),
                 !chars.as_str().is_empty(),
             )
         } else {
@@ -1199,11 +1303,16 @@ fn session_args(session: Option<&str>) -> Vec<OsString> {
         let value = (!inline && definition.takes_value())
             .then(|| {
                 let required = definition.requires_value();
-                let present = original.peek().is_some_and(|n| !n.to_string_lossy().starts_with('-'));
+                let present = original
+                    .peek()
+                    .is_some_and(|n| !n.to_string_lossy().starts_with('-'));
                 (required || present).then(|| original.next()).flatten()
             })
             .flatten();
-        if matches!(definition.id(), "resume" | "continue_last" | "name" | "reload_state") {
+        if matches!(
+            definition.id(),
+            "resume" | "continue_last" | "name" | "reload_state"
+        ) {
             continue;
         }
         args.push(arg);
@@ -1223,7 +1332,10 @@ fn reload_exec(session: Option<String>, state: PathBuf) -> String {
         Err(e) => return format!("reload failed to locate nanocode: {e}"),
     };
     let mut args = session_args(session.as_deref());
-    args.extend([OsString::from("--reload-state"), state.clone().into_os_string()]);
+    args.extend([
+        OsString::from("--reload-state"),
+        state.clone().into_os_string(),
+    ]);
     let mut command = std::process::Command::new(&program);
     command.args(args);
     if let Some(token) = nanocode_sys::environment::taken(crate::RESUME_TOKEN) {
@@ -1239,7 +1351,10 @@ fn reload_exec(session: Option<String>, state: PathBuf) -> String {
 #[cfg(not(unix))]
 fn reload_exec(session: Option<String>, _: PathBuf) -> String {
     match session {
-        Some(s) => format!("reload is not supported on this platform; run {} resume {s}", invoked_name()),
+        Some(s) => format!(
+            "reload is not supported on this platform; run {} resume {s}",
+            invoked_name()
+        ),
         None => "reload is not supported on this platform".to_owned(),
     }
 }
@@ -1275,8 +1390,12 @@ fn forward_runners(mut events: UnboundedReceiver<RunnerEvent>, tx: UnboundedSend
     nanocode_platform::spawn_task(async move {
         while let Some(event) = events.recv().await {
             let (level, msg) = match event {
-                RunnerEvent::StatusChanged { info } => (NoticeLevel::Info, runner_info(&info, None)),
-                RunnerEvent::Failed { name, error } => (NoticeLevel::Error, format!("runner {name}: {error}")),
+                RunnerEvent::StatusChanged { info } => {
+                    (NoticeLevel::Info, runner_info(&info, None))
+                }
+                RunnerEvent::Failed { name, error } => {
+                    (NoticeLevel::Error, format!("runner {name}: {error}"))
+                }
             };
             if tx.send(AppEvent::Notice(level, msg)).is_err() {
                 break;
@@ -1287,7 +1406,10 @@ fn forward_runners(mut events: UnboundedReceiver<RunnerEvent>, tx: UnboundedSend
 fn forward_notices(mut notices: crate::host::Notices, tx: UnboundedSender<AppEvent>) {
     nanocode_platform::spawn_task(async move {
         while let Some(notice) = notices.next().await {
-            if tx.send(AppEvent::Notice(NoticeLevel::Info, notice)).is_err() {
+            if tx
+                .send(AppEvent::Notice(NoticeLevel::Info, notice))
+                .is_err()
+            {
                 break;
             }
         }
@@ -1303,9 +1425,14 @@ fn forward_subagents(mut updates: nanocode::SubagentUpdates, tx: UnboundedSender
     });
 }
 const fn ends_output(kind: AgentEventKind) -> bool {
-    matches!(kind, AgentEventKind::AssistantMessage | AgentEventKind::ModelCallCompleted)
+    matches!(
+        kind,
+        AgentEventKind::AssistantMessage | AgentEventKind::ModelCallCompleted
+    )
 }
-async fn next_agent_event(events: &mut Option<(u64, AgentEvents)>) -> Option<(u64, TimedAgentEvent)> {
+async fn next_agent_event(
+    events: &mut Option<(u64, AgentEvents)>,
+) -> Option<(u64, TimedAgentEvent)> {
     match events {
         Some((generation, events)) => events.recv_timed().await.map(|e| (*generation, e)),
         None => std::future::pending().await,
@@ -1313,11 +1440,16 @@ async fn next_agent_event(events: &mut Option<(u64, AgentEvents)>) -> Option<(u6
 }
 async fn refresh_session_picker(overlay: &mut Option<Overlay>) -> bool {
     match overlay {
-        Some(Overlay::Picker(PickerPurpose::Session(sessions), picker)) => sessions.refresh_live(picker).await,
+        Some(Overlay::Picker(PickerPurpose::Session(sessions), picker)) => {
+            sessions.refresh_live(picker).await
+        }
         _ => std::future::pending().await,
     }
 }
-fn agent_status_path<'a>(nodes: &BTreeMap<&str, &'a TreeNode>, mut node: &'a TreeNode) -> Option<String> {
+fn agent_status_path<'a>(
+    nodes: &BTreeMap<&str, &'a TreeNode>,
+    mut node: &'a TreeNode,
+) -> Option<String> {
     let mut path = Vec::new();
     for _ in 0..nodes.len() {
         path.push(match node.id.strip_prefix(SIDE_AGENT) {
@@ -1352,7 +1484,10 @@ impl App {
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
             if let Err(error) = task.await {
-                drop(tx.send(AppEvent::Notice(NoticeLevel::Error, format!("{prefix}: {error}"))));
+                drop(tx.send(AppEvent::Notice(
+                    NoticeLevel::Error,
+                    format!("{prefix}: {error}"),
+                )));
             }
         });
     }
@@ -1369,20 +1504,23 @@ impl App {
         let mut full_at: Option<Instant> = None;
         let mut first = true;
         let mut held: Option<(u64, TimedAgentEvent)> = None;
-        let apply_redraw =
-            |redraw: Redraw, metrics: &mut crate::telemetry::FrameMetrics, dirty: &mut bool, scheduler: &mut RenderScheduler| match redraw {
-                Redraw::Immediate => {
-                    metrics.stream();
-                    *dirty = true;
-                    scheduler.request_immediate(Instant::now());
-                }
-                Redraw::Streaming => {
-                    metrics.stream();
-                    *dirty = true;
-                    scheduler.request_streaming(Instant::now());
-                }
-                Redraw::None => {}
-            };
+        let apply_redraw = |redraw: Redraw,
+                            metrics: &mut crate::telemetry::FrameMetrics,
+                            dirty: &mut bool,
+                            scheduler: &mut RenderScheduler| match redraw
+        {
+            Redraw::Immediate => {
+                metrics.stream();
+                *dirty = true;
+                scheduler.request_immediate(Instant::now());
+            }
+            Redraw::Streaming => {
+                metrics.stream();
+                *dirty = true;
+                scheduler.request_streaming(Instant::now());
+            }
+            Redraw::None => {}
+        };
         while !self.quit {
             while let Some(res) = self.submissions.try_join_next() {
                 if let Err(e) = res {
@@ -1412,9 +1550,11 @@ impl App {
                         span.record("otel.status_code", "ERROR");
                     })?;
                 if !animated {
-                    terminal.draw(|frame| view::draw(self, frame)).inspect_err(|_| {
-                        span.record("otel.status_code", "ERROR");
-                    })?;
+                    terminal
+                        .draw(|frame| view::draw(self, frame))
+                        .inspect_err(|_| {
+                            span.record("otel.status_code", "ERROR");
+                        })?;
                     if first {
                         first = false;
                         drop(FIRST_FRAME.set(()));
@@ -1424,7 +1564,9 @@ impl App {
                     if self.status.as_ref().is_some_and(|(_, until)| *until <= now) {
                         self.status = None;
                     }
-                    let at = self.clock_deadline.map_or(now + LABEL_TICK, |at| at.min(now + LABEL_TICK));
+                    let at = self
+                        .clock_deadline
+                        .map_or(now + LABEL_TICK, |at| at.min(now + LABEL_TICK));
                     full_at = Some(self.status.as_ref().map_or(at, |(_, until)| at.min(*until)));
                 }
                 crate::telemetry::record_frame_cpu(&span, cpu_started);
@@ -1539,12 +1681,26 @@ impl App {
         }
         Ok(())
     }
-    fn report_program_status(&self, terminal: &mut TerminalSession, status: ProgramStatus) -> io::Result<()> {
+    fn report_program_status(
+        &self,
+        terminal: &mut TerminalSession,
+        status: ProgramStatus,
+    ) -> io::Result<()> {
         if !terminal.supports_program_status() {
             return Ok(());
         }
-        terminal.report_status_with_message(PROGRAM_STATUS_APP, status, self.title(), &self.program_status_message(status))?;
-        let nodes: BTreeMap<_, _> = self.tree.nodes().iter().map(|n| (n.id.as_str(), n)).collect();
+        terminal.report_status_with_message(
+            PROGRAM_STATUS_APP,
+            status,
+            self.title(),
+            &self.program_status_message(status),
+        )?;
+        let nodes: BTreeMap<_, _> = self
+            .tree
+            .nodes()
+            .iter()
+            .map(|n| (n.id.as_str(), n))
+            .collect();
         let children = nodes
             .values()
             .filter_map(|node| {
@@ -1573,7 +1729,11 @@ impl App {
             },
             _ if self.interrupting => "interrupting…",
             _ if let Some(retry) = self.mapper.retry() => {
-                let reason = if retry.reason.is_empty() { "Request failed" } else { &retry.reason };
+                let reason = if retry.reason.is_empty() {
+                    "Request failed"
+                } else {
+                    &retry.reason
+                };
                 let a = retry.attempt;
                 return Cow::Owned(match retry.attempts {
                     Some(total) => format!("{reason} (retrying · attempt {a} of {total})"),
@@ -1593,13 +1753,30 @@ impl App {
         let Some(token) = token.to_str() else {
             return Ok(());
         };
-        let session = self.host.config.store.is_some().then(|| self.session_id()).flatten();
+        let session = self
+            .host
+            .config
+            .store
+            .is_some()
+            .then(|| self.session_id())
+            .flatten();
         if session == self.resumable {
             return Ok(());
         }
-        match session.as_deref().map(resume_command).transpose()?.flatten() {
+        match session
+            .as_deref()
+            .map(resume_command)
+            .transpose()?
+            .flatten()
+        {
             Some((argv, cwd)) => {
-                terminal.report_resume(token, ProgramResume::Command { argv: &argv, cwd: &cwd })?;
+                terminal.report_resume(
+                    token,
+                    ProgramResume::Command {
+                        argv: &argv,
+                        cwd: &cwd,
+                    },
+                )?;
             }
             None => terminal.report_resume(token, ProgramResume::Clear)?,
         }
@@ -1616,7 +1793,10 @@ impl App {
         }
     }
     fn program_status(&self) -> ProgramStatus {
-        if self.google_codes.as_ref().is_some_and(|c| c.upgrade().is_some())
+        if self
+            .google_codes
+            .as_ref()
+            .is_some_and(|c| c.upgrade().is_some())
             || [&self.codex_callbacks, &self.claude_callbacks]
                 .into_iter()
                 .flatten()
@@ -1640,7 +1820,11 @@ impl App {
         self.awaiting_terminal || self.animating()
     }
     fn animating(&self) -> bool {
-        !matches!(self.turn, TurnState::Idle) || self.starting || !self.btw.is_empty() || self.panes.busy() || self.tree.active() > 0
+        !matches!(self.turn, TurnState::Idle)
+            || self.starting
+            || !self.btw.is_empty()
+            || self.panes.busy()
+            || self.tree.active() > 0
     }
     pub fn notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
         self.transcript.push(CellKind::Notice(level, text.into()));
@@ -1669,7 +1853,13 @@ impl App {
         self.starting = true;
         let thinking_override = self.thinking_override.take();
         let tier_override = self.tier_override.take();
-        let (host, model, route, thinking, tier) = (self.host.clone(), self.model.clone(), self.route, self.thinking, self.tier);
+        let (host, model, route, thinking, tier) = (
+            self.host.clone(),
+            self.model.clone(),
+            self.route,
+            self.thinking,
+            self.tier,
+        );
         let span = nanocode_trace::info_span!(target: "nanocode", "nc.session.connect", model = %model, resume = resume.is_some(), otel.status_code = nanocode_trace::field::Empty);
         let ready = nanocode_trace::Instrument::instrument(
             async move {
@@ -1680,7 +1870,9 @@ impl App {
                             let (agent, events) = host.start(&model, thinking, route).await?;
                             apply_tier(&agent, &model, tier).await?;
                             let notice = format!("new session {}", agent.session_id());
-                            Ok(Ready::fresh(agent, events, model, route, thinking, tier, notice, false))
+                            Ok(Ready::fresh(
+                                agent, events, model, route, thinking, tier, notice, false,
+                            ))
                         }
                         .await
                     }
@@ -1703,14 +1895,20 @@ impl App {
         match event {
             AppEvent::Reload => self.request_reload(false),
             AppEvent::TempoLoaded => {
-                if matches!(self.overlay, Some(Overlay::Picker(PickerPurpose::LoadingTempo, _)))
-                    && let Some(tempo) = self.host.config.clients.tempo_models()
+                if matches!(
+                    self.overlay,
+                    Some(Overlay::Picker(PickerPurpose::LoadingTempo, _))
+                ) && let Some(tempo) = self.host.config.clients.tempo_models()
                 {
-                    let (picker, choices) = models::model_picker(&self.model, self.route, models::Menu::Tempo(tempo));
+                    let (picker, choices) =
+                        models::model_picker(&self.model, self.route, models::Menu::Tempo(tempo));
                     self.overlay = Some(Overlay::Picker(PickerPurpose::Tempo(choices), picker));
                 }
             }
-            AppEvent::TurnStarted { generation, control } => {
+            AppEvent::TurnStarted {
+                generation,
+                control,
+            } => {
                 if generation != self.generation {
                     return Redraw::None;
                 }
@@ -1730,7 +1928,11 @@ impl App {
             AppEvent::ShellDone { index, result } => self.shell_done(index, result),
             AppEvent::ImagePasted(Ok(path)) => self.attach(path),
             AppEvent::ImagePasted(Err(e)) => self.flash(format!("image paste failed: {e}")),
-            AppEvent::RoutedTurn { generation, id, control } => {
+            AppEvent::RoutedTurn {
+                generation,
+                id,
+                control,
+            } => {
                 if generation != self.generation {
                     return Redraw::None;
                 }
@@ -1765,7 +1967,11 @@ impl App {
                 match result {
                     Err(error) if !self.mapper.reported() => {
                         self.transcript.finish_running_tools(ToolStatus::Failed);
-                        if !self.transcript.has_notice_since(self.mapper.turn_start(), NoticeLevel::Error, &error) {
+                        if !self.transcript.has_notice_since(
+                            self.mapper.turn_start(),
+                            NoticeLevel::Error,
+                            &error,
+                        ) {
                             self.notice(NoticeLevel::Error, error);
                         }
                         self.settle_turn();
@@ -1774,7 +1980,11 @@ impl App {
                     _ => self.awaiting_terminal = true,
                 }
             }
-            AppEvent::PromptFailed { generation, error, text } => {
+            AppEvent::PromptFailed {
+                generation,
+                error,
+                text,
+            } => {
                 if generation != self.generation {
                     return Redraw::None;
                 }
@@ -1829,9 +2039,14 @@ impl App {
                             self.hold(blocked, durable);
                         }
                     }
-                    Ok(_) => self.restore_prompt(&error, (!durable).then_some(blocked.text), Vec::new()),
+                    Ok(_) => {
+                        self.restore_prompt(&error, (!durable).then_some(blocked.text), Vec::new())
+                    }
                     Err(load) => {
-                        self.notice(NoticeLevel::Error, format!("could not load interrupted turns: {load}"));
+                        self.notice(
+                            NoticeLevel::Error,
+                            format!("could not load interrupted turns: {load}"),
+                        );
                         self.restore_prompt(&error, (!durable).then_some(blocked.text), Vec::new());
                     }
                 }
@@ -1855,14 +2070,20 @@ impl App {
                     let tx = self.tx.clone();
                     nanocode_platform::spawn_task(async move {
                         if let Err(e) = nanocode_executor::fs::remove_file(&path).await {
-                            drop(tx.send(AppEvent::Notice(NoticeLevel::Error, format!("could not remove {}: {e}", path.display()))));
+                            drop(tx.send(AppEvent::Notice(
+                                NoticeLevel::Error,
+                                format!("could not remove {}: {e}", path.display()),
+                            )));
                         }
                     });
                 }
             }
             AppEvent::AgentFailed(error) => {
                 self.starting = false;
-                self.notice(NoticeLevel::Error, format!("failed to start agent: {error}"));
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("failed to start agent: {error}"),
+                );
             }
             AppEvent::RexResume {
                 generation,
@@ -1883,7 +2104,10 @@ impl App {
                     self.overlay = Some(Overlay::Picker(PickerPurpose::Session(sessions), picker));
                 }
                 Err(error) => {
-                    self.notice(NoticeLevel::Error, format!("failed to list sessions: {error}"));
+                    self.notice(
+                        NoticeLevel::Error,
+                        format!("failed to list sessions: {error}"),
+                    );
                     if self.agent.is_none() && !self.starting {
                         self.connect(None);
                     }
@@ -1910,7 +2134,10 @@ impl App {
                     return Redraw::None;
                 };
                 for server in &opened {
-                    self.notice(NoticeLevel::Info, format!("reopened runner listener {}", server.endpoint()));
+                    self.notice(
+                        NoticeLevel::Info,
+                        format!("reopened runner listener {}", server.endpoint()),
+                    );
                 }
                 if !failures.is_empty() {
                     let text = format!(
@@ -1918,9 +2145,10 @@ impl App {
                         failures.join("; ")
                     );
                     self.notice(NoticeLevel::Error, text.clone());
-                    self.spawn_err("could not tell the session its runner listener is gone", async move {
-                        agent.append_developer_message(text).await.map(drop)
-                    });
+                    self.spawn_err(
+                        "could not tell the session its runner listener is gone",
+                        async move { agent.append_developer_message(text).await.map(drop) },
+                    );
                 }
                 self.listeners = Some((session, saved));
                 self.sync_listeners();
@@ -1931,7 +2159,11 @@ impl App {
             }
             AppEvent::Notice(level, text) => self.notice(level, text),
             AppEvent::Compacted { since } => {
-                if !self.transcript.has_notice_since(since, NoticeLevel::Info, crate::events::COMPACTED) {
+                if !self.transcript.has_notice_since(
+                    since,
+                    NoticeLevel::Info,
+                    crate::events::COMPACTED,
+                ) {
                     self.notice(NoticeLevel::Info, crate::events::COMPACTED);
                 }
             }
@@ -1951,7 +2183,9 @@ impl App {
                 if self.session_id().as_deref() == Some(root.as_str()) {
                     match result {
                         Ok(text) => self.notice(NoticeLevel::Info, text),
-                        Err(e) => self.notice(NoticeLevel::Error, format!("listing subagents: {e}")),
+                        Err(e) => {
+                            self.notice(NoticeLevel::Error, format!("listing subagents: {e}"))
+                        }
                     }
                 }
             }
@@ -1972,7 +2206,12 @@ impl App {
         }
         Redraw::Immediate
     }
-    fn rex_resume(&mut self, generation: u64, session_id: String, result: std::result::Result<Option<String>, crate::rex::Error>) -> Redraw {
+    fn rex_resume(
+        &mut self,
+        generation: u64,
+        session_id: String,
+        result: std::result::Result<Option<String>, crate::rex::Error>,
+    ) -> Redraw {
         if generation != self.generation {
             return Redraw::None;
         }
@@ -1996,12 +2235,17 @@ impl App {
         self.starting = false;
         self.moved = false;
         self.generation += 1;
-        let same_session = self.agent.as_ref().is_some_and(|a| a.session_id() == ready.agent.session_id());
+        let same_session = self
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.session_id() == ready.agent.session_id());
         if !ready.reset_transcript && self.agent.is_some() && !same_session {
             self.tree = AgentTree::default();
             self.reset_focus();
         }
-        let has_content = ready.history.as_ref().is_some_and(|h| !h.is_empty()) || !ready.prompts.is_empty() || !ready.pending.is_empty();
+        let has_content = ready.history.as_ref().is_some_and(|h| !h.is_empty())
+            || !ready.prompts.is_empty()
+            || !ready.pending.is_empty();
         if !same_session {
             self.mapper.reset_usage();
             self.rewinds.clear();
@@ -2019,7 +2263,9 @@ impl App {
         }
         self.session_started = has_content;
         match ready.history {
-            Some(history) if !history.is_empty() => crate::sessions::replay(&mut self.transcript, history),
+            Some(history) if !history.is_empty() => {
+                crate::sessions::replay(&mut self.transcript, history)
+            }
             _ => {
                 for prompt in &ready.prompts {
                     self.transcript.push(CellKind::User(prompt.clone()));
@@ -2048,7 +2294,10 @@ impl App {
         if unavailable.is_some() && unavailable != self.computer_use_notice {
             self.computer_use_notice.clone_from(&unavailable);
             if let Some(reason) = unavailable {
-                self.notice(NoticeLevel::Warning, format!("computer use unavailable, continuing without it: {reason}"));
+                self.notice(
+                    NoticeLevel::Warning,
+                    format!("computer use unavailable, continuing without it: {reason}"),
+                );
             }
         }
         if !ready.pending.is_empty() {
@@ -2098,7 +2347,8 @@ impl App {
         self.resumes.insert(turn.id, (turn.prompt, durable));
     }
     fn recover(&mut self, error: String, durable: bool, blocked: PendingTurn) {
-        let (Some(store), Some(session_id)) = (self.host.config.store.clone(), self.session_id()) else {
+        let (Some(store), Some(session_id)) = (self.host.config.store.clone(), self.session_id())
+        else {
             self.restore_prompt(&error, (!durable).then_some(blocked.text), Vec::new());
             return;
         };
@@ -2122,7 +2372,13 @@ impl App {
         self.flash("the resumed turn did not finish · queued prompts wait for your next message");
     }
     fn remove_sent_prompt(&mut self) {
-        if let Some(id) = self.queue.items().iter().find(|i| i.state == QueueState::Sent).map(|i| i.id.clone()) {
+        if let Some(id) = self
+            .queue
+            .items()
+            .iter()
+            .find(|i| i.state == QueueState::Sent)
+            .map(|i| i.id.clone())
+        {
             self.queue.remove(&id);
         }
     }
@@ -2141,7 +2397,10 @@ impl App {
         if text.is_none() {
             self.hold_after_failed_resume();
         }
-        let mut restored: Vec<_> = text.into_iter().chain(steers.into_iter().map(|s| s.text)).collect();
+        let mut restored: Vec<_> = text
+            .into_iter()
+            .chain(steers.into_iter().map(|s| s.text))
+            .collect();
         if restored.is_empty() {
             return;
         }
@@ -2157,7 +2416,10 @@ impl App {
     fn generated_event(&mut self, generation: u64, event: &TimedAgentEvent) -> Redraw {
         self.slash.stream_events += 1;
         if generation == self.generation {
-            self.agent_event(&event.event, event.delta.as_ref().map(SharedTextDelta::borrowed))
+            self.agent_event(
+                &event.event,
+                event.delta.as_ref().map(SharedTextDelta::borrowed),
+            )
         } else {
             Redraw::None
         }
@@ -2167,9 +2429,11 @@ impl App {
         if event.kind == AgentEventKind::ModelCallStarted {
             crate::model_call_started();
         }
-        self.spans.event(event, self.agent.as_ref().map(Agent::session_id));
+        self.spans
+            .event(event, self.agent.as_ref().map(Agent::session_id));
         if event.kind == AgentEventKind::ToolCall {
-            self.mapper.set_runners(crate::events::runner_routes(&self.host.runtime));
+            self.mapper
+                .set_runners(crate::events::runner_routes(&self.host.runtime));
         }
         if event.kind == AgentEventKind::ToolResult {
             self.sync_listeners();
@@ -2180,7 +2444,10 @@ impl App {
         let mapped = self.mapper.apply(&mut self.transcript, event, delta);
         let shown = self.focus.and_then(|id| self.views.get(&id)).is_none();
         let redraw = if mapped.accepted.is_some()
-            || matches!(event.kind, AgentEventKind::RunStarted | AgentEventKind::AssistantMessage)
+            || matches!(
+                event.kind,
+                AgentEventKind::RunStarted | AgentEventKind::AssistantMessage
+            )
             || event.kind.is_terminal()
         {
             Redraw::Immediate
@@ -2189,7 +2456,10 @@ impl App {
         } else {
             Redraw::None
         };
-        if event.kind == AgentEventKind::RunStarted && matches!(self.turn, TurnState::Idle) && !self.starting {
+        if event.kind == AgentEventKind::RunStarted
+            && matches!(self.turn, TurnState::Idle)
+            && !self.starting
+        {
             self.turn = TurnState::External(Instant::now());
         }
         if event.kind.is_terminal() && matches!(self.turn, TurnState::External(_)) {
@@ -2200,24 +2470,31 @@ impl App {
         if mapped.accepted.is_some() {
             self.session_started = true;
         }
-        if event.kind.is_terminal() && self.awaiting_terminal && matches!(self.turn, TurnState::Idle) {
+        if event.kind.is_terminal()
+            && self.awaiting_terminal
+            && matches!(self.turn, TurnState::Idle)
+        {
             self.settle_turn();
         }
         let found = match mapped.accepted {
-            Some(Accepted::Steer { id, text }) => id.filter(|id| self.queue.items().iter().any(|i| i.id == *id)).or_else(|| {
-                self.queue
-                    .items()
-                    .iter()
-                    .find(|i| i.kind == QueueKind::Steer && i.text == text)
-                    .map(|i| i.id.clone())
-            }),
-            Some(Accepted::Prompt { request_id }) => request_id.filter(|id| self.queue.items().iter().any(|i| i.id == *id)).or_else(|| {
-                self.queue
-                    .items()
-                    .iter()
-                    .find(|i| i.kind == QueueKind::FollowUp && i.state == QueueState::Sent)
-                    .map(|i| i.id.clone())
-            }),
+            Some(Accepted::Steer { id, text }) => id
+                .filter(|id| self.queue.items().iter().any(|i| i.id == *id))
+                .or_else(|| {
+                    self.queue
+                        .items()
+                        .iter()
+                        .find(|i| i.kind == QueueKind::Steer && i.text == text)
+                        .map(|i| i.id.clone())
+                }),
+            Some(Accepted::Prompt { request_id }) => request_id
+                .filter(|id| self.queue.items().iter().any(|i| i.id == *id))
+                .or_else(|| {
+                    self.queue
+                        .items()
+                        .iter()
+                        .find(|i| i.kind == QueueKind::FollowUp && i.state == QueueState::Sent)
+                        .map(|i| i.id.clone())
+                }),
             None => None,
         };
         if let Some(id) = found {
@@ -2242,7 +2519,10 @@ impl App {
         }
         let mut undelivered = self.mapper.take_undelivered();
         if !undelivered.is_empty() {
-            self.notice(NoticeLevel::Warning, "steer not delivered before the turn ended · restored to the prompt");
+            self.notice(
+                NoticeLevel::Warning,
+                "steer not delivered before the turn ended · restored to the prompt",
+            );
             if !self.composer.is_empty() {
                 undelivered.push(self.composer.text().to_owned());
             }
@@ -2254,11 +2534,20 @@ impl App {
         let Some(session) = self.session_id() else {
             return;
         };
-        if self.host.config.store.is_none() || self.listeners.as_ref().is_some_and(|(cur, _)| *cur == session) {
+        if self.host.config.store.is_none()
+            || self
+                .listeners
+                .as_ref()
+                .is_some_and(|(cur, _)| *cur == session)
+        {
             return;
         }
         self.listeners = None;
-        self.spawn_event(restore_listeners_task(self.host.runtime.clone(), self.home.clone(), session));
+        self.spawn_event(restore_listeners_task(
+            self.host.runtime.clone(),
+            self.home.clone(),
+            session,
+        ));
     }
     fn sync_listeners(&mut self) {
         let Some((session, saved)) = &mut self.listeners else {
@@ -2267,7 +2556,10 @@ impl App {
         let current = listeners_of_session(&self.host.runtime.runner_servers(), session);
         if current != *saved {
             saved.clone_from(&current);
-            drop(self.listener_writes.send((listener_path(&self.home, session), current)));
+            drop(
+                self.listener_writes
+                    .send((listener_path(&self.home, session), current)),
+            );
         }
     }
     fn after_turn(&mut self) {
@@ -2342,7 +2634,10 @@ impl App {
         nanocode_tui::highlight::prewarm();
         self.name_session(&agent, &text);
         if let Some(before) = self.boundary.take().filter(|_| !durable) {
-            self.rewinds.push(crate::rewind::Rewind { text: text.clone(), before });
+            self.rewinds.push(crate::rewind::Rewind {
+                text: text.clone(),
+                before,
+            });
         }
         self.resuming = durable;
         self.resumes.insert(id.clone(), (sent.clone(), durable));
@@ -2380,7 +2675,10 @@ impl App {
                         });
                         drop(tx.send(AppEvent::TurnFinished { generation, result }));
                     }
-                    Err(e) if e.execution_policy_disposition() == Some(ExecutionPolicyDisposition::Retry) => {
+                    Err(e)
+                        if e.execution_policy_disposition()
+                            == Some(ExecutionPolicyDisposition::Retry) =>
+                    {
                         drop(tx.send(AppEvent::PromptBlocked {
                             generation,
                             error: e.to_string(),
@@ -2439,7 +2737,12 @@ impl App {
                     .resumes
                     .get(&id)
                     .map(|(p, _)| p.clone())
-                    .unwrap_or_else(|| crate::extras::prompt_for(&text, self.attachments_by_id.get(&id).map_or(&[], Vec::as_slice)));
+                    .unwrap_or_else(|| {
+                        crate::extras::prompt_for(
+                            &text,
+                            self.attachments_by_id.get(&id).map_or(&[], Vec::as_slice),
+                        )
+                    });
                 (id, prompt)
             })
             .collect()
@@ -2463,7 +2766,9 @@ impl App {
                 nanocode_platform::spawn_joined(&mut self.submissions, async move {
                     let prompt = crate::extras::attach_rex_prompt(prompt, &tx).await;
                     match agent.route_prompt(prompt).await {
-                        Ok(PromptRoute::Steered) => drop(tx.send(AppEvent::SteerSent { id, result: Ok(()) })),
+                        Ok(PromptRoute::Steered) => {
+                            drop(tx.send(AppEvent::SteerSent { id, result: Ok(()) }))
+                        }
                         Ok(PromptRoute::Started(turn)) => {
                             drop(tx.send(AppEvent::RoutedTurn {
                                 generation,
@@ -2488,10 +2793,13 @@ impl App {
             } else if let Some(control) = control.clone() {
                 nanocode_platform::spawn_joined(&mut self.submissions, async move {
                     let prompt = crate::extras::attach_rex_prompt(prompt, &tx).await;
-                    let result = control.steer_with_id(id.clone(), prompt).await.map_err(|e| {
-                        report_owner_moved(&tx, generation, &e);
-                        e.to_string()
-                    });
+                    let result = control
+                        .steer_with_id(id.clone(), prompt)
+                        .await
+                        .map_err(|e| {
+                            report_owner_moved(&tx, generation, &e);
+                            e.to_string()
+                        });
                     drop(tx.send(AppEvent::SteerSent { id, result }));
                 });
             }
@@ -2510,7 +2818,10 @@ impl App {
             nanocode_platform::spawn_task(async move {
                 match agent.cancel_active_turn().await {
                     Ok(()) | Err(nanocode::NanocodeError::TurnNotCancellable) => {}
-                    Err(e) => drop(tx.send(AppEvent::Notice(NoticeLevel::Error, format!("interrupt failed: {e}")))),
+                    Err(e) => drop(tx.send(AppEvent::Notice(
+                        NoticeLevel::Error,
+                        format!("interrupt failed: {e}"),
+                    ))),
                 }
             });
             return;
@@ -2582,7 +2893,9 @@ impl App {
                     for ch in text.chars().filter(|c| !c.is_control()) {
                         picker.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
                     }
-                } else if let Some(path) = crate::extras::image_path(&text, &self.host.config.workspace) {
+                } else if let Some(path) =
+                    crate::extras::image_path(&text, &self.host.config.workspace)
+                {
                     self.attach(path);
                 } else {
                     self.composer.paste(&text);
@@ -2640,7 +2953,11 @@ impl App {
             _ => false,
         }
     }
-    fn transcript_mouse(&mut self, mouse: MouseEvent, terminal: &mut TerminalSession) -> Option<bool> {
+    fn transcript_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        terminal: &mut TerminalSession,
+    ) -> Option<bool> {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if self.overlay.is_none() => {
                 let side = self.pane_at(mouse.column, mouse.row)?;
@@ -2648,7 +2965,10 @@ impl App {
                     self.pane_transcript(prev).select_cancel();
                 }
                 self.click_pane(mouse.column, mouse.row);
-                if self.pane_transcript(side).select_start(mouse.column, mouse.row) {
+                if self
+                    .pane_transcript(side)
+                    .select_start(mouse.column, mouse.row)
+                {
                     self.dragging = Some(side);
                 }
                 Some(true)
@@ -2667,10 +2987,15 @@ impl App {
                 self.autoscroll_at = None;
                 let t = self.pane_transcript(side);
                 let selected = t.select_end();
-                let link = selected.is_none().then(|| t.link_at(mouse.column, mouse.row)).flatten();
+                let link = selected
+                    .is_none()
+                    .then(|| t.link_at(mouse.column, mouse.row))
+                    .flatten();
                 if let Some(text) = selected {
                     match terminal.copy(&text) {
-                        Ok(()) => self.flash(format!("copied {} transcript lines", text.lines().count())),
+                        Ok(()) => {
+                            self.flash(format!("copied {} transcript lines", text.lines().count()))
+                        }
                         Err(e) => self.flash(format!("copy failed: {e}")),
                     }
                 }
@@ -2693,7 +3018,8 @@ impl App {
         }
     }
     fn autoscroll(&mut self) -> bool {
-        self.dragging.is_some_and(|side| self.pane_transcript(side).autoscroll())
+        self.dragging
+            .is_some_and(|side| self.pane_transcript(side).autoscroll())
     }
     fn handle_key(&mut self, key: KeyEvent, terminal: &mut TerminalSession) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -2720,11 +3046,15 @@ impl App {
         }
         if let Some(finder) = &mut self.finder {
             match key.code {
-                KeyCode::Up | KeyCode::Char('k') if key.code == KeyCode::Up || key.modifiers == KeyModifiers::CONTROL => {
+                KeyCode::Up | KeyCode::Char('k')
+                    if key.code == KeyCode::Up || key.modifiers == KeyModifiers::CONTROL =>
+                {
                     finder.finder.select_previous();
                     return;
                 }
-                KeyCode::Down | KeyCode::Char('j') if key.code == KeyCode::Down || key.modifiers == KeyModifiers::CONTROL => {
+                KeyCode::Down | KeyCode::Char('j')
+                    if key.code == KeyCode::Down || key.modifiers == KeyModifiers::CONTROL =>
+                {
                     finder.finder.select_next();
                     return;
                 }
@@ -2744,7 +3074,9 @@ impl App {
             return;
         }
         let vim_normal = self.composer.vim_normal();
-        if self.composer.vim_captures_escape() && (key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('['))) {
+        if self.composer.vim_captures_escape()
+            && (key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('[')))
+        {
             self.composer.handle_key(key);
             self.update_finder();
             return;
@@ -2770,7 +3102,9 @@ impl App {
             }
         }
         match key.code {
-            KeyCode::Char('c') if control && self.panes.side_active() && self.composer.is_empty() => {
+            KeyCode::Char('c')
+                if control && self.panes.side_active() && self.composer.is_empty() =>
+            {
                 self.side_ctrl_c();
             }
             KeyCode::Char('c') if control && self.active_transcript().expanded() => {
@@ -2829,7 +3163,8 @@ impl App {
             }
             KeyCode::Char('c') if super_key => {
                 if let Some(text) = self.composer.selection() {
-                    self.pending_copy = Some((text.to_owned(), "copied the selection to the clipboard"));
+                    self.pending_copy =
+                        Some((text.to_owned(), "copied the selection to the clipboard"));
                 }
             }
             KeyCode::Char('x') if super_key => {
@@ -2842,16 +3177,25 @@ impl App {
             KeyCode::F(2) => self.cycle_focus(),
             KeyCode::Up if alt && self.composer.is_empty() => self.recall_queued(),
             KeyCode::Char('u') if alt => self.recall_queued(),
-            KeyCode::Tab if self.composer.is_empty() && !self.panes.side_active() && self.focus.is_none() && self.recallable().is_some() => {
+            KeyCode::Tab
+                if self.composer.is_empty()
+                    && !self.panes.side_active()
+                    && self.focus.is_none()
+                    && self.recallable().is_some() =>
+            {
                 self.recall_queued();
             }
             KeyCode::Tab if self.panes.side.is_some() && self.composer.is_empty() => {
                 self.toggle_pane();
             }
-            KeyCode::BackTab if self.panes.side.is_some() && !self.composer.text().starts_with('/') => {
+            KeyCode::BackTab
+                if self.panes.side.is_some() && !self.composer.text().starts_with('/') =>
+            {
                 self.toggle_pane();
             }
-            KeyCode::Tab if self.composer.text().starts_with('/') && !self.composer.text().contains(' ') => {}
+            KeyCode::Tab
+                if self.composer.text().starts_with('/') && !self.composer.text().contains(' ') => {
+            }
             KeyCode::Tab if self.complete_agent_argument() => {}
             KeyCode::Tab if busy && !self.composer.text().trim().is_empty() => {
                 let text = self.composer.take();
@@ -2882,7 +3226,10 @@ impl App {
             self.clear_draft();
             return;
         }
-        if self.quit_armed.is_some_and(|at| at.elapsed() < QUIT_CONFIRMATION) {
+        if self
+            .quit_armed
+            .is_some_and(|at| at.elapsed() < QUIT_CONFIRMATION)
+        {
             self.quit = true;
             return;
         }
@@ -2948,8 +3295,11 @@ impl App {
             return;
         };
         let current = self.composer.take();
-        self.composer
-            .set_text(if current.is_empty() { draft } else { format!("{draft}\n{current}") });
+        self.composer.set_text(if current.is_empty() {
+            draft
+        } else {
+            format!("{draft}\n{current}")
+        });
     }
     #[cfg(unix)]
     fn suspend(&mut self) {
@@ -2981,13 +3331,18 @@ impl App {
         });
     }
     fn close_full_detail(&mut self) {
-        self.active_transcript().set_mode(nanocode_tui::transcript::DisplayMode::Collapsed);
+        self.active_transcript()
+            .set_mode(nanocode_tui::transcript::DisplayMode::Collapsed);
         self.flash("full detail closed");
     }
     fn cycle_display_mode(&mut self) {
         let t = self.active_transcript();
         let mode = t.cycle_mode();
-        let label = if t.is_quiet() && !t.expanded() { "quiet" } else { mode.label() };
+        let label = if t.is_quiet() && !t.expanded() {
+            "quiet"
+        } else {
+            mode.label()
+        };
         self.flash(format!("tools: {label} · alt+o cycles"));
     }
     fn cycle_thinking(&mut self) {
@@ -2995,15 +3350,18 @@ impl App {
             .pending_switch
             .clone()
             .unwrap_or_else(|| (self.model.clone(), self.thinking, self.tier, self.route));
-        let levels: Vec<_> = model.capabilities(nanocode::ModelTransport::Native).thinking().collect();
+        let levels: Vec<_> = model
+            .capabilities(nanocode::ModelTransport::Native)
+            .thinking()
+            .collect();
         if levels.is_empty() {
             self.flash(format!("{model} reports no thinking levels"));
             return;
         }
-        let next = levels
-            .iter()
-            .position(|l| *l == thinking)
-            .map_or_else(|| model.default_thinking(), |i| levels[(i + 1) % levels.len()]);
+        let next = levels.iter().position(|l| *l == thinking).map_or_else(
+            || model.default_thinking(),
+            |i| levels[(i + 1) % levels.len()],
+        );
         self.request_switch(model, next, tier, route);
         self.flash(if self.pending_switch.is_some() {
             format!("thinking: {next} after this turn · ctrl+t cycles")
@@ -3012,16 +3370,28 @@ impl App {
         });
     }
     fn steer_waits(&self) -> bool {
-        self.composer.is_empty() && !self.composer.history().is_browsing() && self.recallable().is_some_and(|i| i.kind == QueueKind::Steer)
+        self.composer.is_empty()
+            && !self.composer.history().is_browsing()
+            && self
+                .recallable()
+                .is_some_and(|i| i.kind == QueueKind::Steer)
     }
     fn command_popup_key(&mut self, key: KeyEvent) -> bool {
         let code = match key.code {
             KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => KeyCode::Up,
             KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => KeyCode::Down,
-            c @ (KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter) if key.modifiers.is_empty() => c,
+            c @ (KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter)
+                if key.modifiers.is_empty() =>
+            {
+                c
+            }
             _ => return false,
         };
-        let Some(crate::commands::Popup::Choices { mut candidates, selected }) = self.command_popup() else {
+        let Some(crate::commands::Popup::Choices {
+            mut candidates,
+            selected,
+        }) = self.command_popup()
+        else {
             return false;
         };
         match (code, selected) {
@@ -3069,7 +3439,11 @@ impl App {
             .items()
             .iter()
             .rev()
-            .find(|i| i.kind == QueueKind::FollowUp && i.state == QueueState::Pending && !self.resumes.contains_key(&i.id))
+            .find(|i| {
+                i.kind == QueueKind::FollowUp
+                    && i.state == QueueState::Pending
+                    && !self.resumes.contains_key(&i.id)
+            })
             .map(|i| i.id.clone());
         match latest {
             Some(id) => {
@@ -3095,7 +3469,10 @@ impl App {
             self.flash("no recent prompts");
             return;
         }
-        let items = entries.iter().map(|e| PickerItem::choice(e.replace('\n', " ⏎ "))).collect();
+        let items = entries
+            .iter()
+            .map(|e| PickerItem::choice(e.replace('\n', " ⏎ ")))
+            .collect();
         let picker = Picker::new("Recent prompts", items)
             .filterable()
             .footer("type to filter · enter to edit · esc cancel");
@@ -3110,10 +3487,14 @@ impl App {
             }
             self.next_local = self.next_local.saturating_add(1);
             let id = self.next_local;
-            let path = std::env::temp_dir().join(format!("nanocode-prompt-{}-{id}.md", std::process::id()));
+            let path = std::env::temp_dir()
+                .join(format!("nanocode-prompt-{}-{id}.md", std::process::id()));
             let original = self.composer.text().to_owned();
             if let Err(e) = std::fs::write(&path, &original) {
-                self.notice(NoticeLevel::Error, format!("could not write {}: {e}", path.display()));
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("could not write {}: {e}", path.display()),
+                );
                 return;
             }
             let tx = self.tx.clone();
@@ -3122,30 +3503,47 @@ impl App {
                 let outcome = crate::nvim::edit_in_host(address, task_path).await;
                 drop(tx.send(AppEvent::HostEditFinished { id, outcome }));
             });
-            self.host_edit = Some(HostEdit { id, path, original, task });
+            self.host_edit = Some(HostEdit {
+                id,
+                path,
+                original,
+                task,
+            });
             self.flash("editing draft in neovim");
             return;
         }
         let path = std::env::temp_dir().join(format!("nanocode-prompt-{}.md", std::process::id()));
         if let Err(e) = std::fs::write(&path, self.composer.text()) {
-            self.notice(NoticeLevel::Error, format!("could not write {}: {e}", path.display()));
+            self.notice(
+                NoticeLevel::Error,
+                format!("could not write {}: {e}", path.display()),
+            );
             return;
         }
         let editor = std::env::var("VISUAL")
             .or_else(|_| std::env::var("EDITOR"))
             .unwrap_or_else(|_| "vi".to_owned());
         let Some(words) = shlex_words(&editor).filter(|w| !w.is_empty()) else {
-            self.notice(NoticeLevel::Error, format!("could not parse editor command {editor:?}"));
+            self.notice(
+                NoticeLevel::Error,
+                format!("could not parse editor command {editor:?}"),
+            );
             drop(std::fs::remove_file(&path));
             return;
         };
         drop(terminal.suspend());
-        let status = std::process::Command::new(&words[0]).args(&words[1..]).arg(&path).status();
+        let status = std::process::Command::new(&words[0])
+            .args(&words[1..])
+            .arg(&path)
+            .status();
         drop(terminal.resume());
         match status {
             Ok(s) if s.success() => match std::fs::read_to_string(&path) {
                 Ok(text) => self.composer.set_text(text.trim_end_matches('\n')),
-                Err(e) => self.notice(NoticeLevel::Error, format!("could not read {}: {e}", path.display())),
+                Err(e) => self.notice(
+                    NoticeLevel::Error,
+                    format!("could not read {}: {e}", path.display()),
+                ),
             },
             Ok(s) => self.flash(format!("{editor} exited with {s}; draft unchanged")),
             Err(e) => self.notice(NoticeLevel::Error, format!("could not run {editor}: {e}")),
@@ -3198,7 +3596,10 @@ impl App {
                     }
                     Err(_) => "draft preserved".to_owned(),
                 };
-                self.notice(NoticeLevel::Warning, format!("neovim host disconnected ({reason}); {detail}"));
+                self.notice(
+                    NoticeLevel::Warning,
+                    format!("neovim host disconnected ({reason}); {detail}"),
+                );
             }
             crate::nvim::HostEditOutcome::Failed(reason) => {
                 drop(std::fs::remove_file(&edit.path));
@@ -3208,7 +3609,8 @@ impl App {
     }
     fn recallable(&self) -> Option<&QueuedPrompt> {
         self.queue.items().iter().rev().find(|i| {
-            !(i.kind == QueueKind::FollowUp && i.state == QueueState::Sent) && !self.resumes.get(&i.id).is_some_and(|(_, durable)| *durable)
+            !(i.kind == QueueKind::FollowUp && i.state == QueueState::Sent)
+                && !self.resumes.get(&i.id).is_some_and(|(_, durable)| *durable)
         })
     }
     fn recall_queued(&mut self) {
@@ -3291,7 +3693,11 @@ impl App {
         let attachments = std::mem::take(&mut self.attachments);
         match self.turn {
             TurnState::Running { .. } | TurnState::Starting(_) | TurnState::External(_) => {
-                let kind = if queue { QueueKind::FollowUp } else { QueueKind::Steer };
+                let kind = if queue {
+                    QueueKind::FollowUp
+                } else {
+                    QueueKind::Steer
+                };
                 let id = self.enqueue(kind, text);
                 self.attachments_by_id.insert(id, attachments);
                 if queue {
@@ -3300,7 +3706,9 @@ impl App {
                     self.flush_pending_steers();
                 }
             }
-            TurnState::Idle if self.agent.is_none() || self.pending_switch.is_some() || self.starting => {
+            TurnState::Idle
+                if self.agent.is_none() || self.pending_switch.is_some() || self.starting =>
+            {
                 let id = self.enqueue(QueueKind::FollowUp, text);
                 self.attachments_by_id.insert(id, attachments);
             }
@@ -3319,7 +3727,9 @@ impl App {
     pub(crate) fn deliver_to_main(&mut self, text: String) {
         let _span = self.action_span("deliver_to_main");
         match self.turn {
-            TurnState::Idle if self.agent.is_none() || self.pending_switch.is_some() || self.starting => {
+            TurnState::Idle
+                if self.agent.is_none() || self.pending_switch.is_some() || self.starting =>
+            {
                 self.enqueue(QueueKind::FollowUp, text);
             }
             TurnState::Idle => self.start_turn(text),
@@ -3334,14 +3744,19 @@ impl App {
         match crate::host::follows_harness(&self.host.config.clients, route, &model, &family) {
             true => Some(crate::host::on_harness(&model, &family)),
             false if family.as_str() == nanocode::freehand::FAMILY => {
-                self.notice(NoticeLevel::Error, crate::host::harness_mismatch(route, &model, &family));
+                self.notice(
+                    NoticeLevel::Error,
+                    crate::host::harness_mismatch(route, &model, &family),
+                );
                 None
             }
             false => Some(model),
         }
     }
     pub(crate) fn command(&mut self, command: &str) {
-        let (name, argument) = command.split_once(' ').map_or((command, ""), |(n, rest)| (n, rest.trim()));
+        let (name, argument) = command
+            .split_once(' ')
+            .map_or((command, ""), |(n, rest)| (n, rest.trim()));
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.command", command.name = name, session.id = self.agent.as_ref().map(|a| a.session_id())).entered();
         let name = match name {
             "m" | "models" => "model",
@@ -3349,7 +3764,9 @@ impl App {
         };
         match name {
             "model" if self.session_started => {
-                self.flash("the model is fixed for this thread; use /new before choosing another model");
+                self.flash(
+                    "the model is fixed for this thread; use /new before choosing another model",
+                );
             }
             "model" if argument.is_empty() => self.open_models(),
             "model" if argument == crate::tempo::Tempo::PREFIX => self.browse_tempo(),
@@ -3358,7 +3775,8 @@ impl App {
             }
             "harness" if argument.is_empty() => {
                 let picker = models::harness_picker(&self.model.family(), |family| {
-                    self.harness_model(family).map_or_else(|e| e, |(route, model)| route.label(&model))
+                    self.harness_model(family)
+                        .map_or_else(|e| e, |(route, model)| route.label(&model))
                 });
                 self.overlay = Some(Overlay::Picker(PickerPurpose::Harness, picker));
             }
@@ -3386,7 +3804,10 @@ impl App {
                             return;
                         };
                         let picker = models::thinking_picker(&model, route, self.thinking);
-                        self.overlay = Some(Overlay::Picker(PickerPurpose::Thinking(model, route), picker));
+                        self.overlay = Some(Overlay::Picker(
+                            PickerPurpose::Thinking(model, route),
+                            picker,
+                        ));
                     }
                     Err(e) => self.notice(NoticeLevel::Error, e.to_string()),
                 }
@@ -3402,7 +3823,11 @@ impl App {
             "fast" if argument == "off" => self.switch_tier(ServiceTier::Standard),
             "ultrafast" => self.ultrafast(argument),
             "fast" | "tier" => {
-                let tiers: Vec<_> = self.model.capabilities(nanocode::ModelTransport::Native).service_tiers().collect();
+                let tiers: Vec<_> = self
+                    .model
+                    .capabilities(nanocode::ModelTransport::Native)
+                    .service_tiers()
+                    .collect();
                 let tier = if argument.is_empty() {
                     let cur = tiers.iter().position(|t| *t == self.tier).unwrap_or(0);
                     tiers[(cur + 1) % tiers.len()]
@@ -3491,16 +3916,30 @@ impl App {
         if runners.is_empty() && servers.is_empty() {
             return "local tools".into();
         }
-        let selected = self.agent.as_ref().and_then(
-            |a| match self.host.runtime.runner_pool().code_mode_executors().selection(a.session_id()) {
+        let selected = self.agent.as_ref().and_then(|a| {
+            match self
+                .host
+                .runtime
+                .runner_pool()
+                .code_mode_executors()
+                .selection(a.session_id())
+            {
                 ExecutorSelection::Executor(name) => Some(format!("exec on {name}")),
                 ExecutorSelection::Local => None,
-            },
-        );
+            }
+        });
         selected
             .into_iter()
-            .chain(runners.into_iter().map(|r| format!("{} {}", r.name, runner_status_label(&r.status))))
-            .chain(servers.iter().map(|s| format!("listening {}", s.endpoint())))
+            .chain(
+                runners
+                    .into_iter()
+                    .map(|r| format!("{} {}", r.name, runner_status_label(&r.status))),
+            )
+            .chain(
+                servers
+                    .iter()
+                    .map(|s| format!("listening {}", s.endpoint())),
+            )
             .collect::<Vec<_>>()
             .join(" · ")
     }
@@ -3514,7 +3953,10 @@ impl App {
                     .for_session(a.session_id(), &a.session().lineage.root_session_id, None)
                     .selection_snapshot(Some(a.session_id())),
             ),
-            None => ("New session exec target", executors.selection_snapshot(None)),
+            None => (
+                "New session exec target",
+                executors.selection_snapshot(None),
+            ),
         };
         let readiness = snapshot.readiness();
         let placement = match snapshot.target() {
@@ -3531,8 +3973,16 @@ impl App {
         if runners.is_empty() && servers.is_empty() {
             lines.push("no runners or listeners".to_owned());
         }
-        lines.extend(runners.iter().map(|r| runner_info(r, executors.get(&r.name).map(|h| h.runs_cells()))));
-        lines.extend(servers.iter().map(|s| format!("listening {}", s.endpoint())));
+        lines.extend(
+            runners
+                .iter()
+                .map(|r| runner_info(r, executors.get(&r.name).map(|h| h.runs_cells()))),
+        );
+        lines.extend(
+            servers
+                .iter()
+                .map(|s| format!("listening {}", s.endpoint())),
+        );
         lines.join("\n")
     }
     fn runner_command(&mut self, argument: &str) {
@@ -3541,18 +3991,31 @@ impl App {
             self.notice(NoticeLevel::Error, "unterminated quote in /hands command");
             return;
         };
-        let action = match crate::commands::RunnerCommand::try_parse_from(std::iter::once("/hands".to_owned()).chain(words)) {
+        let action = match crate::commands::RunnerCommand::try_parse_from(
+            std::iter::once("/hands".to_owned()).chain(words),
+        ) {
             Ok(cmd) => cmd.action.unwrap_or(crate::commands::RunnerAction::List),
             Err(e) => {
-                let level = if e.use_stderr() { NoticeLevel::Error } else { NoticeLevel::Info };
+                let level = if e.use_stderr() {
+                    NoticeLevel::Error
+                } else {
+                    NoticeLevel::Info
+                };
                 self.notice(level, e.to_string());
                 return;
             }
         };
         let runtime = self.host.runtime.clone();
         match action {
-            crate::commands::RunnerAction::List => self.notice(NoticeLevel::Info, self.runner_list()),
-            crate::commands::RunnerAction::Connect { url, token, name, replace } => {
+            crate::commands::RunnerAction::List => {
+                self.notice(NoticeLevel::Info, self.runner_list())
+            }
+            crate::commands::RunnerAction::Connect {
+                url,
+                token,
+                name,
+                replace,
+            } => {
                 let mut runner = Runner::connect(url);
                 if let Some(t) = token {
                     runner = runner.token(t);
@@ -3560,19 +4023,28 @@ impl App {
                 if let Some(n) = name {
                     runner = runner.name(n);
                 }
-                runner = if replace { runner.replace() } else { runner.alongside() };
+                runner = if replace {
+                    runner.replace()
+                } else {
+                    runner.alongside()
+                };
                 let session = self.session_id();
                 self.spawn_event(async move {
                     let (level, msg) = match runtime.connect_runner(runner).await {
                         Ok(h) => {
                             let info = h.info();
-                            if let Some(s) = session.filter(|_| info.protocol == RunnerProtocol::CodeMode && !replace) {
-                                runtime
-                                    .runner_pool()
-                                    .code_mode_executors()
-                                    .select(&s, Some(ExecutorSelection::Executor(info.name.as_str().into())));
+                            if let Some(s) = session
+                                .filter(|_| info.protocol == RunnerProtocol::CodeMode && !replace)
+                            {
+                                runtime.runner_pool().code_mode_executors().select(
+                                    &s,
+                                    Some(ExecutorSelection::Executor(info.name.as_str().into())),
+                                );
                             }
-                            (NoticeLevel::Info, format!("connected runner {}", runner_info(&info, None)))
+                            (
+                                NoticeLevel::Info,
+                                format!("connected runner {}", runner_info(&info, None)),
+                            )
                         }
                         Err(e) => (NoticeLevel::Error, format!("runner connection failed: {e}")),
                     };
@@ -3588,7 +4060,14 @@ impl App {
                 if let Some(t) = token {
                     config = config.token(t);
                 }
-                self.spawn_event(async move { AppEvent::RunnerListening(runtime.listen_for_runners(config).await.map_err(|e| e.to_string())) });
+                self.spawn_event(async move {
+                    AppEvent::RunnerListening(
+                        runtime
+                            .listen_for_runners(config)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
+                });
                 self.flash("opening runner listener…");
             }
             crate::commands::RunnerAction::Select { name } => {
@@ -3602,8 +4081,14 @@ impl App {
                     return;
                 }
                 let (sel, msg) = match name {
-                    None => (ExecutorSelection::Local, "exec cells run on this machine".to_owned()),
-                    Some(n) => (ExecutorSelection::Executor(n.as_str().into()), format!("exec cells run on {n}")),
+                    None => (
+                        ExecutorSelection::Local,
+                        "exec cells run on this machine".to_owned(),
+                    ),
+                    Some(n) => (
+                        ExecutorSelection::Executor(n.as_str().into()),
+                        format!("exec cells run on {n}"),
+                    ),
                 };
                 executors.select(&session, Some(sel));
                 self.notice(NoticeLevel::Info, msg);
@@ -3627,7 +4112,10 @@ impl App {
                             return;
                         }
                     }
-                    drop(tx.send(AppEvent::Notice(NoticeLevel::Info, "stopped runner listeners".into())));
+                    drop(tx.send(AppEvent::Notice(
+                        NoticeLevel::Info,
+                        "stopped runner listeners".into(),
+                    )));
                     drop(tx.send(AppEvent::SyncListeners));
                 });
             }
@@ -3655,7 +4143,10 @@ impl App {
                         ) | Overlay::Dial { .. }
                     ),
                     KeyCode::Char('p'),
-                ) | (Some(Overlay::Picker(PickerPurpose::Agents(_), _)), KeyCode::Char('x'))
+                ) | (
+                    Some(Overlay::Picker(PickerPurpose::Agents(_), _)),
+                    KeyCode::Char('x')
+                )
             );
         if toggled {
             self.overlay = None;
@@ -3671,7 +4162,9 @@ impl App {
                     KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1) => {
                         self.overlay = None;
                     }
-                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => *section = (*section + 1) % n,
+                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                        *section = (*section + 1) % n
+                    }
                     KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                         *section = (*section + n - 1) % n;
                     }
@@ -3706,7 +4199,12 @@ impl App {
             Overlay::Picker(_, picker) => picker.handle_key(key),
         };
         match action {
-            PickerAction::Cancelled if matches!(overlay, Overlay::Picker(PickerPurpose::LoadingTempo | PickerPurpose::Tempo(_), _)) => {
+            PickerAction::Cancelled
+                if matches!(
+                    overlay,
+                    Overlay::Picker(PickerPurpose::LoadingTempo | PickerPurpose::Tempo(_), _)
+                ) =>
+            {
                 self.open_models();
             }
             PickerAction::Cancelled => self.close_overlay(),
@@ -3727,7 +4225,11 @@ impl App {
         }
     }
     fn open_models(&mut self) {
-        let (picker, choices) = models::model_picker(&self.model, self.route, models::Menu::Main(&self.host.config));
+        let (picker, choices) = models::model_picker(
+            &self.model,
+            self.route,
+            models::Menu::Main(&self.host.config),
+        );
         self.overlay = Some(Overlay::Picker(PickerPurpose::Model(choices), picker));
     }
     fn browse_tempo(&mut self) {
@@ -3737,14 +4239,23 @@ impl App {
         };
         self.overlay = Some(Overlay::Picker(
             PickerPurpose::LoadingTempo,
-            Picker::new("Loading Tempo models…", vec![PickerItem::choice("Back to models")]),
+            Picker::new(
+                "Loading Tempo models…",
+                vec![PickerItem::choice("Back to models")],
+            ),
         ));
         self.spawn_event(async move {
             tempo.load().await;
             AppEvent::TempoLoaded
         });
     }
-    pub(crate) fn open_dial(&mut self, model: ModelSelection, route: Route, thinking: Thinking, then_tier: bool) {
+    pub(crate) fn open_dial(
+        &mut self,
+        model: ModelSelection,
+        route: Route,
+        thinking: Thinking,
+        then_tier: bool,
+    ) {
         let _span = self.action_span("open_dial");
         match models::thinking_dial(&model, route, thinking, &self.theme) {
             Some((dial, levels)) => {
@@ -3756,17 +4267,24 @@ impl App {
                     dial,
                 });
             }
-            None => self.notice(NoticeLevel::Error, format!("{model} reports no thinking levels")),
+            None => self.notice(
+                NoticeLevel::Error,
+                format!("{model} reports no thinking levels"),
+            ),
         }
     }
-    fn harness_model(&self, family: &nanocode::HarnessFamily) -> std::result::Result<(Route, ModelSelection), String> {
+    fn harness_model(
+        &self,
+        family: &nanocode::HarnessFamily,
+    ) -> std::result::Result<(Route, ModelSelection), String> {
         Ok(match self.route {
             _ if *family == self.model.family() => (self.route, self.model.clone()),
             Route::Tempo => (Route::Tempo, crate::host::on_harness(&self.model, family)),
             Route::Offline => (Route::Offline, crate::host::on_harness(&self.model, family)),
-            Route::Native | Route::Boundless | Route::OpenCodeGo | Route::OpenRouter => {
-                (Route::Native, self.host.config.clients.default_model(Some(family))?)
-            }
+            Route::Native | Route::Boundless | Route::OpenCodeGo | Route::OpenRouter => (
+                Route::Native,
+                self.host.config.clients.default_model(Some(family))?,
+            ),
         })
     }
     fn choose_harness(&mut self, family: &nanocode::HarnessFamily) {
@@ -3779,13 +4297,21 @@ impl App {
             Err(e) => return self.notice(NoticeLevel::Error, e),
         };
         let cap = model.capabilities(nanocode::ModelTransport::Native);
-        self.request_switch(model, cap.normalize_thinking(self.thinking), cap.normalize_service_tier(self.tier), route);
+        self.request_switch(
+            model,
+            cap.normalize_thinking(self.thinking),
+            cap.normalize_service_tier(self.tier),
+            route,
+        );
     }
     fn after_thinking(&mut self, model: ModelSelection, thinking: Thinking, route: Route) {
         let tiers = models::tier_options(&model);
         if tiers.len() > 1 {
             let picker = models::tier_picker(&model, &tiers, self.tier);
-            self.overlay = Some(Overlay::Picker(PickerPurpose::Tier(model, thinking, route), picker));
+            self.overlay = Some(Overlay::Picker(
+                PickerPurpose::Tier(model, thinking, route),
+                picker,
+            ));
         } else {
             self.request_switch(model, thinking, ServiceTier::Standard, route);
         }
@@ -3879,7 +4405,12 @@ pub async fn apply_tier(agent: &Agent, model: &ModelSelection, tier: ServiceTier
     Ok(())
 }
 #[inline(never)]
-pub async fn open_session(host: &Host, session_id: &str, thinking_override: Option<Thinking>, tier_override: Option<ServiceTier>) -> Result<Ready> {
+pub async fn open_session(
+    host: &Host,
+    session_id: &str,
+    thinking_override: Option<Thinking>,
+    tier_override: Option<ServiceTier>,
+) -> Result<Ready> {
     Box::pin(async move {
         let store = host.config.store.as_ref().ok_or("resume requires durability; remove --ephemeral")?;
         let mut stored = nanocode_trace::Instrument::instrument(
@@ -3943,7 +4474,11 @@ pub async fn open_session(host: &Host, session_id: &str, thinking_override: Opti
     })
     .await
 }
-fn report_owner_moved(tx: &UnboundedSender<AppEvent>, generation: u64, error: &nanocode::NanocodeError) {
+fn report_owner_moved(
+    tx: &UnboundedSender<AppEvent>,
+    generation: u64,
+    error: &nanocode::NanocodeError,
+) {
     if owner_moved(error) {
         drop(tx.send(AppEvent::OwnerMoved { generation }));
     }
@@ -3952,10 +4487,14 @@ fn owner_moved(error: &nanocode::NanocodeError) -> bool {
     use nanocode::durability::{Error, StoreError};
     match error {
         nanocode::NanocodeError::ExecutionPolicy { source, .. } => {
-            source
-                .downcast_ref::<Error>()
-                .is_some_and(|e| matches!(e, Error::ModelOwnerFenced | Error::Store(StoreError::Fenced)))
-                || source.downcast_ref::<nanocode::NanocodeError>().is_some_and(owner_moved)
+            source.downcast_ref::<Error>().is_some_and(|e| {
+                matches!(
+                    e,
+                    Error::ModelOwnerFenced | Error::Store(StoreError::Fenced)
+                )
+            }) || source
+                .downcast_ref::<nanocode::NanocodeError>()
+                .is_some_and(owner_moved)
         }
         nanocode::NanocodeError::Shutdown(inner) => owner_moved(inner),
         _ => false,
@@ -3971,13 +4510,17 @@ fn operation_active(error: &nanocode::NanocodeError) -> bool {
             )
     )
 }
-fn pending_turns(turns: &[nanocode::durability::StoredTurn], in_progress: Option<&str>) -> Result<Vec<PendingTurn>> {
+fn pending_turns(
+    turns: &[nanocode::durability::StoredTurn],
+    in_progress: Option<&str>,
+) -> Result<Vec<PendingTurn>> {
     turns
         .iter()
         .filter(|t| t.status == nanocode::durability::TurnStatus::Pending)
         .map(|turn| {
             let input = turn.input.get("prompt").unwrap_or(&turn.input).clone();
-            let prompt = serde_json::from_value::<Prompt>(input).map_err(|e| format!("pending turn {} has an unreadable prompt: {e}", turn.id))?;
+            let prompt = serde_json::from_value::<Prompt>(input)
+                .map_err(|e| format!("pending turn {} has an unreadable prompt: {e}", turn.id))?;
             Ok::<_, crate::host::Error>(PendingTurn {
                 id: turn.id.clone(),
                 text: turn.preview.clone().unwrap_or_default(),

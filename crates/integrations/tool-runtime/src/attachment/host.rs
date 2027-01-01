@@ -1,6 +1,7 @@
 use super::{
-    AttachmentCallOutcome, AttachmentError, AttachmentTarget, TextFrames, build_ws_request, catalog_err, catalog_wait_error, dial_upgrade_error,
-    driver, extract_bearer_auth, now_ms, protocol::JSON_SAFE_INTEGER_MAX, reconnect_delay, transport_err, valid_safe_identifier,
+    AttachmentCallOutcome, AttachmentError, AttachmentTarget, TextFrames, build_ws_request,
+    catalog_err, catalog_wait_error, dial_upgrade_error, driver, extract_bearer_auth, now_ms,
+    protocol::JSON_SAFE_INTEGER_MAX, reconnect_delay, transport_err, valid_safe_identifier,
 };
 use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
@@ -8,7 +9,9 @@ use crate::{
 };
 use nanocode_executor::{TcpListener, TcpStream, ToSocketAddrs};
 use nanocode_http::types::StatusCode;
-use nanocode_sync::{Atom, Sink, SinkExt, Slot, Stream, StreamExt, future::BoxFuture, mpsc, oneshot, watch};
+use nanocode_sync::{
+    Atom, Sink, SinkExt, Slot, Stream, StreamExt, future::BoxFuture, mpsc, oneshot, watch,
+};
 use nanocode_websocket::{
     CloseCode, CloseFrame,
     server::{ErrorResponse, Request, Response},
@@ -142,7 +145,9 @@ impl RemoteRunner {
     pub fn new(namespace: impl Into<String>) -> Result<Self, AttachmentError> {
         let ns = namespace.into();
         let valid = ns.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            && ns.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && ns
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             && !ns.contains(NAMESPACE_SEPARATOR)
             && !ns.ends_with('_');
         if !valid {
@@ -194,9 +199,15 @@ impl RemoteRunner {
         });
         for (_, p) in pending {
             let (status, message) = if p.sent {
-                ("ambiguous", "runner was disconnected before returning a receipt")
+                (
+                    "ambiguous",
+                    "runner was disconnected before returning a receipt",
+                )
             } else {
-                ("unavailable", "runner was disconnected before the call was dispatched")
+                (
+                    "unavailable",
+                    "runner was disconnected before the call was dispatched",
+                )
             };
             p.resolve(json!({"status": status, "message": message}), None);
         }
@@ -255,13 +266,24 @@ impl RemoteRunner {
         };
         self.serve_catalog(first, transport).await
     }
-    pub(crate) async fn serve_catalog<T, E>(&self, first: String, mut transport: T) -> Result<(), AttachmentError>
+    pub(crate) async fn serve_catalog<T, E>(
+        &self,
+        first: String,
+        mut transport: T,
+    ) -> Result<(), AttachmentError>
     where
         T: Stream<Item = Result<String, E>> + Sink<String, Error = E> + Unpin,
         E: fmt::Display,
     {
-        let RunnerFrame::Catalog { runtime_id, tools, machines } = parse_frame(&first)? else {
-            return Err(AttachmentError::Fenced("runner must publish its catalog first".into()));
+        let RunnerFrame::Catalog {
+            runtime_id,
+            tools,
+            machines,
+        } = parse_frame(&first)?
+        else {
+            return Err(AttachmentError::Fenced(
+                "runner must publish its catalog first".into(),
+            ));
         };
         if !valid_safe_identifier(&runtime_id, PROTOCOL_IDENTIFIER_LIMIT) {
             return Err(catalog_err("invalid runner runtime identity"));
@@ -270,15 +292,20 @@ impl RemoteRunner {
             [] => None,
             [m] if m.workspace.is_absolute() => Some(m.workspace.clone()),
             _ => {
-                return Err(catalog_err("runner must advertise one absolute workspace for automatic routing"));
+                return Err(catalog_err(
+                    "runner must advertise one absolute workspace for automatic routing",
+                ));
             }
         };
-        let (generation, mut outbound, backlog) = self.inner.attach(&runtime_id, tools, workspace)?;
+        let (generation, mut outbound, backlog) =
+            self.inner.attach(&runtime_id, tools, workspace)?;
         let _lease = ConnectionLease {
             inner: Arc::clone(&self.inner),
             generation,
         };
-        let res = self.connection(&mut transport, generation, &mut outbound, backlog).await;
+        let res = self
+            .connection(&mut transport, generation, &mut outbound, backlog)
+            .await;
         self.inner.detach(generation);
         res
     }
@@ -361,55 +388,71 @@ impl RemoteRunner {
     ) -> Result<RunnerConnection, AttachmentError> {
         let req = build_ws_request(target.endpoint().as_str(), target.bearer(), false)?;
         let runner = self.clone();
-        Ok(RunnerConnection(nanocode_platform::spawn_task(async move {
-            let mut backoff = driver::INITIAL_TRANSPORT_BACKOFF;
-            loop {
-                let connected = match initial.take() {
-                    Some((socket, first)) => Ok((socket, Some(first))),
-                    None => nanocode_platform::timeout(driver::HANDSHAKE_TIMEOUT, async {
-                        let connector = driver::tls_connector(&req).await?;
-                        nanocode_websocket::connect_async_tls_with_config(req.clone(), None, false, connector).await
-                    })
-                    .await
-                    .map_err(|e| nanocode_websocket::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, e)))
-                    .and_then(|r| r)
-                    .map(|(s, _)| (s, None)),
-                };
-                let failure = match connected {
-                    Ok((socket, first)) => {
-                        let mut frames = TextFrames(socket);
-                        let served = match first {
-                            Some(first) => runner.serve_catalog(first, &mut frames).await,
-                            None => {
-                                nanocode_trace::debug!(target: T, runner = runner.namespace(), "waiting for runner catalog after WebSocket upgrade");
-                                runner.serve(&mut frames).await
+        Ok(RunnerConnection(nanocode_platform::spawn_task(
+            async move {
+                let mut backoff = driver::INITIAL_TRANSPORT_BACKOFF;
+                loop {
+                    let connected = match initial.take() {
+                        Some((socket, first)) => Ok((socket, Some(first))),
+                        None => nanocode_platform::timeout(driver::HANDSHAKE_TIMEOUT, async {
+                            let connector = driver::tls_connector(&req).await?;
+                            nanocode_websocket::connect_async_tls_with_config(
+                                req.clone(),
+                                None,
+                                false,
+                                connector,
+                            )
+                            .await
+                        })
+                        .await
+                        .map_err(|e| {
+                            nanocode_websocket::Error::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                e,
+                            ))
+                        })
+                        .and_then(|r| r)
+                        .map(|(s, _)| (s, None)),
+                    };
+                    let failure = match connected {
+                        Ok((socket, first)) => {
+                            let mut frames = TextFrames(socket);
+                            let served = match first {
+                                Some(first) => runner.serve_catalog(first, &mut frames).await,
+                                None => {
+                                    nanocode_trace::debug!(target: T, runner = runner.namespace(), "waiting for runner catalog after WebSocket upgrade");
+                                    runner.serve(&mut frames).await
+                                }
+                            };
+                            if let Err(
+                                e @ (AttachmentError::Catalog(_) | AttachmentError::Fenced(_)),
+                            ) = served
+                            {
+                                runner.inner.failure.send_replace(Some(e));
+                                return;
                             }
-                        };
-                        if let Err(e @ (AttachmentError::Catalog(_) | AttachmentError::Fenced(_))) = served {
-                            runner.inner.failure.send_replace(Some(e));
-                            return;
+                            served.err()
                         }
-                        served.err()
-                    }
-                    Err(cause) => {
-                        let failure = dial_upgrade_error(cause);
-                        if matches!(failure, AttachmentError::Authentication(_)) {
-                            runner.inner.failure.send_replace(Some(failure));
-                            return;
+                        Err(cause) => {
+                            let failure = dial_upgrade_error(cause);
+                            if matches!(failure, AttachmentError::Authentication(_)) {
+                                runner.inner.failure.send_replace(Some(failure));
+                                return;
+                            }
+                            Some(failure)
                         }
-                        Some(failure)
+                    };
+                    let delay = reconnect_delay(&mut backoff);
+                    let delay_ms = delay.as_millis();
+                    if let Some(error) = failure {
+                        nanocode_trace::warn!(target: T, runner = runner.namespace(), %error, reconnect_delay_ms = delay_ms, "runner connection failed");
+                    } else {
+                        nanocode_trace::debug!(target: T, runner = runner.namespace(), reconnect_delay_ms = delay_ms, "runner connection closed");
                     }
-                };
-                let delay = reconnect_delay(&mut backoff);
-                let delay_ms = delay.as_millis();
-                if let Some(error) = failure {
-                    nanocode_trace::warn!(target: T, runner = runner.namespace(), %error, reconnect_delay_ms = delay_ms, "runner connection failed");
-                } else {
-                    nanocode_trace::debug!(target: T, runner = runner.namespace(), reconnect_delay_ms = delay_ms, "runner connection closed");
+                    nanocode_platform::sleep(delay).await;
                 }
-                nanocode_platform::sleep(delay).await;
-            }
-        })))
+            },
+        )))
     }
 }
 impl Inner {
@@ -429,7 +472,9 @@ impl Inner {
                 return Err(catalog_err("runner already has a live connection"));
             }
             if s.catalog.is_some() && s.workspace != workspace {
-                return Err(catalog_err("runner workspace differs from its pinned catalog"));
+                return Err(catalog_err(
+                    "runner workspace differs from its pinned catalog",
+                ));
             }
             if s.catalog.as_ref().is_some_and(|p| **p != *tools) {
                 return Err(catalog_err(format!(
@@ -438,15 +483,26 @@ impl Inner {
                 )));
             }
             let mut lost = Vec::new();
-            if s.runtime_id.as_deref().is_some_and(|prev| prev != runtime_id) {
-                let ids: Vec<_> = s.pending.iter().filter(|(_, p)| p.sent).map(|(k, _)| k.clone()).collect();
+            if s.runtime_id
+                .as_deref()
+                .is_some_and(|prev| prev != runtime_id)
+            {
+                let ids: Vec<_> = s
+                    .pending
+                    .iter()
+                    .filter(|(_, p)| p.sent)
+                    .map(|(k, _)| k.clone())
+                    .collect();
                 lost.extend(ids.into_iter().filter_map(|k| s.pending.remove(&k)));
             }
             s.runtime_id = Some(runtime_id.into());
             s.generation += 1;
             let generation = s.generation;
             let (outbound, rx) = mpsc::unbounded_channel();
-            s.connection = Some(Connection { generation, outbound });
+            s.connection = Some(Connection {
+                generation,
+                outbound,
+            });
             let mut backlog = std::mem::take(&mut s.deferred_frames);
             let mut recover = Vec::new();
             for (id, p) in &mut s.pending {
@@ -502,8 +558,13 @@ impl Inner {
     }
     fn take_frame(&self, generation: u64, call_id: &str, only_unsent: bool) -> Option<String> {
         self.state.try_update(|s| {
-            s.connection.as_ref().filter(|c| c.generation == generation)?;
-            let p = s.pending.get_mut(call_id).filter(|p| !only_unsent || !p.sent)?;
+            s.connection
+                .as_ref()
+                .filter(|c| c.generation == generation)?;
+            let p = s
+                .pending
+                .get_mut(call_id)
+                .filter(|p| !only_unsent || !p.sent)?;
             p.sent = true;
             Some(p.frame.to_string())
         })
@@ -535,26 +596,44 @@ impl Inner {
         let frame = json!({"type": "cancel", "call_id": call_id}).to_string();
         self.send_or_defer(frame, |s| s.pending.remove(call_id).is_some_and(|p| p.sent));
     }
-    async fn call(self: &Arc<Self>, spec: &RemoteSpec, input: Value, context: ToolContext<'_>) -> Result<(Value, Option<Box<str>>), AttachmentError> {
+    async fn call(
+        self: &Arc<Self>,
+        spec: &RemoteSpec,
+        input: Value,
+        context: ToolContext<'_>,
+    ) -> Result<(Value, Option<Box<str>>), AttachmentError> {
         let session_id = context.session_id();
         if !valid_safe_identifier(session_id, PROTOCOL_IDENTIFIER_LIMIT) {
-            return Err(transport_err(format!("session id `{session_id}` is not a valid attachment identifier")));
+            return Err(transport_err(format!(
+                "session id `{session_id}` is not a valid attachment identifier"
+            )));
         }
-        if context.turn_id().is_some_and(|t| t.is_empty() || t.len() > TURN_ID_LIMIT) {
-            return Err(transport_err("turn id is not a valid attachment turn identifier"));
+        if context
+            .turn_id()
+            .is_some_and(|t| t.is_empty() || t.len() > TURN_ID_LIMIT)
+        {
+            return Err(transport_err(
+                "turn id is not a valid attachment turn identifier",
+            ));
         }
-        let token_budget = if context.output_token_budget() == crate::contract::DEFAULT_TOOL_OUTPUT_TOKENS {
-            JSON_SAFE_INTEGER_MAX
-        } else {
-            let b = u64::try_from(context.output_token_budget()).map_err(transport_err)?;
-            if b > JSON_SAFE_INTEGER_MAX {
-                return Err(transport_err("output token budget exceeds the protocol integer range"));
-            }
-            b
-        };
+        let token_budget =
+            if context.output_token_budget() == crate::contract::DEFAULT_TOOL_OUTPUT_TOKENS {
+                JSON_SAFE_INTEGER_MAX
+            } else {
+                let b = u64::try_from(context.output_token_budget()).map_err(transport_err)?;
+                if b > JSON_SAFE_INTEGER_MAX {
+                    return Err(transport_err(
+                        "output token budget exceeds the protocol integer range",
+                    ));
+                }
+                b
+            };
         let call_id: Box<str> = nanocode_platform::uuid_v4().to_string().into();
         let now = now_ms();
-        let timeout_ms = self.state.read(|s| s.call_timeout_ms).map_or(spec.timeout_ms, |p| p.min(spec.timeout_ms));
+        let timeout_ms = self
+            .state
+            .read(|s| s.call_timeout_ms)
+            .map_or(spec.timeout_ms, |p| p.min(spec.timeout_ms));
         let deadline_at = if timeout_ms == JSON_SAFE_INTEGER_MAX {
             JSON_SAFE_INTEGER_MAX
         } else {
@@ -590,8 +669,12 @@ impl Inner {
             inner: Arc::clone(self),
             call_id,
         };
-        let waited = nanocode_platform::timeout(Duration::from_millis(deadline_at.saturating_sub(now)), rx).await;
-        let dispatched = self.state.read(|s| s.pending.get(&guard.call_id).is_some_and(|p| p.sent));
+        let waited =
+            nanocode_platform::timeout(Duration::from_millis(deadline_at.saturating_sub(now)), rx)
+                .await;
+        let dispatched = self
+            .state
+            .read(|s| s.pending.get(&guard.call_id).is_some_and(|p| p.sent));
         let call_id = guard.call_id.clone();
         drop(guard);
         let timeout_err = |ambiguous| AttachmentError::Timeout {
@@ -609,7 +692,9 @@ impl Inner {
                     outcome.0.get("message").and_then(Value::as_str),
                     Some("tool deadline elapsed" | "tool deadline elapsed before execution")
                 ) {
-                    return Err(timeout_err(outcome.0.get("status").and_then(Value::as_str) == Some("ambiguous")));
+                    return Err(timeout_err(
+                        outcome.0.get("status").and_then(Value::as_str) == Some("ambiguous"),
+                    ));
                 }
                 Ok(outcome)
             }
@@ -617,13 +702,20 @@ impl Inner {
             Err(_) => Err(timeout_err(dispatched)),
         }
     }
-    fn turn_ended(&self, session_id: &str, turn_id: &str, hook: &str) -> Result<(), AttachmentError> {
+    fn turn_ended(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        hook: &str,
+    ) -> Result<(), AttachmentError> {
         if !valid_safe_identifier(session_id, PROTOCOL_IDENTIFIER_LIMIT)
             || turn_id.is_empty()
             || turn_id.len() > TURN_ID_LIMIT
             || !matches!(hook, "Stop" | "Interrupt" | "SubagentStop")
         {
-            return Err(transport_err("turn end is not expressible in the attachment protocol"));
+            return Err(transport_err(
+                "turn end is not expressible in the attachment protocol",
+            ));
         }
         let key: [Box<str>; 3] = [session_id.into(), turn_id.into(), hook.into()];
         let frame = json!({"type": "turn_ended", "session_id": session_id, "turn_id": turn_id, "hook_event_name": hook}).to_string();
@@ -654,7 +746,9 @@ pub struct RemoteTools {
 }
 impl fmt::Debug for RemoteTools {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.tools.iter().map(RemoteTool::name)).finish()
+        f.debug_list()
+            .entries(self.tools.iter().map(RemoteTool::name))
+            .finish()
     }
 }
 impl RemoteTools {
@@ -699,7 +793,9 @@ impl RemoteTool {
     }
     pub(crate) fn native_definition(&self) -> ToolDefinition {
         let mut def = self.spec.definition.clone();
-        if let ToolDefinition::Function { name, .. } | ToolDefinition::Custom { name, .. } = &mut def {
+        if let ToolDefinition::Function { name, .. } | ToolDefinition::Custom { name, .. } =
+            &mut def
+        {
             *name = self.spec.remote_name.clone();
         }
         def
@@ -719,7 +815,11 @@ impl RemoteTool {
     pub fn namespace(&self) -> &str {
         &self.runner.namespace
     }
-    pub(crate) async fn execute_with_runtime(&self, input: ToolInput, context: ToolContext<'_>) -> Result<(ToolOutput, Option<Box<str>>), ToolError> {
+    pub(crate) async fn execute_with_runtime(
+        &self,
+        input: ToolInput,
+        context: ToolContext<'_>,
+    ) -> Result<(ToolOutput, Option<Box<str>>), ToolError> {
         let input = match input {
             ToolInput::Function(_) | ToolInput::SharedFunction(_) => {
                 let v: Value = serde_json::from_str(input.function_str()?)?;
@@ -731,13 +831,28 @@ impl RemoteTool {
             ToolInput::Freeform(s) => Value::String(s),
         };
         let (outcome, runtime_id) = self.runner.call(&self.spec, input, context).await?;
-        let Outcome { status, output, message } = serde_json::from_str(&outcome.to_string())?;
+        let Outcome {
+            status,
+            output,
+            message,
+        } = serde_json::from_str(&outcome.to_string())?;
         let (ns, rname) = (&self.runner.namespace, self.remote_name());
         match (status, output) {
-            (OutcomeStatus::Completed, Some(out)) => Ok(ToolOutput::from_wire(serde_json::from_str::<ToolOutputWire>(out.get())?)?),
-            (OutcomeStatus::Completed, None) => Err(format!("runner `{ns}` completed `{rname}` without an output").into()),
-            (OutcomeStatus::Unavailable, _) => Err(format!("runner `{ns}` could not run `{rname}`: {message}").into()),
-            (OutcomeStatus::Ambiguous, _) => Err(format!("runner `{ns}` call to `{rname}` has an unknown outcome: {message}").into()),
+            (OutcomeStatus::Completed, Some(out)) => {
+                Ok(ToolOutput::from_wire(serde_json::from_str::<
+                    ToolOutputWire,
+                >(out.get())?)?)
+            }
+            (OutcomeStatus::Completed, None) => {
+                Err(format!("runner `{ns}` completed `{rname}` without an output").into())
+            }
+            (OutcomeStatus::Unavailable, _) => {
+                Err(format!("runner `{ns}` could not run `{rname}`: {message}").into())
+            }
+            (OutcomeStatus::Ambiguous, _) => Err(format!(
+                "runner `{ns}` call to `{rname}` has an unknown outcome: {message}"
+            )
+            .into()),
         }
         .map(|out| (out, runtime_id))
     }
@@ -749,7 +864,12 @@ impl Tool for RemoteTool {
     fn supports_parallel_tool_calls(&self) -> bool {
         self.spec.parallel_safe
     }
-    fn end_turn<'a, 'b, 'c, 'd, 'r>(&'a self, s: &'b str, t: &'c str, h: &'d str) -> BoxFuture<'r, Result<(), ToolError>>
+    fn end_turn<'a, 'b, 'c, 'd, 'r>(
+        &'a self,
+        s: &'b str,
+        t: &'c str,
+        h: &'d str,
+    ) -> BoxFuture<'r, Result<(), ToolError>>
     where
         'a: 'r,
         'b: 'r,
@@ -759,13 +879,21 @@ impl Tool for RemoteTool {
     {
         Box::pin(async move { Ok(self.runner.turn_ended(s, t, h)?) })
     }
-    fn execute<'a, 'b, 'r>(&'a self, input: ToolInput, context: ToolContext<'b>) -> BoxFuture<'r, ToolResult>
+    fn execute<'a, 'b, 'r>(
+        &'a self,
+        input: ToolInput,
+        context: ToolContext<'b>,
+    ) -> BoxFuture<'r, ToolResult>
     where
         'a: 'r,
         'b: 'r,
         Self: 'r,
     {
-        Box::pin(async move { self.execute_with_runtime(input, context).await.map(|(o, _)| o) })
+        Box::pin(async move {
+            self.execute_with_runtime(input, context)
+                .await
+                .map(|(o, _)| o)
+        })
     }
 }
 type Runners = Arc<Atom<HashMap<Box<str>, RemoteRunner>>>;
@@ -776,7 +904,9 @@ pub struct RunnerHost {
 }
 impl fmt::Debug for RunnerHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RunnerHost").field("endpoint", &self.endpoint).finish_non_exhaustive()
+        f.debug_struct("RunnerHost")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
     }
 }
 impl Drop for RunnerHost {
@@ -800,15 +930,27 @@ impl RunnerHost {
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
-    pub fn runner(&self, namespace: impl Into<String>, bearer: impl Into<String>) -> Result<RemoteRunner, AttachmentError> {
+    pub fn runner(
+        &self,
+        namespace: impl Into<String>,
+        bearer: impl Into<String>,
+    ) -> Result<RemoteRunner, AttachmentError> {
         let runner = RemoteRunner::new(namespace)?;
         let bearer = bearer.into();
         if bearer.trim().is_empty() {
-            return Err(AttachmentError::Authentication("bearer credential must not be empty".into()));
+            return Err(AttachmentError::Authentication(
+                "bearer credential must not be empty".into(),
+            ));
         }
         self.runners.modify(|runners| {
-            if runners.values().any(|r| r.namespace() == runner.namespace()) {
-                return Err(catalog_err(format!("runner namespace `{}` is already registered", runner.namespace())));
+            if runners
+                .values()
+                .any(|r| r.namespace() == runner.namespace())
+            {
+                return Err(catalog_err(format!(
+                    "runner namespace `{}` is already registered",
+                    runner.namespace()
+                )));
             }
             if runners.contains_key(bearer.as_str()) {
                 return Err(AttachmentError::Authentication(
@@ -841,7 +983,9 @@ async fn serve_socket(stream: TcpStream, runners: Runners) {
     }
     let mut runner = None;
     let auth = |req: &Request, res: Response| {
-        let found = extract_bearer_auth(req.headers()).0.and_then(|b| runners.read(|r| r.get(b).cloned()));
+        let found = extract_bearer_auth(req.headers())
+            .0
+            .and_then(|b| runners.read(|r| r.get(b).cloned()));
         if let Some(found) = found {
             runner = Some(found);
             Ok(res)
@@ -851,10 +995,13 @@ async fn serve_socket(stream: TcpStream, runners: Runners) {
             Err(rej)
         }
     };
-    let socket = match nanocode_platform::timeout(driver::HANDSHAKE_TIMEOUT, nanocode_websocket::accept_hdr_async(stream, auth))
-        .await
-        .map_err(transport_err)
-        .and_then(|r| r.map_err(transport_err))
+    let socket = match nanocode_platform::timeout(
+        driver::HANDSHAKE_TIMEOUT,
+        nanocode_websocket::accept_hdr_async(stream, auth),
+    )
+    .await
+    .map_err(transport_err)
+    .and_then(|r| r.map_err(transport_err))
     {
         Ok(s) => s,
         Err(error) => {
@@ -871,7 +1018,10 @@ async fn serve_socket(stream: TcpStream, runners: Runners) {
             let msg = error.to_string();
             let reason = &msg[..msg.floor_char_boundary(WEBSOCKET_CLOSE_REASON_LIMIT)];
             Some(CloseFrame {
-                code: if matches!(error, AttachmentError::Catalog(_) | AttachmentError::Fenced(_)) {
+                code: if matches!(
+                    error,
+                    AttachmentError::Catalog(_) | AttachmentError::Fenced(_)
+                ) {
                     CloseCode::Policy
                 } else {
                     CloseCode::Error
@@ -882,10 +1032,17 @@ async fn serve_socket(stream: TcpStream, runners: Runners) {
     };
     let _ = frames.0.close(close).await;
 }
-fn parse_catalog(namespace: &str, tools: &Value) -> Result<Arc<[Arc<RemoteSpec>]>, AttachmentError> {
+fn parse_catalog(
+    namespace: &str,
+    tools: &Value,
+) -> Result<Arc<[Arc<RemoteSpec>]>, AttachmentError> {
     let entries: Vec<CatalogEntry> = serde_json::from_value(tools.clone()).map_err(catalog_err)?;
-    crate::host::validate_public_tool_catalog_names(entries.iter().map(|e| e.definition.name())).map_err(catalog_err)?;
-    if entries.iter().any(|e| e.timeout_ms == 0 || e.timeout_ms > JSON_SAFE_INTEGER_MAX) {
+    crate::host::validate_public_tool_catalog_names(entries.iter().map(|e| e.definition.name()))
+        .map_err(catalog_err)?;
+    if entries
+        .iter()
+        .any(|e| e.timeout_ms == 0 || e.timeout_ms > JSON_SAFE_INTEGER_MAX)
+    {
         return Err(catalog_err("invalid tool timeout"));
     }
     entries
@@ -915,16 +1072,26 @@ fn parse_catalog(namespace: &str, tools: &Value) -> Result<Arc<[Arc<RemoteSpec>]
                     }
                     d
                 }
-                ToolDefinition::Custom { description, format, .. } => ToolDefinition::custom(name, description, format),
+                ToolDefinition::Custom {
+                    description,
+                    format,
+                    ..
+                } => ToolDefinition::custom(name, description, format),
                 d => {
-                    return Err(catalog_err(format!("attached tool `{}` has an unsupported definition", d.name())));
+                    return Err(catalog_err(format!(
+                        "attached tool `{}` has an unsupported definition",
+                        d.name()
+                    )));
                 }
             };
             let routing = entry
                 .routing
                 .map(|r| {
-                    nanocode_tool_host::WorkspaceToolRouting::from_wire(&r)
-                        .ok_or_else(|| catalog_err(format!("attached tool `{remote_name}` has unknown routing `{r}`")))
+                    nanocode_tool_host::WorkspaceToolRouting::from_wire(&r).ok_or_else(|| {
+                        catalog_err(format!(
+                            "attached tool `{remote_name}` has unknown routing `{r}`"
+                        ))
+                    })
                 })
                 .transpose()?;
             Ok(Arc::new(RemoteSpec {
@@ -938,9 +1105,13 @@ fn parse_catalog(namespace: &str, tools: &Value) -> Result<Arc<[Arc<RemoteSpec>]
         .collect()
 }
 fn parse_frame(text: &str) -> Result<RunnerFrame, AttachmentError> {
-    serde_json::from_str(text).map_err(|e| AttachmentError::Fenced(format!("invalid runner frame: {e}").into()))
+    serde_json::from_str(text)
+        .map_err(|e| AttachmentError::Fenced(format!("invalid runner frame: {e}").into()))
 }
-async fn send_text<T: Sink<String, Error = E> + Unpin, E: fmt::Display>(t: &mut T, frame: String) -> Result<(), AttachmentError> {
+async fn send_text<T: Sink<String, Error = E> + Unpin, E: fmt::Display>(
+    t: &mut T,
+    frame: String,
+) -> Result<(), AttachmentError> {
     t.send(frame).await.map_err(transport_err)
 }
 pub struct RunnerConnection(nanocode_executor::JoinHandle<()>);
@@ -949,7 +1120,8 @@ impl Drop for RunnerConnection {
         self.0.abort();
     }
 }
-pub(crate) type DialedSocket = nanocode_websocket::WebSocketStream<nanocode_websocket::MaybeTlsStream<TcpStream>>;
+pub(crate) type DialedSocket =
+    nanocode_websocket::WebSocketStream<nanocode_websocket::MaybeTlsStream<TcpStream>>;
 struct ConnectionLease {
     inner: Arc<Inner>,
     generation: u64,

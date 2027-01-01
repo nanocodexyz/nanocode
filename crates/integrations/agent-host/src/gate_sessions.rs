@@ -48,5 +48,8 @@ pub fn gate_sessions(gates: SharedGates, extract: Arc<dyn Extract>) -> (GateStat
         tools: Arc::new(Builtin(Effects::builtin())),
         workspace: None,
     }));
-    (GateStateStore::new(Arc::clone(&facts)), GateLogs { gates, facts })
+    (
+        GateStateStore::new(Arc::clone(&facts)),
+        GateLogs { gates, facts },
+    )
 }

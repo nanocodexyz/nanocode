@@ -20,12 +20,15 @@ pub trait HttpTransport: Send + Sync + 'static {
 
     fn send(&self, request: layer::Request) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
-            let body = String::from_utf8(Vec::from(request.body.collect().await?)).map_err(|e| HttpError::Transport {
-                detail: format!("the Messages request body is not UTF-8: {e}"),
-                retryable: false,
-                timeout: false,
-                unsent: true,
-            })?;
+            let body =
+                String::from_utf8(Vec::from(request.body.collect().await?)).map_err(|e| {
+                    HttpError::Transport {
+                        detail: format!("the Messages request body is not UTF-8: {e}"),
+                        retryable: false,
+                        timeout: false,
+                        unsent: true,
+                    }
+                })?;
             self.post(HttpRequest {
                 endpoint: request.url,
                 headers: request.headers,
@@ -102,7 +105,10 @@ impl From<serde_json::Error> for HttpError {
 impl HttpError {
     #[must_use]
     pub const fn is_unsent(&self) -> bool {
-        matches!(self, Self::Transport { unsent: true, .. } | Self::Interrupted { .. })
+        matches!(
+            self,
+            Self::Transport { unsent: true, .. } | Self::Interrupted { .. }
+        )
     }
 }
 impl From<layer::Error> for HttpError {
@@ -128,7 +134,10 @@ impl From<HttpError> for layer::Error {
                 retryable,
                 timeout,
                 unsent,
-            } => Self::new(detail).retryable(retryable).timeout(timeout).unsent(unsent),
+            } => Self::new(detail)
+                .retryable(retryable)
+                .timeout(timeout)
+                .unsent(unsent),
             HttpError::Interrupted { detail } => Self::new(detail).unsent(true).interrupted(true),
             HttpError::Json(e) => Self::new(e.to_string()),
         }
@@ -159,21 +168,28 @@ impl HttpResponse {
         }
     }
     pub(crate) fn idle(self, timeout: Duration) -> Self {
-        let body = nanocode_sync::stream::unfold(Some((self.body, IdleTimer::default())), move |state| async move {
-            let (mut body, mut timer) = state?;
-            match timer.within(timeout, body.next()).await {
-                Some(Some(chunk)) => Some((chunk, Some((body, timer)))),
-                Some(None) => None,
-                None => Some((Err(stalled(timeout)), None)),
-            }
-        });
+        let body = nanocode_sync::stream::unfold(
+            Some((self.body, IdleTimer::default())),
+            move |state| async move {
+                let (mut body, mut timer) = state?;
+                match timer.within(timeout, body.next()).await {
+                    Some(Some(chunk)) => Some((chunk, Some((body, timer)))),
+                    Some(None) => None,
+                    None => Some((Err(stalled(timeout)), None)),
+                }
+            },
+        );
         Self {
             body: Box::pin(body),
             ..self
         }
     }
     pub(crate) fn into_layer(self) -> layer::Response {
-        layer::Response::new(self.status, self.headers, Box::pin(self.body.map_err(layer::Error::from)))
+        layer::Response::new(
+            self.status,
+            self.headers,
+            Box::pin(self.body.map_err(layer::Error::from)),
+        )
     }
     pub(crate) fn take_events(&mut self) -> Option<Box<dyn EventHook>> {
         self.events.take()
@@ -204,7 +220,10 @@ impl HttpResponse {
 }
 pub(crate) fn stalled(timeout: Duration) -> HttpError {
     HttpError::Transport {
-        detail: format!("the Messages stream sent no data for {} s; the stream stalled", timeout.as_secs()),
+        detail: format!(
+            "the Messages stream sent no data for {} s; the stream stalled",
+            timeout.as_secs()
+        ),
         retryable: true,
         timeout: true,
         unsent: false,
@@ -216,7 +235,9 @@ struct IdleTimer(Option<nanocode_platform::Sleep>);
 impl IdleTimer {
     async fn within<T>(&mut self, timeout: Duration, read: impl Future<Output = T>) -> Option<T> {
         let deadline = nanocode_platform::now() + timeout;
-        let sleep = self.0.get_or_insert_with(|| nanocode_platform::Sleep::until(deadline));
+        let sleep = self
+            .0
+            .get_or_insert_with(|| nanocode_platform::Sleep::until(deadline));
         let mut read = std::pin::pin!(read);
         loop {
             nanocode_sync::select! {

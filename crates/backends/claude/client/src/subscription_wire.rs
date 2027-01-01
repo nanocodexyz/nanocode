@@ -21,7 +21,10 @@ const PLACEHOLDER: &[u8] = b"cch=00000";
 const MARKER: &[u8] = b"\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header:";
 
 fn is_legacy_user_id(value: &str) -> bool {
-    let Some((device, rest)) = value.strip_prefix("user_").and_then(|v| v.split_once("_account_")) else {
+    let Some((device, rest)) = value
+        .strip_prefix("user_")
+        .and_then(|v| v.split_once("_account_"))
+    else {
         return false;
     };
     let Some((account, session)) = rest.split_once("_session_") else {
@@ -32,7 +35,10 @@ fn is_legacy_user_id(value: &str) -> bool {
             && !s.bytes().any(|b| b.is_ascii_uppercase())
             && nanocode_platform::Uuid::parse_str(s).is_ok()
     };
-    device.len() == 64 && device.bytes().all(|b| b.is_ascii_hexdigit()) && lc_uuid(account) && lc_uuid(session)
+    device.len() == 64
+        && device.bytes().all(|b| b.is_ascii_hexdigit())
+        && lc_uuid(account)
+        && lc_uuid(session)
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -59,7 +65,9 @@ impl SubscriptionIdentity {
             .flatten()
             .any(|v| v.is_empty() || v.len() > 8192 || v.chars().any(char::is_control))
         {
-            return Err(ClaudeError::Protocol("invalid subscription wire identity".into()));
+            return Err(ClaudeError::Protocol(
+                "invalid subscription wire identity".into(),
+            ));
         }
         Ok(())
     }
@@ -74,7 +82,13 @@ impl SubscriptionIdentity {
         } else {
             "linux"
         };
-        match self.platform.as_deref().unwrap_or(default).to_lowercase().as_str() {
+        match self
+            .platform
+            .as_deref()
+            .unwrap_or(default)
+            .to_lowercase()
+            .as_str()
+        {
             "darwin" => "MacOS".into(),
             "windows" | "win32" => "Windows".into(),
             "linux" => "Linux".into(),
@@ -90,7 +104,13 @@ impl SubscriptionIdentity {
         } else {
             "x64"
         };
-        match self.arch.as_deref().unwrap_or(default).to_lowercase().as_str() {
+        match self
+            .arch
+            .as_deref()
+            .unwrap_or(default)
+            .to_lowercase()
+            .as_str()
+        {
             "amd64" | "x64" => "x64".into(),
             "arm64" | "aarch64" => "arm64".into(),
             "386" | "x86" | "ia32" => "x86".into(),
@@ -100,9 +120,11 @@ impl SubscriptionIdentity {
     pub fn metadata(&self, session: &str) -> Result<Value, ClaudeError> {
         if let Some(user) = &self.user_id {
             let json_id = user.starts_with('{')
-                && serde_json::from_str::<Value>(user)
-                    .ok()
-                    .is_some_and(|v| v.get("session_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()));
+                && serde_json::from_str::<Value>(user).ok().is_some_and(|v| {
+                    v.get("session_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+                });
             if json_id || is_legacy_user_id(user) {
                 return Ok(json!({ "user_id": user }));
             }
@@ -169,7 +191,9 @@ pub(crate) fn hex_digest(input: &[u8]) -> String {
 pub(crate) fn hex_sha256<'a>(input: impl IntoIterator<Item = impl AsRef<[u8]> + 'a>) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut engine = Sha256::new();
-    input.into_iter().for_each(|piece| engine.update(piece.as_ref()));
+    input
+        .into_iter()
+        .for_each(|piece| engine.update(piece.as_ref()));
     let digest = engine.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -193,7 +217,10 @@ fn is_identity(block: &Value) -> bool {
     matches!(block_text(block), Some(IDENTITY | LEGACY_IDENTITY))
 }
 fn fingerprint<M: WireMessage>(messages: &[M], version: &str) -> String {
-    let first = messages.iter().map(WireMessage::message).find(|m| m.role == Role::User);
+    let first = messages
+        .iter()
+        .map(WireMessage::message)
+        .find(|m| m.role == Role::User);
     let text = first
         .as_deref()
         .and_then(|m| {
@@ -205,7 +232,14 @@ fn fingerprint<M: WireMessage>(messages: &[M], version: &str) -> String {
         .unwrap_or("");
     let units: Vec<u16> = text.encode_utf16().collect();
     let selected = [4, 7, 20].map(|i| units.get(i).copied().unwrap_or(u16::from(b'0')));
-    hex_digest(format!("59cf53e54c78{}{version}", String::from_utf16_lossy(&selected)).as_bytes())[..3].into()
+    hex_digest(
+        format!(
+            "59cf53e54c78{}{version}",
+            String::from_utf16_lossy(&selected)
+        )
+        .as_bytes(),
+    )[..3]
+        .into()
 }
 pub(crate) fn added_breakpoints(system: Option<&Value>) -> usize {
     let blocks = match system {
@@ -227,7 +261,11 @@ pub fn prepare(request: &mut MessagesRequest, identity: &SubscriptionIdentity) {
     prepare_with(request, &messages, identity);
     request.messages = messages;
 }
-fn prepare_with<M: WireMessage>(request: &mut MessagesRequest, messages: &[M], identity: &SubscriptionIdentity) {
+fn prepare_with<M: WireMessage>(
+    request: &mut MessagesRequest,
+    messages: &[M],
+    identity: &SubscriptionIdentity,
+) {
     let mut existing = match request.system.take().map(Arc::unwrap_or_clone) {
         Some(Value::String(s)) => vec![json!({ "type": "text", "text": s })],
         Some(Value::Array(v)) => v,
@@ -251,10 +289,12 @@ fn prepare_with<M: WireMessage>(request: &mut MessagesRequest, messages: &[M], i
     );
     let control = request.cache_control.as_ref().map_or_else(
         || {
-            if existing
-                .iter()
-                .any(|v| v.get("cache_control").and_then(|c| c.get("ttl")).and_then(Value::as_str) == Some("1h"))
-            {
+            if existing.iter().any(|v| {
+                v.get("cache_control")
+                    .and_then(|c| c.get("ttl"))
+                    .and_then(Value::as_str)
+                    == Some("1h")
+            }) {
                 json!({ "type": "ephemeral", "ttl": "1h" })
             } else {
                 json!({ "type": "ephemeral" })
@@ -296,7 +336,11 @@ fn stringify_object(
     for key in ["type", "text"]
         .into_iter()
         .filter(|k| map.contains_key(*k))
-        .chain(map.keys().map(String::as_str).filter(|k| !matches!(*k, "type" | "text")))
+        .chain(
+            map.keys()
+                .map(String::as_str)
+                .filter(|k| !matches!(*k, "type" | "text")),
+        )
     {
         if !first {
             out.push(b',');
@@ -328,7 +372,10 @@ impl<'de: 'a, 'a> Deserialize<'de> for RawEntries<'a> {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a JSON object")
             }
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
                 let mut entries: Vec<(Cow<'a, str>, &'a RawValue)> = Vec::new();
                 while let Some((k, v)) = map.next_entry::<Cow<'de, str>, &'de RawValue>()? {
                     match entries.iter_mut().find(|(seen, _)| *seen == k) {
@@ -367,7 +414,11 @@ fn restringify(raw: &str, out: &mut Vec<u8>) -> Result<(), ClaudeError> {
             let sorted = sorted_maps();
             nanocode_sync::sort::sort_by(&mut entries, |l, r| {
                 let ord = entry_rank(&l.0).cmp(&entry_rank(&r.0));
-                if ord == Ordering::Equal && sorted { l.0.cmp(&r.0) } else { ord }
+                if ord == Ordering::Equal && sorted {
+                    l.0.cmp(&r.0)
+                } else {
+                    ord
+                }
             });
             out.push(b'{');
             for (i, (k, v)) in entries.iter().enumerate() {
@@ -388,7 +439,8 @@ fn restringify(raw: &str, out: &mut Vec<u8>) -> Result<(), ClaudeError> {
 pub fn encode_record(record: &str) -> Result<String, ClaudeError> {
     let mut bytes = Vec::with_capacity(record.len());
     restringify(record, &mut bytes)?;
-    String::from_utf8(bytes).map_err(|_| ClaudeError::Protocol("invalid subscription wire bytes".into()))
+    String::from_utf8(bytes)
+        .map_err(|_| ClaudeError::Protocol("invalid subscription wire bytes".into()))
 }
 pub(crate) fn encode_message(message: &Message) -> Result<String, ClaudeError> {
     encode_record(&serde_json::to_string(message)?)
@@ -400,7 +452,15 @@ pub fn body(
     session: &str,
     explicit_cache_tail: bool,
 ) -> Result<String, ClaudeError> {
-    wire(request, &request.messages, streaming, identity, session, explicit_cache_tail).map(|(body, _)| body)
+    wire(
+        request,
+        &request.messages,
+        streaming,
+        identity,
+        session,
+        explicit_cache_tail,
+    )
+    .map(|(body, _)| body)
 }
 pub(crate) fn wire<M: WireMessage>(
     head: &MessagesRequest,
@@ -425,7 +485,10 @@ pub(crate) fn wire<M: WireMessage>(
         match crate::cache_tail(messages) {
             Some((idx, blk)) => {
                 let mut msg = messages[idx].message().clone();
-                msg.content[blk].extra_mut().entry("cache_control".to_owned()).or_insert(marker);
+                msg.content[blk]
+                    .extra_mut()
+                    .entry("cache_control".to_owned())
+                    .or_insert(marker);
                 patched = Some((idx, msg));
             }
             None => crate::mark_system_tail(prepared.system.as_mut().map(Arc::make_mut), marker),
@@ -446,7 +509,9 @@ pub(crate) fn wire<M: WireMessage>(
         value["tools"] = json!([]);
     }
     let Value::Object(map) = &value else {
-        return Err(ClaudeError::Protocol("subscription wire request is not an object".into()));
+        return Err(ClaudeError::Protocol(
+            "subscription wire request is not an object".into(),
+        ));
     };
     let mut head = Vec::with_capacity(4096);
     let mut at = None;
@@ -459,8 +524,10 @@ pub(crate) fn wire<M: WireMessage>(
         }
     })?;
     drop(value);
-    let at = at.ok_or_else(|| ClaudeError::Protocol("subscription wire request has no messages".into()))?;
-    let mut bytes = Vec::with_capacity(head.len() + 2 + encoded.iter().map(|m| m.len() + 1).sum::<usize>());
+    let at = at
+        .ok_or_else(|| ClaudeError::Protocol("subscription wire request has no messages".into()))?;
+    let mut bytes =
+        Vec::with_capacity(head.len() + 2 + encoded.iter().map(|m| m.len() + 1).sum::<usize>());
     bytes.extend_from_slice(&head[..at]);
     bytes.push(b'[');
     let messages_start = bytes.len();
@@ -477,7 +544,10 @@ pub(crate) fn wire<M: WireMessage>(
         let start = marker + MARKER.len();
         let window = &bytes[start..bytes.len().min(start + 150 + PLACEHOLDER.len())];
         if let Some(offset) = memchr::memmem::find(window, PLACEHOLDER) {
-            let checksum = format!("{:05x}", nanocode_digest::xxh64(&bytes, 0x4d65_9218_e32a_3268) & 0xfffff);
+            let checksum = format!(
+                "{:05x}",
+                nanocode_digest::xxh64(&bytes, 0x4d65_9218_e32a_3268) & 0xfffff
+            );
             bytes[start + offset + 4..start + offset + 9].copy_from_slice(checksum.as_bytes());
         }
     }

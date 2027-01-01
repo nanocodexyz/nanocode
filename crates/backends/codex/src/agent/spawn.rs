@@ -4,7 +4,9 @@ fn path_to_utf8(path: PathBuf) -> Result<Arc<str>> {
     path.into_os_string()
         .into_string()
         .map(Arc::<str>::from)
-        .map_err(|path| NanocodeError::WorkspaceNotUtf8 { path: PathBuf::from(path) })
+        .map_err(|path| NanocodeError::WorkspaceNotUtf8 {
+            path: PathBuf::from(path),
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -23,58 +25,80 @@ pub(super) fn build_agent(
     crate::client::transport::install_default_rustls_crypto_provider();
     let session_id = session_id.unwrap_or_default();
     let session_id_text = session_id.to_string();
-    let context_source = nanocode_trace::info_span!("codex.session.context").in_scope(|| codex.context.build());
+    let context_source =
+        nanocode_trace::info_span!("codex.session.context").in_scope(|| codex.context.build());
     let PromptCacheConfig { key, shared } = prompt_cache;
-    let is_resume = resume.is_some() || lineage.as_ref().is_some_and(|l| !matches!(l.origin, crate::Origin::Root));
+    let is_resume = resume.is_some()
+        || lineage
+            .as_ref()
+            .is_some_and(|l| !matches!(l.origin, crate::Origin::Root));
     let mutated_prefix = crate::sim::mutated(crate::sim::Mutation::SharedPrefixCacheKey);
-    let (lineage_id, prompt_cache_key, prompt_cache_key_mode, initial_resume) = if let Some(snapshot) = resume {
-        let resume = snapshot.into_resume()?;
-        let lineage_id = Arc::clone(&resume.lineage_id);
-        let restored_key = Arc::clone(&resume.prompt_cache_key);
-        Arc::make_mut(&mut config).retarget(resume.model);
-        validate_model_thinking(config.model, config.thinking)?;
-        validate_model_reasoning_mode(config.model, config.reasoning_mode)?;
-        if let Some(maximum) = resume.model.context_window_limit()
-            && config.context_window_tokens > maximum
-        {
-            Arc::make_mut(&mut config).context_window_tokens = maximum;
-        }
-        if key.explicit().is_some_and(|k| k != restored_key.as_ref()) {
-            return Err(NanocodeError::InvalidCheckpoint(
-                "configured prompt cache key does not match the resumed session".to_owned(),
-            ));
-        }
-        let mode = if mutated_prefix {
-            PromptCacheKeyMode::Prefix
-        } else {
-            match key {
-                PromptCacheKey::Explicit(_) => PromptCacheKeyMode::Explicit,
-                PromptCacheKey::Prefix => PromptCacheKeyMode::Prefix,
-                PromptCacheKey::PerSession | PromptCacheKey::Default(_) => {
-                    if crate::prompt_cache::is_prefix_key(&restored_key) {
-                        PromptCacheKeyMode::Prefix
-                    } else if restored_key.as_ref() != lineage_id.as_ref() {
-                        PromptCacheKeyMode::Explicit
-                    } else {
-                        PromptCacheKeyMode::PerSession
+    let (lineage_id, prompt_cache_key, prompt_cache_key_mode, initial_resume) =
+        if let Some(snapshot) = resume {
+            let resume = snapshot.into_resume()?;
+            let lineage_id = Arc::clone(&resume.lineage_id);
+            let restored_key = Arc::clone(&resume.prompt_cache_key);
+            Arc::make_mut(&mut config).retarget(resume.model);
+            validate_model_thinking(config.model, config.thinking)?;
+            validate_model_reasoning_mode(config.model, config.reasoning_mode)?;
+            if let Some(maximum) = resume.model.context_window_limit()
+                && config.context_window_tokens > maximum
+            {
+                Arc::make_mut(&mut config).context_window_tokens = maximum;
+            }
+            if key.explicit().is_some_and(|k| k != restored_key.as_ref()) {
+                return Err(NanocodeError::InvalidCheckpoint(
+                    "configured prompt cache key does not match the resumed session".to_owned(),
+                ));
+            }
+            let mode = if mutated_prefix {
+                PromptCacheKeyMode::Prefix
+            } else {
+                match key {
+                    PromptCacheKey::Explicit(_) => PromptCacheKeyMode::Explicit,
+                    PromptCacheKey::Prefix => PromptCacheKeyMode::Prefix,
+                    PromptCacheKey::PerSession | PromptCacheKey::Default(_) => {
+                        if crate::prompt_cache::is_prefix_key(&restored_key) {
+                            PromptCacheKeyMode::Prefix
+                        } else if restored_key.as_ref() != lineage_id.as_ref() {
+                            PromptCacheKeyMode::Explicit
+                        } else {
+                            PromptCacheKeyMode::PerSession
+                        }
                     }
                 }
-            }
-        };
-        (lineage_id, Some(restored_key), mode, Some(InitialResume::from_resume(resume)))
-    } else {
-        let (cache_key, mode) = if mutated_prefix {
-            (None, PromptCacheKeyMode::Prefix)
+            };
+            (
+                lineage_id,
+                Some(restored_key),
+                mode,
+                Some(InitialResume::from_resume(resume)),
+            )
         } else {
-            match key {
-                PromptCacheKey::Explicit(k) => (Some(Arc::from(k)), PromptCacheKeyMode::Explicit),
-                PromptCacheKey::Default(k) => (Some(Arc::from(k)), PromptCacheKeyMode::PerSession),
-                PromptCacheKey::PerSession => (Some(Arc::from(session_id_text.as_str())), PromptCacheKeyMode::PerSession),
-                PromptCacheKey::Prefix => (None, PromptCacheKeyMode::Prefix),
-            }
+            let (cache_key, mode) = if mutated_prefix {
+                (None, PromptCacheKeyMode::Prefix)
+            } else {
+                match key {
+                    PromptCacheKey::Explicit(k) => {
+                        (Some(Arc::from(k)), PromptCacheKeyMode::Explicit)
+                    }
+                    PromptCacheKey::Default(k) => {
+                        (Some(Arc::from(k)), PromptCacheKeyMode::PerSession)
+                    }
+                    PromptCacheKey::PerSession => (
+                        Some(Arc::from(session_id_text.as_str())),
+                        PromptCacheKeyMode::PerSession,
+                    ),
+                    PromptCacheKey::Prefix => (None, PromptCacheKeyMode::Prefix),
+                }
+            };
+            (
+                Arc::<str>::from(session_id_text.as_str()),
+                cache_key,
+                mode,
+                None,
+            )
         };
-        (Arc::<str>::from(session_id_text.as_str()), cache_key, mode, None)
-    };
     let configured_workspace = workspace.map(path_to_utf8).transpose()?;
     let workspace = if let Some(initial) = initial_resume.as_ref() {
         let restored = context_source.resolve_workspace(Some(initial.workspace()))?;
@@ -96,9 +120,12 @@ pub(super) fn build_agent(
         }
         Some(Arc::<str>::from(restored))
     } else {
-        Some(Arc::<str>::from(context_source.resolve_workspace(configured_workspace.as_deref())?))
+        Some(Arc::<str>::from(
+            context_source.resolve_workspace(configured_workspace.as_deref())?,
+        ))
     };
-    let service = nanocode_trace::info_span!("codex.session.service").in_scope(|| service_factory(Arc::clone(&config)));
+    let service = nanocode_trace::info_span!("codex.session.service")
+        .in_scope(|| service_factory(Arc::clone(&config)));
     let provider_session_id = Arc::clone(&lineage_id);
     spawn_agent_driver(
         BranchSpawner {
@@ -163,11 +190,14 @@ pub(super) fn spawn_agent_driver(
         child_handle = child_handle.with_spawn_factory(factory.clone());
     }
     let tools = nanocode_trace::info_span!("codex.session.tools").in_scope(|| {
-        spawner.tools.materialize(child_handle.clone()).map(|tools| {
-            tools
-                .for_session(&child_handle.session_environment())
-                .for_backend(child_handle.session_id(), "codex")
-        })
+        spawner
+            .tools
+            .materialize(child_handle.clone())
+            .map(|tools| {
+                tools
+                    .for_session(&child_handle.session_environment())
+                    .for_backend(child_handle.session_id(), "codex")
+            })
     })?;
     if tools.exposure() == nanocode_tool_host::ToolExposure::Hidden {
         return Err(NanocodeError::InvalidRequest(
@@ -181,12 +211,20 @@ pub(super) fn spawn_agent_driver(
     shutdown.set_execution_policy_owned(execution.policy().is_some());
     let initial_model = initial_resume
         .map(|initial| match initial {
-            InitialResume::Exact(checkpoint) => {
-                prepare_resumed_checkpoint(*checkpoint, &spawner.config, &tools, &session_id_text, spawner.context_source.clone())
-            }
-            InitialResume::History(resume) => {
-                prepare_history_checkpoint(*resume, &spawner.config, &tools, &session_id_text, spawner.context_source.clone())
-            }
+            InitialResume::Exact(checkpoint) => prepare_resumed_checkpoint(
+                *checkpoint,
+                &spawner.config,
+                &tools,
+                &session_id_text,
+                spawner.context_source.clone(),
+            ),
+            InitialResume::History(resume) => prepare_history_checkpoint(
+                *resume,
+                &spawner.config,
+                &tools,
+                &session_id_text,
+                spawner.context_source.clone(),
+            ),
         })
         .transpose()?;
     let transport_stats = Arc::new(TransportStats::default());
@@ -240,15 +278,23 @@ pub(super) fn spawn_agent_driver(
 }
 
 pub(super) fn validate(config: &ModelConfig, prompt_cache_key: Option<&str>) -> Result<()> {
-    config.auth.validate().map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+    config
+        .auth
+        .validate()
+        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
     let checks = [
-        (config.context_window_tokens == 0, "model context window must be greater than zero"),
         (
-            matches!(config.responses_transport, ResponsesTransport::WebSocket) && config.websocket_url.trim().is_empty(),
+            config.context_window_tokens == 0,
+            "model context window must be greater than zero",
+        ),
+        (
+            matches!(config.responses_transport, ResponsesTransport::WebSocket)
+                && config.websocket_url.trim().is_empty(),
             "Responses WebSocket URL must not be empty",
         ),
         (
-            matches!(config.responses_transport, ResponsesTransport::Https) && config.api_base_url.trim().is_empty(),
+            matches!(config.responses_transport, ResponsesTransport::Https)
+                && config.api_base_url.trim().is_empty(),
             "OpenAI API base URL must not be empty",
         ),
         (
@@ -280,7 +326,10 @@ pub(super) fn validate_model_thinking(model: Model, thinking: Thinking) -> Resul
         .check_thinking(thinking)
 }
 
-pub(super) fn validate_model_reasoning_mode(model: Model, reasoning_mode: ReasoningMode) -> Result<()> {
+pub(super) fn validate_model_reasoning_mode(
+    model: Model,
+    reasoning_mode: ReasoningMode,
+) -> Result<()> {
     crate::ModelSelection::Codex(model)
         .capabilities(crate::ModelTransport::Native)
         .check_reasoning_mode(reasoning_mode)

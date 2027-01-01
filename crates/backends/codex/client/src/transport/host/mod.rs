@@ -6,7 +6,10 @@ use nanocode_http::{
 };
 use nanocode_sync::StreamExt;
 
-use super::wire::{CommonHeaders, MAX_MESSAGE_BYTES_HEADER, RESPONSES_WEBSOCKETS_BETA, TURN_STATE_HEADER, header_str, write_common_headers};
+use super::wire::{
+    CommonHeaders, MAX_MESSAGE_BYTES_HEADER, RESPONSES_WEBSOCKETS_BETA, TURN_STATE_HEADER,
+    header_str, write_common_headers,
+};
 
 #[cfg(target_family = "wasm")]
 pub(crate) mod socket;
@@ -17,14 +20,26 @@ pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 pub trait HostTransport: Send + Sync + 'static {
-    fn connect<'a>(&'a self, request: HostConnectRequest<'a>) -> HostFuture<'a, Result<ConnectedHost, HostError>>;
-    fn http<'a>(&'a self, _request: HostConnectRequest<'a>, _body: &'a str) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+    fn connect<'a>(
+        &'a self,
+        request: HostConnectRequest<'a>,
+    ) -> HostFuture<'a, Result<ConnectedHost, HostError>>;
+    fn http<'a>(
+        &'a self,
+        _request: HostConnectRequest<'a>,
+        _body: &'a str,
+    ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
         Box::pin(async { Err(HostError::new("host HTTPS transport is unavailable")) })
     }
-    fn http_body<'a>(&'a self, request: HostConnectRequest<'a>, body: layer::RequestBody) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+    fn http_body<'a>(
+        &'a self,
+        request: HostConnectRequest<'a>,
+        body: layer::RequestBody,
+    ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
         Box::pin(async move {
             let bytes = body.collect().await?;
-            let text = std::str::from_utf8(&bytes).map_err(|e| HostError::new(format!("request body: {e}")))?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|e| HostError::new(format!("request body: {e}")))?;
             self.http(request, text).await
         })
     }
@@ -34,7 +49,11 @@ pub trait HostTransport: Send + Sync + 'static {
     fn sleep<'a>(&'a self, session_id: &'a str, duration: Duration) -> HostFuture<'a, ()>;
 }
 
-pub async fn send_http(sender: &dyn layer::Sender, request: HostConnectRequest<'_>, body: &str) -> Result<HostHttpResponse, HostError> {
+pub async fn send_http(
+    sender: &dyn layer::Sender,
+    request: HostConnectRequest<'_>,
+    body: &str,
+) -> Result<HostHttpResponse, HostError> {
     send_http_body(sender, request, body.as_bytes().to_vec().into()).await
 }
 
@@ -55,7 +74,11 @@ pub async fn send_http_body(
         while let Some(chunk) = stream.next().await {
             rejected.extend(chunk?);
         }
-        return Err(HostError::rejected(status.as_u16(), &headers, String::from_utf8_lossy(&rejected)));
+        return Err(HostError::rejected(
+            status.as_u16(),
+            &headers,
+            String::from_utf8_lossy(&rejected),
+        ));
     }
     Ok(HostHttpResponse {
         body: Box::new(LayerBody(stream)),
@@ -103,7 +126,15 @@ impl<'a> HostConnectRequest<'a> {
         session_id: &'a str,
         turn_state: Option<&'a str>,
     ) -> Self {
-        Self::new_with_thread_id(endpoint, bearer_token, account_id, fedramp, session_id, session_id, turn_state)
+        Self::new_with_thread_id(
+            endpoint,
+            bearer_token,
+            account_id,
+            fedramp,
+            session_id,
+            session_id,
+            turn_state,
+        )
     }
     pub(crate) const fn new_with_thread_id(
         endpoint: &'a str,
@@ -188,15 +219,21 @@ impl<'a> HostConnectRequest<'a> {
             turn_state: self.turn_state,
             responses_lite: self.responses_lite,
         };
-        write_common_headers(&mut headers, &cfg).map_err(|(f, e)| HostError::new(format!("invalid {} header: {e}", f.name())))?;
+        write_common_headers(&mut headers, &cfg)
+            .map_err(|(f, e)| HostError::new(format!("invalid {} header: {e}", f.name())))?;
         Ok(headers)
     }
 
     pub fn http_headers(&self) -> Result<HeaderMap, HostError> {
-        let mut headers = if self.plain_headers { HeaderMap::new() } else { self.common_headers()? };
+        let mut headers = if self.plain_headers {
+            HeaderMap::new()
+        } else {
+            self.common_headers()?
+        };
         super::wire::set_sse_headers(&mut headers);
         for g in self.headers {
-            let mut val = HeaderValue::from_str(g.value()).map_err(|e| HostError::new(format!("invalid {} header: {e}", g.name())))?;
+            let mut val = HeaderValue::from_str(g.value())
+                .map_err(|e| HostError::new(format!("invalid {} header: {e}", g.name())))?;
             val.set_sensitive(g.secret_value().is_some());
             headers.insert(HeaderName::from_static(g.name()), val);
         }
@@ -205,8 +242,14 @@ impl<'a> HostConnectRequest<'a> {
 
     pub fn socket_headers(&self) -> Result<HeaderMap, HostError> {
         let mut headers = self.common_headers()?;
-        headers.insert("openai-beta", HeaderValue::from_static(RESPONSES_WEBSOCKETS_BETA));
-        headers.insert("x-responsesapi-include-timing-metrics", HeaderValue::from_static("true"));
+        headers.insert(
+            "openai-beta",
+            HeaderValue::from_static(RESPONSES_WEBSOCKETS_BETA),
+        );
+        headers.insert(
+            "x-responsesapi-include-timing-metrics",
+            HeaderValue::from_static("true"),
+        );
         Ok(headers)
     }
 }
@@ -260,7 +303,8 @@ impl HostConnectionMetadata {
             server_model: header_str(headers, "openai-model"),
             reasoning_included: headers.contains_key("x-reasoning-included"),
             turn_state: header_str(headers, TURN_STATE_HEADER),
-            max_message_bytes: header_str(headers, MAX_MESSAGE_BYTES_HEADER).and_then(|v| v.parse().ok()),
+            max_message_bytes: header_str(headers, MAX_MESSAGE_BYTES_HEADER)
+                .and_then(|v| v.parse().ok()),
         }
     }
     #[must_use]
@@ -333,7 +377,10 @@ impl std::fmt::Display for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transport { detail, .. } | Self::Interrupted { detail } => f.write_str(detail),
-            Self::HandshakeRejected { status, body, .. } => write!(f, "WebSocket handshake was rejected with HTTP {status}: {body}"),
+            Self::HandshakeRejected { status, body, .. } => write!(
+                f,
+                "WebSocket handshake was rejected with HTTP {status}: {body}"
+            ),
         }
     }
 }
@@ -349,7 +396,11 @@ impl HostError {
         }
     }
     #[must_use]
-    pub fn handshake_rejected(status: u16, body: impl Into<String>, retry_after: Option<super::RetryAfter>) -> Self {
+    pub fn handshake_rejected(
+        status: u16,
+        body: impl Into<String>,
+        retry_after: Option<super::RetryAfter>,
+    ) -> Self {
         Self::HandshakeRejected {
             status,
             body: body.into(),
@@ -369,7 +420,10 @@ impl HostError {
     #[must_use]
     pub fn with_reconnectable(self, reconnectable: bool) -> Self {
         match self {
-            Self::Transport { detail, .. } => Self::Transport { detail, reconnectable },
+            Self::Transport { detail, .. } => Self::Transport {
+                detail,
+                reconnectable,
+            },
             other => other,
         }
     }
@@ -382,7 +436,13 @@ impl HostError {
     }
     #[must_use]
     pub const fn is_reconnectable(&self) -> bool {
-        matches!(self, Self::Transport { reconnectable: true, .. })
+        matches!(
+            self,
+            Self::Transport {
+                reconnectable: true,
+                ..
+            }
+        )
     }
 }
 

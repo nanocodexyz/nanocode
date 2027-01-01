@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    CacheControl, ClaudeError, ClaudeToolSpec, ContentBlock, Message, MessageResponse, MessagesRequest, OutputConfig, Role, Speed, StopReason,
-    WireMessage,
+    CacheControl, ClaudeError, ClaudeToolSpec, ContentBlock, Message, MessageResponse,
+    MessagesRequest, OutputConfig, Role, Speed, StopReason, WireMessage,
 };
 
 pub const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
@@ -73,7 +73,11 @@ impl ThreadTurn {
     }
     #[must_use]
     pub fn new_messages<'a, M>(&self, messages: &'a [M]) -> &'a [M] {
-        assert_eq!(messages.len(), self.sent, "a thread turn sends the conversation it was planned for");
+        assert_eq!(
+            messages.len(),
+            self.sent,
+            "a thread turn sends the conversation it was planned for"
+        );
         &messages[self.held..]
     }
 }
@@ -137,7 +141,10 @@ pub struct MessageThread {
 #[derive(Clone, Debug)]
 enum State {
     Fresh(CreateReason),
-    Restored { previous_message_id: String, sent_len: usize },
+    Restored {
+        previous_message_id: String,
+        sent_len: usize,
+    },
     Stored(Anchor),
     Unthreaded,
 }
@@ -173,7 +180,12 @@ impl MessageThread {
     pub const fn is_unthreaded(&self) -> bool {
         matches!(self.state, State::Unthreaded)
     }
-    pub fn plan<M: WireMessage>(&self, head: &MessagesRequest, messages: &[M], now: Instant) -> Result<ThreadTurn, ClaudeError> {
+    pub fn plan<M: WireMessage>(
+        &self,
+        head: &MessagesRequest,
+        messages: &[M],
+        now: Instant,
+    ) -> Result<ThreadTurn, ClaudeError> {
         let fixed = fingerprint(head)?;
         let mut turn = ThreadTurn {
             param: None,
@@ -187,7 +199,9 @@ impl MessageThread {
         let continued = match &self.state {
             State::Unthreaded => return Ok(turn),
             State::Fresh(r) => Err(*r),
-            State::Restored { sent_len, .. } if *sent_len == 0 || *sent_len >= messages.len() => Err(CreateReason::HistoryDiverged),
+            State::Restored { sent_len, .. } if *sent_len == 0 || *sent_len >= messages.len() => {
+                Err(CreateReason::HistoryDiverged)
+            }
             State::Restored {
                 previous_message_id,
                 sent_len,
@@ -197,7 +211,11 @@ impl MessageThread {
                 Ok((previous_message_id.as_str(), false))
             }
             State::Stored(a) if a.fixed != fixed => Err(CreateReason::FieldsChanged),
-            State::Stored(a) if now.saturating_duration_since(a.stored_at) >= THREAD_IDLE_EXPIRY => Err(CreateReason::Expired),
+            State::Stored(a)
+                if now.saturating_duration_since(a.stored_at) >= THREAD_IDLE_EXPIRY =>
+            {
+                Err(CreateReason::Expired)
+            }
             State::Stored(a) if a.messages > messages.len() => Err(CreateReason::HistoryDiverged),
             State::Stored(a) => {
                 absorb_slice(&mut turn.digest, &messages[..a.messages])?;
@@ -227,7 +245,12 @@ impl MessageThread {
         }
         Ok(turn)
     }
-    pub fn complete(&mut self, turn: &ThreadTurn, response: &MessageResponse, completed_at: Instant) -> Result<(), ClaudeError> {
+    pub fn complete(
+        &mut self,
+        turn: &ThreadTurn,
+        response: &MessageResponse,
+        completed_at: Instant,
+    ) -> Result<(), ClaudeError> {
         if turn.param.is_none() {
             return Ok(());
         }
@@ -261,8 +284,12 @@ impl MessageThread {
             Some(ThreadErrorCode::UnsupportedRequest) => State::Unthreaded,
             Some(ThreadErrorCode::NotFound) if cont && turn.recreated => State::Unthreaded,
             Some(ThreadErrorCode::NotFound) if cont => State::Fresh(CreateReason::Lost),
-            Some(ThreadErrorCode::AlreadyContinued | ThreadErrorCode::ContinueInFlight) if cont => State::Fresh(CreateReason::Consumed),
-            Some(ThreadErrorCode::FingerprintMismatch) if cont => State::Fresh(CreateReason::FieldsChanged),
+            Some(ThreadErrorCode::AlreadyContinued | ThreadErrorCode::ContinueInFlight) if cont => {
+                State::Fresh(CreateReason::Consumed)
+            }
+            Some(ThreadErrorCode::FingerprintMismatch) if cont => {
+                State::Fresh(CreateReason::FieldsChanged)
+            }
             _ => return ThreadRecovery::Unrelated,
         };
         ThreadRecovery::Resend
@@ -306,10 +333,16 @@ fn fingerprint(head: &MessagesRequest) -> Result<nanocode_digest::Hash, ClaudeEr
     })?;
     Ok(nanocode_digest::blake3(&fixed))
 }
-fn absorb_slice<M: WireMessage>(digest: &mut nanocode_digest::Blake3, messages: &[M]) -> Result<(), ClaudeError> {
+fn absorb_slice<M: WireMessage>(
+    digest: &mut nanocode_digest::Blake3,
+    messages: &[M],
+) -> Result<(), ClaudeError> {
     messages.iter().try_for_each(|m| absorb(digest, m))
 }
-fn absorb<M: WireMessage>(digest: &mut nanocode_digest::Blake3, message: &M) -> Result<(), ClaudeError> {
+fn absorb<M: WireMessage>(
+    digest: &mut nanocode_digest::Blake3,
+    message: &M,
+) -> Result<(), ClaudeError> {
     let encode = |m: &Message| serde_json::to_string(m).map_err(ClaudeError::from);
     digest.update(message.digests(&encode)?.sent().as_bytes());
     Ok(())

@@ -30,7 +30,12 @@ impl fmt::Display for Error {
             Self::Io(error) => write!(f, "could not run rex: {error}"),
             Self::Command { args, status } => write!(f, "rex {args} failed with {status}"),
             Self::Utf8(error) => write!(f, "rex returned invalid UTF-8: {error}"),
-            Self::Json(error) => write!(f, "rex returned invalid JSON at line {}, column {}", error.line(), error.column()),
+            Self::Json(error) => write!(
+                f,
+                "rex returned invalid JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            ),
             Self::MissingWindow(block) => write!(f, "rex did not report a tab for block {block}"),
         }
     }
@@ -49,7 +54,12 @@ pub(crate) async fn run(args: &[&str]) -> Result<String, Error> {
         .map_err(Error::Io)?;
     if !output.status.success() {
         return Err(Error::Command {
-            args: args.iter().copied().take_while(|a| !a.starts_with('-')).collect::<Vec<_>>().join(" "),
+            args: args
+                .iter()
+                .copied()
+                .take_while(|a| !a.starts_with('-'))
+                .collect::<Vec<_>>()
+                .join(" "),
             status: output.status,
         });
     }
@@ -80,14 +90,22 @@ pub(crate) async fn blocks(current: &str) -> Result<Vec<Block>, Error> {
     struct List {
         blocks: Vec<Block>,
     }
-    Ok(json::<List>(&["block", "ls", "--session", current, "--json"]).await?.blocks)
+    Ok(
+        json::<List>(&["block", "ls", "--session", current, "--json"])
+            .await?
+            .blocks,
+    )
 }
 pub(crate) async fn windows(session: &str) -> Result<Vec<Window>, Error> {
     #[derive(Deserialize)]
     struct List {
         windows: Vec<Window>,
     }
-    Ok(json::<List>(&["window", "ls", "--session", session, "--json"]).await?.windows)
+    Ok(
+        json::<List>(&["window", "ls", "--session", session, "--json"])
+            .await?
+            .windows,
+    )
 }
 #[derive(Default)]
 pub(crate) struct LiveSessions(Vec<LiveBlock>);
@@ -132,21 +150,24 @@ pub(crate) async fn live_sessions() -> Result<LiveSessions, Error> {
         Err(error) => return Err(error),
     };
     Ok(LiveSessions(
-        nanocode_sync::try_join_in_order(sessions.sessions.iter().map(|s| live_blocks(&s.session_id)))
-            .await?
-            .into_iter()
-            .flatten()
-            .collect(),
+        nanocode_sync::try_join_in_order(
+            sessions.sessions.iter().map(|s| live_blocks(&s.session_id)),
+        )
+        .await?
+        .into_iter()
+        .flatten()
+        .collect(),
     ))
 }
 async fn live_blocks(rex_session: &str) -> Result<Vec<LiveBlock>, Error> {
     let blocks = blocks(rex_session).await?;
-    let found = nanocode_sync::try_join_in_order(
-        blocks
-            .iter()
-            .filter(|b| b.is_terminal())
-            .map(|block| async move { live_session_ids(rex_session, &block.block_id).await.map(|ids| (block, ids)) }),
-    )
+    let found = nanocode_sync::try_join_in_order(blocks.iter().filter(|b| b.is_terminal()).map(
+        |block| async move {
+            live_session_ids(rex_session, &block.block_id)
+                .await
+                .map(|ids| (block, ids))
+        },
+    ))
     .await?;
     if found.iter().all(|(_, ids)| ids.is_empty()) {
         return Ok(Vec::new());
@@ -169,8 +190,21 @@ async fn live_blocks(rex_session: &str) -> Result<Vec<LiveBlock>, Error> {
         })
         .collect()
 }
-async fn block_call<T: DeserializeOwned>(rex_session: &str, block: &str, method: &str) -> Result<T, Error> {
-    json(&["block", "call", "--session", rex_session, "-b", block, method]).await
+async fn block_call<T: DeserializeOwned>(
+    rex_session: &str,
+    block: &str,
+    method: &str,
+) -> Result<T, Error> {
+    json(&[
+        "block",
+        "call",
+        "--session",
+        rex_session,
+        "-b",
+        block,
+        method,
+    ])
+    .await
 }
 async fn live_session_ids(rex_session: &str, block: &str) -> Result<Vec<String>, Error> {
     #[derive(Deserialize)]
@@ -211,7 +245,8 @@ async fn live_session_ids(rex_session: &str, block: &str) -> Result<Vec<String>,
     if owners.is_empty() {
         return Ok(Vec::new());
     }
-    let resume: Records<ResumeRecord> = block_call(rex_session, block, "program_resume_records").await?;
+    let resume: Records<ResumeRecord> =
+        block_call(rex_session, block, "program_resume_records").await?;
     Ok(resume
         .records
         .into_iter()
@@ -222,7 +257,10 @@ async fn live_session_ids(rex_session: &str, block: &str) -> Result<Vec<String>,
         })
         .collect())
 }
-pub(crate) async fn focus_live_session(current: &str, session_id: &str) -> Result<Option<String>, Error> {
+pub(crate) async fn focus_live_session(
+    current: &str,
+    session_id: &str,
+) -> Result<Option<String>, Error> {
     let live = live_sessions().await?;
     let Some(target) = live
         .0

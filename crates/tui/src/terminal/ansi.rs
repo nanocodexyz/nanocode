@@ -92,12 +92,19 @@ fn modifiers(bytes: &mut Vec<u8>, from: Modifier, to: Modifier) {
         (Modifier::SLOW_BLINK, 5),
         (Modifier::RAPID_BLINK, 6),
     ] {
-        if added.contains(flag) && !(reset_intensity && matches!(flag, Modifier::BOLD | Modifier::DIM)) {
+        if added.contains(flag)
+            && !(reset_intensity && matches!(flag, Modifier::BOLD | Modifier::DIM))
+        {
             attribute(bytes, code);
         }
     }
 }
-pub(crate) fn draw<'a>(bytes: &mut Vec<u8>, screen: &Buffer, cells: impl Iterator<Item = (u16, u16, &'a Cell)>, monochrome: bool) -> bool {
+pub(crate) fn draw<'a>(
+    bytes: &mut Vec<u8>,
+    screen: &Buffer,
+    cells: impl Iterator<Item = (u16, u16, &'a Cell)>,
+    monochrome: bool,
+) -> bool {
     let (mut fg, mut bg, mut modifier) = (Color::Reset, Color::Reset, Modifier::empty());
     let mut last: Option<(u16, u16, bool)> = None;
     let mut rows = None;
@@ -117,7 +124,12 @@ pub(crate) fn draw<'a>(bytes: &mut Vec<u8>, screen: &Buffer, cells: impl Iterato
             modifier = cell.modifier;
         }
         if cell.fg != fg || cell.bg != bg {
-            colors(bytes, (cell.fg != fg).then_some(cell.fg), (cell.bg != bg).then_some(cell.bg), monochrome);
+            colors(
+                bytes,
+                (cell.fg != fg).then_some(cell.fg),
+                (cell.bg != bg).then_some(cell.bg),
+                monochrome,
+            );
             (fg, bg) = (cell.fg, cell.bg);
         }
         bytes.extend_from_slice(cell.symbol_bytes());
@@ -132,7 +144,8 @@ fn advance(bytes: &mut Vec<u8>, gap: &[Cell], x: u16, y: u16, style: (Color, Col
     let jump = 4 + digits(u32::from(y) + 1) + digits(u32::from(x) + 1);
     let step = 3 + digits(forward as u32);
     let fill = gap.iter().try_fold(0, |len, cell| {
-        (cell.cell_width() == 1 && (cell.fg, cell.bg, cell.modifier) == style).then(|| len + cell.symbol_bytes().len())
+        (cell.cell_width() == 1 && (cell.fg, cell.bg, cell.modifier) == style)
+            .then(|| len + cell.symbol_bytes().len())
     });
     match fill {
         Some(len) if len <= jump.min(step) => {
@@ -200,7 +213,10 @@ const PROGRAM_STATUS_MESSAGE_BYTES: usize = 2048;
 const PROGRAM_STATUS_SEQUENCE_BYTES: usize = 4096;
 pub(crate) const PROGRAM_STATUS_MAX_RECORDS: usize = 256;
 fn status_segment(segment: &str) -> bool {
-    (1..=32).contains(&segment.len()) && segment.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
+    (1..=32).contains(&segment.len())
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
 }
 pub(crate) fn reportable_status_child(id: &str, report: &super::ProgramStatusRecord) -> bool {
     if id.len() > 128 || id.split('/').count() > 8 || !id.split('/').all(status_segment) {
@@ -224,7 +240,11 @@ pub(super) enum StatusAddress<'a> {
     Root(&'a str),
     Child(&'a str),
 }
-pub(super) fn program_status(bytes: &mut Vec<u8>, address: StatusAddress<'_>, report: &super::ProgramStatusRecord) {
+pub(super) fn program_status(
+    bytes: &mut Vec<u8>,
+    address: StatusAddress<'_>,
+    report: &super::ProgramStatusRecord,
+) {
     use super::{Blocker, ProgramStatus};
     let state = match report.status {
         ProgramStatus::Idle => "idle",
@@ -264,9 +284,17 @@ pub(crate) fn clear_status_child(bytes: &mut Vec<u8>, id: &str) {
     debug_assert!(bytes.len() - start <= PROGRAM_STATUS_SEQUENCE_BYTES);
 }
 pub(super) fn reportable_title(title: Option<&str>) -> Option<&str> {
-    title.filter(|t| !t.is_empty() && t.len() <= PROGRAM_STATUS_TITLE_BYTES && !t.chars().any(char::is_control))
+    title.filter(|t| {
+        !t.is_empty() && t.len() <= PROGRAM_STATUS_TITLE_BYTES && !t.chars().any(char::is_control)
+    })
 }
-pub(crate) fn notification(bytes: &mut Vec<u8>, alert: super::Alert, app: &str, status: super::ProgramStatus, title: Option<&str>) {
+pub(crate) fn notification(
+    bytes: &mut Vec<u8>,
+    alert: super::Alert,
+    app: &str,
+    status: super::ProgramStatus,
+    title: Option<&str>,
+) {
     use super::{Alert, Blocker, ProgramStatus};
     let state = match status {
         ProgramStatus::Idle | ProgramStatus::Working => return,
@@ -285,12 +313,20 @@ pub(crate) fn notification(bytes: &mut Vec<u8>, alert: super::Alert, app: &str, 
         Alert::Bell => write!(bytes, "\x07"),
     };
 }
-pub(crate) fn program_resume(bytes: &mut Vec<u8>, token: &str, pid: u32, time: u64, resume: super::ProgramResume<'_>) {
+pub(crate) fn program_resume(
+    bytes: &mut Vec<u8>,
+    token: &str,
+    pid: u32,
+    time: u64,
+    resume: super::ProgramResume<'_>,
+) {
     let reportable = |text: &str| !text.chars().any(char::is_control);
     let command = match resume {
         super::ProgramResume::Command { argv, cwd }
             if argv.len() <= 64
-                && argv.first().is_some_and(|p| !p.is_empty() && !p.starts_with('-'))
+                && argv
+                    .first()
+                    .is_some_and(|p| !p.is_empty() && !p.starts_with('-'))
                 && argv.iter().all(|a| reportable(a))
                 && cwd.starts_with('/')
                 && reportable(cwd) =>

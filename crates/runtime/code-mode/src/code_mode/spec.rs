@@ -60,7 +60,15 @@ pub fn exec_spec_for_fallback(
     compact: bool,
     layout: &description::ExecLayout,
 ) -> ToolDefinition {
-    exec_spec_for(definitions, provider_summaries, has_deferred_tools, true, compact, layout, true)
+    exec_spec_for(
+        definitions,
+        provider_summaries,
+        has_deferred_tools,
+        true,
+        compact,
+        layout,
+        true,
+    )
 }
 fn exec_spec_for(
     definitions: &[ToolDefinition],
@@ -71,7 +79,8 @@ fn exec_spec_for(
     layout: &description::ExecLayout,
     prefer_direct: bool,
 ) -> ToolDefinition {
-    static LAST: std::sync::OnceLock<nanocode_sync::Atom<Option<Arc<ExecSpec>>>> = std::sync::OnceLock::new();
+    static LAST: std::sync::OnceLock<nanocode_sync::Atom<Option<Arc<ExecSpec>>>> =
+        std::sync::OnceLock::new();
     let last = LAST.get_or_init(nanocode_sync::Atom::default);
     let flags = (
         has_deferred_tools,
@@ -83,7 +92,10 @@ fn exec_spec_for(
     if let Some(spec) = last.read(|last| {
         last.as_ref()
             .filter(|last| {
-                last.flags == flags && last.layout == *layout && last.definitions == definitions && last.provider_summaries == provider_summaries
+                last.flags == flags
+                    && last.layout == *layout
+                    && last.definitions == definitions
+                    && last.provider_summaries == provider_summaries
             })
             .map(|last| last.spec.clone())
     }) {
@@ -113,7 +125,8 @@ fn exec_spec_for(
 }
 pub const DEFAULT_YIELD: Duration = Duration::from_secs(10);
 pub fn wait_spec() -> ToolDefinition {
-    static SPEC: std::sync::LazyLock<ToolDefinition> = std::sync::LazyLock::new(|| wait_spec_with(DEFAULT_YIELD, None));
+    static SPEC: std::sync::LazyLock<ToolDefinition> =
+        std::sync::LazyLock::new(|| wait_spec_with(DEFAULT_YIELD, None));
     SPEC.clone()
 }
 pub fn wait_spec_yielding(after: Duration) -> ToolDefinition {
@@ -214,10 +227,13 @@ pub fn unchanged_yield(text: &str, previous: Option<&str>) -> bool {
 fn yield_body(text: &str) -> Option<&str> {
     let (_, rest) = text.strip_prefix(RUNNING_STATUS)?.split_once('\n')?;
     let (wall, rest) = rest.split_once('\n')?;
-    wall.starts_with("Wall time ").then_some(rest)?.strip_prefix("Output:\n")
+    wall.starts_with("Wall time ")
+        .then_some(rest)?
+        .strip_prefix("Output:\n")
 }
 fn still_running(body: &str) -> Option<&str> {
-    body.strip_prefix(SILENT_SINCE_YIELD)?.strip_prefix(STILL_RUNNING)
+    body.strip_prefix(SILENT_SINCE_YIELD)?
+        .strip_prefix(STILL_RUNNING)
 }
 fn steady(listing: &str) -> Vec<String> {
     listing
@@ -227,8 +243,10 @@ fn steady(listing: &str) -> Vec<String> {
                 return line.to_owned();
             };
             let rest = &line[at + RUNNING_FOR.len()..];
-            rest.find(" s")
-                .map_or_else(|| line.to_owned(), |end| format!("{}{}", &line[..at], &rest[end + 2..]))
+            rest.find(" s").map_or_else(
+                || line.to_owned(),
+                |end| format!("{}{}", &line[..at], &rest[end + 2..]),
+            )
         })
         .collect()
 }
@@ -250,7 +268,10 @@ pub(crate) fn integer_value(value: &Value) -> Result<u64, String> {
 #[derive(serde::Deserialize)]
 #[cfg_attr(
     all(target_family = "wasm", not(feature = "local-cells")),
-    expect(dead_code, reason = "only local cells read the wait options; a hand without them validates them")
+    expect(
+        dead_code,
+        reason = "only local cells read the wait options; a hand without them validates them"
+    )
 )]
 pub(crate) struct WaitArguments {
     #[serde(deserialize_with = "cell_id")]
@@ -263,7 +284,8 @@ pub(crate) struct WaitArguments {
     pub(crate) terminate: bool,
 }
 pub(crate) fn wait_arguments(input: &str) -> Result<(WaitArguments, u64), String> {
-    let arguments = serde_json::from_str::<WaitArguments>(input).map_err(|e| format!("failed to parse wait arguments: {e}"))?;
+    let arguments = serde_json::from_str::<WaitArguments>(input)
+        .map_err(|e| format!("failed to parse wait arguments: {e}"))?;
     let cell_id = arguments
         .cell_id
         .parse::<u64>()
@@ -274,16 +296,24 @@ fn cell_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, 
     match <Value as serde::Deserialize>::deserialize(deserializer)? {
         Value::String(s) => Ok(s),
         Value::Number(n) => Ok(n.to_string()),
-        other => Err(serde::de::Error::custom(format!("expected an exec cell ID, got {other}"))),
+        other => Err(serde::de::Error::custom(format!(
+            "expected an exec cell ID, got {other}"
+        ))),
     }
 }
-fn requested_yield<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+fn requested_yield<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
     match <Value as serde::Deserialize>::deserialize(deserializer)? {
         Value::Null => Ok(None),
-        value => integer_value(&value).map(Some).map_err(serde::de::Error::custom),
+        value => integer_value(&value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
     }
 }
-fn optional_integer<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
+fn optional_integer<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
     Ok(requested_yield(deserializer)?.map(token_budget))
 }
 pub(crate) fn token_budget(tokens: u64) -> usize {
@@ -293,14 +323,24 @@ fn optional_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bo
     match <Value as serde::Deserialize>::deserialize(deserializer)? {
         Value::Null => Ok(false),
         Value::Bool(flag) => Ok(flag),
-        other => Err(serde::de::Error::custom(format!("expected a boolean, got {other}"))),
+        other => Err(serde::de::Error::custom(format!(
+            "expected a boolean, got {other}"
+        ))),
     }
 }
-pub fn source_with_options<'a>(source: &'a str, yield_time_ms: Option<&Value>, max_output_tokens: Option<&Value>) -> Result<Cow<'a, str>, String> {
+pub fn source_with_options<'a>(
+    source: &'a str,
+    yield_time_ms: Option<&Value>,
+    max_output_tokens: Option<&Value>,
+) -> Result<Cow<'a, str>, String> {
     let mut pragma = serde_json::Map::new();
-    for (name, value) in [("yield_time_ms", yield_time_ms), ("max_output_tokens", max_output_tokens)] {
+    for (name, value) in [
+        ("yield_time_ms", yield_time_ms),
+        ("max_output_tokens", max_output_tokens),
+    ] {
         if let Some(value) = value.filter(|v| !v.is_null()) {
-            let integer = integer_value(value).map_err(|e| format!("exec argument `{name}`: {e}"))?;
+            let integer =
+                integer_value(value).map_err(|e| format!("exec argument `{name}`: {e}"))?;
             pragma.insert(name.into(), integer.into());
         }
     }
@@ -312,7 +352,10 @@ pub fn source_with_options<'a>(source: &'a str, yield_time_ms: Option<&Value>, m
             "exec got `yield_time_ms` or `max_output_tokens` as arguments and a `// @exec:` pragma in its source; give them one way".to_owned(),
         );
     }
-    Ok(Cow::Owned(format!("{EXEC_PRAGMA_PREFIX} {}\n{source}", Value::Object(pragma))))
+    Ok(Cow::Owned(format!(
+        "{EXEC_PRAGMA_PREFIX} {}\n{source}",
+        Value::Object(pragma)
+    )))
 }
 fn yield_ms(after: Duration) -> Value {
     u64::try_from(after.as_millis()).unwrap_or(u64::MAX).into()
@@ -323,12 +366,18 @@ fn source_with_default<'a>(source: &'a str, key: &str, value: Value) -> Cow<'a, 
         if source.trim().is_empty() || json_wrapper_key(source).is_some() {
             return Cow::Borrowed(source);
         }
-        return Cow::Owned(format!("{EXEC_PRAGMA_PREFIX} {}\n{source}", json!({ key: value })));
+        return Cow::Owned(format!(
+            "{EXEC_PRAGMA_PREFIX} {}\n{source}",
+            json!({ key: value })
+        ));
     };
     match serde_json::from_str(pragma) {
         Ok(Value::Object(mut pragma)) if pragma.get(key).is_none_or(Value::is_null) => {
             pragma.insert(key.into(), value);
-            Cow::Owned(format!("{EXEC_PRAGMA_PREFIX} {}\n{rest}", Value::Object(pragma)))
+            Cow::Owned(format!(
+                "{EXEC_PRAGMA_PREFIX} {}\n{rest}",
+                Value::Object(pragma)
+            ))
         }
         _ => Cow::Borrowed(source),
     }
@@ -339,10 +388,16 @@ pub fn source_yielding(source: &str, after: Duration) -> Cow<'_, str> {
 pub fn source_budgeted(source: &str, tokens: usize) -> Cow<'_, str> {
     source_with_default(source, "max_output_tokens", tokens.into())
 }
-fn wait_with_default<'a>(input: &'a str, key: &str, value: Value, skip_if_terminate: bool) -> Cow<'a, str> {
+fn wait_with_default<'a>(
+    input: &'a str,
+    key: &str,
+    value: Value,
+    skip_if_terminate: bool,
+) -> Cow<'a, str> {
     match serde_json::from_str(input) {
         Ok(Value::Object(mut args))
-            if args.get(key).is_none_or(Value::is_null) && (!skip_if_terminate || args.get("terminate") != Some(&Value::Bool(true))) =>
+            if args.get(key).is_none_or(Value::is_null)
+                && (!skip_if_terminate || args.get("terminate") != Some(&Value::Bool(true))) =>
         {
             args.insert(key.into(), value);
             Cow::Owned(Value::Object(args).to_string())

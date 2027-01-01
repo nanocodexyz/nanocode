@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nanocode_durability_core::{
-    Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget, Marker, ModelOut, PENDING_AFTER,
-    Seen, TurnStatus,
+    Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind, Intent,
+    IntentTarget, Marker, ModelOut, PENDING_AFTER, Seen, TurnStatus,
 };
 use nanocode_tool_host::{ToolOutput, contract::ToolOutputWire};
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,10 @@ use serde_json::{Map, Value, value::RawValue};
 use crate::{
     client::{
         Prompt, PromptInput, UserInput,
-        responses::{ContentItem, FunctionOutputBody, MessageRole, RenderTemplate, ResponseHistory, ResponseItem, ResponsesInput, Usage},
+        responses::{
+            ContentItem, FunctionOutputBody, MessageRole, RenderTemplate, ResponseHistory,
+            ResponseItem, ResponsesInput, Usage,
+        },
         session::{TOOL_OUTPUT_TOKEN_LIMIT, folded_item, install_history_with_provenance},
         sim::{Mutation as ClientMutation, mutated as client_mutated},
     },
@@ -64,7 +67,11 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub(crate) const fn new(thinking: crate::Thinking, service_tier: crate::ServiceTier, reasoning_mode: crate::ReasoningMode) -> Self {
+    pub(crate) const fn new(
+        thinking: crate::Thinking,
+        service_tier: crate::ServiceTier,
+        reasoning_mode: crate::ReasoningMode,
+    ) -> Self {
         Self {
             thinking,
             service_tier,
@@ -257,7 +264,10 @@ pub(crate) struct OpenCall {
 }
 
 pub(crate) enum RoundStep {
-    Settled { items: Vec<ResponseItem>, success: bool },
+    Settled {
+        items: Vec<ResponseItem>,
+        success: bool,
+    },
     Intended,
     Undispatched,
 }
@@ -271,17 +281,28 @@ pub(crate) struct OpenRound {
 }
 
 fn rej<T>(seq: u64, reason: impl Into<String>) -> Result<T, FoldError> {
-    Err(FoldError::Rejected { seq, reason: reason.into() })
+    Err(FoldError::Rejected {
+        seq,
+        reason: reason.into(),
+    })
 }
 
-fn decode<T: serde::de::DeserializeOwned>(seq: u64, what: &str, json: &RawValue) -> Result<T, FoldError> {
+fn decode<T: serde::de::DeserializeOwned>(
+    seq: u64,
+    what: &str,
+    json: &RawValue,
+) -> Result<T, FoldError> {
     serde_json::from_str(json.get()).map_err(|e| FoldError::Decode {
         seq,
         reason: format!("Codex {what} does not decode: {e}"),
     })
 }
 
-fn fold_items<'a>(items: impl IntoIterator<Item = ResponseItem> + 'a, tokens: usize, name: &'a str) -> impl Iterator<Item = ResponseItem> + 'a {
+fn fold_items<'a>(
+    items: impl IntoIterator<Item = ResponseItem> + 'a,
+    tokens: usize,
+    name: &'a str,
+) -> impl Iterator<Item = ResponseItem> + 'a {
     items
         .into_iter()
         .enumerate()
@@ -332,13 +353,23 @@ impl DurableFold for CodexFold {
             let cont = self.previous_response_id.as_deref().zip(r.sent);
             return r
                 .template
-                .render(ResponsesInput::history(&self.prefix, &history, None), cont, r.logical_turn)
+                .render(
+                    ResponsesInput::history(&self.prefix, &history, None),
+                    cont,
+                    r.logical_turn,
+                )
                 .map(String::into_bytes)
                 .map_err(|e| FoldError::Encode(e.to_string()));
         }
-        let mut req = self.template.as_ref().map_or_else(Map::new, |t| t.request.clone());
+        let mut req = self
+            .template
+            .as_ref()
+            .map_or_else(Map::new, |t| t.request.clone());
         let input: Vec<_> = self.prefix.iter().chain(&self.history).collect();
-        req.insert("input".into(), serde_json::to_value(input).map_err(|e| FoldError::Encode(e.to_string()))?);
+        req.insert(
+            "input".into(),
+            serde_json::to_value(input).map_err(|e| FoldError::Encode(e.to_string()))?,
+        );
         serde_json::to_vec(&req).map_err(|e| FoldError::Encode(e.to_string()))
     }
 
@@ -379,7 +410,10 @@ impl DurableFold for CodexFold {
                                     if let Ok(w) = serde_json::from_str::<ToolOutputWire>(raw)
                                         && let Ok(o) = ToolOutput::from_wire(w)
                                     {
-                                        res.push((seq, (crate::model::function_output(o.output), o.success)));
+                                        res.push((
+                                            seq,
+                                            (crate::model::function_output(o.output), o.success),
+                                        ));
                                     }
                                 } else if let Ok(r) = serde_json::from_str::<Response>(raw) {
                                     resp.push((seq, r));
@@ -408,7 +442,9 @@ impl DurableFold for CodexFold {
 
 impl CodexFold {
     pub(crate) fn logical_turn(&self) -> Option<(u64, Option<&str>)> {
-        self.render.as_ref().map(|r| (r.logical_turn, r.owner.as_deref()))
+        self.render
+            .as_ref()
+            .map(|r| (r.logical_turn, r.owner.as_deref()))
     }
 
     pub(crate) fn rendered_template(&self) -> Option<(&RenderTemplate, u64)> {
@@ -428,7 +464,9 @@ impl CodexFold {
     }
 
     pub(crate) fn template(&self) -> Option<(&Map<String, Value>, usize)> {
-        self.template.as_ref().map(|t| (&t.request, t.tool_output_tokens))
+        self.template
+            .as_ref()
+            .map(|t| (&t.request, t.tool_output_tokens))
     }
 
     pub(crate) fn previous_response_id(&self) -> Option<&str> {
@@ -436,7 +474,9 @@ impl CodexFold {
     }
 
     pub(crate) fn context(&self) -> Option<(&str, &ResponseItem)> {
-        self.context.as_ref().map(|c| (c.workspace.as_str(), &c.item))
+        self.context
+            .as_ref()
+            .map(|c| (c.workspace.as_str(), &c.item))
     }
 
     pub(crate) const fn client_authored(&self) -> &BTreeSet<String> {
@@ -447,7 +487,11 @@ impl CodexFold {
         self.steers
             .get(id)
             .map(|i| SteerReceipt::Placed(i))
-            .or_else(|| self.unplaced.get(id).map(|u| SteerReceipt::Unplaced(&u.input)))
+            .or_else(|| {
+                self.unplaced
+                    .get(id)
+                    .map(|u| SteerReceipt::Unplaced(&u.input))
+            })
     }
 
     pub(crate) fn unprepared(&self) -> bool {
@@ -455,7 +499,10 @@ impl CodexFold {
             && self.open_turn().is_some()
             && matches!(self.phase, Phase::Ready)
             && self.history.last().is_some_and(|i| {
-                matches!(i, ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }) || crate::client::session::is_summary_message(i)
+                matches!(
+                    i,
+                    ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+                ) || crate::client::session::is_summary_message(i)
             })
             && self.compaction_pre_turn.unwrap_or(true)
     }
@@ -474,7 +521,9 @@ impl CodexFold {
     }
 
     pub(crate) fn open_turn(&self) -> Option<&str> {
-        self.open.as_deref().filter(|_| !matches!(self.phase, Phase::Prompting { .. }))
+        self.open
+            .as_deref()
+            .filter(|_| !matches!(self.phase, Phase::Prompting { .. }))
     }
 
     pub(crate) const fn ready(&self) -> bool {
@@ -482,15 +531,22 @@ impl CodexFold {
     }
 
     pub(crate) fn tool_output_tokens(&self) -> usize {
-        self.template.as_ref().map_or(TOOL_OUTPUT_TOKEN_LIMIT, |t| t.tool_output_tokens)
+        self.template
+            .as_ref()
+            .map_or(TOOL_OUTPUT_TOKEN_LIMIT, |t| t.tool_output_tokens)
     }
 
     pub(crate) fn continued(&self) -> Option<(&str, usize)> {
-        self.previous_response_id.as_deref().zip(self.render.as_ref().and_then(|r| r.sent))
+        self.previous_response_id
+            .as_deref()
+            .zip(self.render.as_ref().and_then(|r| r.sent))
     }
 
     pub(crate) fn continuation(&self) -> Option<(String, usize)> {
-        self.stored_continuation(self.previous_response_id.as_ref(), self.render.as_ref().and_then(|r| r.sent))
+        self.stored_continuation(
+            self.previous_response_id.as_ref(),
+            self.render.as_ref().and_then(|r| r.sent),
+        )
     }
 
     pub(crate) const fn settings(&self) -> Option<Settings> {
@@ -515,11 +571,17 @@ impl CodexFold {
             let tokens = self.tool_output_tokens();
             for call in calls {
                 let items = call.items.clone().unwrap_or_else(|| {
-                    let unknown = nanocode_code_mode::contract::ToolOutputBody::Text(crate::model::UNKNOWN_OUTCOME.into());
+                    let unknown = nanocode_code_mode::contract::ToolOutputBody::Text(
+                        crate::model::UNKNOWN_OUTCOME.into(),
+                    );
                     vec![match call.kind {
-                        Kind::Function => crate::model::function_tool_output(call.id.clone(), unknown),
+                        Kind::Function => {
+                            crate::model::function_tool_output(call.id.clone(), unknown)
+                        }
                         Kind::Custom => crate::model::custom_tool_output(call.id.clone(), unknown),
-                        Kind::Rendered => crate::model::tool_search_output(call.id.clone(), Vec::new()),
+                        Kind::Rendered => {
+                            crate::model::tool_search_output(call.id.clone(), Vec::new())
+                        }
                     }]
                 });
                 history.extend(fold_items(items, tokens, &call.id));
@@ -562,7 +624,10 @@ impl CodexFold {
     }
 
     pub(crate) fn open_call(&self, id: &str) -> Option<OpenCall> {
-        let Phase::Tools { model_out, calls, .. } = &self.phase else {
+        let Phase::Tools {
+            model_out, calls, ..
+        } = &self.phase
+        else {
             return None;
         };
         calls.iter().find(|c| c.id == id).map(|c| OpenCall {
@@ -584,7 +649,13 @@ impl CodexFold {
         self.history.iter().rev().find(|i| is_call_output(i, id))
     }
 
-    pub(crate) fn compaction(&self, logical_turn: u64, owner: &str, settings: Option<Settings>, pre_turn: bool) -> Compacting {
+    pub(crate) fn compaction(
+        &self,
+        logical_turn: u64,
+        owner: &str,
+        settings: Option<Settings>,
+        pre_turn: bool,
+    ) -> Compacting {
         Compacting {
             settings: settings.or(self.settings),
             reasoning: self.reasoning.clone(),
@@ -607,10 +678,14 @@ impl CodexFold {
         }
     }
 
-    fn stored_continuation(&self, id: Option<&String>, sent: Option<usize>) -> Option<(String, usize)> {
-        self.render
-            .as_ref()
-            .filter(|r| r.template.stores() || client_mutated(ClientMutation::StoreFalseKeepsContinuation))?;
+    fn stored_continuation(
+        &self,
+        id: Option<&String>,
+        sent: Option<usize>,
+    ) -> Option<(String, usize)> {
+        self.render.as_ref().filter(|r| {
+            r.template.stores() || client_mutated(ClientMutation::StoreFalseKeepsContinuation)
+        })?;
         Some((id.cloned()?, sent?.checked_sub(self.prefix.len())?))
     }
 
@@ -621,7 +696,10 @@ impl CodexFold {
     }
 
     fn render_mut(&mut self, seq: u64, reason: &str) -> Result<&mut Rendered, FoldError> {
-        self.render.as_mut().ok_or_else(|| FoldError::Rejected { seq, reason: reason.into() })
+        self.render.as_mut().ok_or_else(|| FoldError::Rejected {
+            seq,
+            reason: reason.into(),
+        })
     }
 
     fn place(&mut self, items: &[ResponseItem]) {
@@ -650,7 +728,11 @@ impl CodexFold {
         let placed: Vec<_> = self
             .unplaced
             .iter()
-            .filter(|(_, u)| messages.iter().any(|t| t.iter().copied().eq(u.text.iter().map(String::as_str))))
+            .filter(|(_, u)| {
+                messages
+                    .iter()
+                    .any(|t| t.iter().copied().eq(u.text.iter().map(String::as_str)))
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in placed {
@@ -684,7 +766,10 @@ impl CodexFold {
     }
 
     fn input(&mut self, seq: u64, input: &Input<&RawValue>) -> Result<(), FoldError> {
-        if let InputKind::Steer { message_id: Some(id) } = &input.kind {
+        if let InputKind::Steer {
+            message_id: Some(id),
+        } = &input.kind
+        {
             let prompt: Prompt = decode(seq, "steer", input.value)?;
             let meta: Value = decode(seq, "steer metadata", input.metadata)?;
             let pending = meta[PENDING_AFTER]
@@ -712,7 +797,9 @@ impl CodexFold {
         if is_prompt {
             self.prompted = true;
         }
-        if self.prompted == is_prompt && !(input.turn.is_empty() && matches!(input.kind, InputKind::Harness)) {
+        if self.prompted == is_prompt
+            && !(input.turn.is_empty() && matches!(input.kind, InputKind::Harness))
+        {
             self.open = Some(input.turn.clone());
         }
         if matches!(input.kind, InputKind::Harness) {
@@ -745,7 +832,10 @@ impl CodexFold {
             return self.install(seq, *compacting, out);
         }
         if out.content.is_some() {
-            return rej(seq, "a Codex response names its content by reference, which it never writes");
+            return rej(
+                seq,
+                "a Codex response names its content by reference, which it never writes",
+            );
         }
         if !matches!(self.phase, Phase::Ready) {
             return rej(seq, "a Codex response arrived before its round settled");
@@ -757,7 +847,12 @@ impl CodexFold {
         if !self.prompted {
             self.open = Some(out.turn.clone());
         }
-        let calls: Vec<_> = resp.output.iter().enumerate().filter_map(|(b, i)| call(b, i)).collect();
+        let calls: Vec<_> = resp
+            .output
+            .iter()
+            .enumerate()
+            .filter_map(|(b, i)| call(b, i))
+            .collect();
         let round = (!calls.is_empty()).then(|| Round {
             start: self.history.len(),
             id: resp.id.clone(),
@@ -801,7 +896,10 @@ impl CodexFold {
                 block: call.block,
             })
         {
-            return rej(seq, "a Codex intent names another output item than its call");
+            return rej(
+                seq,
+                "a Codex intent names another output item than its call",
+            );
         }
         if call.intended {
             return rej(seq, "a Codex call is intended twice");
@@ -811,7 +909,10 @@ impl CodexFold {
     }
 
     fn call(&mut self, seq: u64, id: &str) -> Result<(u64, &mut Call), FoldError> {
-        let Phase::Tools { model_out, calls, .. } = &mut self.phase else {
+        let Phase::Tools {
+            model_out, calls, ..
+        } = &mut self.phase
+        else {
             return rej(seq, "a Codex tool call arrived outside a tool round");
         };
         let model_out = *model_out;
@@ -825,7 +926,11 @@ impl CodexFold {
             })
     }
 
-    fn effect_result(&mut self, seq: u64, result: &EffectResult<&RawValue>) -> Result<(), FoldError> {
+    fn effect_result(
+        &mut self,
+        seq: u64,
+        result: &EffectResult<&RawValue>,
+    ) -> Result<(), FoldError> {
         if self.nested.remove(&result.call_id) || self.abandoned.remove(&result.call_id) {
             return Ok(());
         }
@@ -833,7 +938,10 @@ impl CodexFold {
             Some(decoded) => decoded,
             None => {
                 let wire: ToolOutputWire = decode(seq, "tool output", result.output)?;
-                let out = ToolOutput::from_wire(wire).map_err(|e| FoldError::Rejected { seq, reason: e.to_string() })?;
+                let out = ToolOutput::from_wire(wire).map_err(|e| FoldError::Rejected {
+                    seq,
+                    reason: e.to_string(),
+                })?;
                 (crate::model::function_output(out.output), out.success)
             }
         };
@@ -848,8 +956,15 @@ impl CodexFold {
         call.output = true;
         call.success = success;
         call.items = match call.kind {
-            Kind::Function => Some(vec![ResponseItem::function_call_output(call.id.clone(), body)]),
-            Kind::Custom => Some(vec![ResponseItem::custom_tool_output(call.id.clone(), None, body)]),
+            Kind::Function => Some(vec![ResponseItem::function_call_output(
+                call.id.clone(),
+                body,
+            )]),
+            Kind::Custom => Some(vec![ResponseItem::custom_tool_output(
+                call.id.clone(),
+                None,
+                body,
+            )]),
             Kind::Rendered => None,
         };
         self.settle();
@@ -895,7 +1010,10 @@ impl CodexFold {
 
     fn backend(&mut self, seq: u64, decision: &CodexDecision) -> Result<(), FoldError> {
         match decision {
-            CodexDecision::Template { request, tool_output_tokens } => {
+            CodexDecision::Template {
+                request,
+                tool_output_tokens,
+            } => {
                 let request: Map<String, Value> = decode(seq, "request template", request)?;
                 if request.contains_key("input") {
                     return rej(seq, "a Codex template carries input");
@@ -928,19 +1046,33 @@ impl CodexFold {
             }
             CodexDecision::UserContent(content) => {
                 let Phase::Prompting { turn, prompt } = std::mem::take(&mut self.phase) else {
-                    return rej(seq, "Codex user content arrived without a prompt awaiting it");
+                    return rej(
+                        seq,
+                        "Codex user content arrived without a prompt awaiting it",
+                    );
                 };
-                self.record(crate::model::prompt_messages(&prompt, content.to_vec()), &turn);
+                self.record(
+                    crate::model::prompt_messages(&prompt, content.to_vec()),
+                    &turn,
+                );
                 self.history.append(&mut self.queued);
             }
             CodexDecision::Rendered { call_id, items } => {
                 return self.rendered(seq, call_id, items);
             }
-            CodexDecision::Compacted { item, initial_context } => {
+            CodexDecision::Compacted {
+                item,
+                initial_context,
+            } => {
                 if !matches!(self.phase, Phase::Ready) {
                     return rej(seq, "a Codex compaction arrived inside a round");
                 }
-                self.history = install_history_with_provenance(&self.history, initial_context, item.clone(), &self.client_authored);
+                self.history = install_history_with_provenance(
+                    &self.history,
+                    initial_context,
+                    item.clone(),
+                    &self.client_authored,
+                );
                 self.reset_after_compaction();
                 self.discontinue();
             }
@@ -965,8 +1097,11 @@ impl CodexFold {
             },
             CodexDecision::LogicalTurn(_) if self.unrooted && self.render.is_none() => {}
             CodexDecision::LogicalTurn(turn) => {
-                self.render_mut(seq, "a Codex logical turn arrived before its render template")?
-                    .logical_turn = *turn;
+                self.render_mut(
+                    seq,
+                    "a Codex logical turn arrived before its render template",
+                )?
+                .logical_turn = *turn;
             }
             CodexDecision::Context { workspace, item } => {
                 self.context = Some(Context {
@@ -979,7 +1114,11 @@ impl CodexFold {
                 self.settings = Some(settings.with_force_compaction(false));
             }
             CodexDecision::Continued(continued) => {
-                self.render_mut(seq, "a Codex continuation arrived before its render template")?.sent = continued.as_ref().map(|(_, s)| *s);
+                self.render_mut(
+                    seq,
+                    "a Codex continuation arrived before its render template",
+                )?
+                .sent = continued.as_ref().map(|(_, s)| *s);
                 self.previous_response_id = continued.as_ref().map(|(id, _)| id.clone());
             }
             CodexDecision::Reasoning(reasoning) => self.reasoning = Some(reasoning.clone()),
@@ -1004,7 +1143,12 @@ impl CodexFold {
             && matches!(self.phase, Phase::Ready)
     }
 
-    fn install(&mut self, seq: u64, c: Compacting, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
+    fn install(
+        &mut self,
+        seq: u64,
+        c: Compacting,
+        out: &ModelOut<&RawValue>,
+    ) -> Result<(), FoldError> {
         if matches!(self.phase, Phase::Tools { .. }) {
             return rej(seq, "a Codex compaction arrived inside a round");
         }
@@ -1040,7 +1184,13 @@ impl CodexFold {
         }
     }
 
-    fn splice(&mut self, seq: u64, from: u32, to: u32, items: &[ResponseItem]) -> Result<(), FoldError> {
+    fn splice(
+        &mut self,
+        seq: u64,
+        from: u32,
+        to: u32,
+        items: &[ResponseItem],
+    ) -> Result<(), FoldError> {
         let (from, to) = (
             usize::try_from(from).expect("u32 fits usize"),
             usize::try_from(to).expect("u32 fits usize"),
@@ -1052,7 +1202,12 @@ impl CodexFold {
             return rej(seq, "a Codex splice falls outside the history");
         }
         if let Phase::Tools { calls, .. } = std::mem::take(&mut self.phase) {
-            self.abandoned.extend(calls.into_iter().filter(|c| c.intended && !c.output).map(|c| c.id));
+            self.abandoned.extend(
+                calls
+                    .into_iter()
+                    .filter(|c| c.intended && !c.output)
+                    .map(|c| c.id),
+            );
         }
         self.queued.clear();
         self.compaction_pre_turn = None;
@@ -1068,12 +1223,22 @@ impl CodexFold {
         Ok(())
     }
 
-    fn rendered(&mut self, seq: u64, call_id: &str, items: &[ResponseItem]) -> Result<(), FoldError> {
+    fn rendered(
+        &mut self,
+        seq: u64,
+        call_id: &str,
+        items: &[ResponseItem],
+    ) -> Result<(), FoldError> {
         if let Ok((_, call)) = self.call(seq, call_id) {
             if !call.output {
-                return rej(seq, "a rendered Codex tool output arrived before its result");
+                return rej(
+                    seq,
+                    "a rendered Codex tool output arrived before its result",
+                );
             }
-            if (call.kind == Kind::Rendered && call.items.is_none()) || (call.kind != Kind::Rendered && items.len() > 1) {
+            if (call.kind == Kind::Rendered && call.items.is_none())
+                || (call.kind != Kind::Rendered && items.len() > 1)
+            {
                 call.items = Some(items.to_vec());
                 self.settle();
                 return Ok(());
@@ -1081,9 +1246,13 @@ impl CodexFold {
             return rej(seq, "a rendered Codex tool output has no unrendered call");
         }
         if items.len() > 1
-            && let Some(pos) = self.history.iter().rposition(|i| is_call_output(i, call_id))
+            && let Some(pos) = self
+                .history
+                .iter()
+                .rposition(|i| is_call_output(i, call_id))
         {
-            let replacement: Vec<_> = fold_items(items.iter().cloned(), self.tool_output_tokens(), call_id).collect();
+            let replacement: Vec<_> =
+                fold_items(items.iter().cloned(), self.tool_output_tokens(), call_id).collect();
             self.history.splice(pos..=pos, replacement);
             if let Phase::Tools { round, .. } = &mut self.phase
                 && let Some(s) = round.settled.iter_mut().find(|c| c.id == call_id)
@@ -1157,7 +1326,9 @@ pub fn check_rendered_and_notify_fold(seed: u64) -> Result<(usize, usize), Strin
             s
         }
         fn out(&mut self, turn: &str, id: String, output: Value) -> Result<(), String> {
-            let resp = serde_json::value::to_raw_value(&serde_json::json!({"id": id, "output": output})).map_err(|e| e.to_string())?;
+            let resp =
+                serde_json::value::to_raw_value(&serde_json::json!({"id": id, "output": output}))
+                    .map_err(|e| e.to_string())?;
             let seq = self.next();
             self.fold
                 .model_out(
@@ -1177,11 +1348,18 @@ pub fn check_rendered_and_notify_fold(seed: u64) -> Result<(usize, usize), Strin
         }
         fn intent(&mut self, id: &str) -> Result<(), String> {
             let seq = self.next();
-            self.fold.call(seq, id).map_err(|e| e.to_string())?.1.intended = true;
+            self.fold
+                .call(seq, id)
+                .map_err(|e| e.to_string())?
+                .1
+                .intended = true;
             Ok(())
         }
         fn res(&mut self, id: &str, text: &str) -> Result<(), String> {
-            let out = serde_json::value::to_raw_value(&serde_json::json!({"success": true, "output": text})).map_err(|e| e.to_string())?;
+            let out = serde_json::value::to_raw_value(
+                &serde_json::json!({"success": true, "output": text}),
+            )
+            .map_err(|e| e.to_string())?;
             let seq = self.next();
             self.fold
                 .effect_result(
@@ -1199,11 +1377,16 @@ pub fn check_rendered_and_notify_fold(seed: u64) -> Result<(usize, usize), Strin
         }
         fn rend(&mut self, id: &str, items: &[ResponseItem]) -> Result<(), String> {
             let seq = self.next();
-            self.fold.rendered(seq, id, items).map_err(|e| e.to_string())
+            self.fold
+                .rendered(seq, id, items)
+                .map_err(|e| e.to_string())
         }
     }
-    let dev = |text: &str| ResponseItem::message(MessageRole::Developer, [ContentItem::input_text(text)]);
-    let custom_out = |id: &str, text: &str| ResponseItem::custom_tool_output(id.to_owned(), None, FunctionOutputBody::Text(text.into()));
+    let dev =
+        |text: &str| ResponseItem::message(MessageRole::Developer, [ContentItem::input_text(text)]);
+    let custom_out = |id: &str, text: &str| {
+        ResponseItem::custom_tool_output(id.to_owned(), None, FunctionOutputBody::Text(text.into()))
+    };
     let custom_call = |id: &str, input: &str| serde_json::json!({"type": "custom_tool_call", "call_id": id, "name": "exec", "input": input});
     let mut r = Runner {
         fold: CodexFold::default(),
@@ -1239,12 +1422,22 @@ pub fn check_rendered_and_notify_fold(seed: u64) -> Result<(usize, usize), Strin
     )?;
     r.intent(&c1)?;
     r.res(&c1, "done")?;
-    r.rend(&c1, &[custom_out(&c1, "done"), dev("notify-single-1"), dev("notify-single-2")])?;
+    r.rend(
+        &c1,
+        &[
+            custom_out(&c1, "done"),
+            dev("notify-single-1"),
+            dev("notify-single-2"),
+        ],
+    )?;
     let (ca, cb) = (format!("exec_a_{seed}"), format!("exec_b_{seed}"));
     r.out(
         "t3",
         format!("resp_par_{seed}"),
-        Value::Array(vec![custom_call(&ca, "text('a')"), custom_call(&cb, "notify('nb'); text('b')")]),
+        Value::Array(vec![
+            custom_call(&ca, "text('a')"),
+            custom_call(&cb, "notify('nb'); text('b')"),
+        ]),
     )?;
     r.intent(&ca)?;
     r.intent(&cb)?;
@@ -1260,11 +1453,20 @@ pub fn check_rendered_and_notify_fold(seed: u64) -> Result<(usize, usize), Strin
             return Err(format!("missing notify marker {marker} in folded history"));
         }
     }
-    let pos_a = json.find(&format!("\"call_id\":\"{ca}\"")).ok_or("missing ca in history")?;
-    let pos_nb = json.find("notify-par-b").ok_or("missing notify-par-b in history")?;
+    let pos_a = json
+        .find(&format!("\"call_id\":\"{ca}\""))
+        .ok_or("missing ca in history")?;
+    let pos_nb = json
+        .find("notify-par-b")
+        .ok_or("missing notify-par-b in history")?;
     if pos_nb < pos_a {
         return Err("parallel notify-par-b reordered before exec_a".to_owned());
     }
-    let notify_count = r.fold.history.iter().filter(|i| matches!(i, ResponseItem::Message { .. })).count();
+    let notify_count = r
+        .fold
+        .history
+        .iter()
+        .filter(|i| matches!(i, ResponseItem::Message { .. }))
+        .count();
     Ok((ts_count, notify_count))
 }

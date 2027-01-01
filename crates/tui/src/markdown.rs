@@ -43,7 +43,12 @@ impl Highlights {
 }
 type Resume = (usize, usize, HighlightState, ParseState);
 #[derive(Clone)]
-struct HlBlock(Option<String>, String, Vec<Vec<Span<'static>>>, Option<Resume>);
+struct HlBlock(
+    Option<String>,
+    String,
+    Vec<Vec<Span<'static>>>,
+    Option<Resume>,
+);
 #[derive(Clone, Copy)]
 pub(crate) struct Checkpoint {
     pub(crate) bytes: usize,
@@ -57,12 +62,37 @@ fn u16_w(s: &str) -> u16 {
     u16::try_from(unicode::width(s)).unwrap_or(u16::MAX)
 }
 pub fn render(markdown: &str, width: u16, theme: &Theme) -> Layout {
-    render_lines(markdown, 0, 0, width, theme, &mut Highlights::default(), false).0
+    render_lines(
+        markdown,
+        0,
+        0,
+        width,
+        theme,
+        &mut Highlights::default(),
+        false,
+    )
+    .0
 }
 pub fn render_chat(markdown: &str, width: u16, theme: &Theme) -> Layout {
-    render_lines(markdown, 0, 0, width, theme, &mut Highlights::default(), true).0
+    render_lines(
+        markdown,
+        0,
+        0,
+        width,
+        theme,
+        &mut Highlights::default(),
+        true,
+    )
+    .0
 }
-pub(crate) fn render_from(md: &str, start: usize, blocks: usize, w: u16, theme: &Theme, hl: &mut Highlights) -> (Layout, Option<Checkpoint>) {
+pub(crate) fn render_from(
+    md: &str,
+    start: usize,
+    blocks: usize,
+    w: u16,
+    theme: &Theme,
+    hl: &mut Highlights,
+) -> (Layout, Option<Checkpoint>) {
     render_lines(md, start, blocks, w, theme, hl, true)
 }
 pub fn sanitize(text: &str) -> String {
@@ -71,10 +101,20 @@ pub fn sanitize(text: &str) -> String {
 pub fn wrap_plain(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
     wrap_plain_rows(text, width, style, false, |l, _| l)
 }
-pub fn wrap_plain_preserving_whitespace(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
+pub fn wrap_plain_preserving_whitespace(
+    text: &str,
+    width: u16,
+    style: Style,
+) -> Vec<Line<'static>> {
     wrap_plain_rows(text, width, style, true, |l, _| l)
 }
-pub(crate) fn wrap_plain_rows<T>(text: &str, w: u16, style: Style, ws: bool, mut row: impl FnMut(Line<'static>, usize) -> T) -> Vec<T> {
+pub(crate) fn wrap_plain_rows<T>(
+    text: &str,
+    w: u16,
+    style: Style,
+    ws: bool,
+    mut row: impl FnMut(Line<'static>, usize) -> T,
+) -> Vec<T> {
     if w == 0 {
         return vec![row(Line::default(), 0)];
     }
@@ -99,19 +139,36 @@ pub(crate) fn wrap_plain_rows<T>(text: &str, w: u16, style: Style, ws: bool, mut
             .map(|(l, _, i)| row(l, i))
             .collect()
     };
-    if out.is_empty() { vec![row(Line::default(), 0)] } else { out }
+    if out.is_empty() {
+        vec![row(Line::default(), 0)]
+    } else {
+        out
+    }
 }
 pub fn wrap_spans(spans: &[Span<'static>], width: u16, prefer_words: bool) -> Vec<Line<'static>> {
     wrap_spans_with_whitespace(spans, width, prefer_words, false)
 }
-pub(crate) fn wrap_spans_with_whitespace(spans: &[Span<'_>], w: u16, words: bool, ws: bool) -> Vec<Line<'static>> {
-    let p: Vec<_> = spans.iter().map(|s| (s.content.as_ref(), s.style, None)).collect();
-    wrap_core(&p, w, words, ws).into_iter().map(|(l, ..)| l).collect()
+pub(crate) fn wrap_spans_with_whitespace(
+    spans: &[Span<'_>],
+    w: u16,
+    words: bool,
+    ws: bool,
+) -> Vec<Line<'static>> {
+    let p: Vec<_> = spans
+        .iter()
+        .map(|s| (s.content.as_ref(), s.style, None))
+        .collect();
+    wrap_core(&p, w, words, ws)
+        .into_iter()
+        .map(|(l, ..)| l)
+        .collect()
 }
 pub(crate) fn self_contained(md: &str) -> bool {
     memchr::memmem::find(md.as_bytes(), b"[^").is_none()
         && !md.split_inclusive('\n').any(|l| {
-            let s = l.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '>' | '-' | '*' | '+' | '.' | ')') || c.is_ascii_digit());
+            let s = l.trim_start_matches(|c: char| {
+                matches!(c, ' ' | '\t' | '>' | '-' | '*' | '+' | '.' | ')') || c.is_ascii_digit()
+            });
             s.starts_with('[') && (s.contains("]:") || l.ends_with('\n') && !s.contains(']'))
         })
 }
@@ -140,7 +197,8 @@ fn render_lines(
     breaks: bool,
 ) -> (Layout, Option<Checkpoint>) {
     let text = &markdown[start..];
-    let _span = nanocode_trace::info_span!("tui.markdown.render", width, text.bytes = text.len()).entered();
+    let _span =
+        nanocode_trace::info_span!("tui.markdown.render", width, text.bytes = text.len()).entered();
     if width == 0 {
         return (Layout::default(), None);
     }
@@ -165,7 +223,10 @@ fn render_lines(
     let (mut depth, mut boundary) = (0_usize, None);
     let mut events = Parser::new_ext(text, OPTIONS).into_offset_iter();
     while let Some((event, range)) = events.next() {
-        if depth == 0 && matches!(event, Event::Start(_) | Event::Rule) && memchr::memchr(b'\n', &text.as_bytes()[range.start..]).is_some() {
+        if depth == 0
+            && matches!(event, Event::Start(_) | Event::Rule)
+            && memchr::memchr(b'\n', &text.as_bytes()[range.start..]).is_some()
+        {
             let line = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
             boundary = Some(Checkpoint {
                 bytes: start + line,
@@ -250,12 +311,20 @@ impl Renderer<'_> {
         self.out.sources.push(src);
     }
     fn blank(&mut self) {
-        if !self.out.lines.last().map_or(self.continued, |l| l.width() == 0) {
+        if !self
+            .out
+            .lines
+            .last()
+            .map_or(self.continued, |l| l.width() == 0)
+        {
             self.push(Line::default(), None);
         }
     }
     fn push_dest(&mut self, dest: Arc<str>) {
-        let span = Span::styled(format!(" ↗ {dest}"), sty(self.theme.accent(), Modifier::DIM));
+        let span = Span::styled(
+            format!(" ↗ {dest}"),
+            sty(self.theme.accent(), Modifier::DIM),
+        );
         self.cur.push((span, Some(dest), Some(self.range.clone())));
     }
     fn push_text(&mut self, text: &str, extra: Option<Style>, track: bool) {
@@ -272,7 +341,8 @@ impl Renderer<'_> {
         }
         let s = extra.map_or_else(|| self.style(), |e| self.style().patch(e));
         let link = self.links.last().map(|(d, _)| Arc::clone(d));
-        self.cur.push((Span::styled(text, s), link, Some(self.range.clone())));
+        self.cur
+            .push((Span::styled(text, s), link, Some(self.range.clone())));
     }
     fn event(&mut self, event: Event<'_>) {
         let t = self.theme;
@@ -329,19 +399,35 @@ impl Renderer<'_> {
                 self.emit(Span::styled(m, t.accent()));
                 self.hang = Some(self.cur.len());
             }
-            Event::Start(Tag::Emphasis) => self.push_style(Style::new().add_modifier(Modifier::ITALIC)),
+            Event::Start(Tag::Emphasis) => {
+                self.push_style(Style::new().add_modifier(Modifier::ITALIC))
+            }
             Event::Start(Tag::Strong) => self.push_style(Style::new().add_modifier(Modifier::BOLD)),
-            Event::Start(Tag::Strikethrough) => self.push_style(sty(t.muted(), Modifier::CROSSED_OUT)),
+            Event::Start(Tag::Strikethrough) => {
+                self.push_style(sty(t.muted(), Modifier::CROSSED_OUT))
+            }
             Event::Start(Tag::Link { dest_url, .. }) => {
-                self.links.push((Arc::from(sanitize(&dest_url)), String::new()));
+                self.links
+                    .push((Arc::from(sanitize(&dest_url)), String::new()));
                 self.push_style(sty(t.accent(), Modifier::UNDERLINED));
             }
-            Event::Start(Tag::Image { dest_url, .. }) => self.image = Some((Arc::from(sanitize(&dest_url)), String::new())),
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                self.image = Some((Arc::from(sanitize(&dest_url)), String::new()))
+            }
             Event::Start(Tag::FootnoteDefinition(l)) => {
                 self.flush();
-                self.emit(Span::styled(format!("[{}] ", sanitize(&l)), t.thinking_medium()));
+                self.emit(Span::styled(
+                    format!("[{}] ", sanitize(&l)),
+                    t.thinking_medium(),
+                ));
             }
-            Event::End(tag @ (TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::BlockQuote(_) | TagEnd::FootnoteDefinition | TagEnd::HtmlBlock)) => {
+            Event::End(
+                tag @ (TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::BlockQuote(_)
+                | TagEnd::FootnoteDefinition
+                | TagEnd::HtmlBlock),
+            ) => {
                 if matches!(tag, TagEnd::BlockQuote(_)) {
                     self.quotes = self.quotes.saturating_sub(1);
                 }
@@ -358,7 +444,9 @@ impl Renderer<'_> {
                 }
             }
             Event::End(TagEnd::Item) => self.flush(),
-            Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => self.pop_style(),
+            Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
+                self.pop_style()
+            }
             Event::End(TagEnd::Link) => {
                 self.pop_style();
                 if let Some((dest, label)) = self.links.pop()
@@ -372,19 +460,34 @@ impl Renderer<'_> {
                     if self.cur.is_empty() {
                         self.quote_prefix();
                     }
-                    let label = if label.is_empty() { dest.to_string() } else { label };
+                    let label = if label.is_empty() {
+                        dest.to_string()
+                    } else {
+                        label
+                    };
                     let show = label.trim() != dest.as_ref();
                     let span = Span::styled(label, sty(t.accent(), Modifier::UNDERLINED));
-                    self.cur.push((span, Some(Arc::clone(&dest)), Some(self.range.clone())));
+                    self.cur
+                        .push((span, Some(Arc::clone(&dest)), Some(self.range.clone())));
                     if show {
                         self.push_dest(dest);
                     }
                 }
             }
             Event::Text(text) => self.push_text(&text, None, true),
-            Event::Code(c) => self.push_text(&c, Some(Style::from(t.code_text()).bg(t.code_background())), false),
-            Event::Html(h) | Event::InlineHtml(h) => self.push_text(&h, Some(t.muted().into()), false),
-            Event::FootnoteReference(r) => self.push_text(&format!("[{}]", sanitize(&r)), Some(t.thinking_medium().into()), false),
+            Event::Code(c) => self.push_text(
+                &c,
+                Some(Style::from(t.code_text()).bg(t.code_background())),
+                false,
+            ),
+            Event::Html(h) | Event::InlineHtml(h) => {
+                self.push_text(&h, Some(t.muted().into()), false)
+            }
+            Event::FootnoteReference(r) => self.push_text(
+                &format!("[{}]", sanitize(&r)),
+                Some(t.thinking_medium().into()),
+                false,
+            ),
             Event::SoftBreak if !self.breaks => self.push_text(" ", None, true),
             Event::SoftBreak | Event::HardBreak => self.flush(),
             Event::Rule => {
@@ -403,7 +506,12 @@ impl Renderer<'_> {
             Event::Start(_) | Event::End(_) => {}
         }
     }
-    fn code_block<'e>(&mut self, kind: CodeBlockKind<'_>, range: Range<usize>, events: &mut impl Iterator<Item = (Event<'e>, Range<usize>)>) {
+    fn code_block<'e>(
+        &mut self,
+        kind: CodeBlockKind<'_>,
+        range: Range<usize>,
+        events: &mut impl Iterator<Item = (Event<'e>, Range<usize>)>,
+    ) {
         let fenced = matches!(kind, CodeBlockKind::Fenced(_));
         let lang = match kind {
             CodeBlockKind::Fenced(l) if !l.is_empty() => Some(sanitize(&l)),
@@ -443,7 +551,11 @@ impl Renderer<'_> {
             usize::from(fenced),
             self.highlight(code, lang.as_deref()),
         );
-        let (border, narrow, rw) = (Style::from(self.theme.border()), self.width < 6, &[self.width.saturating_sub(2)]);
+        let (border, narrow, rw) = (
+            Style::from(self.theme.border()),
+            self.width < 6,
+            &[self.width.saturating_sub(2)],
+        );
         if !narrow {
             let hdr = match lang.as_deref() {
                 None => table_rule('╭', "─", '╮', rw, border),
@@ -460,10 +572,20 @@ impl Renderer<'_> {
             self.push(hdr, fenced.then(|| rows.first().cloned()).flatten());
         }
         let cw = self.width.saturating_sub(4).max(1);
-        let ww = if narrow { self.width.saturating_sub(2) } else { cw.saturating_sub(2) }.max(1);
+        let ww = if narrow {
+            self.width.saturating_sub(2)
+        } else {
+            cw.saturating_sub(2)
+        }
+        .max(1);
         for line in 0..self.hl.blocks[block].2.len() {
-            let src = (line < content).then(|| rows.get(first + line).cloned()).flatten();
-            for (idx, mut spans) in super::highlight::wrap_spans(&self.hl.blocks[block].2[line], ww).into_iter().enumerate() {
+            let src = (line < content)
+                .then(|| rows.get(first + line).cloned())
+                .flatten();
+            for (idx, mut spans) in super::highlight::wrap_spans(&self.hl.blocks[block].2[line], ww)
+                .into_iter()
+                .enumerate()
+            {
                 let mut body = Vec::with_capacity(spans.len() + 3);
                 if narrow {
                     body.push(Span::styled("┃ ", border));
@@ -491,11 +613,19 @@ impl Renderer<'_> {
     fn highlight(&mut self, code: String, lang: Option<&str>) -> usize {
         let block = self.block;
         self.block += 1;
-        let cached = self.hl.blocks.get_mut(block).filter(|c| c.0.as_deref() == lang);
+        let cached = self
+            .hl
+            .blocks
+            .get_mut(block)
+            .filter(|c| c.0.as_deref() == lang);
         if cached.as_ref().is_some_and(|c| c.1 == code) {
             return block;
         }
-        let (assets, theme, src) = (super::highlight::assets(), super::highlight::theme(), code.trim_end_matches('\n'));
+        let (assets, theme, src) = (
+            super::highlight::assets(),
+            super::highlight::theme(),
+            code.trim_end_matches('\n'),
+        );
         let resumed = cached.and_then(|c| {
             let (off, n, hl, parse) = c.3.take()?;
             (src.len() > off && src.as_bytes()[..off] == c.1.as_bytes()[..off]).then(|| {
@@ -511,7 +641,9 @@ impl Renderer<'_> {
             );
             (Vec::new(), 0, HighlightLines::new(syn, theme))
         });
-        let (complete, last) = src[offset..].rsplit_once('\n').unwrap_or(("", &src[offset..]));
+        let (complete, last) = src[offset..]
+            .rsplit_once('\n')
+            .unwrap_or(("", &src[offset..]));
         let tail = src.len() - last.len();
         if offset < tail {
             for s in complete.split('\n') {
@@ -530,7 +662,11 @@ impl Renderer<'_> {
         }
         block
     }
-    fn table<'e>(&mut self, range: Range<usize>, events: &mut impl Iterator<Item = (Event<'e>, Range<usize>)>) {
+    fn table<'e>(
+        &mut self,
+        range: Range<usize>,
+        events: &mut impl Iterator<Item = (Event<'e>, Range<usize>)>,
+    ) {
         let (mut rows, mut row, mut cell) = (Vec::<Vec<String>>::new(), Vec::new(), String::new());
         let (mut in_cell, mut headers, mut in_head) = (false, 0_usize, false);
         for (ev, _) in events.by_ref() {
@@ -575,9 +711,14 @@ impl Renderer<'_> {
             .iter()
             .filter_map(|(_, _, s)| s.clone())
             .reduce(|l, r| l.start.min(r.start)..l.end.max(r.end));
-        let hang = self.hang.take().filter(|&c| c < self.cur.len()).unwrap_or(0);
+        let hang = self
+            .hang
+            .take()
+            .filter(|&c| c < self.cur.len())
+            .unwrap_or(0);
         let lead: Vec<_> = self.cur[..hang].iter().map(|(s, _, _)| s.clone()).collect();
-        let (hang, lead, indent) = match u16::try_from(lead.iter().map(Span::width).sum::<usize>()) {
+        let (hang, lead, indent) = match u16::try_from(lead.iter().map(Span::width).sum::<usize>())
+        {
             Ok(i) if i < self.width => (hang, lead, i),
             _ => (0, Vec::new(), 0),
         };
@@ -586,7 +727,10 @@ impl Renderer<'_> {
             .map(|(s, l, _)| (s.content.as_ref(), s.style, l.as_ref()))
             .collect();
         let blank = Span::raw(" ".repeat(usize::from(indent)));
-        for (i, (line, mut links, _)) in wrap_core(&pieces, self.width - indent, true, false).into_iter().enumerate() {
+        for (i, (line, mut links, _)) in wrap_core(&pieces, self.width - indent, true, false)
+            .into_iter()
+            .enumerate()
+        {
             let mut spans = if i == 0 {
                 lead.clone()
             } else if indent > 0 {
@@ -605,7 +749,12 @@ impl Renderer<'_> {
         self.cur.clear();
     }
 }
-fn wrap_core<'a>(spans: &[(&'a str, Style, Option<&'a Arc<str>>)], width: u16, words: bool, ws: bool) -> Vec<(Line<'static>, Vec<LinkSpan>, usize)> {
+fn wrap_core<'a>(
+    spans: &[(&'a str, Style, Option<&'a Arc<str>>)],
+    width: u16,
+    words: bool,
+    ws: bool,
+) -> Vec<(Line<'static>, Vec<LinkSpan>, usize)> {
     if width == 0 {
         return Vec::new();
     }
@@ -614,7 +763,11 @@ fn wrap_core<'a>(spans: &[(&'a str, Style, Option<&'a Arc<str>>)], width: u16, w
         .filter(|(t, _, _)| !t.is_empty())
         .flat_map(|&(c, style, link)| {
             unicode::graphemes(c).map(move |t| {
-                let w = if matches!(t.as_bytes(), [b' '..=b'~']) { 1 } else { u16_w(t) };
+                let w = if matches!(t.as_bytes(), [b' '..=b'~']) {
+                    1
+                } else {
+                    u16_w(t)
+                };
                 (t, style, link, w, t.chars().all(char::is_whitespace))
             })
         })
@@ -638,7 +791,10 @@ fn wrap_core<'a>(spans: &[(&'a str, Style, Option<&'a Arc<str>>)], width: u16, w
                 break;
             }
             let (mut end, mut used, mut brk) = (start, 0_u16, None);
-            let first = seg[start..].iter().position(|g| !g.4).map_or(start, |o| start + o);
+            let first = seg[start..]
+                .iter()
+                .position(|g| !g.4)
+                .map_or(start, |o| start + o);
             while end < seg.len() {
                 let next = used.saturating_add(seg[end].3);
                 if next > width && end > start {
@@ -663,7 +819,8 @@ fn wrap_core<'a>(spans: &[(&'a str, Style, Option<&'a Arc<str>>)], width: u16, w
             } else {
                 slice.iter().rposition(|g| !g.4).map_or(0, |i| i + 1)
             };
-            let (mut out, mut links, mut col) = (Vec::<Span<'static>>::new(), Vec::<LinkSpan>::new(), 0_u16);
+            let (mut out, mut links, mut col) =
+                (Vec::<Span<'static>>::new(), Vec::<LinkSpan>::new(), 0_u16);
             for &(t, style, link, w, _) in &slice[..n] {
                 if let Some(last) = out.last_mut()
                     && last.style == style
@@ -698,10 +855,19 @@ fn wrap_core<'a>(spans: &[(&'a str, Style, Option<&'a Arc<str>>)], width: u16, w
     lines
 }
 fn table_rule(l: char, m: &str, r: char, widths: &[u16], style: Style) -> Line<'static> {
-    let mid = widths.iter().map(|&w| "─".repeat(usize::from(w))).collect::<Vec<_>>().join(m);
+    let mid = widths
+        .iter()
+        .map(|&w| "─".repeat(usize::from(w)))
+        .collect::<Vec<_>>()
+        .join(m);
     Line::from(Span::styled(format!("{l}{mid}{r}"), style))
 }
-fn render_table(rows: &[Vec<String>], header_rows: usize, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+fn render_table(
+    rows: &[Vec<String>],
+    header_rows: usize,
+    width: u16,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     if cols == 0 || width < 4 {
         return Vec::new();
@@ -720,7 +886,9 @@ fn render_table(rows: &[Vec<String>], header_rows: usize, width: u16, theme: &Th
                 vec![
                     r.iter()
                         .enumerate()
-                        .map(|(c, v)| format!("{}: {v}", headers.get(c).map_or("Value", String::as_str)))
+                        .map(|(c, v)| {
+                            format!("{}: {v}", headers.get(c).map_or("Value", String::as_str))
+                        })
                         .collect::<Vec<_>>()
                         .join("\n"),
                 ]
@@ -755,11 +923,23 @@ fn render_table(rows: &[Vec<String>], header_rows: usize, width: u16, theme: &Th
             .enumerate()
             .map(|(c, &w)| {
                 let text = row.get(c).map_or("", String::as_str);
-                let out: Vec<_> = wrap_core(&[(text, Style::default(), None)], w, !stacked, stacked)
-                    .into_iter()
-                    .map(|(l, ..)| l.spans.into_iter().map(|s| s.content).collect::<String>().trim_end().to_owned())
-                    .collect();
-                if out.is_empty() { vec![String::new()] } else { out }
+                let out: Vec<_> =
+                    wrap_core(&[(text, Style::default(), None)], w, !stacked, stacked)
+                        .into_iter()
+                        .map(|(l, ..)| {
+                            l.spans
+                                .into_iter()
+                                .map(|s| s.content)
+                                .collect::<String>()
+                                .trim_end()
+                                .to_owned()
+                        })
+                        .collect();
+                if out.is_empty() {
+                    vec![String::new()]
+                } else {
+                    out
+                }
             })
             .collect();
         for li in 0..wrapped.iter().map(Vec::len).max().unwrap_or(1) {
@@ -772,7 +952,10 @@ fn render_table(rows: &[Vec<String>], header_rows: usize, width: u16, theme: &Th
                 } else {
                     "│".to_owned()
                 };
-                spans.extend([Span::styled(format!("{t}{}", " ".repeat(pad)), style), Span::styled(sep, border)]);
+                spans.extend([
+                    Span::styled(format!("{t}{}", " ".repeat(pad)), style),
+                    Span::styled(sep, border),
+                ]);
             }
             lines.push(Line::from(spans));
         }

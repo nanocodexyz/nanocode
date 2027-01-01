@@ -38,14 +38,44 @@ const TUI_KNOWN: &[&str] = &[
 ];
 const SIMPLE_TOOLS: &[(&str, &str, &str, &[&str], bool)] = &[
     ("list_agents", "list agents", "List agents", &[], false),
-    ("TaskOutput", "task output", "Read task output", &["task_id"], false),
+    (
+        "TaskOutput",
+        "task output",
+        "Read task output",
+        &["task_id"],
+        false,
+    ),
     ("TaskStop", "stop task", "Stop task", &["task_id"], false),
-    ("TaskCreate", "create task", "Create task", &["subject"], false),
-    ("TaskUpdate", "update task", "Update task", &["taskId", "subject"], false),
+    (
+        "TaskCreate",
+        "create task",
+        "Create task",
+        &["subject"],
+        false,
+    ),
+    (
+        "TaskUpdate",
+        "update task",
+        "Update task",
+        &["taskId", "subject"],
+        false,
+    ),
     ("TaskList", "list tasks", "List tasks", &[], false),
     ("TaskGet", "get task", "Get task", &["taskId"], false),
-    ("manage_task", "task", "Manage task", &["Action", "TaskId"], true),
-    ("runners", "runner", "Runner", &["action", "name", "url", "address"], true),
+    (
+        "manage_task",
+        "task",
+        "Manage task",
+        &["Action", "TaskId"],
+        true,
+    ),
+    (
+        "runners",
+        "runner",
+        "Runner",
+        &["action", "name", "url", "address"],
+        true,
+    ),
 ];
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ToolInputBody {
@@ -125,11 +155,16 @@ pub struct ToolSummary {
     pub is_edit: bool,
 }
 pub fn humanize_tool(name: &str) -> String {
-    name.trim_start_matches("mcp__").replace("__", " · ").replace('_', " ")
+    name.trim_start_matches("mcp__")
+        .replace("__", " · ")
+        .replace('_', " ")
 }
 pub fn first_line(text: &str) -> (String, bool) {
     let mut lines = text.trim().lines();
-    (lines.next().unwrap_or_default().into(), lines.next().is_some())
+    (
+        lines.next().unwrap_or_default().into(),
+        lines.next().is_some(),
+    )
 }
 pub fn cell_id_argument(args: &Value) -> Option<String> {
     match &args["cell_id"] {
@@ -147,7 +182,12 @@ pub fn extract_code(args: &Value) -> String {
 }
 pub fn extract_edit_pairs(args: &Value) -> (String, Vec<(String, String)>) {
     let path = any_str(args, &["file_path", "notebook_path", "Path", "path"]).unwrap_or_default();
-    let pair = |v: &Value, ok: &[&str], nk: &[&str]| (any_str(v, ok).unwrap_or_default(), any_str(v, nk).unwrap_or_default());
+    let pair = |v: &Value, ok: &[&str], nk: &[&str]| {
+        (
+            any_str(v, ok).unwrap_or_default(),
+            any_str(v, nk).unwrap_or_default(),
+        )
+    };
     let edits = match args["edits"].as_array() {
         Some(list) => list
             .iter()
@@ -174,7 +214,10 @@ pub fn extract_text_from_value(value: &Value) -> String {
             Value::String(t) if !t.is_empty() => parts.push(t.as_str()),
             Value::Array(items) => stack.extend(items.iter().rev()),
             Value::Object(m) => {
-                if let Some(v) = ["text", "content_blocks", "content", "output"].into_iter().find_map(|k| m.get(k)) {
+                if let Some(v) = ["text", "content_blocks", "content", "output"]
+                    .into_iter()
+                    .find_map(|k| m.get(k))
+                {
                     stack.push(v);
                 }
             }
@@ -197,7 +240,12 @@ pub fn patch_text(args: &Value) -> String {
     }
 }
 pub fn patch_files(patch: &str) -> Vec<String> {
-    const P: [&str; 4] = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "];
+    const P: [&str; 4] = [
+        "*** Add File: ",
+        "*** Update File: ",
+        "*** Delete File: ",
+        "*** Move to: ",
+    ];
     patch
         .lines()
         .filter_map(|l| P.iter().find_map(|p| l.strip_prefix(p)))
@@ -207,7 +255,10 @@ pub fn patch_files(patch: &str) -> Vec<String> {
 pub fn parse_patch_hunks(patch: &str) -> Vec<PatchHunk> {
     let lines: Vec<&str> = patch.trim().lines().collect();
     let (mut s, mut e) = (0, lines.len());
-    if lines.len() >= 2 && matches!(lines[0], "<<EOF" | "<<'EOF'" | "<<\"EOF\"") && lines[e - 1].trim().ends_with("EOF") {
+    if lines.len() >= 2
+        && matches!(lines[0], "<<EOF" | "<<'EOF'" | "<<\"EOF\"")
+        && lines[e - 1].trim().ends_with("EOF")
+    {
         s = 1;
         e -= 1;
     }
@@ -237,14 +288,19 @@ pub fn parse_patch_hunks(patch: &str) -> Vec<PatchHunk> {
                 content,
             });
         } else if let Some(p) = body[i].strip_prefix("*** Delete File: ") {
-            hunks.push(PatchHunk::Delete { path: p.trim().into() });
+            hunks.push(PatchHunk::Delete {
+                path: p.trim().into(),
+            });
             i += 1;
         } else if let Some(p) = body[i].strip_prefix("*** Update File: ") {
             i += 1;
-            let move_to = body.get(i).and_then(|n| n.strip_prefix("*** Move to: ")).map(|d| {
-                i += 1;
-                d.trim().into()
-            });
+            let move_to = body
+                .get(i)
+                .and_then(|n| n.strip_prefix("*** Move to: "))
+                .map(|d| {
+                    i += 1;
+                    d.trim().into()
+                });
             let mut chunks = Vec::new();
             while i < body.len() && !is_hunk_hdr(body[i]) {
                 i += usize::from(body[i].starts_with("@@"));
@@ -260,7 +316,9 @@ pub fn parse_patch_hunks(patch: &str) -> Vec<PatchHunk> {
                         c.old_lines.push(r.into());
                     } else if let Some(r) = l.strip_prefix('+') {
                         c.new_lines.push(r.into());
-                    } else if let Some(r) = l.strip_prefix(' ').or_else(|| l.is_empty().then_some("")) {
+                    } else if let Some(r) =
+                        l.strip_prefix(' ').or_else(|| l.is_empty().then_some(""))
+                    {
                         c.old_lines.push(r.into());
                         c.new_lines.push(r.into());
                     }
@@ -288,7 +346,12 @@ fn is_hunk_hdr(l: &str) -> bool {
 }
 fn parse_shell_text(text: &str) -> (&str, Option<i64>, Option<i64>) {
     let (header, output) = text.split_once("Output:\n").unwrap_or(("", text));
-    let parse_pref = |p: &str| header.lines().rev().find_map(|l| l.strip_prefix(p)?.trim().parse().ok());
+    let parse_pref = |p: &str| {
+        header
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix(p)?.trim().parse().ok())
+    };
     (
         output,
         parse_pref("Process exited with code "),
@@ -297,7 +360,9 @@ fn parse_shell_text(text: &str) -> (&str, Option<i64>, Option<i64>) {
 }
 fn strip_code_header(text: &str, acp: bool) -> &str {
     fn drop_line<'a>(s: &str, buf: &'a str) -> &'a str {
-        buf.strip_prefix(s).and_then(|r| r.split_once('\n')).map_or(buf, |(_, r)| r)
+        buf.strip_prefix(s)
+            .and_then(|r| r.split_once('\n'))
+            .map_or(buf, |(_, r)| r)
     }
     let Some((_, rest)) = text
         .split_once('\n')
@@ -306,7 +371,11 @@ fn strip_code_header(text: &str, acp: bool) -> &str {
         return text;
     };
     let rest = drop_line("Wall time", rest);
-    let rest = if acp { drop_line("Original token count", rest) } else { rest };
+    let rest = if acp {
+        drop_line("Original token count", rest)
+    } else {
+        rest
+    };
     rest.strip_prefix("Output:\n").unwrap_or(rest)
 }
 pub fn yielded_cell(text: &str) -> Option<String> {
@@ -344,7 +413,9 @@ pub fn parse_tool_outcome(name: &str, raw: &str, structured: &Value, acp: bool) 
                 Some("Script error:" | "Script failed:") if acp => Some(CodeStatus::Failed),
                 Some("Script terminated") => Some(CodeStatus::Cancelled),
                 Some("Script cancelled") if acp => Some(CodeStatus::Cancelled),
-                Some(f) if f.starts_with("Script running with cell ID ") => Some(CodeStatus::Yielded),
+                Some(f) if f.starts_with("Script running with cell ID ") => {
+                    Some(CodeStatus::Yielded)
+                }
                 _ => None,
             };
             out.yielded_cell_id = yielded_cell(raw).filter(|id| !id.is_empty());
@@ -393,7 +464,9 @@ fn parse_claude_bash(raw: &str, structured: &Value, out: &mut ToolOutcomeView) -
         return true;
     }
     if let Some(m) = structured.as_object()
-        && ["stdout", "stderr", "exit_code", "background"].iter().any(|k| m.contains_key(*k))
+        && ["stdout", "stderr", "exit_code", "background"]
+            .iter()
+            .any(|k| m.contains_key(*k))
     {
         out.exit_code = m.get("exit_code").and_then(Value::as_i64);
         out.background = map_flag(m, "background");
@@ -426,10 +499,17 @@ fn parse_claude_bash(raw: &str, structured: &Value, out: &mut ToolOutcomeView) -
 }
 fn parse_claude_json(raw: &str, out: &mut ToolOutcomeView) -> bool {
     let trimmed = raw.trim();
-    let Some(Value::Object(m)) = trimmed.starts_with('{').then(|| serde_json::from_str::<Value>(trimmed).ok()).flatten() else {
+    let Some(Value::Object(m)) = trimmed
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Value>(trimmed).ok())
+        .flatten()
+    else {
         return false;
     };
-    if !["stdout", "stderr", "background"].iter().any(|k| m.contains_key(*k)) {
+    if !["stdout", "stderr", "background"]
+        .iter()
+        .any(|k| m.contains_key(*k))
+    {
         return false;
     }
     out.text = join_streams(&m);
@@ -441,7 +521,10 @@ fn parse_claude_json(raw: &str, out: &mut ToolOutcomeView) -> bool {
         ));
         out.background = true;
     }
-    for (k, label) in [("interrupted", "interrupted"), ("truncated", "output truncated")] {
+    for (k, label) in [
+        ("interrupted", "interrupted"),
+        ("truncated", "output truncated"),
+    ] {
         if map_flag(&m, k) {
             out.details.push(label.into());
         }
@@ -459,18 +542,28 @@ fn parse_pi_bash(raw: &str, out: &mut ToolOutcomeView) -> bool {
     {
         (out.exit_code, body) = (Some(c), "");
     }
-    out.text = if body.trim() == "(no output)" { String::new() } else { body.into() };
+    out.text = if body.trim() == "(no output)" {
+        String::new()
+    } else {
+        body.into()
+    };
     out.formatted = true;
     true
 }
 fn parse_ag_cmd(raw: &str, out: &mut ToolOutcomeView) -> bool {
     let mut body = raw;
-    if let Some((_, a)) = body.strip_prefix("Created At: ").and_then(|s| s.split_once('\n'))
-        && let Some((_, b)) = a.strip_prefix("Completed At: ").and_then(|s| s.split_once('\n'))
+    if let Some((_, a)) = body
+        .strip_prefix("Created At: ")
+        .and_then(|s| s.split_once('\n'))
+        && let Some((_, b)) = a
+            .strip_prefix("Completed At: ")
+            .and_then(|s| s.split_once('\n'))
     {
         body = b;
     }
-    if let Some((cs, tail)) = body.strip_prefix("Command exited with code ").and_then(|r| r.split_once('.'))
+    if let Some((cs, tail)) = body
+        .strip_prefix("Command exited with code ")
+        .and_then(|r| r.split_once('.'))
         && let Ok(c) = cs.trim().parse::<i64>()
     {
         out.exit_code = Some(c);
@@ -544,7 +637,12 @@ pub fn tool_label(name: &str, args: &Value) -> String {
 pub fn describe_tool(name: &str, args: &Value) -> ToolSummary {
     describe_tool_in(name, args, None, &BTreeMap::new())
 }
-pub fn describe_tool_in(name: &str, args: &Value, cwd: Option<&Path>, roles: &BTreeMap<String, String>) -> ToolSummary {
+pub fn describe_tool_in(
+    name: &str,
+    args: &Value,
+    cwd: Option<&Path>,
+    roles: &BTreeMap<String, String>,
+) -> ToolSummary {
     let acp = cwd.is_some();
     let mut s = ToolSummary {
         name: name.into(),
@@ -568,10 +666,22 @@ pub fn describe_tool_in(name: &str, args: &Value, cwd: Option<&Path>, roles: &BT
             s.acp_title = script_title(&s.input);
         }
         "wait" => {
-            let (id, term) = (cell_id_argument(args).unwrap_or_default(), flag("terminate"));
+            let (id, term) = (
+                cell_id_argument(args).unwrap_or_default(),
+                flag("terminate"),
+            );
             s.name = "code".into();
             s.title = format!("cell {id} · {}", if term { "terminate" } else { "wait" });
-            s.acp_title = format!("{} {id}", if term { "Stop script" } else { "Wait for script" }).trim().into();
+            s.acp_title = format!(
+                "{} {id}",
+                if term {
+                    "Stop script"
+                } else {
+                    "Wait for script"
+                }
+            )
+            .trim()
+            .into();
         }
         "exec_command" | "Bash" | "bash" | "shell" | "run_command" => {
             let keys: &[&str] = match (name == "exec_command", acp) {
@@ -604,7 +714,10 @@ pub fn describe_tool_in(name: &str, args: &Value, cwd: Option<&Path>, roles: &BT
             }
         }
         "write_stdin" => {
-            let sid = args.get("session_id").map(Value::to_string).unwrap_or_default();
+            let sid = args
+                .get("session_id")
+                .map(Value::to_string)
+                .unwrap_or_default();
             let chars = f("chars").unwrap_or_default();
             s.title = format!("session {sid}");
             s.category = ToolCategory::Execute;
@@ -626,12 +739,18 @@ pub fn describe_tool_in(name: &str, args: &Value, cwd: Option<&Path>, roles: &BT
             s.is_edit = true;
             (s.acp_title, s.category) = patch_summary(cwd, &parse_patch_hunks(&s.input), &s.files);
         }
-        "Edit" | "edit_file" | "MultiEdit" | "edit" | "NotebookEdit" | "Write" | "write" | "write_file" => {
+        "Edit" | "edit_file" | "MultiEdit" | "edit" | "NotebookEdit" | "Write" | "write"
+        | "write_file" => {
             let path = if matches!(name, "Write" | "write" | "write_file") {
                 let (p, c) = extract_write_target(args);
                 s.name = "write".into();
                 s.input = lines_patch("Add File", &p, "", &c);
-                s.acp_title = file_verb(if flag("Append") { "Append to" } else { "Write" }, cwd, &p, "file");
+                s.acp_title = file_verb(
+                    if flag("Append") { "Append to" } else { "Write" },
+                    cwd,
+                    &p,
+                    "file",
+                );
                 p
             } else {
                 let (p, edits) = if name == "MultiEdit" {
@@ -655,7 +774,10 @@ pub fn describe_tool_in(name: &str, args: &Value, cwd: Option<&Path>, roles: &BT
                     extract_edit_pairs(args)
                 };
                 s.name = "edit".into();
-                s.input = edits.iter().map(|(o, n)| lines_patch("Update File", &p, o, n)).collect();
+                s.input = edits
+                    .iter()
+                    .map(|(o, n)| lines_patch("Update File", &p, o, n))
+                    .collect();
                 s.acp_title = file_verb("Edit", cwd, &p, "file");
                 p
             };
@@ -686,14 +808,23 @@ pub fn describe_tool_in(name: &str, args: &Value, cwd: Option<&Path>, roles: &BT
             let (range, pages) = if img {
                 (String::new(), String::new())
             } else {
-                let off = args["offset"].as_u64().or_else(|| acp.then(|| args["StartLine"].as_u64()).flatten());
+                let off = args["offset"]
+                    .as_u64()
+                    .or_else(|| acp.then(|| args["StartLine"].as_u64()).flatten());
                 let end = acp.then(|| args["EndLine"].as_u64()).flatten();
-                s.line = Some(off.map(|n| u32::try_from(n.max(1)).unwrap_or(u32::MAX)).unwrap_or(1));
+                s.line = Some(
+                    off.map(|n| u32::try_from(n.max(1)).unwrap_or(u32::MAX))
+                        .unwrap_or(1),
+                );
                 let r = read_range(off, args["limit"].as_u64(), end, &mut s.details);
                 let p = f("pages")
                     .map(|p| {
                         s.details.push(format!("pages {p}"));
-                        if p.trim().is_empty() { String::new() } else { format!(" (pages {p})") }
+                        if p.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (pages {p})")
+                        }
                     })
                     .unwrap_or_default();
                 (r, p)
@@ -707,7 +838,9 @@ pub fn describe_tool_in(name: &str, args: &Value, cwd: Option<&Path>, roles: &BT
             s.name = if glob { "glob" } else { "grep" }.into();
             s.output_preview = false;
             s.category = ToolCategory::Search;
-            s.title = path.as_ref().map_or_else(|| pat.clone(), |p| format!("{pat} in {p}"));
+            s.title = path
+                .as_ref()
+                .map_or_else(|| pat.clone(), |p| format!("{pat} in {p}"));
             for k in ["glob", "type", "output_mode"] {
                 if let Some(v) = f(k) {
                     s.details.push(format!("{k} {v}"));
@@ -747,43 +880,78 @@ pub fn describe_tool_in(name: &str, args: &Value, cwd: Option<&Path>, roles: &BT
             s.name = "fetch".into();
             s.output_preview = false;
             s.category = ToolCategory::Fetch;
-            s.acp_title = if u.is_empty() { "Fetch URL".into() } else { format!("Fetch {u}") };
+            s.acp_title = if u.is_empty() {
+                "Fetch URL".into()
+            } else {
+                format!("Fetch {u}")
+            };
             s.title = u;
         }
         "spawn_agent" | "Agent" => {
-            let role = if acp { ff(&["role", "subagent_type", "description"]) } else { f("role") }.unwrap_or_default();
+            let role = if acp {
+                ff(&["role", "subagent_type", "description"])
+            } else {
+                f("role")
+            }
+            .unwrap_or_default();
             s.name = "spawn agent".into();
             s.input = ff(&["task", "prompt"]).unwrap_or_default();
             s.acp_title = prefixed("Spawn agent", &role);
             s.title = role;
-            s.details = ["model", "thinking", "harness"].into_iter().filter_map(f).collect();
+            s.details = ["model", "thinking", "harness"]
+                .into_iter()
+                .filter_map(f)
+                .collect();
         }
         "send_agent_message" => {
             s.title = args
                 .get("agent_id")
-                .map(|id| format!("#{}", id.as_str().map_or_else(|| id.to_string(), str::to_owned)))
+                .map(|id| {
+                    format!(
+                        "#{}",
+                        id.as_str().map_or_else(|| id.to_string(), str::to_owned)
+                    )
+                })
                 .unwrap_or_default();
             s.name = "message agent".into();
             s.input = f("message").unwrap_or_default();
             s.details = ["purpose", "priority"].into_iter().filter_map(f).collect();
-            s.acp_title = format!("Message {}", agent_label(id_str(&args["agent_id"]).as_deref(), roles));
+            s.acp_title = format!(
+                "Message {}",
+                agent_label(id_str(&args["agent_id"]).as_deref(), roles)
+            );
         }
         "wait_agent" => {
             s.name = "wait for agents".into();
-            let ids: Vec<_> = args["agent_ids"].as_array().into_iter().flatten().filter_map(id_str).collect();
+            let ids: Vec<_> = args["agent_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(id_str)
+                .collect();
             s.acp_title = if ids.is_empty() {
                 "Wait for agents".into()
             } else {
                 format!(
                     "Wait for {}",
-                    ids.iter().map(|i| agent_label(Some(i), roles)).collect::<Vec<_>>().join(", ")
+                    ids.iter()
+                        .map(|i| agent_label(Some(i), roles))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )
             };
         }
         "close_agent" | "interrupt_agent" => {
-            let v = if name == "close_agent" { "Close" } else { "Interrupt" };
+            let v = if name == "close_agent" {
+                "Close"
+            } else {
+                "Interrupt"
+            };
             s.name = format!("{} agent", v.to_ascii_lowercase());
-            s.acp_title = format!("{v} {}", agent_label(id_str(&args["agent_id"]).as_deref(), roles));
+            s.acp_title = format!(
+                "{v} {}",
+                agent_label(id_str(&args["agent_id"]).as_deref(), roles)
+            );
         }
         "submit_result" => {
             s.name = "submit result".into();
@@ -872,20 +1040,43 @@ fn describe_simple(name: &str, args: &Value, s: &mut ToolSummary) {
             s.title = compact(args);
             s.acp_title = prefixed(
                 &humanize_tool(name),
-                &any_str(args, &["query", "path", "file_path", "url", "title", "name"]).unwrap_or_default(),
+                &any_str(
+                    args,
+                    &["query", "path", "file_path", "url", "title", "name"],
+                )
+                .unwrap_or_default(),
             );
         }
     }
 }
-fn read_range(off: Option<u64>, lim: Option<u64>, end: Option<u64>, details: &mut Vec<String>) -> String {
+fn read_range(
+    off: Option<u64>,
+    lim: Option<u64>,
+    end: Option<u64>,
+    details: &mut Vec<String>,
+) -> String {
     let (det, lbl) = match (off, lim, end) {
         (Some(s), Some(c), _) => {
             let e = s.saturating_add(c.saturating_sub(1));
-            (format!("lines {s}–{e}"), if c > 0 { format!(" (lines {s}-{e})") } else { String::new() })
+            (
+                format!("lines {s}–{e}"),
+                if c > 0 {
+                    format!(" (lines {s}-{e})")
+                } else {
+                    String::new()
+                },
+            )
         }
         (Some(s), None, Some(e)) => (format!("lines {s}–{e}"), format!(" (lines {s}-{e})")),
         (Some(s), None, None) => (format!("from line {s}"), format!(" (from line {s})")),
-        (None, Some(c), _) => (format!("first {c} lines"), if c > 0 { format!(" (lines 1-{c})") } else { String::new() }),
+        (None, Some(c), _) => (
+            format!("first {c} lines"),
+            if c > 0 {
+                format!(" (lines 1-{c})")
+            } else {
+                String::new()
+            },
+        ),
         (None, None, Some(e)) => (format!("first {e} lines"), format!(" (lines 1-{e})")),
         _ => return String::new(),
     };
@@ -893,14 +1084,22 @@ fn read_range(off: Option<u64>, lim: Option<u64>, end: Option<u64>, details: &mu
     lbl
 }
 pub fn script_title(code: &str) -> String {
-    match code.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("//")) {
+    match code
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("//"))
+    {
         Some(line) => format!("Run script: {}", bt_inline(line, MAX_PREVIEW_CHARS)),
         None => "Run script".into(),
     }
 }
 pub fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw.trim());
-    let joined = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
     let mut out = PathBuf::new();
     for c in joined.components() {
         match c {
@@ -932,7 +1131,11 @@ fn disp_opt(cwd: Option<&Path>, raw: &str) -> String {
     }
     abs.display().to_string()
 }
-fn patch_summary(cwd: Option<&Path>, hunks: &[PatchHunk], files: &[String]) -> (String, ToolCategory) {
+fn patch_summary(
+    cwd: Option<&Path>,
+    hunks: &[PatchHunk],
+    files: &[String],
+) -> (String, ToolCategory) {
     let (mut del, mut mov) = (!hunks.is_empty(), !hunks.is_empty());
     let parts: Vec<String> = hunks
         .iter()
@@ -945,11 +1148,19 @@ fn patch_summary(cwd: Option<&Path>, hunks: &[PatchHunk], files: &[String]) -> (
                 mov = false;
                 format!("Delete {}", disp_opt(cwd, path))
             }
-            PatchHunk::Update { path, move_to: Some(d), .. } => {
+            PatchHunk::Update {
+                path,
+                move_to: Some(d),
+                ..
+            } => {
                 del = false;
                 format!("Move {} to {}", disp_opt(cwd, path), disp_opt(cwd, d))
             }
-            PatchHunk::Update { path, move_to: None, .. } => {
+            PatchHunk::Update {
+                path,
+                move_to: None,
+                ..
+            } => {
                 (del, mov) = (false, false);
                 format!("Edit {}", disp_opt(cwd, path))
             }
@@ -959,7 +1170,14 @@ fn patch_summary(cwd: Option<&Path>, hunks: &[PatchHunk], files: &[String]) -> (
         if files.is_empty() {
             "Edit files".into()
         } else {
-            format!("Edit {}", files.iter().map(|f| disp_opt(cwd, f)).collect::<Vec<_>>().join(", "))
+            format!(
+                "Edit {}",
+                files
+                    .iter()
+                    .map(|f| disp_opt(cwd, f))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         }
     } else if parts.len() <= 3 {
         parts.join(", ")
@@ -1001,12 +1219,19 @@ fn agent_label(id: Option<&str>, roles: &BTreeMap<String, String>) -> String {
 }
 fn bt_inline(text: &str, max_chars: usize) -> String {
     let bt = char::from(b'`');
-    format!("{bt}{}{bt}", truncate_chars(text.trim(), max_chars).replace(bt, "'"))
+    format!(
+        "{bt}{}{bt}",
+        truncate_chars(text.trim(), max_chars).replace(bt, "'")
+    )
 }
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() { format!("{head}…") } else { head }
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 fn str_field(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_owned)
@@ -1015,7 +1240,10 @@ fn any_str(args: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| str_field(args, k))
 }
 fn join_fields(args: &Value, keys: &[&str]) -> String {
-    keys.iter().filter_map(|k| str_field(args, k)).collect::<Vec<_>>().join(" ")
+    keys.iter()
+        .filter_map(|k| str_field(args, k))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 fn id_str(v: &Value) -> Option<String> {
     match v {

@@ -2,7 +2,10 @@ mod registry;
 use crate::embedded::HostFuture;
 use crate::remote::{Carried, RemoteBarrier, RemoteReply};
 use nanocode_durability_core::{Migrated, Migration, Sql, SqlRow, SqlStatement, StoreError};
-pub use registry::{Acceptor, AcceptorOptions, AcceptorRoute, Attached, Binding, NOT_ANSWERED, NOT_CONNECTED, NOT_RECORDED, Refusal, ResolveKey};
+pub use registry::{
+    Acceptor, AcceptorOptions, AcceptorRoute, Attached, Binding, NOT_ANSWERED, NOT_CONNECTED,
+    NOT_RECORDED, Refusal, ResolveKey,
+};
 use std::sync::Arc;
 pub struct PendingRequest {
     pub id: u64,
@@ -15,18 +18,36 @@ pub struct PendingRequest {
 }
 pub trait HandRequests: Send + Sync + 'static {
     fn sent<'a>(&'a self, request: &'a PendingRequest) -> HostFuture<'a, Result<(), String>>;
-    fn sent_after<'a>(&'a self, request: &'a PendingRequest, barrier: &'a dyn RemoteBarrier) -> HostFuture<'a, Result<(), String>> {
+    fn sent_after<'a>(
+        &'a self,
+        request: &'a PendingRequest,
+        barrier: &'a dyn RemoteBarrier,
+    ) -> HostFuture<'a, Result<(), String>> {
         Box::pin(async move {
             barrier.settle().await?;
             self.sent(request).await
         })
     }
-    fn replied<'a>(&'a self, key: &'a str, runtime: &'a str, id: u64, reply: &'a RemoteReply) -> HostFuture<'a, Result<(), String>>;
+    fn replied<'a>(
+        &'a self,
+        key: &'a str,
+        runtime: &'a str,
+        id: u64,
+        reply: &'a RemoteReply,
+    ) -> HostFuture<'a, Result<(), String>>;
     fn rider(&self, _key: &str, _runtime: &str, _id: u64, _reply: &RemoteReply) -> Option<Carried> {
         None
     }
-    fn pending<'a>(&'a self, key: &'a str, runtime: &'a str) -> HostFuture<'a, Result<Vec<u64>, String>>;
-    fn find<'a>(&'a self, session_id: &'a str, call_id: &'a str) -> HostFuture<'a, Result<Option<PendingRequest>, String>>;
+    fn pending<'a>(
+        &'a self,
+        key: &'a str,
+        runtime: &'a str,
+    ) -> HostFuture<'a, Result<Vec<u64>, String>>;
+    fn find<'a>(
+        &'a self,
+        session_id: &'a str,
+        call_id: &'a str,
+    ) -> HostFuture<'a, Result<Option<PendingRequest>, String>>;
     fn settle<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, Result<(), String>>;
 }
 type Dialects = [&'static str; 2];
@@ -68,7 +89,8 @@ fn col(row: &SqlRow, idx: usize) -> Result<&str, String> {
         .ok_or_else(|| format!("hand request row lacks column {idx}"))
 }
 fn parse_id(text: &str) -> Result<u64, String> {
-    text.parse().map_err(|_| format!("hand request id '{text}' is not a u64"))
+    text.parse()
+        .map_err(|_| format!("hand request id '{text}' is not a u64"))
 }
 fn json_err(e: serde_json::Error) -> String {
     format!("hand request JSON: {e}")
@@ -89,7 +111,12 @@ impl SqlRequests {
     pub async fn check(host: &dyn Sql) -> Result<Migrated, StoreError> {
         Migrated::check(host, COMPONENT, &[TABLE]).await
     }
-    async fn run(&self, op: &'static str, stmt: &Dialects, params: Vec<&str>) -> Result<Vec<SqlRow>, String> {
+    async fn run(
+        &self,
+        op: &'static str,
+        stmt: &Dialects,
+        params: Vec<&str>,
+    ) -> Result<Vec<SqlRow>, String> {
         let stmts = [SqlStatement {
             sql: self.host.dialect().pick(stmt),
             params,
@@ -119,7 +146,11 @@ fn sent_params(req: &PendingRequest) -> Result<Vec<String>, String> {
     ])
 }
 impl HandRequests for SqlRequests {
-    fn sent_after<'a>(&'a self, req: &'a PendingRequest, barrier: &'a dyn RemoteBarrier) -> HostFuture<'a, Result<(), String>> {
+    fn sent_after<'a>(
+        &'a self,
+        req: &'a PendingRequest,
+        barrier: &'a dyn RemoteBarrier,
+    ) -> HostFuture<'a, Result<(), String>> {
         Box::pin(async move {
             if barrier.carry(self.carry(&SENT, sent_params(req)?)).await? {
                 return Ok(());
@@ -134,19 +165,39 @@ impl HandRequests for SqlRequests {
             self.run("hand_request_sent", &SENT, params).await.map(drop)
         })
     }
-    fn replied<'a>(&'a self, key: &'a str, runtime: &'a str, id: u64, reply: &'a RemoteReply) -> HostFuture<'a, Result<(), String>> {
+    fn replied<'a>(
+        &'a self,
+        key: &'a str,
+        runtime: &'a str,
+        id: u64,
+        reply: &'a RemoteReply,
+    ) -> HostFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let (id, reply) = (id.to_string(), serde_json::to_string(reply).map_err(json_err)?);
-            self.run("hand_request_replied", &REPLIED, vec![key, runtime, &id, &reply])
-                .await
-                .map(drop)
+            let (id, reply) = (
+                id.to_string(),
+                serde_json::to_string(reply).map_err(json_err)?,
+            );
+            self.run(
+                "hand_request_replied",
+                &REPLIED,
+                vec![key, runtime, &id, &reply],
+            )
+            .await
+            .map(drop)
         })
     }
     fn rider(&self, key: &str, runtime: &str, id: u64, reply: &RemoteReply) -> Option<Carried> {
         let reply = serde_json::to_string(reply).ok()?;
-        Some(self.carry(&REPLIED, vec![key.to_owned(), runtime.to_owned(), id.to_string(), reply]))
+        Some(self.carry(
+            &REPLIED,
+            vec![key.to_owned(), runtime.to_owned(), id.to_string(), reply],
+        ))
     }
-    fn pending<'a>(&'a self, key: &'a str, runtime: &'a str) -> HostFuture<'a, Result<Vec<u64>, String>> {
+    fn pending<'a>(
+        &'a self,
+        key: &'a str,
+        runtime: &'a str,
+    ) -> HostFuture<'a, Result<Vec<u64>, String>> {
         Box::pin(async move {
             self.run("hand_requests_pending", &PENDING, vec![key, runtime])
                 .await?
@@ -155,9 +206,15 @@ impl HandRequests for SqlRequests {
                 .collect()
         })
     }
-    fn find<'a>(&'a self, session_id: &'a str, call_id: &'a str) -> HostFuture<'a, Result<Option<PendingRequest>, String>> {
+    fn find<'a>(
+        &'a self,
+        session_id: &'a str,
+        call_id: &'a str,
+    ) -> HostFuture<'a, Result<Option<PendingRequest>, String>> {
         Box::pin(async move {
-            let rows = self.run("hand_request_find", &FIND, vec![session_id, call_id]).await?;
+            let rows = self
+                .run("hand_request_find", &FIND, vec![session_id, call_id])
+                .await?;
             let Some(row) = rows.first() else {
                 return Ok(None);
             };
@@ -179,6 +236,10 @@ impl HandRequests for SqlRequests {
         })
     }
     fn settle<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, Result<(), String>> {
-        Box::pin(async move { self.run("hand_requests_settle", &SETTLE, vec![session_id]).await.map(drop) })
+        Box::pin(async move {
+            self.run("hand_requests_settle", &SETTLE, vec![session_id])
+                .await
+                .map(drop)
+        })
     }
 }

@@ -73,10 +73,17 @@ impl Rect {
     }
     #[must_use]
     pub const fn contains(self, position: Position) -> bool {
-        position.x >= self.x && position.x < self.right() && position.y >= self.y && position.y < self.bottom()
+        position.x >= self.x
+            && position.x < self.right()
+            && position.y >= self.y
+            && position.y < self.bottom()
     }
     pub fn rows(self) -> impl DoubleEndedIterator<Item = Self> {
-        (self.top()..self.bottom()).map(move |y| Self { y, height: 1, ..self })
+        (self.top()..self.bottom()).map(move |y| Self {
+            y,
+            height: 1,
+            ..self
+        })
     }
     #[must_use]
     pub(crate) const fn indent_x(self, offset: u16) -> Self {
@@ -107,7 +114,11 @@ fn distribute(sizes: &mut [f64], indices: &mut Vec<(usize, f64)>, mut budget: f6
         let share = budget / indices.len() as f64;
         let mut locked = false;
         indices.retain(|&(index, bound)| {
-            let fix = if floor { bound >= share } else { bound <= share };
+            let fix = if floor {
+                bound >= share
+            } else {
+                bound <= share
+            };
             if fix {
                 sizes[index] = bound;
                 budget -= bound;

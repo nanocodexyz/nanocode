@@ -100,10 +100,17 @@ pub(super) async fn execute_native(
             method: request.method().clone(),
             url: request.url().to_string(),
             headers: request.headers().clone(),
-            body: request.body().and_then(nanocode_http::Body::request_body).unwrap_or_default(),
+            body: request
+                .body()
+                .and_then(nanocode_http::Body::request_body)
+                .unwrap_or_default(),
         };
         let sender = nanocode_http::ClientSender::new(client);
-        let (status, headers, mut body, events) = layer.send(req, layer::Next::new(&sender)).await.map_err(map_layer_error)?.into_parts();
+        let (status, headers, mut body, events) = layer
+            .send(req, layer::Next::new(&sender))
+            .await
+            .map_err(map_layer_error)?
+            .into_parts();
         if !status.is_success() {
             let mut bytes = Vec::new();
             while let Some(chunk) = body.next().await {
@@ -142,7 +149,12 @@ pub(super) async fn execute_native(
             );
         }
         let body = resp.text().await.unwrap_or_default();
-        return Err(on_rejected(status.as_u16(), body, retry_after, should_retry));
+        return Err(on_rejected(
+            status.as_u16(),
+            body,
+            retry_after,
+            should_retry,
+        ));
     }
     let headers = resp.headers().clone();
     Ok((StreamBody::Reqwest(resp), headers, None))
@@ -178,7 +190,11 @@ pub(super) struct Request<'a> {
 }
 
 impl Request<'_> {
-    pub(super) fn connect<'a>(&'a self, endpoint: &'a str, turn_state: Option<&'a str>) -> HostConnectRequest<'a> {
+    pub(super) fn connect<'a>(
+        &'a self,
+        endpoint: &'a str,
+        turn_state: Option<&'a str>,
+    ) -> HostConnectRequest<'a> {
         HostConnectRequest::new_with_thread_id(
             endpoint,
             self.auth.bearer(),
@@ -200,7 +216,10 @@ pub(crate) enum ResponsesHttpStream {
 pub(crate) struct SseStream {
     frames: Frames,
     #[cfg(not(target_family = "wasm"))]
-    hook: Option<(Box<dyn layer::EventHook>, Option<layer::BoxFuture<'static, Result<(), layer::Error>>>)>,
+    hook: Option<(
+        Box<dyn layer::EventHook>,
+        Option<layer::BoxFuture<'static, Result<(), layer::Error>>>,
+    )>,
 }
 
 pub(super) struct Frames {
@@ -222,7 +241,11 @@ impl Frames {
         }
     }
 
-    pub(super) async fn next(&mut self, timeout: Duration, stalled: impl Fn() -> ResponsesError) -> Result<Option<String>, ResponsesError> {
+    pub(super) async fn next(
+        &mut self,
+        timeout: Duration,
+        stalled: impl Fn() -> ResponsesError,
+    ) -> Result<Option<String>, ResponsesError> {
         loop {
             if let Some(frame) = self.decoder.next()? {
                 return Ok(Some(frame));
@@ -230,7 +253,10 @@ impl Frames {
             let Some(body) = &mut self.body else {
                 return Ok(None);
             };
-            if !body.push_next(&mut self.decoder, &mut self.idle, timeout, &stalled).await? {
+            if !body
+                .push_next(&mut self.decoder, &mut self.idle, timeout, &stalled)
+                .await?
+            {
                 self.body = None;
                 self.decoder.finish();
             }
@@ -262,7 +288,9 @@ impl ResponsesHttp {
     ) -> Self {
         Self {
             client,
-            chat_client: chat_gateway.as_ref().map(|_| super::chat::ChatGateway::http_client()),
+            chat_client: chat_gateway
+                .as_ref()
+                .map(|_| super::chat::ChatGateway::http_client()),
             chat_gateway,
             layer,
             host,
@@ -298,7 +326,10 @@ impl ResponsesHttp {
     }
 
     #[cfg(target_family = "wasm")]
-    #[expect(clippy::unused_async, reason = "a WebAssembly host opens its own connections")]
+    #[expect(
+        clippy::unused_async,
+        reason = "a WebAssembly host opens its own connections"
+    )]
     pub(crate) async fn preconnect(&self, _api_base_url: &str) -> Result<(), ResponsesError> {
         Ok(())
     }
@@ -332,7 +363,9 @@ impl ResponsesHttp {
             return Err(ResponsesError::HostUnavailable);
         }
         let anthropic = super::anthropic::is_anthropic_request(request);
-        let retention = if anthropic && !crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped) {
+        let retention = if anthropic
+            && !crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped)
+        {
             self.prompt_cache_retention
         } else {
             None
@@ -355,7 +388,10 @@ impl ResponsesHttp {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    async fn send_native(&self, req: Request<'_>) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+    async fn send_native(
+        &self,
+        req: Request<'_>,
+    ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         let mut headers = HeaderMap::new();
         let cfg = CommonHeaders {
             bearer: req.auth.sends_bearer().then(|| req.auth.bearer()),
@@ -372,11 +408,22 @@ impl ResponsesHttp {
             detail: e.to_string(),
         })?;
         super::wire::set_sse_headers(&mut headers);
-        let mut builder = self.client.post(super::endpoint::responses_url(req.api_base_url)).headers(headers);
-        if let Some(s) = self.gateway.as_deref().and_then(|g| g.session_header(req.session_id)) {
+        let mut builder = self
+            .client
+            .post(super::endpoint::responses_url(req.api_base_url))
+            .headers(headers);
+        if let Some(s) = self
+            .gateway
+            .as_deref()
+            .and_then(|g| g.session_header(req.session_id))
+        {
             builder = builder.header(s.name(), s.value());
         }
-        for h in self.gateway.as_deref().map_or(&[][..], super::ResponsesGateway::headers) {
+        for h in self
+            .gateway
+            .as_deref()
+            .map_or(&[][..], super::ResponsesGateway::headers)
+        {
             builder = builder.header(h.name(), h.value());
         }
         builder = if req.auth.mode() == OpenAiAuthMode::ChatGpt && self.gateway.is_none() {
@@ -386,17 +433,28 @@ impl ResponsesHttp {
                 timeout: false,
                 detail: format!("zstd request body: {e}"),
             };
-            let encoded = nanocode_platform::spawn_blocking(move || nanocode_zstd::compress(body.as_bytes(), 3))
-                .await
-                .map_err(|e| err(&e))?
-                .map_err(|e| err(&e))?;
+            let encoded = nanocode_platform::spawn_blocking(move || {
+                nanocode_zstd::compress(body.as_bytes(), 3)
+            })
+            .await
+            .map_err(|e| err(&e))?
+            .map_err(|e| err(&e))?;
             nanocode_trace::Span::current().record("request.zstd_bytes", encoded.len());
-            builder.header(header::CONTENT_ENCODING, "zstd").body(encoded)
+            builder
+                .header(header::CONTENT_ENCODING, "zstd")
+                .body(encoded)
         } else {
             builder.body(req.payload.request_body())
         };
         let req = builder.build().map_err(map_http_error)?;
-        let (body, resp_headers, events) = execute_native(&self.client, self.layer.as_deref(), req, true, ResponsesError::http_rejected).await?;
+        let (body, resp_headers, events) = execute_native(
+            &self.client,
+            self.layer.as_deref(),
+            req,
+            true,
+            ResponsesError::http_rejected,
+        )
+        .await?;
         let meta = HttpMetadata {
             reasoning_included: resp_headers.contains_key("x-reasoning-included"),
             turn_state: header_str(&resp_headers, TURN_STATE_HEADER),
@@ -410,17 +468,30 @@ impl ResponsesHttp {
         Ok((ResponsesHttpStream::Sse(stream), meta))
     }
 
-    async fn send_host(&self, host: &dyn HostTransport, req: Request<'_>) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+    async fn send_host(
+        &self,
+        host: &dyn HostTransport,
+        req: Request<'_>,
+    ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         let endpoint = super::endpoint::responses_url(req.api_base_url);
-        let turn_state = req.turn_state.filter(|v| header::HeaderValue::from_bytes(v.as_bytes()).is_ok());
+        let turn_state = req
+            .turn_state
+            .filter(|v| header::HeaderValue::from_bytes(v.as_bytes()).is_ok());
         let headers: Vec<_> = self.gateway.as_deref().map_or_else(Vec::new, |g| {
-            g.headers().iter().cloned().chain(g.session_header(req.session_id)).collect()
+            g.headers()
+                .iter()
+                .cloned()
+                .chain(g.session_header(req.session_id))
+                .collect()
         });
         let mut connect = req.connect(&endpoint, turn_state).with_headers(&headers);
         if !req.payload.responses_lite() {
             connect = connect.without_responses_lite();
         }
-        let resp = host.http_body(connect, req.payload.request_body()).await.map_err(map_host_error)?;
+        let resp = host
+            .http_body(connect, req.payload.request_body())
+            .await
+            .map_err(map_host_error)?;
         let meta = HttpMetadata {
             reasoning_included: resp.metadata.reasoning_included(),
             turn_state: resp.metadata.turn_state().map(str::to_owned),
@@ -495,7 +566,11 @@ impl SseStream {
             *pending = Some(fut);
             return None;
         }
-        let (received_ns, retry_receipt) = self.frames.decoder.received.unwrap_or_else(|| (monotonic_now_ns(), RetryReceipt::now()));
+        let (received_ns, retry_receipt) = self
+            .frames
+            .decoder
+            .received
+            .unwrap_or_else(|| (monotonic_now_ns(), RetryReceipt::now()));
         Some(ReceivedText {
             #[cfg(not(target_family = "wasm"))]
             text: text.into(),
@@ -546,7 +621,11 @@ impl SseDecoder {
             self.cursor = nl + 1;
             self.scan_start = self.cursor;
             let end = nl - usize::from(nl > start && self.bytes[nl - 1] == b'\r');
-            let line = std::str::from_utf8(&self.bytes[start..end]).map_err(|e| ResponsesError::InvalidSseUtf8 { detail: e.to_string() })?;
+            let line = std::str::from_utf8(&self.bytes[start..end]).map_err(|e| {
+                ResponsesError::InvalidSseUtf8 {
+                    detail: e.to_string(),
+                }
+            })?;
             if line.is_empty() {
                 let name = self.event.take();
                 if self.data.is_empty() {
@@ -629,7 +708,10 @@ pub(super) fn map_host_error_with(
             should_retry,
         } => rejected(status, body, retry_after, should_retry),
         HostError::Interrupted { detail } => ResponsesError::Interrupted { detail },
-        HostError::Transport { detail, reconnectable } => ResponsesError::HttpRequest {
+        HostError::Transport {
+            detail,
+            reconnectable,
+        } => ResponsesError::HttpRequest {
             detail,
             retryable: reconnectable,
             timeout: false,

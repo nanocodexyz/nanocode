@@ -33,7 +33,11 @@ pub fn tty() -> io::Result<Tty> {
     if stdin.is_terminal() {
         return Ok(Tty::Standard(stdin));
     }
-    File::options().read(true).write(true).open("/dev/tty").map(Tty::Device)
+    File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map(Tty::Device)
 }
 #[must_use]
 pub fn raw_mode_enabled() -> bool {
@@ -55,20 +59,28 @@ pub fn disable_raw_mode() -> io::Result<()> {
     let Some(original) = ORIGINAL_MODE.take() else {
         return Ok(());
     };
-    let restored = tty().and_then(|tty| uninterrupted(|| nanocode_sys::unix::set_terminal_attributes(&tty, &original)));
+    let restored = tty().and_then(|tty| {
+        uninterrupted(|| nanocode_sys::unix::set_terminal_attributes(&tty, &original))
+    });
     if restored.is_err() {
         ORIGINAL_MODE.put(original);
     }
     restored
 }
 pub fn size() -> io::Result<(u16, u16)> {
-    let window = window_size(io::stdout()).or_else(|_| File::open("/dev/tty").and_then(|device| window_size(&device)));
+    let window = window_size(io::stdout())
+        .or_else(|_| File::open("/dev/tty").and_then(|device| window_size(&device)));
     if let Ok(window) = window {
         return Ok((window.columns, window.rows));
     }
     let tput = |cap| {
         let out = Command::new("tput").arg(cap).output().ok()?;
-        String::from_utf8(out.stdout).ok()?.trim().parse::<u16>().ok().filter(|&v| v > 0)
+        String::from_utf8(out.stdout)
+            .ok()?
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&v| v > 0)
     };
     match (tput("cols"), tput("lines")) {
         (Some(cols), Some(rows)) => Ok((cols, rows)),

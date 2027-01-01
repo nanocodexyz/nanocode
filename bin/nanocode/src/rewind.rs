@@ -18,9 +18,13 @@ impl App {
             return;
         }
         let rewinds: Vec<_> = self.rewinds.iter().rev().cloned().collect();
-        let items = rewinds.iter().map(|r| PickerItem::choice(r.text.replace('\n', " ⏎ "))).collect();
-        let picker =
-            Picker::new("Rewind to before", items).footer("enter forks the session before that prompt and puts it in the composer · esc cancel");
+        let items = rewinds
+            .iter()
+            .map(|r| PickerItem::choice(r.text.replace('\n', " ⏎ ")))
+            .collect();
+        let picker = Picker::new("Rewind to before", items).footer(
+            "enter forks the session before that prompt and puts it in the composer · esc cancel",
+        );
         self.overlay = Some(Overlay::Picker(PickerPurpose::Rewind(rewinds), picker));
     }
     pub(crate) fn rewind(&mut self, rewind: Rewind) {
@@ -63,7 +67,10 @@ impl App {
                     }
                 };
                 Ok::<_, crate::host::Error>(Ready {
-                    notice: format!("rewound into session {} · the earlier one stays under /resume", agent.session_id()),
+                    notice: format!(
+                        "rewound into session {} · the earlier one stays under /resume",
+                        agent.session_id()
+                    ),
                     agent,
                     events,
                     model,

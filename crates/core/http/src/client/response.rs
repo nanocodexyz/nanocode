@@ -48,7 +48,9 @@ impl Incoming {
         };
         let fut = self.reader.next();
         let chunk = match deadline {
-            Some(d) => timeout_at(d, fut).await.map_err(|_| Error::body(TimedOut))?,
+            Some(d) => timeout_at(d, fut)
+                .await
+                .map_err(|_| Error::body(TimedOut))?,
             None => fut.await,
         }
         .map_err(Error::body)?;
@@ -96,7 +98,13 @@ pub struct Response {
 }
 
 impl Response {
-    pub(crate) fn incoming(status: StatusCode, version: Version, headers: HeaderMap, url: Url, mut incoming: Incoming) -> Self {
+    pub(crate) fn incoming(
+        status: StatusCode,
+        version: Version,
+        headers: HeaderMap,
+        url: Url,
+        mut incoming: Incoming,
+    ) -> Self {
         if incoming.reuse.is_some() {
             incoming.settle();
         }
@@ -224,7 +232,10 @@ impl Response {
 
     #[must_use]
     pub fn bytes_stream(self) -> BoxStream<'static, Result<Bytes>> {
-        nanocode_sync::stream::unfold(self, |mut resp| async move { resp.chunk().await.transpose().map(|c| (c, resp)) }).boxed()
+        nanocode_sync::stream::unfold(self, |mut resp| async move {
+            resp.chunk().await.transpose().map(|c| (c, resp))
+        })
+        .boxed()
     }
 
     pub fn error_for_status(self) -> Result<Self> {
@@ -241,7 +252,10 @@ impl Response {
     }
 
     #[must_use]
-    pub fn map_body(self, body: impl FnOnce(BoxStream<'static, Result<Bytes>>) -> ResponseStream) -> Self {
+    pub fn map_body(
+        self,
+        body: impl FnOnce(BoxStream<'static, Result<Bytes>>) -> ResponseStream,
+    ) -> Self {
         Self {
             status: self.status,
             version: self.version,

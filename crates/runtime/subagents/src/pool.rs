@@ -48,10 +48,20 @@ pub struct SubagentPool {
 }
 
 impl SubagentPool {
-    pub fn new(parent: AgentHandle, registry: Arc<Registry>, session: impl Into<String>, now_ms: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+    pub fn new(
+        parent: AgentHandle,
+        registry: Arc<Registry>,
+        session: impl Into<String>,
+        now_ms: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
         Self::clocked(parent, &registry, session, Arc::new(now_ms))
     }
-    pub fn clocked(parent: AgentHandle, registry: &Arc<Registry>, session: impl Into<String>, now_ms: PoolClock) -> Self {
+    pub fn clocked(
+        parent: AgentHandle,
+        registry: &Arc<Registry>,
+        session: impl Into<String>,
+        now_ms: PoolClock,
+    ) -> Self {
         Self {
             parent,
             registry: Arc::downgrade(registry),
@@ -61,7 +71,8 @@ impl SubagentPool {
         }
     }
     pub fn ended(&self, agent: &str) -> Option<Ended> {
-        self.placed.read(|m| m.get(agent).and_then(|p| p.ended.clone()))
+        self.placed
+            .read(|m| m.get(agent).and_then(|p| p.ended.clone()))
     }
     pub fn session(&self) -> &str {
         &self.session
@@ -84,7 +95,9 @@ impl Pool for SubagentPool {
                 Err(_) => None,
             };
             let Some(listed) = listed else {
-                return self.placed.read(|m| m.values().map(Placed::listed).collect());
+                return self
+                    .placed
+                    .read(|m| m.values().map(Placed::listed).collect());
             };
             let now = (self.now_ms)();
             self.placed.update(|m| {

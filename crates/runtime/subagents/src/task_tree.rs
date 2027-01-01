@@ -21,7 +21,9 @@ impl TaskTree {
         if let Some(parent) = parent
             && !self.nodes.contains_key(&parent)
         {
-            return Err(std::io::Error::other(format!("unknown parent_agent_id {parent}")));
+            return Err(std::io::Error::other(format!(
+                "unknown parent_agent_id {parent}"
+            )));
         }
         Ok(AgentId::next(&mut self.next_id))
     }
@@ -34,7 +36,12 @@ impl TaskTree {
         self.next_id > 0
     }
 
-    pub(super) fn insert(&mut self, id: AgentId, session_id: String, parent: Option<AgentId>) -> std::io::Result<()> {
+    pub(super) fn insert(
+        &mut self,
+        id: AgentId,
+        session_id: String,
+        parent: Option<AgentId>,
+    ) -> std::io::Result<()> {
         let error = if id.get() == 0 {
             Some("agent ID must be greater than zero".to_owned())
         } else if id.get() == u64::MAX {
@@ -86,7 +93,9 @@ impl TaskTree {
         if let Some(c) = self.agent_for_session(session_id)
             && !self.is_descendant(id, c)
         {
-            return Err(std::io::Error::other(format!("agent {c} may only manage its descendants")));
+            return Err(std::io::Error::other(format!(
+                "agent {c} may only manage its descendants"
+            )));
         }
         Ok(())
     }
@@ -97,7 +106,10 @@ impl TaskTree {
 
     pub(super) fn ids_after(&self, after: Option<AgentId>) -> impl Iterator<Item = AgentId> + '_ {
         self.nodes
-            .range((after.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded))
+            .range((
+                after.map_or(Bound::Unbounded, Bound::Excluded),
+                Bound::Unbounded,
+            ))
             .map(|(id, _)| *id)
     }
 

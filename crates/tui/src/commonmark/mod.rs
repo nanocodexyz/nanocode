@@ -24,7 +24,8 @@ impl From<char> for InlineStr {
 impl Deref for InlineStr {
     type Target = str;
     fn deref(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..usize::from(self.length)]).expect("inline string holds valid utf-8")
+        std::str::from_utf8(&self.bytes[..usize::from(self.length)])
+            .expect("inline string holds valid utf-8")
     }
 }
 impl PartialEq for InlineStr {

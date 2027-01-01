@@ -11,7 +11,11 @@ static CODE_TEXTS: [[u8; 3]; CODE_COUNT] = {
     let mut at = 0;
     while at < CODE_COUNT {
         let code = at as u16 + CODE_MIN;
-        table[at] = [b'0' + (code / 100) as u8, b'0' + (code / 10 % 10) as u8, b'0' + (code % 10) as u8];
+        table[at] = [
+            b'0' + (code / 100) as u8,
+            b'0' + (code / 10 % 10) as u8,
+            b'0' + (code % 10) as u8,
+        ];
         at += 1;
     }
     table
@@ -116,7 +120,9 @@ impl StatusCode {
         if source.len() != 3 || !source.iter().all(u8::is_ascii_digit) || source[0] == b'0' {
             return Err(InvalidStatusCode { _private: () });
         }
-        let code = source.iter().fold(0, |acc, d| acc * 10 + u16::from(d - b'0'));
+        let code = source
+            .iter()
+            .fold(0, |acc, d| acc * 10 + u16::from(d - b'0'));
         Ok(Self(code))
     }
 
@@ -125,7 +131,8 @@ impl StatusCode {
     }
 
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&CODE_TEXTS[usize::from(self.0 - CODE_MIN)]).expect("status code digits are ASCII")
+        std::str::from_utf8(&CODE_TEXTS[usize::from(self.0 - CODE_MIN)])
+            .expect("status code digits are ASCII")
     }
 
     pub const fn canonical_reason(&self) -> Option<&'static str> {
@@ -161,7 +168,12 @@ impl fmt::Debug for StatusCode {
 
 impl fmt::Display for StatusCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.0, self.canonical_reason().unwrap_or("<unknown status code>"))
+        write!(
+            f,
+            "{} {}",
+            self.0,
+            self.canonical_reason().unwrap_or("<unknown status code>")
+        )
     }
 }
 

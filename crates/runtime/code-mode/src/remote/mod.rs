@@ -13,24 +13,31 @@ pub mod wire;
 use crate::{
     Tool, ToolContext, ToolDefinition, ToolOutput,
     embedded::{
-        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeNotification, CodeModeObserver, CodeModeUpdate, EmbeddedToolMode, HandCalls,
-        HostCall, HostFuture, JobNotices, NestedToolCall, OwnedToolContext,
+        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeNotification, CodeModeObserver,
+        CodeModeUpdate, EmbeddedToolMode, HandCalls, HostCall, HostFuture, JobNotices,
+        NestedToolCall, OwnedToolContext,
     },
 };
 pub use admission::{Admission, CatalogError, admit_runtime, read_catalog, read_held_catalog};
-pub use catalogs::{CATALOG_HEADER, CatalogLease, RemoteCatalogs, bodiless_catalog, catalog_digest};
-pub use client::{
-    CallReply, Carried, LOCAL_CLOSED, PEER_CLOSED, RemoteActivity, RemoteBarrier, RemoteClient, RemoteDelivery, RemoteLedger, RemoteLink,
-    RemoteReply, RemoteRequest, ResumedReply,
+pub use catalogs::{
+    CATALOG_HEADER, CatalogLease, RemoteCatalogs, bodiless_catalog, catalog_digest,
 };
-pub use compact::{Answers, ReceivedCalls, SentCalls, answer_key, asked_key, encode_output, output_from_wire};
+pub use client::{
+    CallReply, Carried, LOCAL_CLOSED, PEER_CLOSED, RemoteActivity, RemoteBarrier, RemoteClient,
+    RemoteDelivery, RemoteLedger, RemoteLink, RemoteReply, RemoteRequest, ResumedReply,
+};
+pub use compact::{
+    Answers, ReceivedCalls, SentCalls, answer_key, asked_key, encode_output, output_from_wire,
+};
 pub use executors::{
-    CodeModeExecutors, ExecutorReadiness, ExecutorReason, ExecutorSelection, ExecutorSnapshot, HandAuthorizer, HandCallDecision, HandRequestDecision,
-    HandRoute, HandsTool, PLACEMENT_INSTRUCTIONS, Placement,
+    CodeModeExecutors, ExecutorReadiness, ExecutorReason, ExecutorSelection, ExecutorSnapshot,
+    HandAuthorizer, HandCallDecision, HandRequestDecision, HandRoute, HandsTool,
+    PLACEMENT_INSTRUCTIONS, Placement,
 };
 pub use hand::{
-    BRAIN_DISCONNECTED, BusyItem, BusyKind, CALL_CANCELLED, DetachedObservers, ExecutorOptions, HandActivity, HandBrain, HandCapabilities,
-    HandConnection, HandCore, HandHost, HandSession, HostInfoSource, cut_output_for_sim,
+    BRAIN_DISCONNECTED, BusyItem, BusyKind, CALL_CANCELLED, DetachedObservers, ExecutorOptions,
+    HandActivity, HandBrain, HandCapabilities, HandConnection, HandCore, HandHost, HandSession,
+    HostInfoSource, cut_output_for_sim,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use message::websocket;
@@ -38,16 +45,22 @@ pub use message::{MessageLink, MessageWriter, SocketMessage};
 use nanocode_sync::Atom;
 use nanocode_tool_contracts::ToolSettings;
 pub use peer::{
-    PEER_CHUNK_BYTES, PEER_RELAY_CHUNK_BYTES, PEER_RELAY_WINDOW, PEER_TTL_MS, PEER_WIRE_PROTOCOL, PeerCommit, PeerCopyRequest, PeerCopyResult,
-    PeerEntryKind, PeerEntryMeta, PeerFrameDecoder, PeerFrameEncoder, PeerOperation, PeerPacket, PeerReadReply, PeerReceiveReply, PeerServeReply,
-    PeerStatReply, PeerTransport, base64_decode, base64_encode, constant_time_eq, copy_between, hex_encode, parse_copy_request, random_token,
+    PEER_CHUNK_BYTES, PEER_RELAY_CHUNK_BYTES, PEER_RELAY_WINDOW, PEER_TTL_MS, PEER_WIRE_PROTOCOL,
+    PeerCommit, PeerCopyRequest, PeerCopyResult, PeerEntryKind, PeerEntryMeta, PeerFrameDecoder,
+    PeerFrameEncoder, PeerOperation, PeerPacket, PeerReadReply, PeerReceiveReply, PeerServeReply,
+    PeerStatReply, PeerTransport, base64_decode, base64_encode, constant_time_eq, copy_between,
+    hex_encode, parse_copy_request, random_token,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use queue::{Admit, CommandQueue, Polled, QueueOptions, QueuedCall, Settlement, request_id, serve_queue};
+pub use queue::{
+    Admit, CommandQueue, Polled, QueueOptions, QueuedCall, Settlement, request_id, serve_queue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
-pub use wire::{WIRE_CHUNK_BYTES_MAX, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire};
+pub use wire::{
+    WIRE_CHUNK_BYTES_MAX, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire,
+};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RemoteContext {
     pub model: String,
@@ -58,7 +71,10 @@ pub struct RemoteContext {
     pub turn_id: Option<String>,
     #[serde(skip)]
     pub history: Arc<nanocode_tool_contracts::SharedHistory>,
-    #[serde(serialize_with = "serialize_output_budget", deserialize_with = "deserialize_output_budget")]
+    #[serde(
+        serialize_with = "serialize_output_budget",
+        deserialize_with = "deserialize_output_budget"
+    )]
     pub output_token_budget: usize,
     pub instruction_revision: Option<u64>,
     pub host_context: Option<String>,
@@ -67,10 +83,19 @@ pub struct RemoteContext {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deferred_output: bool,
 }
-fn serialize_output_budget<S: serde::Serializer>(value: &usize, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_u64(if *value == usize::MAX { u64::MAX } else { *value as u64 })
+fn serialize_output_budget<S: serde::Serializer>(
+    value: &usize,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(if *value == usize::MAX {
+        u64::MAX
+    } else {
+        *value as u64
+    })
 }
-fn deserialize_output_budget<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+fn deserialize_output_budget<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
     match u64::deserialize(deserializer)? {
         u64::MAX => Ok(usize::MAX),
         value => usize::try_from(value).map_err(serde::de::Error::custom),
@@ -166,7 +191,9 @@ impl<T> HandList<T> {
     #[must_use]
     pub fn limited(mut self, limit: usize) -> Self {
         if self.items.len() > limit {
-            self.omitted = self.omitted.saturating_add((self.items.len() - limit) as u64);
+            self.omitted = self
+                .omitted
+                .saturating_add((self.items.len() - limit) as u64);
             self.items.truncate(limit);
         }
         self
@@ -190,7 +217,9 @@ impl HandProgram {
             && line.len() > command_line_bytes
         {
             let end = line.floor_char_boundary(command_line_bytes);
-            self.command_line_omitted_bytes = self.command_line_omitted_bytes.saturating_add((line.len() - end) as u64);
+            self.command_line_omitted_bytes = self
+                .command_line_omitted_bytes
+                .saturating_add((line.len() - end) as u64);
             line.truncate(end);
         }
         self
@@ -274,7 +303,11 @@ impl HandHostInfo {
     pub fn limited(mut self, limits: HostInfoLimits) -> Self {
         self.programs = self.programs.map(|p| {
             let mut p = p.limited(limits.items);
-            p.items = p.items.into_iter().map(|prog| prog.limited(limits.command_line_bytes)).collect();
+            p.items = p
+                .items
+                .into_iter()
+                .map(|prog| prog.limited(limits.command_line_bytes))
+                .collect();
             p
         });
         self.listeners = self.listeners.map(|l| l.limited(limits.items));
@@ -408,7 +441,9 @@ impl RemoteOperation {
     }
 }
 fn unsaved(issue: String) -> CodeModeHostError {
-    CodeModeHostError::unsent(format!("the turn log was not saved: {issue}; the operation was not dispatched"))
+    CodeModeHostError::unsent(format!(
+        "the turn log was not saved: {issue}; the operation was not dispatched"
+    ))
 }
 pub trait RemoteTransport: Send + Sync + 'static {
     fn supports_tool_selection(&self) -> bool {
@@ -433,13 +468,21 @@ pub trait RemoteTransport: Send + Sync + 'static {
         })
     }
     fn call(&self, operation: RemoteOperation) -> HostCall<'_, Value>;
-    fn call_after(&self, operation: RemoteOperation, barrier: Arc<dyn RemoteBarrier>) -> HostCall<'_, Value> {
+    fn call_after(
+        &self,
+        operation: RemoteOperation,
+        barrier: Arc<dyn RemoteBarrier>,
+    ) -> HostCall<'_, Value> {
         Box::pin(async move {
             barrier.settle().await.map_err(unsaved)?;
             self.call(operation).await
         })
     }
-    fn call_output(&self, operation: RemoteOperation, barrier: Option<Arc<dyn RemoteBarrier>>) -> HostCall<'_, ToolOutput> {
+    fn call_output(
+        &self,
+        operation: RemoteOperation,
+        barrier: Option<Arc<dyn RemoteBarrier>>,
+    ) -> HostCall<'_, ToolOutput> {
         Box::pin(async move {
             let value = match barrier {
                 Some(barrier) => self.call_after(operation, barrier).await?,
@@ -455,7 +498,11 @@ pub trait RemoteTransport: Send + Sync + 'static {
     fn delivered(&self, _context: &RemoteContext, _execution: &CodeModeExecution) {}
     fn route_hands(&self, hands: Arc<dyn HandCalls>);
     fn notify(&self, operation: RemoteOperation) -> Result<(), CodeModeHostError>;
-    fn detach_turn(&self, session_id: &str, observer: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send)) -> Result<(), CodeModeHostError>;
+    fn detach_turn(
+        &self,
+        session_id: &str,
+        observer: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
+    ) -> Result<(), CodeModeHostError>;
 }
 pub trait HandToolSelection: Send + Sync + 'static {
     fn allows(&self, session_id: &str, backend: &str, name: &str) -> bool;
@@ -499,8 +546,17 @@ impl RemoteCodeModeHost {
         self.description = Some(HandDescription {
             workspace: catalog.workspace.clone(),
             environment: catalog.environment.clone(),
-            tools: catalog.definitions.iter().map(|d| d.name().to_owned()).collect(),
-            capabilities: catalog.capabilities.iter().filter(|c| c.name != MOVE_CAPABILITY).cloned().collect(),
+            tools: catalog
+                .definitions
+                .iter()
+                .map(|d| d.name().to_owned())
+                .collect(),
+            capabilities: catalog
+                .capabilities
+                .iter()
+                .filter(|c| c.name != MOVE_CAPABILITY)
+                .cloned()
+                .collect(),
             tools_only: catalog.tools_only,
             version: catalog.version.clone(),
             host: catalog.host.clone(),
@@ -511,10 +567,21 @@ impl RemoteCodeModeHost {
         self.selection = Some(selection);
         self
     }
-    pub fn recover_call<'a>(&'a self, context: ToolContext<'a>) -> HostCall<'a, Option<ToolOutput>> {
-        Box::pin(async move { self.recovered(context).await?.map(output_from_wire).transpose() })
+    pub fn recover_call<'a>(
+        &'a self,
+        context: ToolContext<'a>,
+    ) -> HostCall<'a, Option<ToolOutput>> {
+        Box::pin(async move {
+            self.recovered(context)
+                .await?
+                .map(output_from_wire)
+                .transpose()
+        })
     }
-    async fn recovered(&self, context: ToolContext<'_>) -> Result<Option<Value>, CodeModeHostError> {
+    async fn recovered(
+        &self,
+        context: ToolContext<'_>,
+    ) -> Result<Option<Value>, CodeModeHostError> {
         let context = RemoteContext::from_context(context);
         match self.transport.recover(&context) {
             Some(reply) => reply.await,
@@ -528,7 +595,11 @@ impl RemoteCodeModeHost {
         let backend = self
             .backends
             .read(|b| b.get(session_id).cloned())
-            .ok_or_else(|| CodeModeHostError::unsent("the session has no registered backend; nothing was dispatched"))?;
+            .ok_or_else(|| {
+                CodeModeHostError::unsent(
+                    "the session has no registered backend; nothing was dispatched",
+                )
+            })?;
         let selected: Vec<String> = self
             .definitions
             .iter()
@@ -552,20 +623,38 @@ impl RemoteCodeModeHost {
         observer: Option<&'a mut dyn CodeModeObserver>,
     ) -> Result<CodeModeExecution, CodeModeHostError> {
         match &self.barrier {
-            Some(barrier) => self.transport.request_after(operation, tools, observer, Arc::clone(barrier)).await?,
+            Some(barrier) => {
+                self.transport
+                    .request_after(operation, tools, observer, Arc::clone(barrier))
+                    .await?
+            }
             None => self.transport.request(operation, tools, observer).await?,
         }
         .ok_or_else(|| CodeModeHostError::new("remote runner omitted execution result"))
     }
-    fn request_unit<'a>(&'a self, operation: RemoteOperation, observer: Option<&'a mut dyn CodeModeObserver>) -> HostCall<'a> {
-        Box::pin(async move { self.transport.request(operation, Vec::new(), observer).await.map(|_| ()) })
+    fn request_unit<'a>(
+        &'a self,
+        operation: RemoteOperation,
+        observer: Option<&'a mut dyn CodeModeObserver>,
+    ) -> HostCall<'a> {
+        Box::pin(async move {
+            self.transport
+                .request(operation, Vec::new(), observer)
+                .await
+                .map(|_| ())
+        })
     }
     fn notify_logged(&self, operation: RemoteOperation, label: &str) {
         if let Err(error) = self.transport.notify(operation) {
             nanocode_trace::error!(%error, "remote {label} failed");
         }
     }
-    async fn call_field<T: serde::de::DeserializeOwned>(&self, op: RemoteOperation, key: Option<&str>, label: &str) -> Result<T, CodeModeHostError> {
+    async fn call_field<T: serde::de::DeserializeOwned>(
+        &self,
+        op: RemoteOperation,
+        key: Option<&str>,
+        label: &str,
+    ) -> Result<T, CodeModeHostError> {
         let mut reply = self.transport.call(op).await?;
         let val = match key {
             Some(k) => reply.get_mut(k).map(Value::take).unwrap_or(Value::Null),
@@ -590,7 +679,11 @@ impl CodeModeHost for RemoteCodeModeHost {
     fn supports_cells(&self) -> bool {
         true
     }
-    fn notices<'a>(&'a self, session_id: &'a str, wait: std::time::Duration) -> HostCall<'a, JobNotices> {
+    fn notices<'a>(
+        &'a self,
+        session_id: &'a str,
+        wait: std::time::Duration,
+    ) -> HostCall<'a, JobNotices> {
         Box::pin(async move {
             if !self.job_notices {
                 return Ok(JobNotices::default());
@@ -608,11 +701,19 @@ impl CodeModeHost for RemoteCodeModeHost {
     }
     fn capabilities(&self) -> HostCall<'_, Vec<HandCapability>> {
         Box::pin(async move {
-            if self.description.as_ref().is_none_or(|d| d.capabilities.is_empty()) {
+            if self
+                .description
+                .as_ref()
+                .is_none_or(|d| d.capabilities.is_empty())
+            {
                 return Ok(Vec::new());
             }
-            self.call_field(RemoteOperation::Capabilities, Some("capabilities"), "hand capabilities")
-                .await
+            self.call_field(
+                RemoteOperation::Capabilities,
+                Some("capabilities"),
+                "hand capabilities",
+            )
+            .await
         })
     }
     fn host_info(&self) -> HostCall<'_, Option<HandHostInfo>> {
@@ -620,12 +721,22 @@ impl CodeModeHost for RemoteCodeModeHost {
             if self.description.as_ref().is_none_or(|d| d.host.is_none()) {
                 return Ok(None);
             }
-            self.call_field(RemoteOperation::HostInfo, Some("host"), "hand host info").await.map(Some)
+            self.call_field(RemoteOperation::HostInfo, Some("host"), "hand host info")
+                .await
+                .map(Some)
         })
     }
-    fn request_capability<'a>(&'a self, name: &'a str, reason: &'a str) -> HostCall<'a, HandPermission> {
+    fn request_capability<'a>(
+        &'a self,
+        name: &'a str,
+        reason: &'a str,
+    ) -> HostCall<'a, HandPermission> {
         Box::pin(async move {
-            if !self.description.as_ref().is_some_and(|d| d.capabilities.iter().any(|c| c.name == name)) {
+            if !self
+                .description
+                .as_ref()
+                .is_some_and(|d| d.capabilities.iter().any(|c| c.name == name))
+            {
                 return Err(CodeModeHostError::new(format!(
                     "this hand offers no capability named `{name}`; nothing was requested"
                 )));
@@ -642,7 +753,11 @@ impl CodeModeHost for RemoteCodeModeHost {
         })
     }
     fn peer(&self, operation: PeerOperation) -> HostCall<'_, Value> {
-        Box::pin(async move { self.transport.call(RemoteOperation::Peer { operation }).await })
+        Box::pin(async move {
+            self.transport
+                .call(RemoteOperation::Peer { operation })
+                .await
+        })
     }
     fn bind_session(&self, session_id: &str, backend: &str) {
         self.backends.update(|b| {
@@ -654,11 +769,19 @@ impl CodeModeHost for RemoteCodeModeHost {
         Ok(self
             .definitions
             .iter()
-            .filter(|d| selected.as_ref().is_none_or(|names| names.iter().any(|n| n == d.name())))
+            .filter(|d| {
+                selected
+                    .as_ref()
+                    .is_none_or(|names| names.iter().any(|n| n == d.name()))
+            })
             .cloned()
             .collect())
     }
-    fn execute<'a>(&'a self, source: &'a str, context: ToolContext<'a>) -> HostCall<'a, CodeModeExecution> {
+    fn execute<'a>(
+        &'a self,
+        source: &'a str,
+        context: ToolContext<'a>,
+    ) -> HostCall<'a, CodeModeExecution> {
         self.execute_with_local_tools(source, context, Vec::new(), None)
     }
     fn execute_with_updates<'a>(
@@ -710,10 +833,18 @@ impl CodeModeHost for RemoteCodeModeHost {
             .await
         })
     }
-    fn call<'a>(&'a self, name: &'a str, input: Value, context: ToolContext<'a>) -> HostCall<'a, ToolOutput> {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> HostCall<'a, ToolOutput> {
         Box::pin(async move {
             let selected_tools = self.selected_tools(context.session_id())?;
-            if selected_tools.as_ref().is_some_and(|names| !names.iter().any(|allowed| allowed == name)) {
+            if selected_tools
+                .as_ref()
+                .is_some_and(|names| !names.iter().any(|allowed| allowed == name))
+            {
                 return Err(CodeModeHostError::unsent(format!(
                     "hand tool `{name}` is not permitted for this session; nothing was dispatched"
                 )));
@@ -721,11 +852,15 @@ impl CodeModeHost for RemoteCodeModeHost {
             let operation = RemoteOperation::Call {
                 name: name.into(),
                 input,
-                run_time_ms: context.run_time().map(|rt| u64::try_from(rt.as_millis()).unwrap_or(u64::MAX)),
+                run_time_ms: context
+                    .run_time()
+                    .map(|rt| u64::try_from(rt.as_millis()).unwrap_or(u64::MAX)),
                 context: RemoteContext::from_context(context),
                 selected_tools,
             };
-            self.transport.call_output(operation, self.barrier.clone()).await
+            self.transport
+                .call_output(operation, self.barrier.clone())
+                .await
         })
     }
     fn recover<'a>(&'a self, context: ToolContext<'a>) -> HostCall<'a, Option<CodeModeExecution>> {
@@ -734,17 +869,24 @@ impl CodeModeHost for RemoteCodeModeHost {
                 return Ok(None);
             };
             ReceivedCalls::default().execution(&mut value)?;
-            let execution = serde_json::from_value(value).map_err(|e| CodeModeHostError::new(e.to_string()))?;
-            self.transport.delivered(&RemoteContext::from_context(context), &execution);
+            let execution =
+                serde_json::from_value(value).map_err(|e| CodeModeHostError::new(e.to_string()))?;
+            self.transport
+                .delivered(&RemoteContext::from_context(context), &execution);
             Ok(Some(execution))
         })
     }
     fn recover_call<'a>(&'a self, context: ToolContext<'a>) -> HostCall<'a, Option<ToolOutput>> {
         Self::recover_call(self, context)
     }
-    fn adopt<'a>(&'a self, context: ToolContext<'a>, tools: Vec<Arc<dyn Tool>>) -> HostFuture<'a, ()> {
+    fn adopt<'a>(
+        &'a self,
+        context: ToolContext<'a>,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> HostFuture<'a, ()> {
         Box::pin(async move {
-            self.transport.adopt(&RemoteContext::from_context(context), tools);
+            self.transport
+                .adopt(&RemoteContext::from_context(context), tools);
         })
     }
     fn route_hands(&self, name: &str, hands: Arc<dyn HandCalls>) {
@@ -759,13 +901,29 @@ impl CodeModeHost for RemoteCodeModeHost {
             fn auto(&self, tool: &str) -> bool {
                 self.hands.auto(tool)
             }
-            fn call<'a>(&'a self, hand: &'a str, name: &'a str, input: Value, context: ToolContext<'a>) -> HostFuture<'a, ToolOutput> {
+            fn call<'a>(
+                &'a self,
+                hand: &'a str,
+                name: &'a str,
+                input: Value,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, ToolOutput> {
                 self.hands.call(hand, name, input, context)
             }
-            fn recover<'a>(&'a self, hand: &'a str, context: ToolContext<'a>) -> HostFuture<'a, Option<ToolOutput>> {
+            fn recover<'a>(
+                &'a self,
+                hand: &'a str,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, Option<ToolOutput>> {
                 self.hands.recover(hand, context)
             }
-            fn call_once<'a>(&'a self, hand: &'a str, name: &'a str, input: Value, context: ToolContext<'a>) -> HostFuture<'a, ToolOutput> {
+            fn call_once<'a>(
+                &'a self,
+                hand: &'a str,
+                name: &'a str,
+                input: Value,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, ToolOutput> {
                 self.hands.call_once(hand, name, input, context)
             }
             fn copy<'a>(
@@ -815,7 +973,11 @@ impl CodeModeHost for RemoteCodeModeHost {
             None,
         )
     }
-    fn detach_turn(&self, session_id: &str, observer: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send)) {
+    fn detach_turn(
+        &self,
+        session_id: &str,
+        observer: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
+    ) {
         if let Err(error) = self.transport.detach_turn(session_id, observer) {
             nanocode_trace::error!(%error, "remote detach turn failed");
         }
@@ -823,17 +985,28 @@ impl CodeModeHost for RemoteCodeModeHost {
     fn cancel_turn<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         self.request_unit(RemoteOperation::cancel_turn(session_id), None)
     }
-    fn cancel_with_updates<'a>(&'a self, session_id: &'a str, observer: &'a mut dyn CodeModeObserver) -> HostCall<'a> {
+    fn cancel_with_updates<'a>(
+        &'a self,
+        session_id: &'a str,
+        observer: &'a mut dyn CodeModeObserver,
+    ) -> HostCall<'a> {
         self.request_unit(RemoteOperation::cancel_session(session_id), Some(observer))
     }
-    fn cancel_turn_with_updates<'a>(&'a self, session_id: &'a str, observer: &'a mut dyn CodeModeObserver) -> HostCall<'a> {
+    fn cancel_turn_with_updates<'a>(
+        &'a self,
+        session_id: &'a str,
+        observer: &'a mut dyn CodeModeObserver,
+    ) -> HostCall<'a> {
         self.request_unit(RemoteOperation::cancel_turn(session_id), Some(observer))
     }
     fn cancel<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         self.request_unit(RemoteOperation::cancel_session(session_id), None)
     }
 }
-fn serialize_catalog_definitions<S: serde::Serializer>(definitions: &[ToolDefinition], serializer: S) -> Result<S::Ok, S::Error> {
+fn serialize_catalog_definitions<S: serde::Serializer>(
+    definitions: &[ToolDefinition],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(definitions.iter().map(CatalogDefinition))
 }
 struct CatalogDefinition<'a>(&'a ToolDefinition);
@@ -847,7 +1020,8 @@ impl Serialize for CatalogDefinition<'_> {
 fn attach_output_schemas(value: &mut Value, definition: &ToolDefinition) {
     match definition {
         ToolDefinition::Function {
-            output_schema: Some(schema), ..
+            output_schema: Some(schema),
+            ..
         } => {
             if let Value::Object(fields) = value {
                 fields.insert("output_schema".into(), schema.as_value().clone());
@@ -955,13 +1129,16 @@ impl RemoteFrame {
         matches!(
             self,
             Self::Request {
-                operation: RemoteOperation::Execute { .. } | RemoteOperation::Wait { .. } | RemoteOperation::Call { .. },
+                operation: RemoteOperation::Execute { .. }
+                    | RemoteOperation::Wait { .. }
+                    | RemoteOperation::Call { .. },
                 ..
             }
         )
     }
     pub fn encode(&self, max_frame_bytes: usize) -> Result<String, CodeModeHostError> {
-        let text = serde_json::to_string(self).map_err(|e| CodeModeHostError::new(e.to_string()))?;
+        let text =
+            serde_json::to_string(self).map_err(|e| CodeModeHostError::new(e.to_string()))?;
         if text.len() > max_frame_bytes {
             return Err(oversized(text.len(), max_frame_bytes));
         }
@@ -969,7 +1146,9 @@ impl RemoteFrame {
     }
     pub fn decode(text: &str, max_frame_bytes: usize) -> Result<Self, CodeModeHostError> {
         if text.len() > max_frame_bytes {
-            return Err(CodeModeHostError::new("remote frame exceeds caller max_frame_bytes policy"));
+            return Err(CodeModeHostError::new(
+                "remote frame exceeds caller max_frame_bytes policy",
+            ));
         }
         serde_json::from_str(text).map_err(|e| CodeModeHostError::new(e.to_string()))
     }
@@ -983,7 +1162,8 @@ pub fn oversized(bytes: usize, max_frame_bytes: usize) -> CodeModeHostError {
 pub const NO_CATALOG: &str = "runner did not publish a code mode catalog";
 pub const HAND_REPLACED: &str = "another hand attached under this name";
 pub const HAND_RESTARTED: &str = "the hand reconnected as a new runtime, so it no longer has this connection's cells; dispatched operations have unknown outcomes and were not retried";
-pub const NOT_RECEIVED: &str = "the hand never received this operation before its connection dropped; it was not dispatched";
+pub const NOT_RECEIVED: &str =
+    "the hand never received this operation before its connection dropped; it was not dispatched";
 pub const REQUEST_IN_USE: &str = "the hand is already running or retaining another operation under this request id; it was not dispatched";
 pub const LOCAL_TOOLS_UNKNOWN: &str = "the hand holds no brain tool definitions under this key on this connection; it was not dispatched";
 #[must_use]
@@ -1056,21 +1236,28 @@ pub fn nested(call: &NestedToolCall) -> Value {
 pub fn execution_to_wire(value: CodeModeExecution) -> Value {
     serde_json::to_value(value).expect("CodeModeExecution serializes")
 }
-pub fn deliver_update(observer: &mut dyn CodeModeObserver, value: Value) -> Result<(), CodeModeHostError> {
+pub fn deliver_update(
+    observer: &mut dyn CodeModeObserver,
+    value: Value,
+) -> Result<(), CodeModeHostError> {
     if value.get("await_ms").is_some() {
         return Ok(());
     }
     if let Some(call) = value.get("completed") {
-        let call: NestedToolCall = serde_json::from_value(call.clone()).map_err(|e| CodeModeHostError::new(e.to_string()))?;
+        let call: NestedToolCall = serde_json::from_value(call.clone())
+            .map_err(|e| CodeModeHostError::new(e.to_string()))?;
         observer.update(CodeModeUpdate::NestedCallCompleted(&call));
     } else if let Some(notification) = value.get("notification") {
-        let n: CodeModeNotification = serde_json::from_value(notification.clone()).map_err(|e| CodeModeHostError::new(e.to_string()))?;
+        let n: CodeModeNotification = serde_json::from_value(notification.clone())
+            .map_err(|e| CodeModeHostError::new(e.to_string()))?;
         observer.update(CodeModeUpdate::Notification(&n));
     } else {
         let call_id = value["call_id"]
             .as_str()
             .ok_or_else(|| CodeModeHostError::new("missing update call_id"))?;
-        let name = value["name"].as_str().ok_or_else(|| CodeModeHostError::new("missing update name"))?;
+        let name = value["name"]
+            .as_str()
+            .ok_or_else(|| CodeModeHostError::new("missing update name"))?;
         observer.update(CodeModeUpdate::NestedCallStarted {
             call_id,
             name,

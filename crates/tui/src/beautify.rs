@@ -30,7 +30,8 @@ const REGEX_KEYWORDS: [&str; 14] = [
 ];
 const BLOCK_CONTINUATIONS: [&str; 4] = ["else", "catch", "finally", "while"];
 pub fn beautify(source: &str, indent: &str) -> String {
-    let _span = nanocode_trace::info_span!("tui.code.beautify", text.bytes = source.len()).entered();
+    let _span =
+        nanocode_trace::info_span!("tui.code.beautify", text.bytes = source.len()).entered();
     let (tokens, _) = scan(source, 0, false);
     let lines = split_lines(&tokens);
     render(&lines, indent)
@@ -56,7 +57,9 @@ fn scan(source: &str, start: usize, nested: bool) -> (Vec<Token<'_>>, usize) {
                 Kind::Comment
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = source[i + 2..].find("*/").map_or(bytes.len(), |e| i + e + 4);
+                i = source[i + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |e| i + e + 4);
                 Kind::Comment
             }
             b'/' if regex_allowed(&tokens) => {
@@ -108,7 +111,10 @@ const fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 fn regex_allowed(tokens: &[Token<'_>]) -> bool {
-    let prev = tokens.iter().rev().find(|t| !matches!(t.kind, Kind::Newline | Kind::Comment));
+    let prev = tokens
+        .iter()
+        .rev()
+        .find(|t| !matches!(t.kind, Kind::Newline | Kind::Comment));
     match prev {
         None => true,
         Some(t) => match t.kind {
@@ -134,7 +140,9 @@ fn closes_control_header(tokens: &[Token<'_>]) -> bool {
                     .iter()
                     .rev()
                     .find(|t| !matches!(t.kind, Kind::Newline | Kind::Comment))
-                    .is_some_and(|t| t.kind == Kind::Word && matches!(t.text, "if" | "while" | "for" | "with"));
+                    .is_some_and(|t| {
+                        t.kind == Kind::Word && matches!(t.text, "if" | "while" | "for" | "with")
+                    });
             }
         }
     }
@@ -230,7 +238,9 @@ fn split_lines<'a>(tokens: &[Token<'a>]) -> Vec<Vec<Token<'a>>> {
         }
         let line_empty = lines.last().is_some_and(Vec::is_empty);
         let closes_block = is_close(t) && closes[i].is_some_and(|o| block[o]);
-        let after_close = i.checked_sub(1).is_some_and(|p| closes[p].is_some_and(|o| block[o]));
+        let after_close = i
+            .checked_sub(1)
+            .is_some_and(|p| closes[p].is_some_and(|o| block[o]));
         let continues = t.kind == Kind::Comment && !t.text.starts_with("/*")
             || is_close(t) && !closes_block
             || t.kind == Kind::Punct && matches!(t.text, ";" | "," | ")")
@@ -298,7 +308,10 @@ fn continuation(line: &[Token<'_>]) -> bool {
     let Some(first) = line.first().filter(|t| t.kind == Kind::Punct) else {
         return false;
     };
-    let second = line.get(1).filter(|t| !t.spaced && t.kind == Kind::Punct).map(|t| t.text);
+    let second = line
+        .get(1)
+        .filter(|t| !t.spaced && t.kind == Kind::Punct)
+        .map(|t| t.text);
     matches!(
         (first.text, second),
         (".", None | Some("#")) | ("?" | ":", _) | ("&", Some("&")) | ("|", Some("|"))

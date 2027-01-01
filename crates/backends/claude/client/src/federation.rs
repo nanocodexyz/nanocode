@@ -5,7 +5,10 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::{ClaudeAccessToken, ClaudeAuthFuture, ClaudeAuthUnavailable, ClaudeClient, ClaudeTokenSource, RefreshingClaudeAuth};
+use crate::{
+    ClaudeAccessToken, ClaudeAuthFuture, ClaudeAuthUnavailable, ClaudeClient, ClaudeTokenSource,
+    RefreshingClaudeAuth,
+};
 
 const ANTHROPIC_API_URL: &str = "https://api.anthropic.com/v1";
 const JWT_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -16,8 +19,16 @@ pub trait ClaudeIdentityTokenSource: Send + Sync {
 }
 
 pub trait ClaudeTokenCache: Send + Sync {
-    fn load<'a>(&'a self, identity_token: &'a str) -> ClaudeAuthFuture<'a, Option<ClaudeAccessToken>>;
-    fn store<'a>(&'a self, identity_token: &'a str, access_token: &'a str, expires_at: SystemTime) -> ClaudeAuthFuture<'a, ()>;
+    fn load<'a>(
+        &'a self,
+        identity_token: &'a str,
+    ) -> ClaudeAuthFuture<'a, Option<ClaudeAccessToken>>;
+    fn store<'a>(
+        &'a self,
+        identity_token: &'a str,
+        access_token: &'a str,
+        expires_at: SystemTime,
+    ) -> ClaudeAuthFuture<'a, ()>;
 }
 #[derive(Clone)]
 pub struct ClaudeWorkloadIdentity {
@@ -65,13 +76,25 @@ impl FederatedToken {
             .send()
             .await
             .map(nanocode_http::decode_response)
-            .map_err(|e| ClaudeAuthUnavailable::new(format!("Claude token exchange could not reach {}: {}", self.token_url, e.without_url())))?;
+            .map_err(|e| {
+                ClaudeAuthUnavailable::new(format!(
+                    "Claude token exchange could not reach {}: {}",
+                    self.token_url,
+                    e.without_url()
+                ))
+            })?;
         let status = resp.status();
-        let req_id = resp.headers().get("request-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| ClaudeAuthUnavailable::new(format!("Claude token exchange response failed: {}", e.without_url())))?;
+        let req_id = resp
+            .headers()
+            .get("request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let text = resp.text().await.map_err(|e| {
+            ClaudeAuthUnavailable::new(format!(
+                "Claude token exchange response failed: {}",
+                e.without_url()
+            ))
+        })?;
         let reply: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if !status.is_success() {
             let err = &reply["error"];
@@ -84,12 +107,12 @@ impl FederatedToken {
                 req_id.map_or_else(String::new, |r| format!(", request {r}")),
             )));
         }
-        let access_token = reply["access_token"]
-            .as_str()
-            .ok_or_else(|| ClaudeAuthUnavailable::new("Claude token exchange returned no access_token"))?;
-        let expires_in = reply["expires_in"]
-            .as_u64()
-            .ok_or_else(|| ClaudeAuthUnavailable::new("Claude token exchange returned no expires_in"))?;
+        let access_token = reply["access_token"].as_str().ok_or_else(|| {
+            ClaudeAuthUnavailable::new("Claude token exchange returned no access_token")
+        })?;
+        let expires_in = reply["expires_in"].as_u64().ok_or_else(|| {
+            ClaudeAuthUnavailable::new("Claude token exchange returned no expires_in")
+        })?;
         let expires_at = nanocode_platform::system_time() + Duration::from_secs(expires_in);
         let token = ClaudeAccessToken::new(access_token, expires_at)?;
         if let Some(cache) = &self.cache {
@@ -125,9 +148,17 @@ impl ClaudeClient {
             identity,
         ))
     }
-    fn federated(http: nanocode_http::Client, base_url: &str, identity: ClaudeWorkloadIdentity) -> Self {
+    fn federated(
+        http: nanocode_http::Client,
+        base_url: &str,
+        identity: ClaudeWorkloadIdentity,
+    ) -> Self {
         let auth = identity.auth(http.clone(), base_url);
-        Self::with_auth_provider(http, format!("{}/messages", base_url.trim_end_matches('/')), Arc::new(auth))
+        Self::with_auth_provider(
+            http,
+            format!("{}/messages", base_url.trim_end_matches('/')),
+            Arc::new(auth),
+        )
     }
 }
 impl ClaudeWorkloadIdentity {
@@ -136,10 +167,20 @@ impl ClaudeWorkloadIdentity {
         self.refreshing(http, base_url, None)
     }
     #[must_use]
-    pub fn cached_auth(self, http: nanocode_http::Client, base_url: &str, cache: Arc<dyn ClaudeTokenCache>) -> RefreshingClaudeAuth {
+    pub fn cached_auth(
+        self,
+        http: nanocode_http::Client,
+        base_url: &str,
+        cache: Arc<dyn ClaudeTokenCache>,
+    ) -> RefreshingClaudeAuth {
         self.refreshing(http, base_url, Some(cache))
     }
-    fn refreshing(self, http: nanocode_http::Client, base_url: &str, cache: Option<Arc<dyn ClaudeTokenCache>>) -> RefreshingClaudeAuth {
+    fn refreshing(
+        self,
+        http: nanocode_http::Client,
+        base_url: &str,
+        cache: Option<Arc<dyn ClaudeTokenCache>>,
+    ) -> RefreshingClaudeAuth {
         let token = FederatedToken {
             http,
             token_url: format!("{}/oauth/token", base_url.trim_end_matches('/')),

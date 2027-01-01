@@ -17,7 +17,8 @@ mod parse;
 #[cfg(windows)]
 pub use console::EventStream;
 pub use event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MediaKeyCode, ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MediaKeyCode,
+    ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
 };
 #[cfg(unix)]
 const TTY_BUFFER_BYTES: usize = 1_024;

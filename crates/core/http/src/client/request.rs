@@ -57,7 +57,9 @@ impl Body {
         Bytes: From<S::Ok>,
     {
         Self(BodyKind::Stream(
-            Slot::new(Some(Box::pin(stream.map_ok(Bytes::from).map_err(Into::into)))),
+            Slot::new(Some(Box::pin(
+                stream.map_ok(Bytes::from).map_err(Into::into),
+            ))),
             length,
         ))
     }
@@ -109,7 +111,11 @@ impl Body {
         match self.0 {
             BodyKind::Bytes(b) => BodyParts::Bytes(b),
             BodyKind::Source(b) => BodyParts::Source(b),
-            BodyKind::Stream(s, l) => BodyParts::Stream(s.take().expect("a body stream is taken once, when the body is sent"), l),
+            BodyKind::Stream(s, l) => BodyParts::Stream(
+                s.take()
+                    .expect("a body stream is taken once, when the body is sent"),
+                l,
+            ),
         }
     }
 }
@@ -375,7 +381,8 @@ impl RequestBuilder {
         self.try_edit(|req| {
             let body = serde_json::to_vec(json).map_err(Error::builder)?;
             if !req.headers().contains_key(CONTENT_TYPE) {
-                req.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                req.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             }
             *req.body_mut() = Some(body.into());
             Ok(())

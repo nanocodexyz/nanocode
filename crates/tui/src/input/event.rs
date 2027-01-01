@@ -172,7 +172,12 @@ impl KeyEvent {
         Self::new_with_kind_and_state(code, modifiers, kind, KeyEventState::NONE)
     }
     #[must_use]
-    pub const fn new_with_kind_and_state(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind, state: KeyEventState) -> Self {
+    pub const fn new_with_kind_and_state(
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        kind: KeyEventKind,
+        state: KeyEventState,
+    ) -> Self {
         Self {
             code,
             modifiers,
@@ -203,7 +208,10 @@ impl PartialEq for KeyEvent {
             state,
         } = self.normalize_case();
         let other = other.normalize_case();
-        code == other.code && modifiers == other.modifiers && kind == other.kind && state == other.state
+        code == other.code
+            && modifiers == other.modifiers
+            && kind == other.kind
+            && state == other.state
     }
 }
 impl Eq for KeyEvent {}

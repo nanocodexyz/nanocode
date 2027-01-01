@@ -1,4 +1,7 @@
-use crate::custom_endpoint::{bearer_header, env, fetch_json, listed_offers, save_env_key, saved, saved_path, spawn_listing, wait_listing};
+use crate::custom_endpoint::{
+    bearer_header, env, fetch_json, listed_offers, save_env_key, saved, saved_path, spawn_listing,
+    wait_listing,
+};
 use nanocode::{ClaudeModel, HarnessFamily, ModelSelection, claude::ClaudeClient};
 use nanocode_http::types::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use nanocode_sync::SetOnce;
@@ -36,13 +39,23 @@ impl OpenRouter {
     pub(crate) const ABOUT: &str = "models OpenRouter serves on your OpenRouter API key";
     pub(crate) fn responses(&self) -> nanocode::codex::OpenAiBuilder {
         nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key(Arc::clone(&self.key)))
-            .responses_gateway(nanocode::codex::transport::ResponsesGateway::openrouter().app_title(TITLE).app_url(URL))
+            .responses_gateway(
+                nanocode::codex::transport::ResponsesGateway::openrouter()
+                    .app_title(TITLE)
+                    .app_url(URL),
+            )
     }
     pub(crate) fn claude(&self) -> Result<ClaudeClient, String> {
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, bearer_header(&self.key, KEY)?);
-        headers.insert(HeaderName::from_static("x-openrouter-title"), HeaderValue::from_static(TITLE));
-        headers.insert(HeaderName::from_static("http-referer"), HeaderValue::from_static(URL));
+        headers.insert(
+            HeaderName::from_static("x-openrouter-title"),
+            HeaderValue::from_static(TITLE),
+        );
+        headers.insert(
+            HeaderName::from_static("http-referer"),
+            HeaderValue::from_static(URL),
+        );
         Ok(ClaudeClient::with_auth_headers(
             ClaudeClient::http_client(),
             MESSAGES_URL.to_owned(),
@@ -85,14 +98,18 @@ impl OpenRouter {
                 .strip_prefix(ANTHROPIC)
                 .map(|n| n.replace('.', "-"))
                 .and_then(|n| n.parse::<ClaudeModel>().ok().filter(|m| m.as_str() == n))
-                .map_or_else(|| ModelSelection::new(HarnessFamily::Claude, &offer.id), ModelSelection::Claude),
-            Api::Responses => match offer
-                .id
-                .strip_prefix(OPENAI)
-                .and_then(|name| nanocode::Model::known(name).filter(|model| nanocode::Model::ALL.contains(model) && model.as_str() == name))
-            {
+                .map_or_else(
+                    || ModelSelection::new(HarnessFamily::Claude, &offer.id),
+                    ModelSelection::Claude,
+                ),
+            Api::Responses => match offer.id.strip_prefix(OPENAI).and_then(|name| {
+                nanocode::Model::known(name)
+                    .filter(|model| nanocode::Model::ALL.contains(model) && model.as_str() == name)
+            }) {
                 Some(model) => ModelSelection::Codex(model),
-                None => ModelSelection::Codex(nanocode::Model::Custom(nanocode::CustomModel::new(&offer.id))),
+                None => ModelSelection::Codex(nanocode::Model::Custom(nanocode::CustomModel::new(
+                    &offer.id,
+                ))),
             },
         }
     }
@@ -105,11 +122,14 @@ impl OpenRouter {
                     Api::Responses => "responses",
                     Api::Messages => "messages",
                 };
-                let about = [(o.name != o.id).then(|| o.name.clone()), Some(api.to_owned())]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" · ");
+                let about = [
+                    (o.name != o.id).then(|| o.name.clone()),
+                    Some(api.to_owned()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
                 (Self::selection(o), Some(about))
             })
             .collect())
@@ -151,7 +171,12 @@ fn list() -> Result<Vec<Offer>, String> {
     let offers: Vec<Offer> = list
         .data
         .into_iter()
-        .filter(|e| e.supported_parameters.iter().flatten().any(|n| n == "tools"))
+        .filter(|e| {
+            e.supported_parameters
+                .iter()
+                .flatten()
+                .any(|n| n == "tools")
+        })
         .filter_map(|e| {
             let serves = |p: &str| e.endpoints.iter().flatten().any(|ep| ep == p);
             let api = if e.id.starts_with(ANTHROPIC) && serves(MESSAGES) {

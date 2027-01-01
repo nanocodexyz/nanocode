@@ -61,7 +61,9 @@ struct CompletedToolCallRecord {
     truncated: bool,
 }
 
-fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Value>, D::Error> {
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
 }
 
@@ -75,7 +77,9 @@ impl TryFrom<CompletedToolCallRecord> for CompletedToolCall {
                 .and_then(restored_output)
                 .ok_or("tool step record has no output")?,
         };
-        let structured_result = r.structured_result.unwrap_or_else(|| output.structured_result());
+        let structured_result = r
+            .structured_result
+            .unwrap_or_else(|| output.structured_result());
         Ok(Self {
             cell: r.cell,
             call_id: r.call_id,
@@ -111,7 +115,8 @@ impl Serialize for CompletedToolCall {
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             truncated: bool,
         }
-        let in_items = primary_output(&self.response_items).is_some_and(|p| restorable_output(&self.output, p));
+        let in_items = primary_output(&self.response_items)
+            .is_some_and(|p| restorable_output(&self.output, p));
         let derived = match (&self.output, &self.structured_result) {
             (ToolOutputBody::Text(t), Value::String(v)) => t == v,
             (ToolOutputBody::Text(_), _) => false,
@@ -136,7 +141,8 @@ impl Serialize for CompletedToolCall {
 
 fn primary_output(items: &[ResponseItem]) -> Option<&FunctionOutputBody> {
     match items.first()? {
-        ResponseItem::FunctionCallOutput { output, .. } | ResponseItem::CustomToolCallOutput { output, .. } => Some(output),
+        ResponseItem::FunctionCallOutput { output, .. }
+        | ResponseItem::CustomToolCallOutput { output, .. } => Some(output),
         _ => None,
     }
 }
@@ -150,10 +156,24 @@ fn restorable_output(output: &ToolOutputBody, primary: &FunctionOutputBody) -> b
                 && c.iter().zip(p).all(|pair| match pair {
                     (T::InputText { text: a }, F::InputText { text: b })
                     | (T::InputAudio { audio_url: a }, F::InputAudio { audio_url: b })
-                    | (T::EncryptedContent { encrypted_content: a }, F::EncryptedContent { encrypted_content: b }) => a == &**b,
-                    (T::InputFile { file_data: a, filename: an }, F::InputFile { file_data: b, filename: bn }) => {
-                        a == &**b && an.as_deref() == bn.as_deref()
-                    }
+                    | (
+                        T::EncryptedContent {
+                            encrypted_content: a,
+                        },
+                        F::EncryptedContent {
+                            encrypted_content: b,
+                        },
+                    ) => a == &**b,
+                    (
+                        T::InputFile {
+                            file_data: a,
+                            filename: an,
+                        },
+                        F::InputFile {
+                            file_data: b,
+                            filename: bn,
+                        },
+                    ) => a == &**b && an.as_deref() == bn.as_deref(),
                     _ => false,
                 })
         }
@@ -168,11 +188,16 @@ fn restored_output(primary: &FunctionOutputBody) -> Option<ToolOutputBody> {
         FunctionOutputBody::Content(c) => c
             .iter()
             .map(|part| match part {
-                F::InputText { text } => Some(T::InputText { text: text.to_string() }),
+                F::InputText { text } => Some(T::InputText {
+                    text: text.to_string(),
+                }),
                 F::InputAudio { audio_url } => Some(T::InputAudio {
                     audio_url: audio_url.to_string(),
                 }),
-                F::InputFile { file_data, filename } => Some(T::InputFile {
+                F::InputFile {
+                    file_data,
+                    filename,
+                } => Some(T::InputFile {
                     file_data: file_data.to_string(),
                     filename: filename.as_deref().map(str::to_owned),
                 }),
@@ -242,8 +267,15 @@ impl NestedToolEventObserver<'_> {
     fn event_context(&self, nested_call_id: &str) -> (String, u32) {
         let embedded = nested_call_id.rsplit_once("/code-").map(|(p, _)| p);
         let parent = embedded.unwrap_or(self.parent_call_id);
-        let call_id = embedded.map_or_else(|| format!("{}/{nested_call_id}", self.parent_call_id), |_| nested_call_id.to_owned());
-        let call_index = self.tool_call_indices.get(parent).copied().unwrap_or(self.fallback_call_index);
+        let call_id = embedded.map_or_else(
+            || format!("{}/{nested_call_id}", self.parent_call_id),
+            |_| nested_call_id.to_owned(),
+        );
+        let call_index = self
+            .tool_call_indices
+            .get(parent)
+            .copied()
+            .unwrap_or(self.fallback_call_index);
         (call_id, call_index)
     }
 }
@@ -254,7 +286,11 @@ impl CodeModeObserver for NestedToolEventObserver<'_> {
             return;
         }
         let result = match update {
-            CodeModeUpdate::NestedCallStarted { call_id, name, input } => {
+            CodeModeUpdate::NestedCallStarted {
+                call_id,
+                name,
+                input,
+            } => {
                 let started_at = Instant::now();
                 let (call_id, call_index) = self.event_context(call_id);
                 let logged = preview::shortened(input);
@@ -265,7 +301,11 @@ impl CodeModeObserver for NestedToolEventObserver<'_> {
                         tool: name,
                         arguments: logged.as_ref().map_or(input, |(args, _)| args),
                         model_call_index: call_index,
-                        parent_call_id: Some(call_id.rsplit_once("/code-").map_or(self.parent_call_id, |(p, _)| p)),
+                        parent_call_id: Some(
+                            call_id
+                                .rsplit_once("/code-")
+                                .map_or(self.parent_call_id, |(p, _)| p),
+                        ),
                         truncated: logged.is_some(),
                         original_bytes: logged.as_ref().map(|(_, b)| *b),
                     },
@@ -306,9 +346,10 @@ impl CodeModeObserver for NestedToolEventObserver<'_> {
                     logged.as_ref(),
                 )
             }
-            CodeModeUpdate::Notification(n) => self
-                .events
-                .emit(AgentEventKind::ToolNotification, json!({ "call_id": n.call_id, "text": n.text })),
+            CodeModeUpdate::Notification(n) => self.events.emit(
+                AgentEventKind::ToolNotification,
+                json!({ "call_id": n.call_id, "text": n.text }),
+            ),
         };
         if let Err(error) = result {
             self.error = Some(error.into());
@@ -318,7 +359,9 @@ impl CodeModeObserver for NestedToolEventObserver<'_> {
 
 fn output_prefix(output: &ToolOutputBody, bytes: usize) -> ToolOutputBody {
     match output {
-        ToolOutputBody::Text(text) => ToolOutputBody::Text(preview::utf8_prefix(text, bytes).to_owned()),
+        ToolOutputBody::Text(text) => {
+            ToolOutputBody::Text(preview::utf8_prefix(text, bytes).to_owned())
+        }
         ToolOutputBody::Content(content) => {
             let mut budget = bytes;
             ToolOutputBody::Content(
@@ -328,7 +371,9 @@ fn output_prefix(output: &ToolOutputBody, bytes: usize) -> ToolOutputBody {
                         ToolOutputContent::InputText { text } => {
                             let kept = preview::utf8_prefix(text, budget);
                             budget -= kept.len();
-                            ToolOutputContent::InputText { text: kept.to_owned() }
+                            ToolOutputContent::InputText {
+                                text: kept.to_owned(),
+                            }
                         }
                         item => item.clone(),
                     })
@@ -344,7 +389,8 @@ fn logged_nested_result(call: &NestedToolCall) -> Option<LoggedResult> {
     let (out_bytes, dup) = match &call.output {
         ToolOutputBody::Text(t) => (
             t.len(),
-            s.as_str() == Some(t.as_str()) || (t.len() == s_len && serde_json::from_str::<Value>(t).ok().as_ref() == Some(s)),
+            s.as_str() == Some(t.as_str())
+                || (t.len() == s_len && serde_json::from_str::<Value>(t).ok().as_ref() == Some(s)),
         ),
         ToolOutputBody::Content(c) => {
             let bytes = serde_json::to_string(c).map_or(0, |t| t.len());
@@ -380,9 +426,8 @@ pub(super) const fn history_tool_output_tokens(model: Model, budget: usize) -> u
 fn visible_output(output: &ToolOutputBody, token_limit: usize) -> Option<ToolOutputBody> {
     use crate::client::session::truncate_middle_with_token_budget;
     match output {
-        ToolOutputBody::Text(text) => {
-            (text.len().div_ceil(4) > token_limit).then(|| ToolOutputBody::Text(truncate_middle_with_token_budget(text, token_limit)))
-        }
+        ToolOutputBody::Text(text) => (text.len().div_ceil(4) > token_limit)
+            .then(|| ToolOutputBody::Text(truncate_middle_with_token_budget(text, token_limit))),
         ToolOutputBody::Content(content) => {
             let (mut remaining, mut omitted, mut changed) = (token_limit, 0_usize, false);
             let mut visible = Vec::with_capacity(content.len());
@@ -422,7 +467,10 @@ fn visible_output(output: &ToolOutputBody, token_limit: usize) -> Option<ToolOut
     }
 }
 
-fn logged_top_level_result(completed: &CompletedToolCall, token_limit: usize) -> Option<LoggedResult> {
+fn logged_top_level_result(
+    completed: &CompletedToolCall,
+    token_limit: usize,
+) -> Option<LoggedResult> {
     let visible = visible_output(&completed.output, token_limit);
     let text_bytes: usize = match &completed.output {
         ToolOutputBody::Text(text) => text.len(),
@@ -459,7 +507,11 @@ pub(super) struct DetachedNestedToolEvents {
 }
 
 impl DetachedNestedToolEvents {
-    pub(super) fn new(events: EventSink, tool_call_indices: BTreeMap<Box<str>, u32>, parent_call_id: &str) -> Self {
+    pub(super) fn new(
+        events: EventSink,
+        tool_call_indices: BTreeMap<Box<str>, u32>,
+        parent_call_id: &str,
+    ) -> Self {
         Self {
             events,
             tool_call_indices,
@@ -475,7 +527,11 @@ impl CodeModeObserver for DetachedNestedToolEvents {
             events: &self.events,
             tool_call_indices: &self.tool_call_indices,
             progress: &self.progress,
-            fallback_call_index: self.tool_call_indices.get(self.parent_call_id.as_str()).copied().unwrap_or_default(),
+            fallback_call_index: self
+                .tool_call_indices
+                .get(self.parent_call_id.as_str())
+                .copied()
+                .unwrap_or_default(),
             parent_call_id: &self.parent_call_id,
             error: None,
         };
@@ -495,7 +551,11 @@ pub(super) struct TurnTeardownEvents<'a> {
 }
 
 impl<'a> TurnTeardownEvents<'a> {
-    pub(super) fn new(events: &'a EventSink, tool_call_indices: &'a BTreeMap<Box<str>, u32>, active: &[ActiveToolCall]) -> Self {
+    pub(super) fn new(
+        events: &'a EventSink,
+        tool_call_indices: &'a BTreeMap<Box<str>, u32>,
+        active: &[ActiveToolCall],
+    ) -> Self {
         Self {
             events,
             tool_call_indices,
@@ -508,7 +568,8 @@ impl<'a> TurnTeardownEvents<'a> {
 
 impl CodeModeObserver for TurnTeardownEvents<'_> {
     fn cell_terminated(&mut self, origin_call_id: &str, output: &str) {
-        self.terminated.push((origin_call_id.to_owned(), output.to_owned()));
+        self.terminated
+            .push((origin_call_id.to_owned(), output.to_owned()));
     }
 
     fn update(&mut self, update: CodeModeUpdate<'_>) {
@@ -522,7 +583,12 @@ impl CodeModeObserver for TurnTeardownEvents<'_> {
         };
         if let CodeModeUpdate::NestedCallCompleted(call) = &update {
             let (call_id, _) = observer.event_context(&call.call_id);
-            if self.active.iter().any(|p| p.load().active_nested.iter().any(|(id, _, _)| *id == call_id)) {
+            if self.active.iter().any(|p| {
+                p.load()
+                    .active_nested
+                    .iter()
+                    .any(|(id, _, _)| *id == call_id)
+            }) {
                 return;
             }
         }
@@ -539,7 +605,9 @@ fn deadline_cap(deadline: Deadline, call: &CodeCall) -> Cap<String> {
     }
     let field = match (call.kind, call.name.as_str()) {
         (CodeCallKind::Custom, "exec") => return deadline.cap_source(&call.input),
-        (CodeCallKind::Function, "exec" | "exec_command" | "job_wait" | "wait" | "write_stdin") => "yield_time_ms",
+        (CodeCallKind::Function, "exec" | "exec_command" | "job_wait" | "wait" | "write_stdin") => {
+            "yield_time_ms"
+        }
         _ => return Cap::Unchanged,
     };
     let Ok(input) = serde_json::from_str::<Value>(&call.input) else {
@@ -551,7 +619,10 @@ fn deadline_cap(deadline: Deadline, call: &CodeCall) -> Cap<String> {
                 return Cap::Unchanged;
             };
             match deadline.cap_source(code) {
-                Cap::Capped { input: code, notice } => {
+                Cap::Capped {
+                    input: code,
+                    notice,
+                } => {
                     let mut input = input.clone();
                     input[key] = code.into();
                     Cap::Capped { input, notice }
@@ -572,7 +643,11 @@ fn deadline_cap(deadline: Deadline, call: &CodeCall) -> Cap<String> {
     }
 }
 
-pub(super) fn tool_output(kind: CodeCallKind, call_id: String, output: &ToolOutputBody) -> ResponseItem {
+pub(super) fn tool_output(
+    kind: CodeCallKind,
+    call_id: String,
+    output: &ToolOutputBody,
+) -> ResponseItem {
     match kind {
         CodeCallKind::Custom => custom_tool_output(call_id, output.clone()),
         CodeCallKind::Function => function_tool_output(call_id, output.clone()),
@@ -580,14 +655,20 @@ pub(super) fn tool_output(kind: CodeCallKind, call_id: String, output: &ToolOutp
     }
 }
 
-fn with_notice(mut completed: CompletedToolCall, kind: CodeCallKind, notice: &str) -> CompletedToolCall {
+fn with_notice(
+    mut completed: CompletedToolCall,
+    kind: CodeCallKind,
+    notice: &str,
+) -> CompletedToolCall {
     match &mut completed.output {
         ToolOutputBody::Text(text) => {
             text.push_str("\n\n");
             text.push_str(notice);
         }
         ToolOutputBody::Content(content) => {
-            content.push(ToolOutputContent::InputText { text: notice.to_owned() });
+            content.push(ToolOutputContent::InputText {
+                text: notice.to_owned(),
+            });
         }
     }
     if let Some(item) = completed.response_items.first_mut() {
@@ -597,7 +678,11 @@ fn with_notice(mut completed: CompletedToolCall, kind: CodeCallKind, notice: &st
 }
 
 fn interrupted_tool_host(error: nanocode_code_mode::embedded::CodeModeHostError) -> NanocodeError {
-    NanocodeError::execution_policy_with_disposition("tool host interrupted", crate::ExecutionPolicyDisposition::Reopen, error)
+    NanocodeError::execution_policy_with_disposition(
+        "tool host interrupted",
+        crate::ExecutionPolicyDisposition::Reopen,
+        error,
+    )
 }
 
 fn code_cell(call: &CodeCall) -> bool {
@@ -670,9 +755,18 @@ impl ToolBatch {
             .with_turn_id(Some(&self.turn_id))
     }
 
-    async fn execute_call(&self, tools: &ToolRuntime, call: CodeCall, active: &ActiveToolCall, recover: bool) -> Result<CompletedToolCall> {
+    async fn execute_call(
+        &self,
+        tools: &ToolRuntime,
+        call: CodeCall,
+        active: &ActiveToolCall,
+        recover: bool,
+    ) -> Result<CompletedToolCall> {
         let qualified = qualified_tool_name(&call);
-        let refused = match (unsupported_tool_message(tools, &call), self.before_tool_call.as_deref()) {
+        let refused = match (
+            unsupported_tool_message(tools, &call),
+            self.before_tool_call.as_deref(),
+        ) {
             (None, Some(hook)) if !recover && !matches!(call.kind, CodeCallKind::ToolSearch) => {
                 let req = crate::execution::ToolCallRequest {
                     session_id: self.session_id.clone(),
@@ -683,8 +777,12 @@ impl ToolBatch {
                 };
                 match hook.before(req).await {
                     Ok(crate::execution::ToolCallDecision::Allow) => None,
-                    Ok(crate::execution::ToolCallDecision::Deny(reason)) => Some(format!("Tool blocked by host: {reason}; tool was not executed")),
-                    Err(e) => Some(format!("PreToolUse hook failed: {e}; tool was not executed")),
+                    Ok(crate::execution::ToolCallDecision::Deny(reason)) => Some(format!(
+                        "Tool blocked by host: {reason}; tool was not executed"
+                    )),
+                    Err(e) => Some(format!(
+                        "PreToolUse hook failed: {e}; tool was not executed"
+                    )),
                 }
             }
             (refused, _) => refused,
@@ -692,11 +790,23 @@ impl ToolBatch {
         if let Some(message) = refused {
             let output = ToolOutputBody::Text(message);
             record_tool_span_terminal(&active.span, "failed", "ERROR", 0, &output);
-            return Ok(failed_tool_call(call.kind, call.call_id, qualified, output, None, 0, 0, None));
+            return Ok(failed_tool_call(
+                call.kind,
+                call.call_id,
+                qualified,
+                output,
+                None,
+                0,
+                0,
+                None,
+            ));
         }
 
-        let code_mode_entrypoint = code_cell(&call) || (call.namespace.is_none() && call.name == "wait");
-        if !code_mode_entrypoint && matches!(call.kind, CodeCallKind::Function | CodeCallKind::Custom) {
+        let code_mode_entrypoint =
+            code_cell(&call) || (call.namespace.is_none() && call.name == "wait");
+        if !code_mode_entrypoint
+            && matches!(call.kind, CodeCallKind::Function | CodeCallKind::Custom)
+        {
             let context = self.context(&call.call_id, self.output_tokens);
             let mut execution = if recover {
                 let Some(recovered) = tools.recover_tool(&qualified, context).await else {
@@ -715,7 +825,9 @@ impl ToolBatch {
                             .instrument(active.span.clone())
                             .await
                             .map_err(interrupted_tool_host)?,
-                        Err(e) => ToolOutput::error(format!("failed to parse function arguments: {e}")),
+                        Err(e) => {
+                            ToolOutput::error(format!("failed to parse function arguments: {e}"))
+                        }
                     },
                     CodeCallKind::Custom => tools
                         .execute_tool(&qualified, ToolInput::Freeform(call.input.clone()), context)
@@ -760,7 +872,9 @@ impl ToolBatch {
                 context = context.with_shared_history(history);
             }
             let execution = if tools.is_code_only() {
-                ToolOutput::error("Tool discovery requires Code Mode; call tools.tool_search inside exec. No direct discovery was executed.")
+                ToolOutput::error(
+                    "Tool discovery requires Code Mode; call tools.tool_search inside exec. No direct discovery was executed.",
+                )
             } else {
                 match RawValue::from_string(call.input.clone()) {
                     Ok(input) => tools
@@ -768,7 +882,9 @@ impl ToolBatch {
                         .instrument(active.span.clone())
                         .await
                         .map_err(interrupted_tool_host)?,
-                    Err(e) => ToolOutput::error(format!("failed to encode tool_search arguments: {e}")),
+                    Err(e) => {
+                        ToolOutput::error(format!("failed to encode tool_search arguments: {e}"))
+                    }
                 }
             };
             let duration_ns = elapsed_ns(active.started_at);
@@ -801,7 +917,11 @@ impl ToolBatch {
 
         let context = self.context(&call.call_id, DEFAULT_TOOL_OUTPUT_TOKENS);
         let recovered = if recover {
-            match tools.recover_code(context).instrument(active.span.clone()).await {
+            match tools
+                .recover_code(context)
+                .instrument(active.span.clone())
+                .await
+            {
                 Err(e) if e.is_unsent() => None,
                 found => Some(found.unwrap_or(None)),
             }
@@ -809,9 +929,12 @@ impl ToolBatch {
             None
         };
         let owned = if recovered.is_none() && call.name == "exec" {
-            let history = self.history.clone().ok_or(NanocodeError::MalformedResponse {
-                detail: "exec call did not have an owned history snapshot",
-            })?;
+            let history = self
+                .history
+                .clone()
+                .ok_or(NanocodeError::MalformedResponse {
+                    detail: "exec call did not have an owned history snapshot",
+                })?;
             Some(
                 OwnedToolContext::new(
                     self.model.as_str(),
@@ -909,8 +1032,17 @@ impl ToolBatch {
         }
         let metadata = serde_json::value::to_raw_value(&json!({ "_nanocode_code": code })).ok();
         let mut outputs = Vec::with_capacity(execution.notifications.len() + 1);
-        outputs.push(tool_output(call.kind, call.call_id.clone(), &execution.output));
-        outputs.extend(execution.notifications.into_iter().map(|n| custom_tool_notification(n.call_id, n.text)));
+        outputs.push(tool_output(
+            call.kind,
+            call.call_id.clone(),
+            &execution.output,
+        ));
+        outputs.extend(
+            execution
+                .notifications
+                .into_iter()
+                .map(|n| custom_tool_notification(n.call_id, n.text)),
+        );
         Ok(CompletedToolCall {
             cell: execution.cell,
             call_id: call.call_id,
@@ -945,7 +1077,9 @@ impl ModelRun {
         }
         let output_tokens = tool_output_tokens(self.model, self.config.custom_tool_output_tokens);
         let history_tokens = history_tool_output_tokens(self.model, output_tokens);
-        conversation.managed.set_tool_output_token_limit(history_tokens);
+        conversation
+            .managed
+            .set_tool_output_token_limit(history_tokens);
         let batch = Arc::new(ToolBatch {
             events: self.events.clone(),
             tool_call_indices: self.tool_call_indices.clone(),
@@ -956,7 +1090,11 @@ impl ModelRun {
             call_index,
             host_context: self.host_context.clone(),
             before_tool_call: self.x.before_tool_call.clone(),
-            deadline: self.x.deadline.as_ref().map(nanocode_tool_host::deadline::Reminders::deadline),
+            deadline: self
+                .x
+                .deadline
+                .as_ref()
+                .map(nanocode_tool_host::deadline::Reminders::deadline),
             instruction_revision: self.x.instruction_revision,
             execution_steps: self.execution_steps.clone(),
             images: self.x.images.clone(),
@@ -970,19 +1108,30 @@ impl ModelRun {
                 async move {
                     let step_id = format!("tool-{}-{}", batch.call_index, call.call_id);
                     let step = match &batch.execution_steps {
-                        Some(steps) => steps.begin::<_, CompletedToolCall>(&step_id, "tool_call", &call).await?,
+                        Some(steps) => {
+                            steps
+                                .begin::<_, CompletedToolCall>(&step_id, "tool_call", &call)
+                                .await?
+                        }
                         None => ExecutionStep::Execute,
                     };
                     let (mut completed, persist) = match step {
                         ExecutionStep::Replay(mut output) => {
                             prepare_output_images(&mut output.output).await;
-                            nanocode_code_mode::image::prepare_history_images(&mut output.response_items);
+                            nanocode_code_mode::image::prepare_history_images(
+                                &mut output.response_items,
+                            );
                             (output, false)
                         }
-                        ExecutionStep::Interrupted if matches!(call.kind, CodeCallKind::ToolSearch) => {
-                            let mut output = interrupted_tool_call(active.kind, &active.call_id, &active.name);
+                        ExecutionStep::Interrupted
+                            if matches!(call.kind, CodeCallKind::ToolSearch) =>
+                        {
+                            let mut output =
+                                interrupted_tool_call(active.kind, &active.call_id, &active.name);
                             prepare_output_images(&mut output.output).await;
-                            nanocode_code_mode::image::prepare_history_images(&mut output.response_items);
+                            nanocode_code_mode::image::prepare_history_images(
+                                &mut output.response_items,
+                            );
                             (output, true)
                         }
                         step => {
@@ -999,29 +1148,59 @@ impl ModelRun {
                                 None => Ok(None),
                             };
                             let settled = match &batch.execution_steps {
-                                Some(steps) if recover => super::facts::settled_output(steps, &call.call_id).await?,
+                                Some(steps) if recover => {
+                                    super::facts::settled_output(steps, &call.call_id).await?
+                                }
                                 _ => None,
                             };
                             let completed = match (settled, notice) {
                                 (Some(item), _) => {
-                                    let mut c = interrupted_tool_call(active.kind, &active.call_id, &active.name);
+                                    let mut c = interrupted_tool_call(
+                                        active.kind,
+                                        &active.call_id,
+                                        &active.name,
+                                    );
                                     c.response_items = vec![item];
                                     c
                                 }
                                 (None, Err(text)) => {
                                     let output = ToolOutputBody::Text(text);
-                                    record_tool_span_terminal(&active.span, "failed", "ERROR", 0, &output);
-                                    failed_tool_call(active.kind, active.call_id.clone(), active.name.clone(), output, None, 0, 0, None)
+                                    record_tool_span_terminal(
+                                        &active.span,
+                                        "failed",
+                                        "ERROR",
+                                        0,
+                                        &output,
+                                    );
+                                    failed_tool_call(
+                                        active.kind,
+                                        active.call_id.clone(),
+                                        active.name.clone(),
+                                        output,
+                                        None,
+                                        0,
+                                        0,
+                                        None,
+                                    )
                                 }
                                 (None, Ok(notice)) => {
                                     if !recover && let Some(steps) = &batch.execution_steps {
-                                        super::facts::fact_intent(steps, &call.call_id, &qualified_tool_name(&call), code_cell(&call)).await?;
+                                        super::facts::fact_intent(
+                                            steps,
+                                            &call.call_id,
+                                            &qualified_tool_name(&call),
+                                            code_cell(&call),
+                                        )
+                                        .await?;
                                     }
                                     let dispatch = async {
-                                        active.execution_started_at.store(Some(Arc::new(Instant::now())));
+                                        active
+                                            .execution_started_at
+                                            .store(Some(Arc::new(Instant::now())));
                                         batch.execute_call(tools, call, &active, recover).await
                                     };
-                                    let res = match AssertUnwindSafe(dispatch).catch_unwind().await {
+                                    let res = match AssertUnwindSafe(dispatch).catch_unwind().await
+                                    {
                                         Ok(res) => res?,
                                         Err(payload) => Self::panicked_tool_call(&active, payload),
                                     };
@@ -1037,8 +1216,15 @@ impl ModelRun {
                     if persist {
                         if let Some(steps) = &batch.execution_steps {
                             super::facts::fact_result(steps, &completed).await?;
-                            if matches!(active.kind, CodeCallKind::ToolSearch) || completed.response_items.len() > 1 {
-                                super::facts::fact_rendered(steps, &completed.call_id, &completed.response_items).await?;
+                            if matches!(active.kind, CodeCallKind::ToolSearch)
+                                || completed.response_items.len() > 1
+                            {
+                                super::facts::fact_rendered(
+                                    steps,
+                                    &completed.call_id,
+                                    &completed.response_items,
+                                )
+                                .await?;
                             }
                         }
                         completed.work_duration_ns = Self::completed_tool_work_duration(&active);
@@ -1052,7 +1238,10 @@ impl ModelRun {
                             (None, _) => {}
                         }
                     }
-                    let logged = logged_top_level_result(&completed, history_tool_output_tokens(batch.model, batch.output_tokens));
+                    let logged = logged_top_level_result(
+                        &completed,
+                        history_tool_output_tokens(batch.model, batch.output_tokens),
+                    );
                     emit_tool_result_event(
                         &batch.events,
                         &completed.call_id,
@@ -1074,9 +1263,12 @@ impl ModelRun {
             .collect::<FuturesOrdered<_>>();
         while let Some(active) = executions.next().await {
             let active = active?;
-            let completed = active.completion.take().ok_or(NanocodeError::InvalidAttemptState {
-                detail: "completed tool call did not retain its output",
-            })?;
+            let completed = active
+                .completion
+                .take()
+                .ok_or(NanocodeError::InvalidAttemptState {
+                    detail: "completed tool call did not retain its output",
+                })?;
             let idx = self
                 .active_tool_calls
                 .iter()
@@ -1087,19 +1279,29 @@ impl ModelRun {
             self.active_tool_calls.remove(idx);
             let call_id = completed.call_id.clone();
             let items = self.finish_completed_tool_call(completed, &active.progress)?;
-            conversation.managed.append(super::facts::named_outputs(&call_id, history_tokens, items));
+            conversation.managed.append(super::facts::named_outputs(
+                &call_id,
+                history_tokens,
+                items,
+            ));
         }
         self.finish_active_tool_batch_wall();
         Ok(())
     }
 
-    fn prepare_model_tool_call(&mut self, call_index: u32, call: &CodeCall) -> Result<ActiveToolCall> {
-        self.tool_call_indices.insert(call.call_id.clone().into_boxed_str(), call_index);
+    fn prepare_model_tool_call(
+        &mut self,
+        call_index: u32,
+        call: &CodeCall,
+    ) -> Result<ActiveToolCall> {
+        self.tool_call_indices
+            .insert(call.call_id.clone().into_boxed_str(), call_index);
         let qualified = qualified_tool_name(call);
         let arguments = if call.name == "exec" {
             ToolCallArguments::Text(&call.input)
         } else {
-            serde_json::from_str::<&RawValue>(&call.input).map_or(ToolCallArguments::Text(&call.input), ToolCallArguments::Raw)
+            serde_json::from_str::<&RawValue>(&call.input)
+                .map_or(ToolCallArguments::Text(&call.input), ToolCallArguments::Raw)
         };
         self.events.emit(
             AgentEventKind::ToolCall,
@@ -1121,7 +1323,8 @@ impl ModelRun {
             name: qualified,
             kind: call.kind,
             started_at: Instant::now(),
-            shell_abort_format: call.namespace.is_none() && matches!(call.name.as_str(), "shell_command" | "unified_exec"),
+            shell_abort_format: call.namespace.is_none()
+                && matches!(call.name.as_str(), "shell_command" | "unified_exec"),
             completion: Arc::default(),
             progress: Arc::default(),
             execution_started_at: Arc::default(),
@@ -1153,14 +1356,21 @@ impl ModelRun {
         Ok(completed.response_items)
     }
 
-    pub(super) fn finish_active_tool_progress(&mut self, progress: &Swap<ActiveToolProgress>) -> Vec<(String, String, Instant)> {
+    pub(super) fn finish_active_tool_progress(
+        &mut self,
+        progress: &Swap<ActiveToolProgress>,
+    ) -> Vec<(String, String, Instant)> {
         let progress = Arc::unwrap_or_clone(progress.swap(Arc::default()));
         self.stats.tool_calls += progress.nested_tool_calls;
         progress.active_nested
     }
 
     fn completed_tool_work_duration(active: &ActiveToolCall) -> u64 {
-        active.execution_started_at.load().as_ref().map_or(0, |s| elapsed_ns(**s))
+        active
+            .execution_started_at
+            .load()
+            .as_ref()
+            .map_or(0, |s| elapsed_ns(**s))
     }
 
     pub(super) fn finish_cancelled_tool_work(&mut self, active: &ActiveToolCall) {
@@ -1219,8 +1429,15 @@ impl ModelRun {
         Ok(output)
     }
 
-    fn panicked_tool_call(active: &ActiveToolCall, payload: Box<dyn Any + Send>) -> CompletedToolCall {
-        record_span_content(&active.span, "tool.panic", &nanocode_tool_host::panic_message(payload));
+    fn panicked_tool_call(
+        active: &ActiveToolCall,
+        payload: Box<dyn Any + Send>,
+    ) -> CompletedToolCall {
+        record_span_content(
+            &active.span,
+            "tool.panic",
+            &nanocode_tool_host::panic_message(payload),
+        );
         let output = ToolOutputBody::Text("aborted".to_owned());
         let duration_ns = elapsed_ns(active.started_at);
         record_tool_span_terminal(&active.span, "failed", "ERROR", duration_ns, &output);

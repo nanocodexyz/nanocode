@@ -1,4 +1,7 @@
-use crate::tools::{SessionEnvironment, ToolContent, ToolOutput, ToolResultBlock, media::MediaReadOptions, text_files::Known};
+use crate::tools::{
+    SessionEnvironment, ToolContent, ToolOutput, ToolResultBlock, media::MediaReadOptions,
+    text_files::Known,
+};
 use nanocode_sync::Atom;
 use serde_json::Value;
 use std::{
@@ -68,7 +71,11 @@ impl ClaudeWorkspaceFiles {
 
     pub fn machine(directory: impl AsRef<Path>) -> Result<Self, String> {
         let base = Self::canonical_dir(directory.as_ref(), "directory")?;
-        let root = base.ancestors().last().ok_or("directory has no filesystem root")?.to_path_buf();
+        let root = base
+            .ancestors()
+            .last()
+            .ok_or("directory has no filesystem root")?
+            .to_path_buf();
         Ok(Self::init(root, base, false))
     }
 
@@ -79,7 +86,11 @@ impl ClaudeWorkspaceFiles {
 
     fn inside(&self, real: PathBuf) -> Result<PathBuf, String> {
         if self.confined && !real.starts_with(&self.root) {
-            return Err(format!("{} is outside the workspace {}", real.display(), self.root.display()));
+            return Err(format!(
+                "{} is outside the workspace {}",
+                real.display(),
+                self.root.display()
+            ));
         }
         Ok(real)
     }
@@ -99,8 +110,13 @@ impl ClaudeWorkspaceFiles {
             }
         };
         self.inside(real)?;
-        let missing = parent.strip_prefix(existing).map_err(|e| format!("parent: {e}"))?;
-        if missing.components().all(|c| matches!(c, Component::Normal(_))) {
+        let missing = parent
+            .strip_prefix(existing)
+            .map_err(|e| format!("parent: {e}"))?;
+        if missing
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
             Ok(())
         } else {
             Err(format!(
@@ -158,7 +174,12 @@ impl ClaudeWorkspaceFiles {
         self.execute_output_in_session(name, input, None).await
     }
 
-    pub async fn execute_output_in_session(&self, name: &str, input: Value, session: Option<SessionEnvironment>) -> Result<ToolOutput, String> {
+    pub async fn execute_output_in_session(
+        &self,
+        name: &str,
+        input: Value,
+        session: Option<SessionEnvironment>,
+    ) -> Result<ToolOutput, String> {
         let (this, name) = (self.clone(), name.to_owned());
         nanocode_platform::spawn_blocking(move || {
             if name == "Read" {
@@ -177,7 +198,9 @@ impl ClaudeWorkspaceFiles {
                     return Ok(ToolOutput::error(err));
                 }
                 let (_, path) = this.file(file_path)?;
-                if let Some(output) = crate::tools::media::read(&path, &input, &this.media, session.as_ref())? {
+                if let Some(output) =
+                    crate::tools::media::read(&path, &input, &this.media, session.as_ref())?
+                {
                     return Ok(output);
                 }
                 return Ok(match this.read(&input) {
@@ -197,7 +220,10 @@ impl ClaudeWorkspaceFiles {
     }
 
     fn field<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
-        input.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing or invalid {key}"))
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing or invalid {key}"))
     }
 
     fn resolve(&self, text: &str) -> Result<PathBuf, String> {
@@ -223,16 +249,21 @@ impl ClaudeWorkspaceFiles {
         let path = self.resolve(text)?;
         match fs::canonicalize(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some(self.missing(&path))),
-            Ok(real) => Ok(self
-                .inside(real)?
-                .is_dir()
-                .then(|| format!("EISDIR: illegal operation on a directory, read '{}'", path.display()))),
+            Ok(real) => Ok(self.inside(real)?.is_dir().then(|| {
+                format!(
+                    "EISDIR: illegal operation on a directory, read '{}'",
+                    path.display()
+                )
+            })),
             Err(_) => Ok(None),
         }
     }
 
     fn missing(&self, path: &Path) -> String {
-        let mut text = format!("File does not exist. Note: your current working directory is {}.", self.base.display());
+        let mut text = format!(
+            "File does not exist. Note: your current working directory is {}.",
+            self.base.display()
+        );
         if let Some(sim) = self.beside(path).or_else(|| similar(path)) {
             text.push_str(&format!(" Did you mean {sim}?"));
         }
@@ -274,21 +305,34 @@ impl ClaudeWorkspaceFiles {
         let (_, path) = self.file(file_path)?;
         let metadata = fs::metadata(&path).map_err(|e| format!("read: {e}"))?;
         let size = metadata.len();
-        let (text, whole) = super::text_files::read_view(file_path, size, input, self.read_token_budget, || {
-            let mut file = fs::File::open(&path).map_err(|e| format!("read: {e}"))?;
-            let mut last = [0u8];
-            let trailing = size > 0 && file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] == b'\n';
-            file.seek(SeekFrom::Start(0)).map_err(|e| format!("read: {e}"))?;
-            Ok(BufReader::new(file)
-                .lines()
-                .map(|l| l.map_err(|e| format!("read: {e}")))
-                .chain(trailing.then(|| Ok(String::new()))))
-        })?;
-        let paged =
-            input.get("limit").and_then(Value::as_u64).is_some_and(|l| l > 0) || input.get("offset").and_then(Value::as_i64).is_some_and(|o| o > 1);
+        let (text, whole) =
+            super::text_files::read_view(file_path, size, input, self.read_token_budget, || {
+                let mut file = fs::File::open(&path).map_err(|e| format!("read: {e}"))?;
+                let mut last = [0u8];
+                let trailing = size > 0
+                    && file.seek(SeekFrom::End(-1)).is_ok()
+                    && file.read_exact(&mut last).is_ok()
+                    && last[0] == b'\n';
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("read: {e}"))?;
+                Ok(BufReader::new(file)
+                    .lines()
+                    .map(|l| l.map_err(|e| format!("read: {e}")))
+                    .chain(trailing.then(|| Ok(String::new()))))
+            })?;
+        let paged = input
+            .get("limit")
+            .and_then(Value::as_u64)
+            .is_some_and(|l| l > 0)
+            || input
+                .get("offset")
+                .and_then(Value::as_i64)
+                .is_some_and(|o| o > 1);
         if let Ok(modified) = metadata.modified() {
             let view = match (whole, paged) {
-                (true, _) => View::Current(digest(&fs::read(&path).map_err(|e| format!("read: {e}"))?)),
+                (true, _) => {
+                    View::Current(digest(&fs::read(&path).map_err(|e| format!("read: {e}"))?))
+                }
                 (false, true) => View::Part,
                 (false, false) => View::Truncated,
             };
@@ -320,7 +364,8 @@ impl ClaudeWorkspaceFiles {
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     match fs::symlink_metadata(&path) {
                         Ok(m) if m.file_type().is_symlink() => {
-                            let target = fs::read_link(&path).map_err(|e| format!("read link: {e}"))?;
+                            let target =
+                                fs::read_link(&path).map_err(|e| format!("read link: {e}"))?;
                             path = path.parent().ok_or("file has no parent")?.join(target);
                             continue;
                         }
@@ -355,7 +400,10 @@ impl ClaudeWorkspaceFiles {
     }
 
     fn write(&self, input: &Value) -> Result<ToolOutput, String> {
-        let (content, file_path) = (Self::field(input, "content")?, Self::field(input, "file_path")?);
+        let (content, file_path) = (
+            Self::field(input, "content")?,
+            Self::field(input, "file_path")?,
+        );
         let link = self.link(file_path)?;
         if let Some(refusal) = &link
             && !self.resolve(file_path)?.exists()
@@ -382,7 +430,9 @@ impl ClaudeWorkspaceFiles {
         }
         atomic_write(&path, content)?;
         self.seen(&path, View::Current(digest(content.as_bytes())));
-        Ok(ToolOutput::text(super::text_files::written(file_path, existed)))
+        Ok(ToolOutput::text(super::text_files::written(
+            file_path, existed,
+        )))
     }
 
     fn edit(&self, input: &Value) -> Result<ToolOutput, String> {
@@ -401,11 +451,17 @@ impl ClaudeWorkspaceFiles {
                 let (_, path) = self.write_target(text)?;
                 atomic_write(&path, &updated)?;
                 self.seen(&path, View::Current(digest(updated.as_bytes())));
-                return Ok(ToolOutput::text(super::text_files::edited(text, edit.replace_all())));
+                return Ok(ToolOutput::text(super::text_files::edited(
+                    text,
+                    edit.replace_all(),
+                )));
             }
             Ok(real) => {
                 if self.inside(real)?.is_dir() {
-                    return Err("Error calling tool (Edit): EISDIR: illegal operation on a directory, read".into());
+                    return Err(
+                        "Error calling tool (Edit): EISDIR: illegal operation on a directory, read"
+                            .into(),
+                    );
                 }
             }
             _ => {}
@@ -414,11 +470,16 @@ impl ClaudeWorkspaceFiles {
         let content = Self::read_text(&existing)?;
         let current = digest(content.as_bytes());
         let seen = self.reads.read(|r| r.get(&existing).copied());
-        if self.read_first && edit.changes() && !edit.creates() && seen.is_none_or(|s| matches!(s.view, View::Truncated)) {
+        if self.read_first
+            && edit.changes()
+            && !edit.creates()
+            && seen.is_none_or(|s| matches!(s.view, View::Truncated))
+        {
             return Err(super::text_files::NOT_READ.into());
         }
         let stale = seen.is_some_and(|s| {
-            modified(&existing).is_some_and(|m| m > s.modified) && !matches!(s.view, View::Whole(k) | View::Current(k) if k == current)
+            modified(&existing).is_some_and(|m| m > s.modified)
+                && !matches!(s.view, View::Whole(k) | View::Current(k) if k == current)
         });
         let (updated, _) = match edit.apply(&content) {
             Err(_) if self.read_first && stale && edit.changes() && !edit.creates() => {
@@ -448,7 +509,11 @@ impl ClaudeWorkspaceFiles {
                 Known::Unread | Known::Stale => View::Whole(updated),
             },
         );
-        Ok(ToolOutput::text(super::text_files::edited_with(text, edit.replace_all(), known)))
+        Ok(ToolOutput::text(super::text_files::edited_with(
+            text,
+            edit.replace_all(),
+            known,
+        )))
     }
 }
 
@@ -499,8 +564,11 @@ fn similar(path: &Path) -> Option<String> {
             p.as_os_str() != name
                 && p.file_stem() == Some(stem)
                 && p.extension().is_none_or(|ext| {
-                    ext.to_str()
-                        .is_some_and(|s| (1..=32).contains(&s.chars().count()) && s.chars().all(|c| c.is_alphanumeric() || "_+~#-".contains(c)))
+                    ext.to_str().is_some_and(|s| {
+                        (1..=32).contains(&s.chars().count())
+                            && s.chars()
+                                .all(|c| c.is_alphanumeric() || "_+~#-".contains(c))
+                    })
                 })
         })?
         .into_string()
@@ -518,11 +586,15 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     #[cfg(not(unix))]
     let permissions: Option<fs::Permissions> = None;
     let mut file =
-        nanocode_platform::TemporaryFile::with_permissions_in(parent, permissions.as_ref()).map_err(|e| format!("create temp file: {e}"))?;
-    file.write_all(content.as_bytes()).map_err(|e| format!("write: {e}"))?;
+        nanocode_platform::TemporaryFile::with_permissions_in(parent, permissions.as_ref())
+            .map_err(|e| format!("create temp file: {e}"))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
     flush_to_disk(file.as_file()).map_err(|e| format!("sync: {e}"))?;
     if let Some(m) = existing {
-        file.as_file().set_permissions(m.permissions()).map_err(|e| format!("permissions: {e}"))?;
+        file.as_file()
+            .set_permissions(m.permissions())
+            .map_err(|e| format!("permissions: {e}"))?;
     }
     file.persist(path).map_err(|e| format!("rename: {e}"))?;
     Ok(())

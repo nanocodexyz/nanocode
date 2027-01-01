@@ -13,24 +13,47 @@ impl OpenAiAgentFactory {
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
             let commands = commands.ok_or(NanocodeError::AgentStopped)?;
-            request_command(&commands, &shutdown, |result| Command::ChildSnapshot { result }).await
+            request_command(&commands, &shutdown, |result| Command::ChildSnapshot {
+                result,
+            })
+            .await
         })
     }
 }
 
 impl super::backend::AgentFactory for OpenAiAgentFactory {
     fn ensure_available(&self, _parent: AgentHandle) -> BackendFuture<Result<()>> {
-        let available = self.shutdown.is_running() && self.commands.upgrade().is_some_and(|commands| !commands.is_closed());
-        Box::pin(async move { if available { Ok(()) } else { Err(NanocodeError::AgentStopped) } })
+        let available = self.shutdown.is_running()
+            && self
+                .commands
+                .upgrade()
+                .is_some_and(|commands| !commands.is_closed());
+        Box::pin(async move {
+            if available {
+                Ok(())
+            } else {
+                Err(NanocodeError::AgentStopped)
+            }
+        })
     }
 
-    fn spawn(&self, _parent: AgentHandle, options: SpawnOptions, host_context: Option<Arc<str>>) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+    fn spawn(
+        &self,
+        _parent: AgentHandle,
+        options: SpawnOptions,
+        host_context: Option<Arc<str>>,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let commands = self.commands.upgrade();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
             options.validate_harness()?;
-            if options.selected_family().is_some_and(|family| family != crate::HarnessFamily::Codex) {
-                return Err(NanocodeError::InvalidRequest("Claude harness requires a configured child factory".into()));
+            if options
+                .selected_family()
+                .is_some_and(|family| family != crate::HarnessFamily::Codex)
+            {
+                return Err(NanocodeError::InvalidRequest(
+                    "Claude harness requires a configured child factory".into(),
+                ));
             }
             let commands = commands.ok_or(NanocodeError::AgentStopped)?;
             let spawned = request_command(&commands, &shutdown, |result| Command::Spawn {
@@ -66,7 +89,10 @@ impl super::backend::AgentFactory for OpenAiAgentFactory {
         })
     }
 
-    fn settings(&self, _parent: AgentHandle) -> BackendFuture<Result<(crate::ModelSelection, Thinking)>> {
+    fn settings(
+        &self,
+        _parent: AgentHandle,
+    ) -> BackendFuture<Result<(crate::ModelSelection, Thinking)>> {
         let snapshot = self.snapshot();
         Box::pin(async move {
             let s = snapshot.await?;
@@ -104,7 +130,11 @@ impl super::backend::AgentFactory for OpenAiAgentFactory {
         })
     }
 
-    fn fork(&self, _parent: AgentHandle, request: ForkRequest) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+    fn fork(
+        &self,
+        _parent: AgentHandle,
+        request: ForkRequest,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let commands = self.commands.upgrade();
         let shutdown = self.shutdown.clone();
         let conversation_id = Arc::clone(&self.conversation_id);
@@ -126,8 +156,13 @@ pub(super) async fn request_fork(
     session_id: SessionId,
     policy: Option<Arc<dyn execution::ExecutionPolicy>>,
 ) -> Result<(Agent, AgentEvents)> {
-    if !matches!(origin, crate::Origin::Fork | crate::Origin::SideConversation) {
-        return Err(NanocodeError::InvalidRequest("a fork must be a fork or a side conversation".into()));
+    if !matches!(
+        origin,
+        crate::Origin::Fork | crate::Origin::SideConversation
+    ) {
+        return Err(NanocodeError::InvalidRequest(
+            "a fork must be a fork or a side conversation".into(),
+        ));
     }
     request_command(commands, shutdown, |result| Command::Fork {
         origin,

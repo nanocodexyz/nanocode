@@ -25,13 +25,24 @@ pub(crate) fn control_prefix(text: &str, nl: bool) -> usize {
     first(
         b,
         |c| (c < b' ') | (c == 0x7f) | (c == 0xc2),
-        |i| (b[i] < b' ' || b[i] == 0x7f) && !(nl && b[i] == b'\n') || (b[i] == 0xc2 && b[i + 1] < 0xa0),
+        |i| {
+            (b[i] < b' ' || b[i] == 0x7f) && !(nl && b[i] == b'\n')
+                || (b[i] == 0xc2 && b[i + 1] < 0xa0)
+        },
     )
 }
-pub(crate) fn ascii_rows(text: &str, width: usize, prefer_words: bool, preserve_ws: bool) -> Vec<(Range<usize>, usize, usize)> {
+pub(crate) fn ascii_rows(
+    text: &str,
+    width: usize,
+    prefer_words: bool,
+    preserve_ws: bool,
+) -> Vec<(Range<usize>, usize, usize)> {
     let b = text.as_bytes();
     let (mut rows, mut ls) = (Vec::new(), 0);
-    for (line, le) in memchr::memchr_iter(b'\n', b).chain(Some(b.len())).enumerate() {
+    for (line, le) in memchr::memchr_iter(b'\n', b)
+        .chain(Some(b.len()))
+        .enumerate()
+    {
         if ls == le {
             rows.push((ls..le, line, le));
         }
@@ -52,11 +63,18 @@ pub(crate) fn ascii_rows(text: &str, width: usize, prefer_words: bool, preserve_
                 0
             };
             let split = if prefer_words && e < le {
-                memchr::memrchr(b' ', &b[s..e]).map(|o| s + o).filter(|&i| i > min).unwrap_or(e)
+                memchr::memrchr(b' ', &b[s..e])
+                    .map(|o| s + o)
+                    .filter(|&i| i > min)
+                    .unwrap_or(e)
             } else {
                 e
             };
-            let ren = if preserve_ws { split } else { s + b[s..split].trim_ascii_end().len() };
+            let ren = if preserve_ws {
+                split
+            } else {
+                s + b[s..split].trim_ascii_end().len()
+            };
             rows.push((s..ren, line, e));
             s = split;
         }

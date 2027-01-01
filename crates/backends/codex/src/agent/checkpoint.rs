@@ -67,13 +67,16 @@ impl ChildState {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        self.session_id
-            .parse::<SessionId>()
-            .map_err(|error| NanocodeError::InvalidCheckpoint(format!("invalid session ID: {error}")))?;
+        self.session_id.parse::<SessionId>().map_err(|error| {
+            NanocodeError::InvalidCheckpoint(format!("invalid session ID: {error}"))
+        })?;
         super::spawn::validate_model_thinking(self.model, self.thinking)?;
         super::spawn::validate_model_reasoning_mode(self.model, self.reasoning_mode)?;
         if let Some(conversation) = &self.conversation {
-            if conversation.reasoning_mode().is_some_and(|mode| mode != self.reasoning_mode) {
+            if conversation
+                .reasoning_mode()
+                .is_some_and(|mode| mode != self.reasoning_mode)
+            {
                 return Err(NanocodeError::InvalidCheckpoint(
                     "checkpoint reasoning mode does not match its conversation".into(),
                 ));
@@ -114,12 +117,22 @@ impl ChildState {
 pub trait CodexCheckpointExt: Sized {
     fn from_legacy_codex_child(value: serde_json::Value, lineage: Lineage) -> Result<Self>;
     fn codex_snapshot(&self) -> Result<Option<SessionSnapshot>>;
-    fn codex(session_id: impl Into<String>, lineage: Lineage, thinking: Thinking, snapshot: SessionSnapshot) -> Result<Self>;
+    fn codex(
+        session_id: impl Into<String>,
+        lineage: Lineage,
+        thinking: Thinking,
+        snapshot: SessionSnapshot,
+    ) -> Result<Self>;
 }
 
 impl CodexCheckpointExt for SessionCheckpoint {
     #[doc(hidden)]
-    fn codex(session_id: impl Into<String>, lineage: Lineage, thinking: Thinking, snapshot: SessionSnapshot) -> Result<Self> {
+    fn codex(
+        session_id: impl Into<String>,
+        lineage: Lineage,
+        thinking: Thinking,
+        snapshot: SessionSnapshot,
+    ) -> Result<Self> {
         ChildState {
             session_id: session_id.into(),
             model: snapshot.model()?,
@@ -144,7 +157,8 @@ impl CodexCheckpointExt for SessionCheckpoint {
             #[serde(flatten)]
             payload: serde_json::Value,
         }
-        let invalid = |error: serde_json::Error| NanocodeError::InvalidCheckpoint(error.to_string());
+        let invalid =
+            |error: serde_json::Error| NanocodeError::InvalidCheckpoint(error.to_string());
         let legacy: Legacy = serde_json::from_value(value).map_err(invalid)?;
         let payload: CodexPayload = serde_json::from_value(legacy.payload).map_err(invalid)?;
         let conversation_id = payload.conversation.as_ref().map_or_else(
@@ -237,17 +251,36 @@ impl CheckpointSource {
         .into_checkpoint()
     }
 
-    pub(super) fn live(self: &Arc<Self>, committed: Arc<CommittedSession>, thinking: Thinking, service_tier: ServiceTier) -> TurnBoundary {
+    pub(super) fn live(
+        self: &Arc<Self>,
+        committed: Arc<CommittedSession>,
+        thinking: Thinking,
+        service_tier: ServiceTier,
+    ) -> TurnBoundary {
         let source = Arc::clone(self);
         TurnBoundary::live(committed, move |committed: &CommittedSession| {
-            source.checkpoint(committed.selected_model(), thinking, service_tier, Some(committed.snapshot()))
+            source.checkpoint(
+                committed.selected_model(),
+                thinking,
+                service_tier,
+                Some(committed.snapshot()),
+            )
         })
     }
 
-    pub(super) fn replayed(self: &Arc<Self>, snapshot: SessionSnapshot, model: Model, thinking: Thinking, service_tier: ServiceTier) -> TurnBoundary {
+    pub(super) fn replayed(
+        self: &Arc<Self>,
+        snapshot: SessionSnapshot,
+        model: Model,
+        thinking: Thinking,
+        service_tier: ServiceTier,
+    ) -> TurnBoundary {
         let source = Arc::clone(self);
-        TurnBoundary::live(Arc::new(ReplayedBoundary(snapshot)), move |replayed: &ReplayedBoundary| {
-            source.checkpoint(model, thinking, service_tier, Some(replayed.0.clone()))
-        })
+        TurnBoundary::live(
+            Arc::new(ReplayedBoundary(snapshot)),
+            move |replayed: &ReplayedBoundary| {
+                source.checkpoint(model, thinking, service_tier, Some(replayed.0.clone()))
+            },
+        )
     }
 }

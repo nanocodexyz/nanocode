@@ -77,7 +77,11 @@ pub enum RunnerFrame<'a> {
 #[serde(deny_unknown_fields)]
 pub struct AttachmentCall {
     pub session_id: String,
-    #[serde(default, deserialize_with = "deserialize_turn_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_turn_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub turn_id: Option<String>,
     pub call_id: String,
     pub model: String,
@@ -133,7 +137,9 @@ impl EndpointFrame {
             Self::Ready {} | Self::Draining {} => return Ok(()),
             Self::Call(c) => (
                 id_ok(&c.session_id)
-                    && c.turn_id.as_ref().is_none_or(|t| !t.is_empty() && t.len() <= 256)
+                    && c.turn_id
+                        .as_ref()
+                        .is_none_or(|t| !t.is_empty() && t.len() <= 256)
                     && id_ok(&c.call_id)
                     && id_ok(&c.name)
                     && !matches!(c.name.as_str(), "exec" | "tool_search" | "wait")
@@ -151,12 +157,19 @@ impl EndpointFrame {
                 id_ok(session_id)
                     && !turn_id.is_empty()
                     && turn_id.len() <= 256
-                    && matches!(hook_event_name.as_str(), "Stop" | "Interrupt" | "SubagentStop"),
+                    && matches!(
+                        hook_event_name.as_str(),
+                        "Stop" | "Interrupt" | "SubagentStop"
+                    ),
                 "invalid turn identity",
             ),
-            Self::Cancel { call_id } | Self::Ack { call_id } => (id_ok(call_id), "invalid call identity"),
+            Self::Cancel { call_id } | Self::Ack { call_id } => {
+                (id_ok(call_id), "invalid call identity")
+            }
             Self::Recover { call_ids } => (
-                !call_ids.is_empty() && call_ids.len() <= 100 && call_ids.iter().all(|id| id_ok(id)),
+                !call_ids.is_empty()
+                    && call_ids.len() <= 100
+                    && call_ids.iter().all(|id| id_ok(id)),
                 "invalid recovery batch",
             ),
         };

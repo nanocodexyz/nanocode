@@ -1,6 +1,9 @@
 use super::{
     compaction,
-    context::{ContextManager, assign_missing_response_item_ids, has_well_formed_tool_calls, has_well_formed_tool_calls_iter},
+    context::{
+        ContextManager, assign_missing_response_item_ids, has_well_formed_tool_calls,
+        has_well_formed_tool_calls_iter,
+    },
     working_state::{WorkingStatePolicy, WorkingStateReport},
 };
 use crate::client::{MessageRole, ResponseItem, ResponsesError, Usage, responses::ResponseHistory};
@@ -76,7 +79,9 @@ impl fmt::Display for SessionIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidUuid(..) => f.write_str("invalid session UUID"),
-            Self::WrongVersion { version } => write!(f, "session IDs must be UUIDv7, got UUIDv{version}"),
+            Self::WrongVersion { version } => {
+                write!(f, "session IDs must be UUIDv7, got UUIDv{version}")
+            }
         }
     }
 }
@@ -136,7 +141,10 @@ impl ManagedSessionState {
     }
 
     #[doc(hidden)]
-    pub fn resume_loaded(items: Vec<ResponseItem>, loaded: Option<ResponseHistory>) -> Result<Self, ManagedSessionStateError> {
+    pub fn resume_loaded(
+        items: Vec<ResponseItem>,
+        loaded: Option<ResponseHistory>,
+    ) -> Result<Self, ManagedSessionStateError> {
         Self::resume_loaded_with_continuation(items, loaded, None)
     }
 
@@ -149,7 +157,11 @@ impl ManagedSessionState {
         if items.is_empty() {
             return Err(ManagedSessionStateError::EmptyHistory);
         }
-        let loaded = loaded.filter(|_| items.iter().all(|i| i.id().is_some_and(|id| !id.is_empty()) || i.id_prefix().is_none()));
+        let loaded = loaded.filter(|_| {
+            items
+                .iter()
+                .all(|i| i.id().is_some_and(|id| !id.is_empty()) || i.id_prefix().is_none())
+        });
         assign_missing_response_item_ids(&mut items);
         if !has_well_formed_tool_calls(&items) {
             return Err(ManagedSessionStateError::MalformedToolCalls);
@@ -168,24 +180,40 @@ impl ManagedSessionState {
     }
 
     #[doc(hidden)]
-    pub fn resume_history_with_continuation(loaded: ResponseHistory, continuation: Option<(&str, usize)>) -> Result<Self, ManagedSessionStateError> {
+    pub fn resume_history_with_continuation(
+        loaded: ResponseHistory,
+        continuation: Option<(&str, usize)>,
+    ) -> Result<Self, ManagedSessionStateError> {
         if loaded.is_empty() {
             return Err(ManagedSessionStateError::EmptyHistory);
         }
-        let all_have_ids = loaded.iter().all(|i| i.id().is_some_and(|id| !id.is_empty()) || i.id_prefix().is_none());
+        let all_have_ids = loaded
+            .iter()
+            .all(|i| i.id().is_some_and(|id| !id.is_empty()) || i.id_prefix().is_none());
         if !all_have_ids {
-            return Self::resume_loaded_with_continuation(loaded.iter().cloned().collect(), None, continuation);
+            return Self::resume_loaded_with_continuation(
+                loaded.iter().cloned().collect(),
+                None,
+                continuation,
+            );
         }
         if !has_well_formed_tool_calls_iter(loaded.iter()) {
             return Err(ManagedSessionStateError::MalformedToolCalls);
         }
         let Some(context) = ContextManager::try_resume_history(&loaded) else {
-            return Self::resume_loaded_with_continuation(loaded.iter().cloned().collect(), Some(loaded), continuation);
+            return Self::resume_loaded_with_continuation(
+                loaded.iter().cloned().collect(),
+                Some(loaded),
+                continuation,
+            );
         };
         Self::finalize_resumed(context, continuation)
     }
 
-    fn finalize_resumed(context: ContextManager, continuation: Option<(&str, usize)>) -> Result<Self, ManagedSessionStateError> {
+    fn finalize_resumed(
+        context: ContextManager,
+        continuation: Option<(&str, usize)>,
+    ) -> Result<Self, ManagedSessionStateError> {
         let mut state = Self::new(Vec::new());
         state.context = context;
         state.delta_start = state.context.len();
@@ -246,7 +274,9 @@ impl ManagedSessionState {
 
     pub fn supersede_client_authored(&mut self, superseded: impl Fn(&ResponseItem) -> bool) {
         let authored = &self.client_authored;
-        let trailing = self.context.trailing(|i| i.id().is_some_and(|id| authored.contains(id.as_str())));
+        let trailing = self
+            .context
+            .trailing(|i| i.id().is_some_and(|id| authored.contains(id.as_str())));
         let start = (self.context.len() - trailing).max(self.delta_start);
         self.context.retain_from(start, |i| !superseded(i));
     }
@@ -261,14 +291,21 @@ impl ManagedSessionState {
             .context
             .iter()
             .filter(|i| is_developer_message(i))
-            .filter_map(|i| i.id().filter(|id| ids.contains(id.as_str())).map(ToString::to_string))
+            .filter_map(|i| {
+                i.id()
+                    .filter(|id| ids.contains(id.as_str()))
+                    .map(ToString::to_string)
+            })
             .collect();
     }
 
     #[doc(hidden)]
     #[must_use]
     pub const fn context_usage(&self) -> (Option<&Usage>, bool) {
-        (self.context.last_token_usage.as_ref(), self.server_reasoning_included)
+        (
+            self.context.last_token_usage.as_ref(),
+            self.server_reasoning_included,
+        )
     }
 
     #[doc(hidden)]
@@ -278,7 +315,12 @@ impl ManagedSessionState {
     }
 
     #[doc(hidden)]
-    pub fn restore_context_usage(&mut self, usage: Option<&Usage>, server_reasoning_included: bool, is_estimate: bool) {
+    pub fn restore_context_usage(
+        &mut self,
+        usage: Option<&Usage>,
+        server_reasoning_included: bool,
+        is_estimate: bool,
+    ) {
         self.observe_server_reasoning(server_reasoning_included);
         if self.history_revision == 0 {
             self.context.update_token_info(usage);
@@ -295,7 +337,8 @@ impl ManagedSessionState {
 
     #[must_use]
     pub fn active_context_tokens(&self) -> u64 {
-        self.context.active_context_tokens(self.server_reasoning_included)
+        self.context
+            .active_context_tokens(self.server_reasoning_included)
     }
     #[must_use]
     pub const fn delta_start(&self) -> usize {
@@ -311,7 +354,11 @@ impl ManagedSessionState {
         self.previous_response_id = (!id.is_empty()).then_some(id);
     }
 
-    pub fn resume_continuation(&mut self, previous_response_id: &str, delta_start: usize) -> Result<(), ManagedSessionStateError> {
+    pub fn resume_continuation(
+        &mut self,
+        previous_response_id: &str,
+        delta_start: usize,
+    ) -> Result<(), ManagedSessionStateError> {
         if previous_response_id.is_empty() {
             return Err(ManagedSessionStateError::MissingResponseId);
         }
@@ -350,7 +397,11 @@ impl ManagedSessionState {
         let (full, repaired) = self.context.prompt_items_with_repair();
         RequestHistory {
             full,
-            incremental_start: if reset_on_repair && repaired { 0 } else { self.delta_start },
+            incremental_start: if reset_on_repair && repaired {
+                0
+            } else {
+                self.delta_start
+            },
             previous_response_id: self.previous_response_id.clone().filter(|_| !repaired),
             repaired,
         }
@@ -415,7 +466,12 @@ impl ManagedSessionState {
         request_prefix: &[ResponseItem],
     ) {
         let initial_context: Vec<_> = initial_context.into_iter().collect();
-        let history = compaction::install_history_with_provenance(&self.context.flattened_items(), &initial_context, item, &self.client_authored);
+        let history = compaction::install_history_with_provenance(
+            &self.context.flattened_items(),
+            &initial_context,
+            item,
+            &self.client_authored,
+        );
         self.context.replace_and_recompute(history, request_prefix);
         let provenance = std::mem::take(&mut self.client_authored);
         self.restore_client_authored(provenance);
@@ -431,8 +487,12 @@ impl ManagedSessionState {
         self.history_revision = self.history_revision.saturating_add(1);
     }
 
-    pub fn apply_working_state(&mut self, policy: WorkingStatePolicy) -> Option<WorkingStateReport> {
-        let (history, report) = super::working_state::apply(&self.context.flattened_items(), policy)?;
+    pub fn apply_working_state(
+        &mut self,
+        policy: WorkingStatePolicy,
+    ) -> Option<WorkingStateReport> {
+        let (history, report) =
+            super::working_state::apply(&self.context.flattened_items(), policy)?;
         self.replace_prepared_history(history);
         Some(report)
     }
@@ -492,8 +552,17 @@ impl RequestHistory {
         true
     }
 
-    pub fn fit_context_window(&mut self, request_prefix: &[ResponseItem], context_window_tokens: u64) {
-        if compaction::trim_tool_outputs_to_fit_context_window(&mut self.full, request_prefix, context_window_tokens) > 0 {
+    pub fn fit_context_window(
+        &mut self,
+        request_prefix: &[ResponseItem],
+        context_window_tokens: u64,
+    ) {
+        if compaction::trim_tool_outputs_to_fit_context_window(
+            &mut self.full,
+            request_prefix,
+            context_window_tokens,
+        ) > 0
+        {
             self.clear_continuation();
         }
     }
@@ -531,7 +600,9 @@ impl fmt::Display for ManagedSessionStateError {
         f.write_str(match self {
             Self::EmptyHistory => "conversation history must not be empty",
             Self::UnsupportedHistoryItem => "conversation history contains an unsupported item",
-            Self::MalformedToolCalls => "conversation history contains an unmatched or misordered tool call",
+            Self::MalformedToolCalls => {
+                "conversation history contains an unmatched or misordered tool call"
+            }
             Self::ContinuationOutsideHistory => "a continuation starts past the end of the history",
             Self::MissingResponseId => "completed response did not have a response ID",
         })

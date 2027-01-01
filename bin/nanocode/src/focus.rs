@@ -67,7 +67,9 @@ impl Scope {
 }
 fn agent_argument(text: &str) -> Option<(Scope, &str, &str)> {
     let (command, partial) = text.rsplit_once(' ')?;
-    let (_, scope) = AGENT_ARGUMENT_COMMANDS.iter().find(|(n, _)| *n == command)?;
+    let (_, scope) = AGENT_ARGUMENT_COMMANDS
+        .iter()
+        .find(|(n, _)| *n == command)?;
     (!partial.contains(char::is_whitespace)).then_some((*scope, command, partial))
 }
 pub struct SubagentView {
@@ -132,7 +134,11 @@ impl App {
     fn set_focus(&mut self, scope: Scope, focus: Option<AgentId>) -> Option<AgentId> {
         match scope {
             Scope::Main => std::mem::replace(&mut self.focus, focus),
-            Scope::Side => self.panes.side.as_mut().and_then(|side| std::mem::replace(&mut side.focus, focus)),
+            Scope::Side => self
+                .panes
+                .side
+                .as_mut()
+                .and_then(|side| std::mem::replace(&mut side.focus, focus)),
         }
     }
     fn scope_notice(&mut self, scope: Scope, level: NoticeLevel, text: String) {
@@ -143,17 +149,31 @@ impl App {
     }
     pub(crate) fn track_subagent(&mut self, scope: Scope, descriptor: &AgentDescriptor) {
         match scope {
-            Scope::Main => self.mapper.learn_agent(descriptor.id, descriptor.role.clone()),
-            Scope::Side => self.panes.learn_agent(descriptor.id, descriptor.role.clone()),
+            Scope::Main => self
+                .mapper
+                .learn_agent(descriptor.id, descriptor.role.clone()),
+            Scope::Side => self
+                .panes
+                .learn_agent(descriptor.id, descriptor.role.clone()),
         }
         let quiet = self.quiet;
         if let Some(views) = self.scope_views_mut(scope) {
-            views
-                .entry(descriptor.id)
-                .or_insert_with(|| SubagentView::new(descriptor.role.clone(), descriptor.model.as_ref().map(ToString::to_string), quiet));
+            views.entry(descriptor.id).or_insert_with(|| {
+                SubagentView::new(
+                    descriptor.role.clone(),
+                    descriptor.model.as_ref().map(ToString::to_string),
+                    quiet,
+                )
+            });
         }
     }
-    pub(crate) fn subagent_event(&mut self, scope: Scope, id: AgentId, event: &AgentEvent, payload: Option<&serde_json::Value>) -> bool {
+    pub(crate) fn subagent_event(
+        &mut self,
+        scope: Scope,
+        id: AgentId,
+        event: &AgentEvent,
+        payload: Option<&serde_json::Value>,
+    ) -> bool {
         let Some(view) = self.scope_views_mut(scope).and_then(|v| v.get_mut(&id)) else {
             return false;
         };
@@ -206,7 +226,10 @@ impl App {
         });
         match id {
             Some(id) => self.focus_on(scope, id),
-            None => self.flash(format!("no {}subagent named {argument}; use its #id", scope.prefix())),
+            None => self.flash(format!(
+                "no {}subagent named {argument}; use its #id",
+                scope.prefix()
+            )),
         }
     }
     pub(crate) fn cycle_focus(&mut self) {
@@ -219,7 +242,11 @@ impl App {
             .collect();
         let next = match self.focus {
             None => order.first().copied(),
-            Some(cur) => order.iter().position(|id| *id == cur).and_then(|i| order.get(i + 1)).copied(),
+            Some(cur) => order
+                .iter()
+                .position(|id| *id == cur)
+                .and_then(|i| order.get(i + 1))
+                .copied(),
         };
         match next {
             Some(id) => self.focus_on(Scope::Main, id),
@@ -246,7 +273,8 @@ impl App {
             return;
         }
         let mut ids = vec![None];
-        let mut items = vec![PickerItem::choice(Scope::Main.thread()).current(self.focus.is_none())];
+        let mut items =
+            vec![PickerItem::choice(Scope::Main.thread()).current(self.focus.is_none())];
         for (depth, id, label, status) in agents {
             ids.push(Some(id));
             items.push(
@@ -292,11 +320,14 @@ impl App {
             self.flash("subagents are disabled for this session");
             return;
         };
-        let known = self.scope_views_mut(scope).and_then(|v| v.get_mut(&id)).map(|view| {
-            let empty = view.transcript.is_empty() && !view.loading;
-            view.loading |= empty;
-            (view.role.clone(), empty)
-        });
+        let known = self
+            .scope_views_mut(scope)
+            .and_then(|v| v.get_mut(&id))
+            .map(|view| {
+                let empty = view.transcript.is_empty() && !view.loading;
+                view.loading |= empty;
+                (view.role.clone(), empty)
+            });
         if let Some((role, empty)) = known {
             self.show_focus(scope, id, &role);
             if !empty {
@@ -316,7 +347,10 @@ impl App {
                     .ok_or_else(|| format!("no subagent #{id} in this session"))?;
                 let history = match store {
                     Some(store) => {
-                        let session = control.session_id(&root, id).await.map_err(|e| e.to_string())?;
+                        let session = control
+                            .session_id(&root, id)
+                            .await
+                            .map_err(|e| e.to_string())?;
                         store
                             .load(&session)
                             .await
@@ -352,10 +386,11 @@ impl App {
             return;
         };
         let quiet = self.quiet;
-        let Some(view) = self
-            .scope_views_mut(scope)
-            .map(|views| views.entry(id).or_insert_with(|| SubagentView::new(role, model, quiet)))
-        else {
+        let Some(view) = self.scope_views_mut(scope).map(|views| {
+            views
+                .entry(id)
+                .or_insert_with(|| SubagentView::new(role, model, quiet))
+        }) else {
             return;
         };
         view.loading = false;
@@ -365,7 +400,9 @@ impl App {
                 history
                     .into_iter()
                     .map(|item| match item {
-                        TranscriptItem::User(text) => TranscriptItem::User(subagent_prompt_display(&text)),
+                        TranscriptItem::User(text) => {
+                            TranscriptItem::User(subagent_prompt_display(&text))
+                        }
                         other => other,
                     })
                     .collect(),
@@ -378,7 +415,10 @@ impl App {
     }
     pub(crate) fn message_focused(&mut self, scope: Scope, id: AgentId, text: String) {
         let _span = self.action_span("message_focused");
-        let (Some(root), Some(control)) = (self.scope_root(scope), self.host.runtime.subagents().cloned()) else {
+        let (Some(root), Some(control)) = (
+            self.scope_root(scope),
+            self.host.runtime.subagents().cloned(),
+        ) else {
             self.flash("no session to message");
             return;
         };
@@ -388,8 +428,14 @@ impl App {
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
             let text = crate::extras::attach_rex_text(text, &tx).await;
-            if let Err(error) = control.send_user_message(&root, id, MessagePriority::Urgent, text).await {
-                drop(tx.send(AppEvent::Notice(NoticeLevel::Error, format!("message to #{id} failed: {error}"))));
+            if let Err(error) = control
+                .send_user_message(&root, id, MessagePriority::Urgent, text)
+                .await
+            {
+                drop(tx.send(AppEvent::Notice(
+                    NoticeLevel::Error,
+                    format!("message to #{id} failed: {error}"),
+                )));
             }
         });
     }
@@ -416,8 +462,15 @@ impl App {
     }
     fn btw_subcommands(&self, text: &str) -> Vec<(&'static str, &'static str)> {
         match text.strip_prefix("/btw ") {
-            Some(partial) if !partial.is_empty() && !partial.contains(char::is_whitespace) && self.panes.session().is_some() => {
-                BTW_AGENT_COMMANDS.into_iter().filter(|(name, _)| name.starts_with(partial)).collect()
+            Some(partial)
+                if !partial.is_empty()
+                    && !partial.contains(char::is_whitespace)
+                    && self.panes.session().is_some() =>
+            {
+                BTW_AGENT_COMMANDS
+                    .into_iter()
+                    .filter(|(name, _)| name.starts_with(partial))
+                    .collect()
             }
             _ => Vec::new(),
         }
@@ -441,7 +494,10 @@ impl App {
         let candidates: Vec<_> = self
             .listed_agents(scope)
             .into_iter()
-            .filter(|(id, role)| id.to_string().starts_with(&partial) || role.to_ascii_lowercase().starts_with(&partial))
+            .filter(|(id, role)| {
+                id.to_string().starts_with(&partial)
+                    || role.to_ascii_lowercase().starts_with(&partial)
+            })
             .map(|(id, role)| {
                 let key = scope.tree_id(id);
                 let detail = self
@@ -519,7 +575,9 @@ impl App {
         }
     }
     fn list_all_agents(&mut self) {
-        let (Some(root), Some(control)) = (self.session_id(), self.host.runtime.subagents().cloned()) else {
+        let (Some(root), Some(control)) =
+            (self.session_id(), self.host.runtime.subagents().cloned())
+        else {
             self.flash("no subagents in this session");
             return;
         };
@@ -543,12 +601,23 @@ impl App {
                         } else {
                             status.label()
                         };
-                        let parent = entry.parent_agent_id.map_or_else(String::new, |p| format!(" · under #{p}"));
-                        let model = entry.model.as_ref().map_or_else(String::new, |m| format!(" · {m}"));
+                        let parent = entry
+                            .parent_agent_id
+                            .map_or_else(String::new, |p| format!(" · under #{p}"));
+                        let model = entry
+                            .model
+                            .as_ref()
+                            .map_or_else(String::new, |m| format!(" · {m}"));
                         let reported = entry.usage.estimated_cost_turns == 0;
-                        let cost = crate::events::cost_label(entry.usage.cost_usd.map(|c| (c.as_f64(), reported)), entry.usage.unpriced_turns != 0)
-                            .map_or_else(String::new, |l| format!(" · {l}"));
-                        format!("#{} {} · {state}{model}{cost}{parent}", entry.agent_id, entry.role)
+                        let cost = crate::events::cost_label(
+                            entry.usage.cost_usd.map(|c| (c.as_f64(), reported)),
+                            entry.usage.unpriced_turns != 0,
+                        )
+                        .map_or_else(String::new, |l| format!(" · {l}"));
+                        format!(
+                            "#{} {} · {state}{model}{cost}{parent}",
+                            entry.agent_id, entry.role
+                        )
                     }));
                     Ok(lines.join("\n"))
                 }
@@ -558,7 +627,9 @@ impl App {
         });
     }
     pub(crate) fn refresh_agents(&mut self) {
-        let (Some(root), Some(control)) = (self.session_id(), self.host.runtime.subagents().cloned()) else {
+        let (Some(root), Some(control)) =
+            (self.session_id(), self.host.runtime.subagents().cloned())
+        else {
             return;
         };
         let tx = self.tx.clone();
@@ -579,7 +650,8 @@ impl App {
         for entry in entries {
             let id = entry.agent_id;
             let key = id.to_string();
-            let unrecoverable = matches!(entry.status, nanocode::AgentStatus::Interrupted) && !entry.can_message;
+            let unrecoverable =
+                matches!(entry.status, nanocode::AgentStatus::Interrupted) && !entry.can_message;
             let known = self.tree.update(&key, |node| {
                 if unrecoverable && node.status == NodeStatus::Idle {
                     node.status = NodeStatus::Unrecoverable;
@@ -606,7 +678,11 @@ impl App {
                     } else {
                         detail
                     },
-                    status: if unrecoverable { NodeStatus::Unrecoverable } else { status },
+                    status: if unrecoverable {
+                        NodeStatus::Unrecoverable
+                    } else {
+                        status
+                    },
                 });
             }
             if focus == Some(id) {
@@ -630,8 +706,14 @@ impl App {
                     self.flash(if listed.is_empty() {
                         format!("no active {prefix}subagents to stop")
                     } else {
-                        let names = listed.iter().map(|(id, role)| format!("#{id} {role}")).collect::<Vec<_>>().join(", ");
-                        format!("name the {prefix}subagent to stop: /{prefix}stop #id or role · {names}")
+                        let names = listed
+                            .iter()
+                            .map(|(id, role)| format!("#{id} {role}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "name the {prefix}subagent to stop: /{prefix}stop #id or role · {names}"
+                        )
                     });
                     return;
                 }
@@ -648,22 +730,41 @@ impl App {
             match matches.as_slice() {
                 [id] => *id,
                 [] => {
-                    self.flash(format!("no active {prefix}subagent named {argument}; use its #id"));
+                    self.flash(format!(
+                        "no active {prefix}subagent named {argument}; use its #id"
+                    ));
                     return;
                 }
                 several => {
-                    let ids = several.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
-                    self.flash(format!("several active {prefix}subagents are named {argument} ({ids}); use its #id"));
+                    let ids = several
+                        .iter()
+                        .map(|id| format!("#{id}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.flash(format!(
+                        "several active {prefix}subagents are named {argument} ({ids}); use its #id"
+                    ));
                     return;
                 }
             }
         };
         let key = scope.tree_id(id);
-        if self.tree.nodes().iter().any(|node| node.id == key && node.status == NodeStatus::Closed) {
-            self.flash(format!("{} is already stopped", self.agent_label(scope, id)));
+        if self
+            .tree
+            .nodes()
+            .iter()
+            .any(|node| node.id == key && node.status == NodeStatus::Closed)
+        {
+            self.flash(format!(
+                "{} is already stopped",
+                self.agent_label(scope, id)
+            ));
             return;
         }
-        let (Some(root), Some(control)) = (self.scope_root(scope), self.host.runtime.subagents().cloned()) else {
+        let (Some(root), Some(control)) = (
+            self.scope_root(scope),
+            self.host.runtime.subagents().cloned(),
+        ) else {
             self.flash("no session with subagents");
             return;
         };
@@ -678,7 +779,12 @@ impl App {
             drop(tx.send(AppEvent::AgentStopped { root, id, result }));
         });
     }
-    pub(crate) fn agent_stopped(&mut self, scope: Scope, id: AgentId, result: Result<Vec<AgentId>, String>) {
+    pub(crate) fn agent_stopped(
+        &mut self,
+        scope: Scope,
+        id: AgentId,
+        result: Result<Vec<AgentId>, String>,
+    ) {
         self.status = None;
         let label = self.agent_label(scope, id);
         match result {
@@ -697,19 +803,29 @@ impl App {
                     self.flash(format!("stopped {label} · back to the {}", scope.thread()));
                 }
             }
-            Err(error) => self.scope_notice(scope, NoticeLevel::Error, format!("stop {label} failed: {error}")),
+            Err(error) => self.scope_notice(
+                scope,
+                NoticeLevel::Error,
+                format!("stop {label} failed: {error}"),
+            ),
         }
     }
     pub(crate) fn interrupt_focused(&mut self, scope: Scope, id: AgentId) {
         let _span = self.action_span("interrupt_focused");
-        let (Some(root), Some(control)) = (self.scope_root(scope), self.host.runtime.subagents().cloned()) else {
+        let (Some(root), Some(control)) = (
+            self.scope_root(scope),
+            self.host.runtime.subagents().cloned(),
+        ) else {
             return;
         };
         self.flash(format!("interrupting {}#{id}", scope.prefix()));
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
             if let Err(error) = control.interrupt(&root, id).await {
-                drop(tx.send(AppEvent::Notice(NoticeLevel::Error, format!("interrupt #{id} failed: {error}"))));
+                drop(tx.send(AppEvent::Notice(
+                    NoticeLevel::Error,
+                    format!("interrupt #{id} failed: {error}"),
+                )));
             }
         });
     }

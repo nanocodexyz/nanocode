@@ -20,7 +20,11 @@ impl Scope {
     }
     pub(super) const fn is_prefix_of(self, other: Self) -> bool {
         let missing = self.0.trailing_zeros() / 16;
-        let mask = if missing == 8 { 0 } else { u128::MAX << (missing * 16) };
+        let mask = if missing == 8 {
+            0
+        } else {
+            u128::MAX << (missing * 16)
+        };
         (self.0 ^ other.0) & mask == 0
     }
 }
@@ -120,28 +124,38 @@ pub struct SyntaxSet {
 impl SyntaxSet {
     pub(super) fn load() -> Self {
         Self {
-            regexes: (0..syntaxes::regexes().len()).map(|_| OnceLock::new()).collect(),
-            patterns: (0..syntaxes::contexts().len()).map(|_| OnceLock::new()).collect(),
+            regexes: (0..syntaxes::regexes().len())
+                .map(|_| OnceLock::new())
+                .collect(),
+            patterns: (0..syntaxes::contexts().len())
+                .map(|_| OnceLock::new())
+                .collect(),
         }
     }
     pub fn find_syntax_by_name(&self, name: &str) -> Option<&'static Syntax> {
         syntaxes::syntaxes().iter().rev().find(|s| s.name == name)
     }
     pub fn find_syntax_by_extension(&self, ext: &str) -> Option<&'static Syntax> {
-        syntaxes::syntaxes()
-            .iter()
-            .rev()
-            .find(|s| s.file_extensions.iter().any(|k| k.eq_ignore_ascii_case(ext)))
+        syntaxes::syntaxes().iter().rev().find(|s| {
+            s.file_extensions
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(ext))
+        })
     }
     pub fn find_syntax_by_token(&self, token: &str) -> Option<&'static Syntax> {
-        self.find_syntax_by_extension(token)
-            .or_else(|| syntaxes::syntaxes().iter().rev().find(|s| s.name.eq_ignore_ascii_case(token)))
+        self.find_syntax_by_extension(token).or_else(|| {
+            syntaxes::syntaxes()
+                .iter()
+                .rev()
+                .find(|s| s.name.eq_ignore_ascii_case(token))
+        })
     }
     pub fn find_syntax_plain_text(&self) -> &'static Syntax {
         self.find_syntax_by_name("Plain Text").expect("plain text")
     }
     pub(super) fn regex(&self, index: u32) -> &Regex {
-        self.regexes[index as usize].get_or_init(|| Regex::new(syntaxes::regexes()[index as usize]).expect("syntax regex"))
+        self.regexes[index as usize]
+            .get_or_init(|| Regex::new(syntaxes::regexes()[index as usize]).expect("syntax regex"))
     }
     pub(super) fn patterns(&self, context: u32) -> &[u32] {
         self.patterns[context as usize].get_or_init(|| {

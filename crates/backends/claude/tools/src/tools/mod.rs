@@ -15,10 +15,12 @@ pub mod workspace_files;
 
 #[doc(hidden)]
 pub use bash::parse_timeout_ms;
-pub use bash::{BashExecution, BashExecutor, BashRequest, BashResult, ClaudeBash, SandboxBashExecutor};
+pub use bash::{
+    BashExecution, BashExecutor, BashRequest, BashResult, ClaudeBash, SandboxBashExecutor,
+};
 pub use host::{
-    ClaudeHost, ClaudeHostTools, ClaudeMcp, ClaudeMcpProvider, HostContext, HostRequest, HostTool, ImageSource, McpToolDefinition, ToolContent,
-    ToolOutput, ToolResultBlock,
+    ClaudeHost, ClaudeHostTools, ClaudeMcp, ClaudeMcpProvider, HostContext, HostRequest, HostTool,
+    ImageSource, McpToolDefinition, ToolContent, ToolOutput, ToolResultBlock,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use media::MediaReadOptions;
@@ -27,7 +29,10 @@ pub use nanocode_home::SessionEnvironment;
 pub use nanocode_tools::__private;
 pub use nanocode_tools::tool;
 pub use tasks::ClaudeTasks;
-pub use web::{ApprovedPage, ApprovedWebFetchSource, ApprovedWebProvider, ClaudeWeb, WebFetchRequest, WebSearchRequest};
+pub use web::{
+    ApprovedPage, ApprovedWebFetchSource, ApprovedWebProvider, ClaudeWeb, WebFetchRequest,
+    WebSearchRequest,
+};
 #[cfg(not(target_family = "wasm"))]
 pub use workspace_files::ClaudeWorkspaceFiles;
 

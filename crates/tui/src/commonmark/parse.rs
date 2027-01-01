@@ -127,7 +127,12 @@ impl Tree {
             match self[i].item.body {
                 ItemBody::Table(_) => return true,
                 ItemBody::Tag(
-                    TagEnd::TableHead | TagEnd::TableRow | TagEnd::TableCell | TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough,
+                    TagEnd::TableHead
+                    | TagEnd::TableRow
+                    | TagEnd::TableCell
+                    | TagEnd::Emphasis
+                    | TagEnd::Strong
+                    | TagEnd::Strikethrough,
                 )
                 | ItemBody::Link(..) => {}
                 _ => return false,
@@ -271,20 +276,39 @@ impl<'input> Parser<'input> {
                             self.tree.nodes.push(Node {
                                 child: None,
                                 next: None,
-                                item: Item::new(self.tree[cur].item.start + 1, end - 1, ItemBody::Text),
+                                item: Item::new(
+                                    self.tree[cur].item.start + 1,
+                                    end - 1,
+                                    ItemBody::Text,
+                                ),
                             });
                             let child = self.tree.nodes.len() - 1;
-                            self.allocations.links.push((kind, uri, "".into(), "".into()));
-                            Some((end, ItemBody::Link(self.allocations.links.len() - 1, false), Some(child)))
+                            self.allocations
+                                .links
+                                .push((kind, uri, "".into(), "".into()));
+                            Some((
+                                end,
+                                ItemBody::Link(self.allocations.links.len() - 1, false),
+                                Some(child),
+                            ))
                         } else {
                             let bytes = block_text.as_bytes();
                             let html = match *bytes.get(start)? {
-                                b'!' | b'?' => scan_inline_html_special(bytes, start, &mut self.html_guard).map(|e| (Vec::new(), e)),
-                                _ => scan_html_block_inner(&bytes[start - 1..], Some(&|b| skip_containers(&self.tree, b, self.options)))
-                                    .map(|(sp, len)| (sp, len + start - 1)),
+                                b'!' | b'?' => {
+                                    scan_inline_html_special(bytes, start, &mut self.html_guard)
+                                        .map(|e| (Vec::new(), e))
+                                }
+                                _ => scan_html_block_inner(
+                                    &bytes[start - 1..],
+                                    Some(&|b| skip_containers(&self.tree, b, self.options)),
+                                )
+                                .map(|(sp, len)| (sp, len + start - 1)),
                             }?;
-                            let id =
-                                (!html.0.is_empty()).then(|| self.allocations.alloc_string(String::from_utf8(html.0).expect("invalid utf8").into()));
+                            let id = (!html.0.is_empty()).then(|| {
+                                self.allocations.alloc_string(
+                                    String::from_utf8(html.0).expect("invalid utf8").into(),
+                                )
+                            });
                             Some((html.1, ItemBody::InlineHtml(id), None))
                         }
                     });
@@ -314,54 +338,91 @@ impl<'input> Parser<'input> {
                     let top = self.link_stack.pop();
                     self.disabled_links = self.disabled_links.min(self.link_stack.len());
                     if let Some((open, Some(is_image))) = top {
-                        if !is_image && matches!(self.tree[*self.tree.spine.last().unwrap()].item.body, ItemBody::Link(_, false)) {
+                        if !is_image
+                            && matches!(
+                                self.tree[*self.tree.spine.last().unwrap()].item.body,
+                                ItemBody::Link(_, false)
+                            )
+                        {
                             continue;
                         }
                         let next = self.tree[cur].next;
-                        if let Some((end, url, title)) = self.scan_inline_link(block_text, self.tree[cur].item.end, next) {
+                        if let Some((end, url, title)) =
+                            self.scan_inline_link(block_text, self.tree[cur].item.end, next)
+                        {
                             let next_node = scan_nodes_to_index(&self.tree, next, end);
                             if let Some(prev) = previous {
                                 self.tree[prev].next = None;
                             }
                             self.tree[open].child = self.tree[open].next;
-                            self.finish_link(open, end, next_node, (LinkType::Inline, url, title, "".into()), is_image);
+                            self.finish_link(
+                                open,
+                                end,
+                                next_node,
+                                (LinkType::Inline, url, title, "".into()),
+                                is_image,
+                            );
                             if let Some(n) = next_node {
                                 self.tree[n].item.start = max(self.tree[n].item.start, end);
                             }
                             (cur, current) = (open, Some(open));
                         } else {
-                            let (node_after, link_type, label) = match scan_reference(&self.tree, block_text, next, self.options) {
-                                Some((Some(l), end)) => {
-                                    let Some(close) = scan_nodes_to_index(&self.tree, next, end - 1) else {
-                                        continue;
-                                    };
-                                    self.tree[close].item.body = ItemBody::MaybeLinkClose(false);
-                                    (self.tree[close].next, LinkType::Reference, Some((false, l, end)))
-                                }
-                                other => {
-                                    if !could_be_ref {
-                                        continue;
+                            let (node_after, link_type, label) =
+                                match scan_reference(&self.tree, block_text, next, self.options) {
+                                    Some((Some(l), end)) => {
+                                        let Some(close) =
+                                            scan_nodes_to_index(&self.tree, next, end - 1)
+                                        else {
+                                            continue;
+                                        };
+                                        self.tree[close].item.body =
+                                            ItemBody::MaybeLinkClose(false);
+                                        (
+                                            self.tree[close].next,
+                                            LinkType::Reference,
+                                            Some((false, l, end)),
+                                        )
                                     }
-                                    let (after, lt) = match other {
-                                        Some((None, cn)) => ((cn != 0).then_some(cn), LinkType::Collapsed),
-                                        _ => (next, LinkType::Shortcut),
-                                    };
-                                    let (s, e) = (self.tree[open].item.end - 1, self.tree[cur].item.end);
-                                    let lbl = scan_link_label(&self.tree, &self.text[s..e], self.options)
+                                    other => {
+                                        if !could_be_ref {
+                                            continue;
+                                        }
+                                        let (after, lt) = match other {
+                                            Some((None, cn)) => {
+                                                ((cn != 0).then_some(cn), LinkType::Collapsed)
+                                            }
+                                            _ => (next, LinkType::Shortcut),
+                                        };
+                                        let (s, e) =
+                                            (self.tree[open].item.end - 1, self.tree[cur].item.end);
+                                        let lbl = scan_link_label(
+                                            &self.tree,
+                                            &self.text[s..e],
+                                            self.options,
+                                        )
                                         .filter(|(_, _, i)| s + i == e)
                                         .map(|(is_fn, l, _)| (is_fn, l, e));
-                                    (after, lt, lbl)
-                                }
-                            };
+                                        (after, lt, lbl)
+                                    }
+                                };
                             match label {
-                                Some((true, name, end)) if self.allocations.footnotes.contains(&LinkLabel(name.clone())) => {
+                                Some((true, name, end))
+                                    if self
+                                        .allocations
+                                        .footnotes
+                                        .contains(&LinkLabel(name.clone())) =>
+                                {
                                     let id = self.allocations.alloc_string(name);
                                     let fn_idx = if is_image {
                                         let split = self.tree[open].item.start + 1;
                                         self.tree[open] = Node {
                                             child: None,
                                             next: Some(cur),
-                                            item: Item::new(self.tree[open].item.start, split, ItemBody::SynthesizeChar('!')),
+                                            item: Item::new(
+                                                self.tree[open].item.start,
+                                                split,
+                                                ItemBody::SynthesizeChar('!'),
+                                            ),
                                         };
                                         self.tree[cur].item.start = split;
                                         cur
@@ -378,8 +439,15 @@ impl<'input> Parser<'input> {
                                     continue;
                                 }
                                 Some((false, link_label, end)) if self.link_expansion_limit > 0 => {
-                                    if let Some((url, title)) = self.allocations.ref_defs.get(&LinkLabel(link_label.clone())).cloned() {
-                                        self.link_expansion_limit = self.link_expansion_limit.saturating_sub(url.len() + title.len());
+                                    if let Some((url, title)) = self
+                                        .allocations
+                                        .ref_defs
+                                        .get(&LinkLabel(link_label.clone()))
+                                        .cloned()
+                                    {
+                                        self.link_expansion_limit = self
+                                            .link_expansion_limit
+                                            .saturating_sub(url.len() + title.len());
                                         let label_node = self.tree[open].next;
                                         if label_node != current {
                                             self.tree[open].child = label_node;
@@ -387,7 +455,13 @@ impl<'input> Parser<'input> {
                                                 self.tree[prev].next = None;
                                             }
                                         }
-                                        self.finish_link(open, end, node_after, (link_type, url, title, link_label), is_image);
+                                        self.finish_link(
+                                            open,
+                                            end,
+                                            node_after,
+                                            (link_type, url, title, link_label),
+                                            is_image,
+                                        );
                                         (cur, current) = (open, Some(open));
                                     }
                                 }
@@ -414,7 +488,10 @@ impl<'input> Parser<'input> {
                     let byte = self.text.as_bytes()[self.tree[cur].item.start];
                     let both = can_open && can_close;
                     if can_close {
-                        while let Some(el) = self.inline_stack.find_match(&mut self.tree, byte, run_len, both) {
+                        while let Some(el) =
+                            self.inline_stack
+                                .find_match(&mut self.tree, byte, run_len, both)
+                        {
                             if let Some(prev) = previous {
                                 self.tree[prev].next = None;
                             }
@@ -430,7 +507,11 @@ impl<'input> Parser<'input> {
                                         ItemBody::Text
                                     }
                                 } else {
-                                    ItemBody::Tag(if inc == 2 { TagEnd::Strong } else { TagEnd::Emphasis })
+                                    ItemBody::Tag(if inc == 2 {
+                                        TagEnd::Strong
+                                    } else {
+                                        TagEnd::Emphasis
+                                    })
                                 };
                                 (start, end) = (start - inc, end + inc);
                                 self.tree[start].item.body = body;
@@ -502,7 +583,12 @@ impl<'input> Parser<'input> {
         }
         self.inline_stack.pop_all(&mut self.tree);
     }
-    fn scan_inline_link(&self, text: &'input str, mut i: usize, node: Option<usize>) -> Option<(usize, CowStr<'input>, CowStr<'input>)> {
+    fn scan_inline_link(
+        &self,
+        text: &'input str,
+        mut i: usize,
+        node: Option<usize>,
+    ) -> Option<(usize, CowStr<'input>, CowStr<'input>)> {
         let bytes = text.as_bytes();
         if bytes.get(i) != Some(&b'(') {
             return None;
@@ -520,13 +606,14 @@ impl<'input> Parser<'input> {
         let destination = unescape(dest, self.tree.is_in_table());
         i += dest_len;
         skip_sep(&mut i);
-        let title = if let Some((len, parsed)) = scan_title(text, i, self.tree.is_in_table(), |_, pos| {
-            Some(
-                scan_nodes_to_index(&self.tree, node, pos + 1)
-                    .map(|n| self.tree[n].item.start)
-                    .filter(|&s| s > pos),
-            )
-        }) {
+        let title = if let Some((len, parsed)) =
+            scan_title(text, i, self.tree.is_in_table(), |_, pos| {
+                Some(
+                    scan_nodes_to_index(&self.tree, node, pos + 1)
+                        .map(|n| self.tree[n].item.start)
+                        .filter(|&s| s > pos),
+                )
+            }) {
             i += len;
             skip_sep(&mut i);
             parsed
@@ -541,7 +628,9 @@ impl<'input> Parser<'input> {
         let (mut buf, mut mark, mut i) = (None::<String>, 0, 0);
         while i < bytes.len() {
             let nl = matches!(bytes[i], b'\r' | b'\n');
-            if nl || (bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'|') && self.tree.is_in_table()) {
+            if nl
+                || (bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'|') && self.tree.is_in_table())
+            {
                 let b = buf.get_or_insert_with(|| String::with_capacity(bytes.len()));
                 b.push_str(&spanned[mark..i]);
                 b.push(if nl { ' ' } else { '|' });
@@ -562,7 +651,8 @@ impl<'input> Parser<'input> {
             }
             None => spanned,
         };
-        let strip = source.starts_with(' ') && source.ends_with(' ') && source.bytes().any(|b| b != b' ');
+        let strip =
+            source.starts_with(' ') && source.ends_with(' ') && source.bytes().any(|b| b != b' ');
         let s: CowStr<'input> = match (buf, strip) {
             (Some(mut b), true) => {
                 b.remove(0);
@@ -668,7 +758,13 @@ impl InlineStack {
         }
         self.lower_bounds = [0; 9];
     }
-    fn find_match(&mut self, tree: &mut Tree, byte: u8, run_len: usize, both: bool) -> Option<InlineElement> {
+    fn find_match(
+        &mut self,
+        tree: &mut Tree,
+        byte: u8,
+        run_len: usize,
+        both: bool,
+    ) -> Option<InlineElement> {
         let (slot, nb) = match byte {
             b'_' => (6 + run_len % 3, 0),
             b'*' => (2 + run_len % 3, 1),
@@ -680,11 +776,17 @@ impl InlineStack {
             min(self.lower_bounds[slot], self.lower_bounds[nb])
         }
         .min(self.stack.len());
-        let found = self.stack[lb..].iter().copied().enumerate().rfind(|(_, el)| {
-            (byte != b'~' || run_len == el.run_len)
-                && el.delimiter == byte
-                && (!both && !el.both || !(run_len + el.run_len).is_multiple_of(3) || run_len.is_multiple_of(3))
-        });
+        let found = self.stack[lb..]
+            .iter()
+            .copied()
+            .enumerate()
+            .rfind(|(_, el)| {
+                (byte != b'~' || run_len == el.run_len)
+                    && el.delimiter == byte
+                    && (!both && !el.both
+                        || !(run_len + el.run_len).is_multiple_of(3)
+                        || run_len.is_multiple_of(3))
+            });
         if let Some((idx, el)) = found {
             let m = idx + lb;
             for skipped in &self.stack[m + 1..] {
@@ -723,7 +825,11 @@ fn scan_nodes_to_index(tree: &Tree, mut node: Option<usize>, index: usize) -> Op
     }
     node
 }
-fn scan_link_label<'t>(tree: &Tree, text: &'t str, options: Options) -> Option<(bool, CowStr<'t>, usize)> {
+fn scan_link_label<'t>(
+    tree: &Tree,
+    text: &'t str,
+    options: Options,
+) -> Option<(bool, CowStr<'t>, usize)> {
     let bytes = text.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'[' {
         return None;
@@ -735,10 +841,19 @@ fn scan_link_label<'t>(tree: &Tree, text: &'t str, options: Options) -> Option<(
     {
         return Some((true, s, i + 2));
     }
-    let (i, s) = scan_link_label_rest(&text[1..], &|b| Some(skip_containers(tree, b, options)), tree.is_in_table())?;
+    let (i, s) = scan_link_label_rest(
+        &text[1..],
+        &|b| Some(skip_containers(tree, b, options)),
+        tree.is_in_table(),
+    )?;
     Some((false, s, i + 1))
 }
-fn scan_reference<'b>(tree: &Tree, text: &'b str, current: Option<usize>, options: Options) -> Option<(Option<CowStr<'b>>, usize)> {
+fn scan_reference<'b>(
+    tree: &Tree,
+    text: &'b str,
+    current: Option<usize>,
+    options: Options,
+) -> Option<(Option<CowStr<'b>>, usize)> {
     let cur = current?;
     let start = tree[cur].item.start;
     if text.as_bytes()[start..].starts_with(b"[]") {
@@ -821,8 +936,10 @@ fn item_to_event<'a>(item: Item, text: &'a str, alloc: &mut Allocations<'a>) -> 
         ItemBody::Tag(TagEnd::TableRow) => Tag::TableRow,
         ItemBody::Tag(TagEnd::TableCell) => Tag::TableCell,
         ItemBody::Link(i, is_image) => {
-            let (link_type, dest_url, title, id) =
-                std::mem::replace(&mut alloc.links[i], (LinkType::ShortcutUnknown, "".into(), "".into(), "".into()));
+            let (link_type, dest_url, title, id) = std::mem::replace(
+                &mut alloc.links[i],
+                (LinkType::ShortcutUnknown, "".into(), "".into(), "".into()),
+            );
             if is_image {
                 Tag::Image {
                     link_type,
@@ -841,7 +958,9 @@ fn item_to_event<'a>(item: Item, text: &'a str, alloc: &mut Allocations<'a>) -> 
         }
         ItemBody::CodeBlock(Some(i)) => Tag::CodeBlock(CodeBlockKind::Fenced(alloc.take_string(i))),
         ItemBody::CodeBlock(None) => Tag::CodeBlock(CodeBlockKind::Indented),
-        ItemBody::List(_, byte, start) => Tag::List((byte == b'.' || byte == b')').then_some(start)),
+        ItemBody::List(_, byte, start) => {
+            Tag::List((byte == b'.' || byte == b')').then_some(start))
+        }
         ItemBody::ListItem(_) => Tag::Item,
         ItemBody::Table(i) => Tag::Table(std::mem::take(&mut alloc.alignments[i])),
         ItemBody::FootnoteDefinition(i) => Tag::FootnoteDefinition(alloc.take_string(i)),

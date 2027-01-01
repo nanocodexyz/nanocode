@@ -106,7 +106,11 @@ fn skip_escape(chars: &mut std::str::Chars<'_>) {
 }
 fn skip_csi(chars: &mut std::str::Chars<'_>) {
     let rest = chars.as_str();
-    let end = rest.as_bytes().iter().position(|b| !(b' '..=b'?').contains(b)).unwrap_or(rest.len());
+    let end = rest
+        .as_bytes()
+        .iter()
+        .position(|b| !(b' '..=b'?').contains(b))
+        .unwrap_or(rest.len());
     *chars = rest[end..].chars();
     if chars.as_str().starts_with(|c| ('@'..='~').contains(&c)) {
         chars.next();
@@ -134,7 +138,11 @@ pub fn format_duration(nanoseconds: u64) -> String {
 pub fn format_turn_duration(nanoseconds: u64) -> String {
     let secs = nanoseconds / 1_000_000_000;
     let mut parts = Vec::new();
-    for (value, unit) in [(secs / 86_400, "d"), (secs % 86_400 / 3_600, "h"), (secs % 3_600 / 60, "m")] {
+    for (value, unit) in [
+        (secs / 86_400, "d"),
+        (secs % 86_400 / 3_600, "h"),
+        (secs % 3_600 / 60, "m"),
+    ] {
         if value > 0 {
             parts.push(format!("{value}{unit}"));
         }
@@ -149,10 +157,15 @@ pub const fn duration_display_tick(nanoseconds: u64) -> u64 {
     1_000_u64.saturating_add(nanoseconds.saturating_add(50_000_000) / 100_000_000)
 }
 pub fn humanize_tool(name: &str) -> String {
-    name.trim_start_matches("mcp__").replace("__", " · ").replace('_', " ")
+    name.trim_start_matches("mcp__")
+        .replace("__", " · ")
+        .replace('_', " ")
 }
 pub fn shorten_home(path: &Path) -> String {
-    let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(std::path::PathBuf::from) else {
+    let Some(home) = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+    else {
         return path.display().to_string();
     };
     if path == home {

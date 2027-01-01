@@ -80,7 +80,13 @@ macro_rules! error_from {
     };
 }
 
-error_from!(InvalidStatusCode, InvalidMethod, InvalidUri, InvalidHeaderName, InvalidHeaderValue);
+error_from!(
+    InvalidStatusCode,
+    InvalidMethod,
+    InvalidUri,
+    InvalidHeaderName,
+    InvalidHeaderValue
+);
 
 impl From<Infallible> for Error {
     fn from(never: Infallible) -> Self {

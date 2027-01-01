@@ -28,8 +28,12 @@ impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => e.fmt(f),
-            Self::Closed { partial: false } => f.write_str("connection closed before a message began"),
-            Self::Closed { partial: true } => f.write_str("connection closed in the middle of a message head"),
+            Self::Closed { partial: false } => {
+                f.write_str("connection closed before a message began")
+            }
+            Self::Closed { partial: true } => {
+                f.write_str("connection closed in the middle of a message head")
+            }
             Self::HeadTooLarge => write!(f, "message head over {HEAD_BYTES_MAX} bytes"),
             Self::Parse(detail) => write!(f, "invalid HTTP message: {detail}"),
             Self::Truncated => f.write_str("connection closed before message completed"),
@@ -114,7 +118,10 @@ impl Connection {
         self.io.write_all(bytes).await
     }
 
-    pub async fn write_all_vectored(&mut self, mut slices: &mut [io::IoSlice<'_>]) -> io::Result<()> {
+    pub async fn write_all_vectored(
+        &mut self,
+        mut slices: &mut [io::IoSlice<'_>],
+    ) -> io::Result<()> {
         while !slices.is_empty() {
             let written = self.io.write_vectored(slices).await?;
             if written == 0 {
@@ -144,7 +151,10 @@ impl Connection {
         &mut self.io
     }
 
-    async fn head<T>(&mut self, parse: impl Fn(&[u8]) -> Result<Option<(T, usize)>, WireError>) -> Result<T, WireError> {
+    async fn head<T>(
+        &mut self,
+        parse: impl Fn(&[u8]) -> Result<Option<(T, usize)>, WireError>,
+    ) -> Result<T, WireError> {
         let (mut parsed, mut closed) = (0, false);
         loop {
             let unread = self.unread();
@@ -195,14 +205,20 @@ pub struct RequestHead {
 }
 
 const fn version(minor: u8) -> Version {
-    if minor == 0 { Version::HTTP_10 } else { Version::HTTP_11 }
+    if minor == 0 {
+        Version::HTTP_10
+    } else {
+        Version::HTTP_11
+    }
 }
 
 fn header_map(parsed: &[crate::parse::Header<'_>]) -> Result<HeaderMap, WireError> {
     let mut headers = HeaderMap::with_capacity(parsed.len());
     for h in parsed {
-        let name = HeaderName::from_bytes(h.name.as_bytes()).map_err(|e| WireError::Parse(e.to_string()))?;
-        let value = HeaderValue::from_bytes(h.value).map_err(|e| WireError::Parse(format!("header {name}: {e}")))?;
+        let name = HeaderName::from_bytes(h.name.as_bytes())
+            .map_err(|e| WireError::Parse(e.to_string()))?;
+        let value = HeaderValue::from_bytes(h.value)
+            .map_err(|e| WireError::Parse(format!("header {name}: {e}")))?;
         headers.append(name, value);
     }
     Ok(headers)
@@ -210,7 +226,9 @@ fn header_map(parsed: &[crate::parse::Header<'_>]) -> Result<HeaderMap, WireErro
 
 fn parse_error(error: crate::parse::Error) -> WireError {
     match error {
-        crate::parse::Error::TooManyHeaders => WireError::Parse(format!("more than {HEADERS_MAX} headers")),
+        crate::parse::Error::TooManyHeaders => {
+            WireError::Parse(format!("more than {HEADERS_MAX} headers"))
+        }
         other => WireError::Parse(other.to_string()),
     }
 }
@@ -221,8 +239,16 @@ pub fn parse_response(bytes: &[u8]) -> Result<Option<(ResponseHead, usize)>, Wir
     let crate::parse::Status::Complete(length) = response.parse(bytes).map_err(parse_error)? else {
         return Ok(None);
     };
-    let status = StatusCode::from_u16(response.code.expect("a complete response has a status code")).map_err(|e| WireError::Parse(e.to_string()))?;
-    let reason = response.reason.filter(|r| Some(*r) != status.canonical_reason()).map(str::to_owned);
+    let status = StatusCode::from_u16(
+        response
+            .code
+            .expect("a complete response has a status code"),
+    )
+    .map_err(|e| WireError::Parse(e.to_string()))?;
+    let reason = response
+        .reason
+        .filter(|r| Some(*r) != status.canonical_reason())
+        .map(str::to_owned);
     Ok(Some((
         ResponseHead {
             status,
@@ -240,12 +266,20 @@ pub fn parse_request(bytes: &[u8]) -> Result<Option<(RequestHead, usize)>, WireE
     let crate::parse::Status::Complete(length) = request.parse(bytes).map_err(parse_error)? else {
         return Ok(None);
     };
-    let method =
-        Method::from_bytes(request.method.expect("a complete request has a method").as_bytes()).map_err(|e| WireError::Parse(e.to_string()))?;
+    let method = Method::from_bytes(
+        request
+            .method
+            .expect("a complete request has a method")
+            .as_bytes(),
+    )
+    .map_err(|e| WireError::Parse(e.to_string()))?;
     Ok(Some((
         RequestHead {
             method,
-            target: request.path.expect("a complete request has a target").to_owned(),
+            target: request
+                .path
+                .expect("a complete request has a target")
+                .to_owned(),
             version: version(request.version.expect("a complete request has a version")),
             headers: header_map(request.headers)?,
         },
@@ -269,7 +303,9 @@ fn chunked(headers: &HeaderMap) -> Option<bool> {
             continue;
         };
         let coding = value.rsplit(',').map(str::trim).find(|c| !c.is_empty());
-        last = coding.map_or(last.or(Some(false)), |c| Some(c.eq_ignore_ascii_case("chunked")));
+        last = coding.map_or(last.or(Some(false)), |c| {
+            Some(c.eq_ignore_ascii_case("chunked"))
+        });
     }
     last
 }
@@ -290,7 +326,8 @@ fn content_length(headers: &HeaderMap) -> Result<Option<u64>, WireError> {
     let mut length = None;
     for value in headers.get_all(header::CONTENT_LENGTH) {
         for part in value.to_str().unwrap_or_default().split(',') {
-            let parsed = decimal(part).ok_or_else(|| WireError::Parse("invalid content-length".to_owned()))?;
+            let parsed = decimal(part)
+                .ok_or_else(|| WireError::Parse("invalid content-length".to_owned()))?;
             if length.is_some_and(|l| l != parsed) {
                 return Err(WireError::Parse("conflicting content-length".to_owned()));
             }
@@ -300,7 +337,11 @@ fn content_length(headers: &HeaderMap) -> Result<Option<u64>, WireError> {
     Ok(length)
 }
 
-pub fn response_framing(method: &Method, status: StatusCode, headers: &HeaderMap) -> Result<Framing, WireError> {
+pub fn response_framing(
+    method: &Method,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Result<Framing, WireError> {
     if method == Method::HEAD
         || status.is_informational()
         || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
@@ -323,11 +364,15 @@ pub fn response_framing(method: &Method, status: StatusCode, headers: &HeaderMap
 pub fn request_framing(headers: &HeaderMap) -> Result<Framing, WireError> {
     match chunked(headers) {
         Some(_) if headers.contains_key(header::CONTENT_LENGTH) => {
-            return Err(WireError::Parse("transfer-encoding with content-length".to_owned()));
+            return Err(WireError::Parse(
+                "transfer-encoding with content-length".to_owned(),
+            ));
         }
         Some(true) => return Ok(Framing::Chunked),
         Some(false) => {
-            return Err(WireError::Parse("transfer-encoding that does not end in chunked".to_owned()));
+            return Err(WireError::Parse(
+                "transfer-encoding that does not end in chunked".to_owned(),
+            ));
         }
         None => {}
     }
@@ -369,9 +414,22 @@ pub fn request_head(method: &Method, target: &str, headers: &HeaderMap) -> Vec<u
     request_head_with_order(method, target, headers, &[])
 }
 
-pub(crate) fn request_head_with_order(method: &Method, target: &str, headers: &HeaderMap, order: &[(HeaderName, String)]) -> Vec<u8> {
+pub(crate) fn request_head_with_order(
+    method: &Method,
+    target: &str,
+    headers: &HeaderMap,
+    order: &[(HeaderName, String)],
+) -> Vec<u8> {
     let mut output = Vec::with_capacity(64 + headers.len() * 32);
-    write_line(&mut output, &[method.as_str().as_bytes(), b" ", target.as_bytes(), b" HTTP/1.1"]);
+    write_line(
+        &mut output,
+        &[
+            method.as_str().as_bytes(),
+            b" ",
+            target.as_bytes(),
+            b" HTTP/1.1",
+        ],
+    );
     for (name, spelling) in order {
         for value in headers.get_all(name) {
             write_header(&mut output, spelling.as_bytes(), value);
@@ -388,9 +446,19 @@ pub(crate) fn request_head_with_order(method: &Method, target: &str, headers: &H
 
 #[must_use]
 pub fn response_head(status: StatusCode, reason: Option<&str>, headers: &HeaderMap) -> Vec<u8> {
-    let reason = reason.or_else(|| status.canonical_reason()).unwrap_or_default();
+    let reason = reason
+        .or_else(|| status.canonical_reason())
+        .unwrap_or_default();
     let mut output = Vec::with_capacity(64 + headers.len() * 32);
-    write_line(&mut output, &[b"HTTP/1.1 ", status.as_str().as_bytes(), b" ", reason.as_bytes()]);
+    write_line(
+        &mut output,
+        &[
+            b"HTTP/1.1 ",
+            status.as_str().as_bytes(),
+            b" ",
+            reason.as_bytes(),
+        ],
+    );
     for (name, value) in headers {
         write_header(&mut output, name.as_str().as_bytes(), value);
     }
@@ -477,7 +545,11 @@ impl BodyReader {
                 State::Done => return Ok(None),
                 State::Length(remaining) => {
                     let (bytes, left) = self.read_part(remaining).await?;
-                    self.state = if left == 0 { State::Done } else { State::Length(left) };
+                    self.state = if left == 0 {
+                        State::Done
+                    } else {
+                        State::Length(left)
+                    };
                     return Ok(Some(bytes));
                 }
                 State::Close => {
@@ -502,7 +574,10 @@ impl BodyReader {
             let unread = self.connection.unread();
             let over = match unread.windows(CRLF.len()).position(|w| w == CRLF) {
                 Some(end) if end + CRLF.len() <= limit => {
-                    if unread[..end].iter().any(|b| b.is_ascii_control() && *b != b'\t') {
+                    if unread[..end]
+                        .iter()
+                        .any(|b| b.is_ascii_control() && *b != b'\t')
+                    {
                         return Err(WireError::Parse(control_err.to_owned()));
                     }
                     return Ok(end);
@@ -520,22 +595,38 @@ impl BodyReader {
     async fn chunked(&mut self, chunk: Chunk) -> Result<Option<Bytes>, WireError> {
         match chunk {
             Chunk::Size => {
-                let end = self.line(CHUNK_LINE_BYTES_MAX, "chunk size line with a control byte").await?;
+                let end = self
+                    .line(CHUNK_LINE_BYTES_MAX, "chunk size line with a control byte")
+                    .await?;
                 let line = &self.connection.unread()[..end];
-                let digits = line.iter().position(|b| !b.is_ascii_hexdigit()).unwrap_or(line.len());
-                let extension = line[digits..].iter().find(|b| !matches!(b, b' ' | b'\t')).is_none_or(|b| *b == b';');
+                let digits = line
+                    .iter()
+                    .position(|b| !b.is_ascii_hexdigit())
+                    .unwrap_or(line.len());
+                let extension = line[digits..]
+                    .iter()
+                    .find(|b| !matches!(b, b' ' | b'\t'))
+                    .is_none_or(|b| *b == b';');
                 let size = std::str::from_utf8(&line[..digits])
                     .ok()
                     .filter(|d| !d.is_empty() && extension)
                     .and_then(|d| u64::from_str_radix(d, 16).ok())
                     .ok_or_else(|| WireError::Parse("invalid chunk size".to_owned()))?;
                 self.connection.consume(end + CRLF.len());
-                self.state = State::Chunked(if size == 0 { Chunk::Trailers(0) } else { Chunk::Data(size) });
+                self.state = State::Chunked(if size == 0 {
+                    Chunk::Trailers(0)
+                } else {
+                    Chunk::Data(size)
+                });
                 Ok(None)
             }
             Chunk::Data(remaining) => {
                 let (bytes, left) = self.read_part(remaining).await?;
-                self.state = State::Chunked(if left == 0 { Chunk::DataEnd } else { Chunk::Data(left) });
+                self.state = State::Chunked(if left == 0 {
+                    Chunk::DataEnd
+                } else {
+                    Chunk::Data(left)
+                });
                 Ok(Some(bytes))
             }
             Chunk::DataEnd => {
@@ -550,7 +641,9 @@ impl BodyReader {
                 Ok(None)
             }
             Chunk::Trailers(read) => {
-                let end = self.line(TRAILER_BYTES_MAX - read, "trailer line with a control byte").await?;
+                let end = self
+                    .line(TRAILER_BYTES_MAX - read, "trailer line with a control byte")
+                    .await?;
                 self.connection.consume(end + CRLF.len());
                 self.state = if end == 0 {
                     State::Done

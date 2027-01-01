@@ -19,7 +19,10 @@ use nanocode_mpp::{
     notify,
     payer::Payer,
     protocol::{Challenge, Credential, INTENT_CHARGE, INTENT_SESSION, METHOD_NAME, Receipt},
-    provider::{ManagementFuture, ManagementTransport, PaymentContext, PaymentEventFuture, PaymentProvider, PendingPayment},
+    provider::{
+        ManagementFuture, ManagementTransport, PaymentContext, PaymentEventFuture, PaymentProvider,
+        PendingPayment,
+    },
     proxy::ForwardProxy,
     session::SessionProvider,
     store::{FileChannelStore, FileChannelStoreOptions, default_channel_database_path},
@@ -65,7 +68,9 @@ fn warn_proxy(error: impl std::fmt::Display) {
         "shell commands pay no Tempo services: the paying proxy did not start"
     );
 }
-async fn fetch_bytes(request: nanocode_http::RequestBuilder) -> std::result::Result<Vec<u8>, nanocode_http::Error> {
+async fn fetch_bytes(
+    request: nanocode_http::RequestBuilder,
+) -> std::result::Result<Vec<u8>, nanocode_http::Error> {
     request
         .send()
         .await
@@ -80,7 +85,10 @@ where
     T: Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
-    nanocode_platform::spawn_blocking(f).await.map_err(to_str)?.map_err(to_str)
+    nanocode_platform::spawn_blocking(f)
+        .await
+        .map_err(to_str)?
+        .map_err(to_str)
 }
 #[derive(Clone)]
 struct Mpp {
@@ -105,7 +113,9 @@ impl Mpp {
         self.warm
             .1
             .run(|| async {
-                let (Ok(wallet), Ok(client)) = (self.wallet.get().await, self.wallet.payments.client()) else {
+                let (Ok(wallet), Ok(client)) =
+                    (self.wallet.get().await, self.wallet.payments.client())
+                else {
                     return;
                 };
                 let Ok(req) = serde_json::from_slice::<Value>(request) else {
@@ -122,17 +132,27 @@ impl Mpp {
     }
 }
 impl Layer for Mpp {
-    fn send<'a>(&'a self, request: layer::Request, next: Next<'a>) -> BoxFuture<'a, std::result::Result<layer::Response, layer::Error>> {
+    fn send<'a>(
+        &'a self,
+        request: layer::Request,
+        next: Next<'a>,
+    ) -> BoxFuture<'a, std::result::Result<layer::Response, layer::Error>> {
         Box::pin(async move {
-            self.preconnect(request.body.as_bytes().map_or(&[], |v| v)).await;
-            let url = nanocode_http::Url::parse(&request.url).map_err(|e| layer::Error::new(e.to_string()).unsent(true))?;
+            self.preconnect(request.body.as_bytes().map_or(&[], |v| v))
+                .await;
+            let url = nanocode_http::Url::parse(&request.url)
+                .map_err(|e| layer::Error::new(e.to_string()).unsent(true))?;
             let mut paid = nanocode_http::Request::new(request.method, url);
             *paid.headers_mut() = request.headers;
             *paid.body_mut() = Some(request.body.into());
             let mut exchange = Proved {
                 exchange: NextExchange {
                     next,
-                    client: self.wallet.payments.client().map_err(|e| layer::Error::new(e).unsent(true))?,
+                    client: self
+                        .wallet
+                        .payments
+                        .client()
+                        .map_err(|e| layer::Error::new(e).unsent(true))?,
                     body: None,
                 },
                 identity: Some(self.identity.as_ref()),
@@ -155,10 +175,11 @@ impl Layer for Mpp {
                 .body
                 .ok_or_else(|| layer::Error::new("the payment flow returned no response"))?;
             Ok(
-                layer::Response::new(response.status(), response.headers().clone(), body).with_events(StreamPayments {
-                    mpp: self.clone(),
-                    url: request.url,
-                }),
+                layer::Response::new(response.status(), response.headers().clone(), body)
+                    .with_events(StreamPayments {
+                        mpp: self.clone(),
+                        url: request.url,
+                    }),
             )
         })
     }
@@ -168,15 +189,27 @@ struct PaidSender {
     layer: Mpp,
 }
 impl layer::Sender for PaidSender {
-    fn send(&self, request: layer::Request) -> BoxFuture<'_, std::result::Result<layer::Response, layer::Error>> {
+    fn send(
+        &self,
+        request: layer::Request,
+    ) -> BoxFuture<'_, std::result::Result<layer::Response, layer::Error>> {
         Box::pin(async move {
             let sender = nanocode_http::ClientSender::new(&self.client);
             match self.layer.send(request, Next::new(&sender)).await {
-                Err(e) if !(e.is_retryable() || e.is_timeout() || e.is_unsent() || e.is_interrupted()) => Ok(layer::Response::new(
-                    nanocode_http::StatusCode::PAYMENT_REQUIRED,
-                    Default::default(),
-                    Box::pin(nanocode_sync::stream::iter([Ok(e.to_string().into_bytes())])),
-                )),
+                Err(e)
+                    if !(e.is_retryable()
+                        || e.is_timeout()
+                        || e.is_unsent()
+                        || e.is_interrupted()) =>
+                {
+                    Ok(layer::Response::new(
+                        nanocode_http::StatusCode::PAYMENT_REQUIRED,
+                        Default::default(),
+                        Box::pin(nanocode_sync::stream::iter([Ok(e
+                            .to_string()
+                            .into_bytes())])),
+                    ))
+                }
                 answered => answered,
             }
         })
@@ -192,11 +225,18 @@ struct StreamPayments {
     url: String,
 }
 impl EventHook for StreamPayments {
-    fn event(&mut self, event: Event<'_>) -> Option<BoxFuture<'static, std::result::Result<(), layer::Error>>> {
+    fn event(
+        &mut self,
+        event: Event<'_>,
+    ) -> Option<BoxFuture<'static, std::result::Result<(), layer::Error>>> {
         let client = self.mpp.wallet.payments.client().ok()?;
-        let work = self.mpp.wallet.stream_event(&client, &self.url, event.name?, event.data)?;
+        let work = self
+            .mpp
+            .wallet
+            .stream_event(&client, &self.url, event.name?, event.data)?;
         Some(Box::pin(async move {
-            work.await.map_err(|e| layer::Error::new(format!("MPP session stream: {e}")))
+            work.await
+                .map_err(|e| layer::Error::new(format!("MPP session stream: {e}")))
         }))
     }
 }
@@ -210,15 +250,23 @@ impl Exchange for NextExchange<'_> {
     fn http_client(&self) -> Option<nanocode_http::Client> {
         Some(self.client.clone())
     }
-    async fn send(&mut self, request: nanocode_http::Request) -> std::result::Result<nanocode_http::Response, layer::Error> {
+    async fn send(
+        &mut self,
+        request: nanocode_http::Request,
+    ) -> std::result::Result<nanocode_http::Response, layer::Error> {
         let sent = layer::Request {
             method: request.method().clone(),
             url: request.url().to_string(),
             headers: request.headers().clone(),
-            body: request.body().and_then(nanocode_http::Body::request_body).unwrap_or_default(),
+            body: request
+                .body()
+                .and_then(nanocode_http::Body::request_body)
+                .unwrap_or_default(),
         };
         let (status, headers, mut body, _) = self.next.send(sent).await?.into_parts();
-        if status != nanocode_http::StatusCode::UNAUTHORIZED && status != nanocode_http::StatusCode::FORBIDDEN {
+        if status != nanocode_http::StatusCode::UNAUTHORIZED
+            && status != nanocode_http::StatusCode::FORBIDDEN
+        {
             self.body = Some(body);
             return Ok(nanocode_http::Response::from_stream(
                 status,
@@ -274,7 +322,11 @@ impl Service {
     fn charged(&mut self, change: i128) {
         let now = Instant::now();
         self.charges.push_back((now, change));
-        while self.charges.front().is_some_and(|(at, _)| now.duration_since(*at) > WATERFALL) {
+        while self
+            .charges
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) > WATERFALL)
+        {
             self.charges.pop_front();
         }
     }
@@ -313,15 +365,31 @@ impl Payments {
                 let reference = receipt.map_or("", |r| r.reference.as_str());
                 notify(
                     &told,
-                    paid.update(|l| l.record(&ctx.url, &ctx.challenge, amount, funding.as_deref(), reference)),
+                    paid.update(|l| {
+                        l.record(
+                            &ctx.url,
+                            &ctx.challenge,
+                            amount,
+                            funding.as_deref(),
+                            reference,
+                        )
+                    }),
                 );
             }
         });
         events.on_deposit(move |ctx| {
-            let sym = ctx.currency.as_deref().map(|c| symbol(c, machine)).unwrap_or_default();
+            let sym = ctx
+                .currency
+                .as_deref()
+                .map(|c| symbol(c, machine))
+                .unwrap_or_default();
             let host = ctx.url.host_str().unwrap_or_default();
             let msg = if ctx.opened {
-                format!("opened a {} {sym} session with {host} (channel {})", mach(ctx.amount), ctx.channel_id)
+                format!(
+                    "opened a {} {sym} session with {host} (channel {})",
+                    mach(ctx.amount),
+                    ctx.channel_id
+                )
             } else {
                 format!(
                     "topped up the {host} session by {} {sym} (deposit {} {sym})",
@@ -347,10 +415,18 @@ impl Payments {
             short,
         }
     }
-    fn record_charge(&self, url: &nanocode_http::Url, challenge: &Challenge, amount: u128, funding: Option<&str>, reference: &str) {
+    fn record_charge(
+        &self,
+        url: &nanocode_http::Url,
+        challenge: &Challenge,
+        amount: u128,
+        funding: Option<&str>,
+        reference: &str,
+    ) {
         notify(
             &self.listeners,
-            self.ledger.update(|l| l.record(url, challenge, amount, funding, reference)),
+            self.ledger
+                .update(|l| l.record(url, challenge, amount, funding, reference)),
         );
     }
     fn client(&self) -> StrRes<nanocode_http::Client> {
@@ -376,7 +452,11 @@ impl Payments {
             Some(slot) => slot,
             None => {
                 let (slot, users) = session_slot(&origin, self.session.as_deref())?;
-                let namespace = if slot == "0" { origin.clone() } else { format!("{origin}#{slot}") };
+                let namespace = if slot == "0" {
+                    origin.clone()
+                } else {
+                    format!("{origin}#{slot}")
+                };
                 let users = Arc::new(users);
                 self.slots.update(|slots| {
                     slots
@@ -393,7 +473,12 @@ impl Payments {
         })?;
         Ok((store, users))
     }
-    fn sessions(&self, wallet: &Payer, service: &nanocode_http::Url, terms: &Terms) -> Result<Payer> {
+    fn sessions(
+        &self,
+        wallet: &Payer,
+        service: &nanocode_http::Url,
+        terms: &Terms,
+    ) -> Result<Payer> {
         let mut origin = service.origin().ascii_serialization();
         if let Some(variant) = &terms.variant {
             origin = format!("{origin}~{variant}");
@@ -411,27 +496,33 @@ impl Payments {
             Close::Service => Some(service.to_string()),
         };
         if let Some(url) = close {
-            self.closing.update(|c| c.push((session.clone(), url.clone(), Arc::clone(&users))));
+            self.closing
+                .update(|c| c.push((session.clone(), url.clone(), Arc::clone(&users))));
         }
         Ok(wallet)
     }
     fn mcp(&self, url: &str, terms: &Terms) -> Result<McpServer> {
         let url: nanocode_http::Url = url.parse()?;
-        Ok(McpServer::http(url.as_str()).payment_provider(Arc::new(McpPayments {
-            wallet: self.wallet(&url, terms),
-            url,
-        })))
+        Ok(
+            McpServer::http(url.as_str()).payment_provider(Arc::new(McpPayments {
+                wallet: self.wallet(&url, terms),
+                url,
+            })),
+        )
     }
     fn notices(&self) -> impl Stream<Item = String> + use<> {
         let (sender, receiver) = nanocode_sync::mpsc::unbounded_channel();
         self.listeners.update(|l| l.push(sender.clone()));
-        nanocode_sync::stream::unfold(receiver, |mut rx| async move { rx.recv().await.map(|notice| (notice, rx)) })
+        nanocode_sync::stream::unfold(receiver, |mut rx| async move {
+            rx.recv().await.map(|notice| (notice, rx))
+        })
     }
     fn status(&self) -> Option<String> {
         if let Some(error) = self.failure.read(Clone::clone) {
             return Some(format!("mpp.dev directory unavailable: {error}"));
         }
-        self.ledger.read(|l| (!l.services.is_empty()).then(|| format!("spent {}", l.totals())))
+        self.ledger
+            .read(|l| (!l.services.is_empty()).then(|| format!("spent {}", l.totals())))
     }
 }
 impl Ledger {
@@ -455,8 +546,13 @@ impl Ledger {
                     .get(&s.host)
                     .map(|sess| sess.spend().remaining)
                     .filter(|left| *left > 0)
-                    .map_or_else(String::new, |left| format!("{} {} left", mach(left), s.symbol));
-                let live = s.charges.back().is_some_and(|(at, _)| now.duration_since(*at) < Duration::from_secs(2));
+                    .map_or_else(String::new, |left| {
+                        format!("{} {} left", mach(left), s.symbol)
+                    });
+                let live = s
+                    .charges
+                    .back()
+                    .is_some_and(|(at, _)| now.duration_since(*at) < Duration::from_secs(2));
                 vec![
                     format!("{} {host}", if live { '●' } else { ' ' }),
                     if s.model { "model" } else { "tool" }.to_owned(),
@@ -479,13 +575,24 @@ impl Ledger {
             _ => String::new(),
         };
         Some(Panel {
-            title: format!("⚡ {} streamed · {calls} paid calls · {} services{rate}", self.totals(), services.len(),),
+            title: format!(
+                "⚡ {} streamed · {calls} paid calls · {} services{rate}",
+                self.totals(),
+                services.len(),
+            ),
             rows,
             accent: vec![2],
             refresh: buckets.iter().flatten().any(|c| *c != 0),
         })
     }
-    fn record(&mut self, url: &nanocode_http::Url, challenge: &Challenge, amount: u128, funding: Option<&str>, reference: &str) -> Option<String> {
+    fn record(
+        &mut self,
+        url: &nanocode_http::Url,
+        challenge: &Challenge,
+        amount: u128,
+        funding: Option<&str>,
+        reference: &str,
+    ) -> Option<String> {
         let request = challenge.request.decode::<Value>().ok()?;
         let currency = match funding {
             Some(f) => f.to_owned(),
@@ -493,7 +600,10 @@ impl Ledger {
         };
         let sym = symbol(&currency, self.machine);
         let host = url.host_str()?.to_owned();
-        let model = self.models.iter().any(|p| url.as_str().starts_with(p.as_str()));
+        let model = self
+            .models
+            .iter()
+            .any(|p| url.as_str().starts_with(p.as_str()));
         let key = match challenge.description.as_deref() {
             Some(d) if !model && !d.trim().is_empty() => format!("{host} · {d}"),
             _ => host.clone(),
@@ -518,8 +628,15 @@ impl Ledger {
             "session" => ("session", "channel"),
             intent => (intent, "tx"),
         };
-        let token = if dollars(&sym) { format!(" in {sym}") } else { String::new() };
-        Some(format!("paid {}{token} to {key} ({intent}, {label} {reference})", priced(amount, &sym),))
+        let token = if dollars(&sym) {
+            format!(" in {sym}")
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "paid {}{token} to {key} ({intent}, {label} {reference})",
+            priced(amount, &sym),
+        ))
     }
     fn update(&mut self, url: &nanocode_http::Url, change: i128) {
         if let Some(s) = url.host_str().and_then(|h| self.services.get_mut(h)) {
@@ -529,10 +646,17 @@ impl Ledger {
         }
     }
     fn spent_usd(&self) -> Option<nanocode::UsdAmount> {
-        let mut paid = self.services.values().filter(|s| dollars(&s.symbol)).map(|s| s.spent).peekable();
+        let mut paid = self
+            .services
+            .values()
+            .filter(|s| dollars(&s.symbol))
+            .map(|s| s.spent)
+            .peekable();
         paid.peek()?;
         let nano = paid.sum::<u128>().saturating_mul(1_000);
-        Some(nanocode::UsdAmount::from_nano_usd(u64::try_from(nano).unwrap_or(u64::MAX)))
+        Some(nanocode::UsdAmount::from_nano_usd(
+            u64::try_from(nano).unwrap_or(u64::MAX),
+        ))
     }
     fn totals(&self) -> String {
         let mut usd = None::<u128>;
@@ -583,14 +707,22 @@ impl Terms {
     }
     fn tempo(args: &GatewayArgs) -> Result<Self> {
         let machine = Self::mainnet(None, Close::Keep)?.currency;
-        let wanted = args.tempo_currency.as_deref().unwrap_or_default().trim().to_lowercase();
+        let wanted = args
+            .tempo_currency
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
         let currency: Address = match wanted.as_str() {
             "" | "mach" => machine,
             "usdc.e" | "usdc" => USDC,
             "ousd" => OUSD,
             addr if addr.starts_with("0x") => addr.parse()?,
             other => {
-                return Err(format!("--tempo-currency must be mach, ousd, usdc.e or a token address, not {other}").into());
+                return Err(format!(
+                    "--tempo-currency must be mach, ousd, usdc.e or a token address, not {other}"
+                )
+                .into());
             }
         };
         Ok(Self {
@@ -601,7 +733,11 @@ impl Terms {
             },
             deposit: Some(args.tempo_deposit.unwrap_or(2 * MACH)),
             variant: (currency != machine).then_some(wanted),
-            close: if args.tempo_keep_session { Close::Keep } else { Close::Responses },
+            close: if args.tempo_keep_session {
+                Close::Keep
+            } else {
+                Close::Responses
+            },
         })
     }
 }
@@ -670,12 +806,16 @@ impl Wallet {
             .with_session_prepaid_requests(2)
             .with_session_events(self.payments.events.clone());
         if let Some(d) = self.terms.deposit {
-            w = w.with_session_default_deposit(d).with_session_top_up_amount(d);
+            w = w
+                .with_session_default_deposit(d)
+                .with_session_top_up_amount(d);
         }
         if let Some(token) = fee {
             w = w.with_session_fee_token(token);
         }
-        self.payments.sessions(&w, &self.url, &self.terms).map_err(to_str)
+        self.payments
+            .sessions(&w, &self.url, &self.terms)
+            .map_err(to_str)
     }
     fn noted<T>(&self, paid: std::result::Result<T, Fault>) -> std::result::Result<T, Fault> {
         if let Err(Fault::SpendingLimitExceeded { .. }) = &paid {
@@ -712,7 +852,11 @@ impl PaymentProvider for Wallet {
             None => Payer::select_for_currency(challenges, Some(self.terms.currency)),
         }
     }
-    async fn pay_with_context(&self, challenge: &Challenge, context: PaymentContext) -> std::result::Result<Credential, Fault> {
+    async fn pay_with_context(
+        &self,
+        challenge: &Challenge,
+        context: PaymentContext,
+    ) -> std::result::Result<Credential, Fault> {
         let w = self.load().await?;
         self.noted(w.pay_with_context(challenge, context).await)
     }
@@ -725,19 +869,31 @@ impl PaymentProvider for Wallet {
         let w = self.load().await?;
         self.noted(w.pay_with_management(challenge, context, management).await)
     }
-    async fn commit_payment(&self, challenge: &Challenge, credential: &Credential) -> std::result::Result<(), Fault> {
+    async fn commit_payment(
+        &self,
+        challenge: &Challenge,
+        credential: &Credential,
+    ) -> std::result::Result<(), Fault> {
         if let Some(w) = self.ready() {
             w.commit_payment(challenge, credential).await?;
         }
         Ok(())
     }
-    async fn rollback_payment(&self, challenge: &Challenge, credential: &Credential) -> std::result::Result<(), Fault> {
+    async fn rollback_payment(
+        &self,
+        challenge: &Challenge,
+        credential: &Credential,
+    ) -> std::result::Result<(), Fault> {
         if let Some(w) = self.ready() {
             w.rollback_payment(challenge, credential).await?;
         }
         Ok(())
     }
-    async fn invalidate_payment(&self, challenge: &Challenge, credential: &Credential) -> std::result::Result<(), Fault> {
+    async fn invalidate_payment(
+        &self,
+        challenge: &Challenge,
+        credential: &Credential,
+    ) -> std::result::Result<(), Fault> {
         if let Some(w) = self.ready() {
             w.invalidate_payment(challenge, credential).await?;
         }
@@ -751,19 +907,32 @@ impl PaymentProvider for Wallet {
     async fn prepaid_credential(&self, context: PaymentContext) -> Option<(Challenge, Credential)> {
         self.get().await.ok()?.prepaid_credential(context).await
     }
-    fn record_receipt(&self, context: &PaymentContext, challenge: &Challenge, receipt: &Receipt) -> Option<u128> {
+    fn record_receipt(
+        &self,
+        context: &PaymentContext,
+        challenge: &Challenge,
+        receipt: &Receipt,
+    ) -> Option<u128> {
         self.ready()?.record_receipt(context, challenge, receipt)
     }
     fn funding_currency(&self, challenge: &Challenge) -> Option<String> {
         self.ready()?.funding_currency(challenge)
     }
-    fn stream_event(&self, client: &nanocode_http::Client, url: &str, name: &str, data: &str) -> Option<PaymentEventFuture> {
+    fn stream_event(
+        &self,
+        client: &nanocode_http::Client,
+        url: &str,
+        name: &str,
+        data: &str,
+    ) -> Option<PaymentEventFuture> {
         self.ready()?.stream_event(client, url, name, data)
     }
     fn accept_payment_header(&self) -> Option<String> {
         match self.ready() {
             Some(w) => w.accept_payment_header(),
-            None => Some(format!("{METHOD_NAME}/{INTENT_SESSION}, {METHOD_NAME}/{INTENT_CHARGE};q=0.5")),
+            None => Some(format!(
+                "{METHOD_NAME}/{INTENT_SESSION}, {METHOD_NAME}/{INTENT_CHARGE};q=0.5"
+            )),
         }
     }
 }
@@ -794,11 +963,18 @@ impl McpPaymentProvider for McpPayments {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.pay(payment_required, Some(&ToolCall(management))).await })
+        Box::pin(async move {
+            self.pay(payment_required, Some(&ToolCall(management)))
+                .await
+        })
     }
 }
 impl McpPayments {
-    async fn pay(&self, payment_required: &Value, management: Option<&ToolCall<'_>>) -> StrRes<Option<Box<dyn McpPendingPayment>>> {
+    async fn pay(
+        &self,
+        payment_required: &Value,
+        management: Option<&ToolCall<'_>>,
+    ) -> StrRes<Option<Box<dyn McpPendingPayment>>> {
         let Some(challenges) = mcp::extract_challenges_from_data(payment_required) else {
             return Ok(None);
         };
@@ -830,9 +1006,17 @@ impl McpPayments {
 }
 struct ToolCall<'a>(&'a dyn McpPaymentManagement);
 impl ManagementTransport for ToolCall<'_> {
-    fn send<'a>(&'a self, _challenge: &'a Challenge, credential: &'a Credential) -> ManagementFuture<'a> {
+    fn send<'a>(
+        &'a self,
+        _challenge: &'a Challenge,
+        credential: &'a Credential,
+    ) -> ManagementFuture<'a> {
         Box::pin(async move {
-            let receipt = self.0.send(mcp::credential_value(credential)?).await.map_err(Fault::Http)?;
+            let receipt = self
+                .0
+                .send(mcp::credential_value(credential)?)
+                .await
+                .map_err(Fault::Http)?;
             Ok(receipt.and_then(Receipt::from_value))
         })
     }
@@ -869,8 +1053,17 @@ impl McpPendingPayment for McpPending {
             if let (Some(receipt), Some(amount)) = (&self.receipt, amount) {
                 let wallet = self.payment.provider();
                 let funding = wallet.funding_currency(challenge);
-                let reference = receipt.get("reference").and_then(Value::as_str).unwrap_or_default();
-                wallet.payments.record_charge(&self.url, challenge, amount, funding.as_deref(), reference);
+                let reference = receipt
+                    .get("reference")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                wallet.payments.record_charge(
+                    &self.url,
+                    challenge,
+                    amount,
+                    funding.as_deref(),
+                    reference,
+                );
             }
             self.pending.commit().await.map_err(to_str)
         })
@@ -962,15 +1155,24 @@ impl Listing {
         })
     }
 }
-async fn fetch_offers(client: &nanocode_http::Client, url: &str, gateway: bool) -> StrRes<Vec<Offer>> {
-    let body = fetch_bytes(client.get(url)).await.map_err(|e| format!("listing models at {url}: {e}"))?;
-    let listing: Value = serde_json::from_slice(&body).map_err(|e| format!("{url} did not return a model list: {e}"))?;
+async fn fetch_offers(
+    client: &nanocode_http::Client,
+    url: &str,
+    gateway: bool,
+) -> StrRes<Vec<Offer>> {
+    let body = fetch_bytes(client.get(url))
+        .await
+        .map_err(|e| format!("listing models at {url}: {e}"))?;
+    let listing: Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("{url} did not return a model list: {e}"))?;
     let entries = listing[if gateway { "models" } else { "data" }]
         .as_array()
         .ok_or_else(|| format!("{url} returned no model list"))?;
     let mut offers = Vec::new();
     for entry in entries {
-        let id = entry["id"].as_str().ok_or_else(|| format!("{url} listed a model without an id"))?;
+        let id = entry["id"]
+            .as_str()
+            .ok_or_else(|| format!("{url} listed a model without an id"))?;
         if gateway && id.starts_with("boundless/") {
             continue;
         }
@@ -996,7 +1198,11 @@ async fn fetch_offers(client: &nanocode_http::Client, url: &str, gateway: bool) 
             },
             price,
         };
-        if !gateway || offers.iter().all(|known: &Offer| known.model != offer.model) {
+        if !gateway
+            || offers
+                .iter()
+                .all(|known: &Offer| known.model != offer.model)
+        {
             offers.push(offer);
         }
     }
@@ -1038,7 +1244,11 @@ impl Tempo {
             format!("{BOUNDLESS}/responses"),
             identity.clone(),
         );
-        let responses = Mpp::new(wallet.clone(), format!("{gateway_v1}/responses"), identity.clone());
+        let responses = Mpp::new(
+            wallet.clone(),
+            format!("{gateway_v1}/responses"),
+            identity.clone(),
+        );
         let messages = Mpp::new(wallet, format!("{gateway_v1}/messages"), identity);
         let client = payments.client()?;
         let paid = |layer: &Mpp| -> Arc<dyn layer::Sender> {
@@ -1080,8 +1290,12 @@ impl Tempo {
             freehand,
             openai: openai_src(gateway_v1, responses),
             claude: Arc::new(move || {
-                nanocode::claude::ClaudeClient::with_auth_headers(claude_client.clone(), format!("{TEMPO_GATEWAY}/v1/messages"), Default::default())
-                    .with_http_layer(messages.clone())
+                nanocode::claude::ClaudeClient::with_auth_headers(
+                    claude_client.clone(),
+                    format!("{TEMPO_GATEWAY}/v1/messages"),
+                    Default::default(),
+                )
+                .with_http_layer(messages.clone())
             }),
             boundless: openai_src(BOUNDLESS.to_owned(), boundless),
             payments: payments.clone(),
@@ -1105,7 +1319,11 @@ impl Tempo {
         self.freehand[1].clone()
     }
     pub(crate) async fn load(&self) {
-        nanocode_sync::future::join(self.listing.load(&self.payments), self.catalog.load(&self.payments)).await;
+        nanocode_sync::future::join(
+            self.listing.load(&self.payments),
+            self.catalog.load(&self.payments),
+        )
+        .await;
     }
     fn spawn_providers(&self) -> Vec<nanocode::subagents::SpawnProvider> {
         let (groups, note) = self.groups();
@@ -1182,12 +1400,19 @@ impl Tempo {
 fn rows(offers: &[Offer]) -> Vec<(String, Offered)> {
     let routed = |builtin: &ModelSelection| {
         ["vercel/", "openrouter/"].into_iter().find_map(|prefix| {
-            offers
-                .iter()
-                .find(|o| o.model.as_str().starts_with(prefix) && alias(&o.upstream).as_ref() == Some(builtin))
+            offers.iter().find(|o| {
+                o.model.as_str().starts_with(prefix) && alias(&o.upstream).as_ref() == Some(builtin)
+            })
         })
     };
-    let mut rows: Vec<(&str, Option<ModelSelection>, &str, ModelSelection, Option<String>, bool)> = Vec::new();
+    let mut rows: Vec<(
+        &str,
+        Option<ModelSelection>,
+        &str,
+        ModelSelection,
+        Option<String>,
+        bool,
+    )> = Vec::new();
     for o in offers {
         let builtin = alias(&o.upstream);
         let route = builtin
@@ -1238,10 +1463,18 @@ fn alias(id: &str) -> Option<ModelSelection> {
     Model::known(name)
         .filter(|m| Model::ALL.contains(m))
         .map(ModelSelection::Codex)
-        .or_else(|| name.replace('.', "-").parse::<ClaudeModel>().ok().map(ModelSelection::Claude))
+        .or_else(|| {
+            name.replace('.', "-")
+                .parse::<ClaudeModel>()
+                .ok()
+                .map(ModelSelection::Claude)
+        })
 }
 pub(crate) fn apart(start: Start) {
-    if let Err(error) = std::thread::Builder::new().name("nanocode-paying-proxy".to_owned()).spawn(start) {
+    if let Err(error) = std::thread::Builder::new()
+        .name("nanocode-paying-proxy".to_owned())
+        .spawn(start)
+    {
         warn_proxy(error);
     }
 }
@@ -1280,14 +1513,19 @@ async fn close_session(client: &nanocode_http::Client, session: &SessionProvider
     for _ in 0..12 {
         match session.close(client, url).await {
             Ok(Some(receipt)) => {
-                return eprintln!("nanocode: closed the {host} session cooperatively (receipt {})", receipt.reference);
+                return eprintln!(
+                    "nanocode: closed the {host} session cooperatively (receipt {})",
+                    receipt.reference
+                );
             }
             Ok(None) => return,
             Err(e) if e.to_string().contains(" 409 ") => {
                 nanocode_platform::sleep(Duration::from_secs(5)).await;
             }
             Err(e) => {
-                return eprintln!("nanocode: closing the {host} session: {e}; it stays open for the next run");
+                return eprintln!(
+                    "nanocode: closing the {host} session: {e}; it stays open for the next run"
+                );
             }
         }
     }
@@ -1325,18 +1563,27 @@ fn gas_token(token: &str) -> Result<Address> {
         "usdt0" => USDT0,
         addr if addr.starts_with("0x") => addr.parse()?,
         other => {
-            return Err(format!("--tempo-fee-token must be usdc.e, usdt0 or a token address, not {other}").into());
+            return Err(format!(
+                "--tempo-fee-token must be usdc.e, usdt0 or a token address, not {other}"
+            )
+            .into());
         }
     };
     if machine_token(CHAIN_ID) == Some(address) || OUSD == address {
-        return Err(format!("--tempo-fee-token {token} cannot pay gas; MACH and OUSD do not").into());
+        return Err(
+            format!("--tempo-fee-token {token} cannot pay gas; MACH and OUSD do not").into(),
+        );
     }
     Ok(address)
 }
 fn session_slot(origin: &str, named: Option<&str>) -> Result<(String, File)> {
     let dir = default_channel_database_path()?.with_file_name("mpp-sessions");
     std::fs::create_dir_all(&dir)?;
-    let safe = |t: &str| -> String { t.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect() };
+    let safe = |t: &str| -> String {
+        t.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect()
+    };
     let key = safe(origin);
     let open = |name: String| {
         std::fs::OpenOptions::new()
@@ -1356,9 +1603,16 @@ fn session_slot(origin: &str, named: Option<&str>) -> Result<(String, File)> {
             return Ok((slot.to_string(), file));
         }
     }
-    Err("every one of the 64 session slots of this endpoint is held exclusively by another process".into())
+    Err(
+        "every one of the 64 session slots of this endpoint is held exclusively by another process"
+            .into(),
+    )
 }
-pub(crate) fn apply(clients: ModelClients, args: &GatewayArgs, exec: bool) -> Result<(ModelClients, Option<Closing>)> {
+pub(crate) fn apply(
+    clients: ModelClients,
+    args: &GatewayArgs,
+    exec: bool,
+) -> Result<(ModelClients, Option<Closing>)> {
     use std::io::IsTerminal;
     let models = !clients.supplies_openai();
     if clients.reports_spend() || !models && args.no_tempo_tools {
@@ -1376,10 +1630,15 @@ pub(crate) fn apply(clients: ModelClients, args: &GatewayArgs, exec: bool) -> Re
         Vec::new()
     };
     let payments = Payments::new(machine, served, args.tempo_session.clone());
-    let has_email = args.identity_email.as_deref().is_some_and(|e| !e.trim().is_empty());
+    let has_email = args
+        .identity_email
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty());
     let asker = match exec {
         false => Asker::Pass,
-        true if has_email && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => Asker::Stdin,
+        true if has_email && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
+            Asker::Stdin
+        }
         true => Asker::Nobody,
     };
     let identity = Arc::new(Identity::new(
@@ -1398,8 +1657,14 @@ pub(crate) fn apply(clients: ModelClients, args: &GatewayArgs, exec: bool) -> Re
     if !args.no_tempo_tools {
         let tool_deposit = args.tempo_tool_deposit.unwrap_or(MACH / 10);
         clients = clients
-            .mcp_server("mercator", payments.mcp(MERCATOR, &Terms::mainnet(None, Close::Keep)?)?)
-            .mcp_server("gateway", payments.mcp(GATEWAY, &Terms::mainnet(Some(tool_deposit), Close::Keep)?)?);
+            .mcp_server(
+                "mercator",
+                payments.mcp(MERCATOR, &Terms::mainnet(None, Close::Keep)?)?,
+            )
+            .mcp_server(
+                "gateway",
+                payments.mcp(GATEWAY, &Terms::mainnet(Some(tool_deposit), Close::Keep)?)?,
+            );
         let own_proxy = [
             "HTTP_PROXY",
             "HTTPS_PROXY",
@@ -1417,11 +1682,24 @@ pub(crate) fn apply(clients: ModelClients, args: &GatewayArgs, exec: bool) -> Re
         if !own_proxy {
             let mut origins = vec!["*.mpp.tempo.xyz".to_owned()];
             for url in [GATEWAY, MERCATOR] {
-                origins.push(nanocode_http::Url::parse(url)?.origin().ascii_serialization());
+                origins.push(
+                    nanocode_http::Url::parse(url)?
+                        .origin()
+                        .ascii_serialization(),
+                );
             }
-            let terms = Terms::mainnet(Some(tool_deposit), if args.tempo_keep_session { Close::Keep } else { Close::Service })?;
+            let terms = Terms::mainnet(
+                Some(tool_deposit),
+                if args.tempo_keep_session {
+                    Close::Keep
+                } else {
+                    Close::Service
+                },
+            )?;
             let p = payments.clone();
-            match ForwardProxy::bind(move |url| Ok::<_, std::convert::Infallible>(p.wallet(url, &terms))) {
+            match ForwardProxy::bind(move |url| {
+                Ok::<_, std::convert::Infallible>(p.wallet(url, &terms))
+            }) {
                 Ok(proxy) => {
                     let proxy = proxy
                         .bypass(Vec::<String>::new())
@@ -1447,13 +1725,17 @@ pub(crate) fn apply(clients: ModelClients, args: &GatewayArgs, exec: bool) -> Re
         }
     }
     let (notices, status, panel) = (payments.clone(), payments.clone(), payments.clone());
-    let mut clients = clients.notices(move || notices.notices()).status(move || status.status());
+    let mut clients = clients
+        .notices(move || notices.notices())
+        .status(move || status.status());
     if !matches!(asker, Asker::Nobody) {
         clients = clients.answer(move |text| identity.answer(text));
     }
-    let clients = clients.panel("/spend", "show or hide what models and tools have spent", move || {
-        panel.ledger.read(Ledger::panel)
-    });
+    let clients = clients.panel(
+        "/spend",
+        "show or hide what models and tools have spent",
+        move || panel.ledger.read(Ledger::panel),
+    );
     Ok((
         clients,
         Some(Closing {

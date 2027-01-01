@@ -24,7 +24,8 @@ impl KeepaliveState {
         u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
     pub fn mark_seen(&self) {
-        self.last_seen_us.store(self.elapsed_us(), Ordering::Relaxed);
+        self.last_seen_us
+            .store(self.elapsed_us(), Ordering::Relaxed);
     }
     pub fn mark_probe_sent(&self, at_us: u64) {
         if self.probe_sent_us.load(Ordering::Relaxed) <= self.last_seen_us.load(Ordering::Relaxed) {
@@ -97,7 +98,9 @@ impl<T, E> RequestMux<T, E> {
         }
     }
     pub fn remove(&self, id: u64) -> Option<oneshot::Sender<Result<T, E>>> {
-        self.pending.update(|p| p.remove(&id)).and_then(Arc::into_inner)
+        self.pending
+            .update(|p| p.remove(&id))
+            .and_then(Arc::into_inner)
     }
     pub fn fail_all(&self, make_err: impl Fn() -> E) {
         let old = self.pending.set(Map::new());
@@ -124,13 +127,19 @@ impl<T, E> Default for RequestMux<T, E> {
 pub fn bounded_encode_json<T: Serialize>(value: &T, max_bytes: usize) -> Result<String, String> {
     let encoded = serde_json::to_string(value).map_err(|e| e.to_string())?;
     if encoded.len() > max_bytes {
-        return Err(format!("encoded JSON exceeds limit: {} > {max_bytes}", encoded.len()));
+        return Err(format!(
+            "encoded JSON exceeds limit: {} > {max_bytes}",
+            encoded.len()
+        ));
     }
     Ok(encoded)
 }
 pub fn bounded_decode_json<T: DeserializeOwned>(raw: &str, max_bytes: usize) -> Result<T, String> {
     if raw.len() > max_bytes {
-        return Err(format!("input JSON exceeds limit: {} > {max_bytes}", raw.len()));
+        return Err(format!(
+            "input JSON exceeds limit: {} > {max_bytes}",
+            raw.len()
+        ));
     }
     serde_json::from_str(raw).map_err(|e| e.to_string())
 }

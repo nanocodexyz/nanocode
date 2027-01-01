@@ -1,7 +1,8 @@
 use crate::composer::{
     Composer, ComposerAction,
     ComposerAction::{Edited, Ignored, Moved},
-    line_bounds, line_end_at, line_start_at, next_grapheme, next_paragraph, prev_grapheme, prev_paragraph,
+    line_bounds, line_end_at, line_start_at, next_grapheme, next_paragraph, prev_grapheme,
+    prev_paragraph,
 };
 use crate::input::{KeyCode, KeyCode::*, KeyEvent, KeyModifiers as M};
 use crate::terminal::CursorStyle;
@@ -314,7 +315,10 @@ fn step(c: &mut Composer, mode: Mode, key: KeyEvent, ctrl: bool, esc: bool) -> C
             Moved
         }
         (_, Char(ch @ ('f' | 'F' | 't' | 'T'))) => {
-            c.vim.pending = Some(Pending::Find(matches!(ch, 'f' | 't'), matches!(ch, 't' | 'T')));
+            c.vim.pending = Some(Pending::Find(
+                matches!(ch, 'f' | 't'),
+                matches!(ch, 't' | 'T'),
+            ));
             Moved
         }
         (_, Char(ch @ (';' | ','))) => {
@@ -327,7 +331,9 @@ fn step(c: &mut Composer, mode: Mode, key: KeyEvent, ctrl: bool, esc: bool) -> C
                 Ignored
             }
         }
-        (_, code) if simple_motion(code).is_some() => finish_motion(c, mode, simple_motion(code).unwrap()),
+        (_, code) if simple_motion(code).is_some() => {
+            finish_motion(c, mode, simple_motion(code).unwrap())
+        }
         (Normal, code) => {
             let n = c.vim.count.take().unwrap_or(1);
             match code {
@@ -444,7 +450,9 @@ fn motion_op(c: &mut Composer, op: Operator, m: Motion, count: Option<u32>) -> C
     let span = if matches!(m, Vert(_) | DocLine(_) | Para(_)) {
         (line_start_at(&c.text, lo), line_end_at(&c.text, hi), true)
     } else {
-        if matches!(m, LineEnd | Word(2, _) | MatchBracket | Find(true, _, _)) && c.text.as_bytes().get(hi).is_some_and(|&b| b != b'\n') {
+        if matches!(m, LineEnd | Word(2, _) | MatchBracket | Find(true, _, _))
+            && c.text.as_bytes().get(hi).is_some_and(|&b| b != b'\n')
+        {
             hi = next_grapheme(&c.text, hi);
         }
         (lo, hi, false)
@@ -502,17 +510,26 @@ fn run_repeat(c: &mut Composer, action: Repeat) -> ComposerAction {
         Repeat::DeleteChar(fwd, n) => {
             let (other, _) = step_graphemes(&c.text, c.cursor, fwd, n as usize);
             let (s, e) = (c.cursor.min(other), c.cursor.max(other));
-            return if s == e { Ignored } else { apply_op(c, Operator::Delete, (s, e, false)) };
+            return if s == e {
+                Ignored
+            } else {
+                apply_op(c, Operator::Delete, (s, e, false))
+            };
         }
         Repeat::DeleteLines(n) => {
             return apply_op(c, Operator::Delete, line_span(&c.text, c.cursor, n));
         }
         Repeat::DeleteMotion(m, n) => return motion_op(c, Operator::Delete, m, Some(n)),
         Repeat::DeleteTextObject(around, obj) => {
-            return text_object_range(&c.text, c.cursor, around, obj).map_or(Ignored, |(s, e)| apply_op(c, Operator::Delete, (s, e, false)));
+            return text_object_range(&c.text, c.cursor, around, obj).map_or(Ignored, |(s, e)| {
+                apply_op(c, Operator::Delete, (s, e, false))
+            });
         }
         Repeat::ReplaceChar(ch, n) => {
-            let (s, (e, m)) = (c.cursor, step_graphemes(&c.text, c.cursor, true, n as usize));
+            let (s, (e, m)) = (
+                c.cursor,
+                step_graphemes(&c.text, c.cursor, true, n as usize),
+            );
             if m < n as usize || s == e {
                 return Ignored;
             }
@@ -520,7 +537,10 @@ fn run_repeat(c: &mut Composer, action: Repeat) -> ComposerAction {
             c.set_cursor(prev_grapheme(&c.text, c.cursor));
         }
         Repeat::ToggleCase(n) => {
-            let (s, (e, _)) = (c.cursor, step_graphemes(&c.text, c.cursor, true, n as usize));
+            let (s, (e, _)) = (
+                c.cursor,
+                step_graphemes(&c.text, c.cursor, true, n as usize),
+            );
             if s == e {
                 return Ignored;
             }
@@ -542,7 +562,9 @@ fn run_repeat(c: &mut Composer, action: Repeat) -> ComposerAction {
                     break;
                 }
                 let next = first_non_blank(&c.text, e + 1);
-                let sp = e > ls && !c.text[..e].ends_with(' ') && c.text.as_bytes().get(next).is_some_and(|&b| b != b'\n');
+                let sp = e > ls
+                    && !c.text[..e].ends_with(' ')
+                    && c.text.as_bytes().get(next).is_some_and(|&b| b != b'\n');
                 c.replace(e, next, if sp { " " } else { "" }, false);
                 c.set_cursor(e);
                 any = true;
@@ -566,7 +588,11 @@ fn run_repeat(c: &mut Composer, action: Repeat) -> ComposerAction {
                 c.replace(pos, pos, &ins, false);
                 c.set_cursor(first_non_blank(&c.text, line));
             } else {
-                let at = if after { step_graphemes(&c.text, c.cursor, true, 1).0 } else { c.cursor };
+                let at = if after {
+                    step_graphemes(&c.text, c.cursor, true, 1).0
+                } else {
+                    c.cursor
+                };
                 c.replace(at, at, &text, false);
                 if c.cursor > at {
                     c.set_cursor(prev_grapheme(&c.text, c.cursor));
@@ -579,7 +605,11 @@ fn run_repeat(c: &mut Composer, action: Repeat) -> ComposerAction {
 }
 fn step_graphemes(text: &str, mut pos: usize, fwd: bool, count: usize) -> (usize, usize) {
     let (ls, le) = line_bounds(text, pos);
-    let (lim, step): (usize, fn(&str, usize) -> usize) = if fwd { (le, next_grapheme) } else { (ls, prev_grapheme) };
+    let (lim, step): (usize, fn(&str, usize) -> usize) = if fwd {
+        (le, next_grapheme)
+    } else {
+        (ls, prev_grapheme)
+    };
     let mut n = 0;
     while n < count && pos != lim {
         pos = step(text, pos);
@@ -612,13 +642,23 @@ fn resolve_motion(c: &mut Composer, m: Motion, count: Option<u32>, change: bool)
                 None => line_start_at(text, text.len()),
             },
         )),
-        Para(up) => Some((0..n).fold(cur, |p, _| if up { prev_paragraph(text, p) } else { next_paragraph(text, p) })),
+        Para(up) => Some((0..n).fold(cur, |p, _| {
+            if up {
+                prev_paragraph(text, p)
+            } else {
+                next_paragraph(text, p)
+            }
+        })),
         MatchBracket => match_bracket(text, cur),
         Find(fwd, till, ch) => {
             let (ls, le) = line_bounds(text, cur);
             let nth = n.checked_sub(1)?;
             let pos = if fwd {
-                let s = if cur < le { next_grapheme(text, cur) } else { le };
+                let s = if cur < le {
+                    next_grapheme(text, cur)
+                } else {
+                    le
+                };
                 s + text[s..le].match_indices(ch).nth(nth)?.0
             } else {
                 ls + text[ls..cur].rmatch_indices(ch).nth(nth)?.0
@@ -644,7 +684,9 @@ fn move_logical_lines(c: &mut Composer, up: bool, count: usize) -> Option<usize>
     if target == cur {
         return None;
     }
-    let col = c.preferred_column.unwrap_or_else(|| unicode::width(&text[cur..c.cursor]));
+    let col = c
+        .preferred_column
+        .unwrap_or_else(|| unicode::width(&text[cur..c.cursor]));
     let (mut w, mut off) = (0, 0);
     for (i, g) in unicode::grapheme_indices(&text[target..line_end_at(text, target)]) {
         off = i;
@@ -706,13 +748,20 @@ fn word_move(text: &str, mut pos: usize, count: usize, kind: u8, big: bool, chan
                     return prev_grapheme(text, text.len());
                 };
                 let end = skip_cls(text, pos, true, big, classify(ch, big));
-                pos = text[..end].chars().next_back().map_or(pos, |c| end - c.len_utf8());
+                pos = text[..end]
+                    .chars()
+                    .next_back()
+                    .map_or(pos, |c| end - c.len_utf8());
             }
         }
     }
     pos
 }
-fn scan_match(mut iter: impl Iterator<Item = (usize, char)>, inc: char, dec: char) -> Option<usize> {
+fn scan_match(
+    mut iter: impl Iterator<Item = (usize, char)>,
+    inc: char,
+    dec: char,
+) -> Option<usize> {
     let mut depth = 0_usize;
     iter.find_map(|(off, ch)| match ch {
         c if c == inc => {
@@ -748,7 +797,10 @@ fn text_object_range(text: &str, cur: usize, around: bool, obj: char) -> Option<
         'w' | 'W' => {
             let big = obj == 'W';
             let cls = classify(text.get(cur..)?.chars().next()?, big);
-            let (mut s, mut e) = (skip_cls(text, cur, false, big, cls), skip_cls(text, cur, true, big, cls));
+            let (mut s, mut e) = (
+                skip_cls(text, cur, false, big, cls),
+                skip_cls(text, cur, true, big, cls),
+            );
             if around && cls != 0 {
                 let ws = |c: char| c != '\n' && c.is_whitespace();
                 let after = text.len() - text[e..].trim_start_matches(ws).len();
@@ -782,12 +834,18 @@ fn text_object_range(text: &str, cur: usize, around: bool, obj: char) -> Option<
                 .char_indices()
                 .rev()
                 .filter(|&(o, ch)| !(ch == close && o == cur));
-            let s = scan_match(std::iter::once((usize::MAX, close)).chain(back), close, open)?;
+            let s = scan_match(
+                std::iter::once((usize::MAX, close)).chain(back),
+                close,
+                open,
+            )?;
             let e = s + scan_match(text[s..].char_indices(), open, close)?;
             Some((s + 1 - pad, e + pad))
         }
     }
 }
 fn first_non_blank(text: &str, ls: usize) -> usize {
-    text[ls..line_end_at(text, ls)].find(|c| !matches!(c, ' ' | '\t')).map_or(ls, |o| ls + o)
+    text[ls..line_end_at(text, ls)]
+        .find(|c| !matches!(c, ' ' | '\t'))
+        .map_or(ls, |o| ls + o)
 }

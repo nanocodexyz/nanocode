@@ -1,5 +1,8 @@
 use nanocode_sync::{Atom, Map, OnceCell, Signal, Slot, mpsc, oneshot, watch};
-pub use nanocode_tool_runtime::attachment::{AttachmentError, Runner, RunnerEvent, RunnerPool, RunnerProtocol, RunnerServerConfig, RunnerStatus};
+pub use nanocode_tool_runtime::attachment::{
+    AttachmentError, Runner, RunnerEvent, RunnerPool, RunnerProtocol, RunnerServerConfig,
+    RunnerStatus,
+};
 use std::sync::Arc;
 type Startup = watch::Receiver<Option<Result<(), AttachmentError>>>;
 pub(crate) struct RunnerAgents {
@@ -49,12 +52,20 @@ fn host_configured(hosts: &Map<String, bool>, session_id: &str, parent: Option<&
         .unwrap_or(false)
 }
 impl RunnerAgents {
-    pub(crate) fn new(pool: RunnerPool, runners: Vec<Runner>, servers: Vec<RunnerServerConfig>) -> Arc<Self> {
+    pub(crate) fn new(
+        pool: RunnerPool,
+        runners: Vec<Runner>,
+        servers: Vec<RunnerServerConfig>,
+    ) -> Arc<Self> {
         let events = pool.subscribe();
         Arc::new(Self {
             pool,
             initialized: OnceCell::new(),
-            pending: Slot::new(Some(Pending { events, runners, servers })),
+            pending: Slot::new(Some(Pending {
+                events,
+                runners,
+                servers,
+            })),
             startup: Atom::default(),
             activated: Signal::new(),
             code_mode_hosts: Atom::default(),
@@ -107,7 +118,8 @@ impl RunnerAgents {
         self.activated.fire();
     }
     pub(crate) async fn initialize(self: &Arc<Self>) -> Result<(), AttachmentError> {
-        nanocode_platform::Handle::try_current().map_err(|e| AttachmentError::Transport(e.to_string().into()))?;
+        nanocode_platform::Handle::try_current()
+            .map_err(|e| AttachmentError::Transport(e.to_string().into()))?;
         self.activate();
         self.activated.wait().await;
         self.initialized
@@ -119,7 +131,9 @@ impl RunnerAgents {
                             break outcome;
                         }
                         if receipt.changed().await.is_err() {
-                            break Err(AttachmentError::Transport("runner startup stopped before completion".into()));
+                            break Err(AttachmentError::Transport(
+                                "runner startup stopped before completion".into(),
+                            ));
                         }
                     };
                     if result.is_ok() {
@@ -133,14 +147,24 @@ impl RunnerAgents {
     }
     fn summary(&self) -> Option<String> {
         let runners = self.pool.list();
-        let ready = |p| runners.iter().filter(move |r| r.status == RunnerStatus::Ready && r.protocol == p);
+        let ready = |p| {
+            runners
+                .iter()
+                .filter(move |r| r.status == RunnerStatus::Ready && r.protocol == p)
+        };
         let mounts: Vec<_> = ready(RunnerProtocol::Tools)
             .map(|r| format!("/{} (mode: {:?}, tools: {})", r.name, r.mode, r.tool_count))
             .collect();
         let executors: Vec<_> = ready(RunnerProtocol::CodeMode)
             .map(|r| {
-                let dir = r.workspace.as_ref().map_or_else(|| "unadvertised".into(), |p| p.display().to_string());
-                format!("{} (mode: {:?}, directory: {dir}, tools: {})", r.name, r.mode, r.tool_count)
+                let dir = r
+                    .workspace
+                    .as_ref()
+                    .map_or_else(|| "unadvertised".into(), |p| p.display().to_string());
+                format!(
+                    "{} (mode: {:?}, directory: {dir}, tools: {})",
+                    r.name, r.mode, r.tool_count
+                )
             })
             .collect();
         if mounts.is_empty() && executors.is_empty() {
@@ -172,7 +196,11 @@ impl RunnerAgents {
                         RunnerProtocol::Tools => format!("/{}", info.name),
                         RunnerProtocol::CodeMode => format!("hand {}", info.name),
                     };
-                    format!("Runner {target} status: {:?}. {}", info.status, self.status_summary())
+                    format!(
+                        "Runner {target} status: {:?}. {}",
+                        info.status,
+                        self.status_summary()
+                    )
                 }
                 RunnerStatus::Connecting => return,
             },
@@ -194,7 +222,8 @@ impl RunnerAgents {
                 });
         }
         if stale {
-            self.agents.update(|agents| agents.retain(|_, l| l.listens()));
+            self.agents
+                .update(|agents| agents.retain(|_, l| l.listens()));
         }
     }
     fn notices(&self, session_id: &str) -> Option<mpsc::UnboundedSender<Notice>> {
@@ -204,7 +233,10 @@ impl RunnerAgents {
         let (notices, mut receiver) = mpsc::unbounded_channel::<Notice>();
         let (installed, worker) = self.agents.try_update(|agents| {
             let l = agents.get_mut(session_id)?;
-            Some((l.notices.get_or_insert_with(|| notices.clone()).clone(), l.agent.clone()))
+            Some((
+                l.notices.get_or_insert_with(|| notices.clone()).clone(),
+                l.agent.clone(),
+            ))
         })?;
         if !installed.same_channel(&notices) {
             return Some(installed);
@@ -238,9 +270,16 @@ impl RunnerAgents {
         remove_key(&self.folded, session_id);
         remove_key(&self.code_mode_hosts, session_id);
     }
-    pub(crate) fn initial_notice(self: &Arc<Self>, session_id: &str, parent_session_id: Option<&str>) -> Option<String> {
+    pub(crate) fn initial_notice(
+        self: &Arc<Self>,
+        session_id: &str,
+        parent_session_id: Option<&str>,
+    ) -> Option<String> {
         self.activate();
-        if self.code_mode_hosts.read(|h| host_configured(h, session_id, parent_session_id)) {
+        if self
+            .code_mode_hosts
+            .read(|h| host_configured(h, session_id, parent_session_id))
+        {
             None
         } else {
             self.summary()
@@ -256,20 +295,26 @@ impl RunnerAgents {
         });
     }
     pub(crate) fn code_mode_host(&self, session_id: &str, configured: bool) {
-        if self
-            .code_mode_hosts
-            .read(|h| h.get(session_id).map_or(!configured && h.is_empty(), |k| *k == configured))
-        {
+        if self.code_mode_hosts.read(|h| {
+            h.get(session_id)
+                .map_or(!configured && h.is_empty(), |k| *k == configured)
+        }) {
             return;
         }
         self.code_mode_hosts.update(|h| {
             h.insert(session_id.to_owned(), configured);
         });
     }
-    pub(crate) async fn register(self: &Arc<Self>, agent: &crate::Agent, await_initial: bool) -> nanocode_agent_core::Result<()> {
+    pub(crate) async fn register(
+        self: &Arc<Self>,
+        agent: &crate::Agent,
+        await_initial: bool,
+    ) -> nanocode_agent_core::Result<()> {
         let sid = agent.session_id();
         let parent = agent.session().lineage.parent_session_id.clone();
-        if self.code_mode_hosts.read(|h| host_configured(h, sid, parent.as_deref()))
+        if self
+            .code_mode_hosts
+            .read(|h| host_configured(h, sid, parent.as_deref()))
             && self
                 .code_mode_hosts
                 .try_update(|h| {
@@ -286,7 +331,8 @@ impl RunnerAgents {
             return Ok(());
         }
         let weak = agent.downgrade();
-        let listens = |agents: &Map<String, Listener>| agents.get(sid).is_some_and(Listener::listens);
+        let listens =
+            |agents: &Map<String, Listener>| agents.get(sid).is_some_and(Listener::listens);
         if self.agents.read(listens) {
             return Ok(());
         }
@@ -315,7 +361,10 @@ impl RunnerAgents {
         let folded = self
             .folded
             .read(|f| f.contains_key(sid))
-            .then(|| self.folded.update(|f| f.remove(sid).filter(|(a, _)| a.is_live()).map(|(_, t)| t)))
+            .then(|| {
+                self.folded
+                    .update(|f| f.remove(sid).filter(|(a, _)| a.is_live()).map(|(_, t)| t))
+            })
             .flatten();
         let folded_initial = folded.is_some();
         let text = match (folded, self.summary()) {
@@ -335,7 +384,9 @@ impl RunnerAgents {
             })
             .map_err(|_| crate::NanocodeError::AgentStopped)?;
         if awaited {
-            result.await.map_err(|_| crate::NanocodeError::AgentStopped)?
+            result
+                .await
+                .map_err(|_| crate::NanocodeError::AgentStopped)?
         } else {
             Ok(())
         }

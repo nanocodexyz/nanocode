@@ -2,8 +2,8 @@ use super::{HandDescription, HandPermission};
 use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     embedded::{
-        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate, EmbeddedToolMode, HandCalls, HostCall, HostFuture,
-        JobNotices, NestedToolCall,
+        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
+        EmbeddedToolMode, HandCalls, HostCall, HostFuture, JobNotices, NestedToolCall,
     },
 };
 use nanocode_sync::Atom;
@@ -109,7 +109,13 @@ pub trait HandAuthorizer: Send + Sync + 'static {
     ) -> HostFuture<'a, HandRequestDecision> {
         Box::pin(async { HandRequestDecision::Allow })
     }
-    fn authorize_call<'a>(&'a self, _session_id: &'a str, _hand: &'a str, _name: &'a str, _input: &'a Value) -> HostFuture<'a, HandCallDecision> {
+    fn authorize_call<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _hand: &'a str,
+        _name: &'a str,
+        _input: &'a Value,
+    ) -> HostFuture<'a, HandCallDecision> {
         Box::pin(async { HandCallDecision::Allow })
     }
 }
@@ -127,10 +133,9 @@ struct Entered {
 impl Entered {
     fn entered(&self, state: &State) -> bool {
         state.idle()
-            || state
-                .sessions
-                .get(&*self.session_id)
-                .is_some_and(|s| s.root == self.root && (self.backend.is_none() || s.backend == self.backend))
+            || state.sessions.get(&*self.session_id).is_some_and(|s| {
+                s.root == self.root && (self.backend.is_none() || s.backend == self.backend)
+            })
     }
     fn enter(&self, state: &mut State) {
         let session = state.sessions.entry(self.session_id.clone()).or_default();
@@ -167,7 +172,9 @@ impl SessionSelection {
     const fn executor(&self) -> Option<&Arc<str>> {
         match self {
             Self::Explicit(ExecutorSelection::Local) => None,
-            Self::Explicit(ExecutorSelection::Executor(n)) | Self::PromptHand(n) | Self::OnlyHand(n) => Some(n),
+            Self::Explicit(ExecutorSelection::Executor(n))
+            | Self::PromptHand(n)
+            | Self::OnlyHand(n) => Some(n),
         }
     }
 }
@@ -180,7 +187,11 @@ struct Session {
 }
 impl State {
     fn idle(&self) -> bool {
-        self.executors.is_empty() && self.selections.is_empty() && self.default.is_none() && self.fallback.is_none() && !self.awaiting
+        self.executors.is_empty()
+            && self.selections.is_empty()
+            && self.default.is_none()
+            && self.fallback.is_none()
+            && !self.awaiting
     }
     fn root(&self, session_id: &str) -> Option<&str> {
         self.sessions.get(session_id)?.root.as_deref()
@@ -188,32 +199,55 @@ impl State {
     fn backend(&self, session_id: &str) -> Option<Box<str>> {
         self.sessions.get(session_id)?.backend.clone()
     }
-    fn session_selection(&self, session_id: Option<&str>, root: Option<&str>) -> Option<(&SessionSelection, ExecutorReason)> {
+    fn session_selection(
+        &self,
+        session_id: Option<&str>,
+        root: Option<&str>,
+    ) -> Option<(&SessionSelection, ExecutorReason)> {
         if let Some(sel) = session_id.and_then(|id| self.selections.get(id)) {
             return Some((sel, sel.reason()));
         }
         Some((self.selections.get(root?)?, ExecutorReason::Inherited))
     }
-    fn resolve_selection(&self, selection: Option<(&SessionSelection, ExecutorReason)>) -> (ExecutorSelection, ExecutorReason) {
+    fn resolve_selection(
+        &self,
+        selection: Option<(&SessionSelection, ExecutorReason)>,
+    ) -> (ExecutorSelection, ExecutorReason) {
         if let Some((sel, reason)) = selection {
-            let resolved = sel
-                .executor()
-                .map_or(ExecutorSelection::Local, |n| ExecutorSelection::Executor(Arc::clone(n)));
+            let resolved = sel.executor().map_or(ExecutorSelection::Local, |n| {
+                ExecutorSelection::Executor(Arc::clone(n))
+            });
             return (resolved, reason);
         }
-        if let Some(name) = self.default.as_ref().filter(|n| self.executors.get(*n).is_none_or(|h| h.runs_cells())) {
-            return (ExecutorSelection::Executor(Arc::clone(name)), ExecutorReason::Default);
+        if let Some(name) = self
+            .default
+            .as_ref()
+            .filter(|n| self.executors.get(*n).is_none_or(|h| h.runs_cells()))
+        {
+            return (
+                ExecutorSelection::Executor(Arc::clone(name)),
+                ExecutorReason::Default,
+            );
         }
         if let Some(name) = &self.fallback {
-            return (ExecutorSelection::Executor(Arc::clone(name)), ExecutorReason::Fallback);
+            return (
+                ExecutorSelection::Executor(Arc::clone(name)),
+                ExecutorReason::Fallback,
+            );
         }
         (ExecutorSelection::Local, ExecutorReason::Local)
     }
     fn resolve(&self, session_id: &str) -> ExecutorSelection {
-        self.resolve_selection(self.session_selection(Some(session_id), self.root(session_id))).0
+        self.resolve_selection(self.session_selection(Some(session_id), self.root(session_id)))
+            .0
     }
     fn awaits_replacement(&self, has_session_selection: bool) -> bool {
-        self.awaiting && !has_session_selection && self.default.as_ref().is_none_or(|name| !self.executors.contains_key(name))
+        self.awaiting
+            && !has_session_selection
+            && self
+                .default
+                .as_ref()
+                .is_none_or(|name| !self.executors.contains_key(name))
     }
     fn placement(&self, session_id: &str) -> Placement {
         match self.resolve(session_id) {
@@ -228,7 +262,12 @@ impl State {
         if self.executors.is_empty() {
             return "no hands are attached".into();
         }
-        let names = self.executors.keys().map(|n| &**n).collect::<Vec<_>>().join(", ");
+        let names = self
+            .executors
+            .keys()
+            .map(|n| &**n)
+            .collect::<Vec<_>>()
+            .join(", ");
         format!("attached hands: {names}")
     }
     fn forget_executor(&mut self, name: &str) {
@@ -254,7 +293,11 @@ impl<'o> Delivered<'o> {
         }
     }
     fn returned(call: &NestedToolCall) -> String {
-        let outcome = match call.structured_result.get("exit_code").and_then(Value::as_i64) {
+        let outcome = match call
+            .structured_result
+            .get("exit_code")
+            .and_then(Value::as_i64)
+        {
             Some(code) => format!("exit code {code}"),
             None if call.success => "returned".to_owned(),
             None => "failed".to_owned(),
@@ -284,13 +327,21 @@ impl<'o> Delivered<'o> {
             text.push_str(self.printed.trim_end());
         }
         if !self.returned.is_empty() {
-            text.push_str(&format!("\n{} nested call(s) returned before this:", self.returned.len()));
+            text.push_str(&format!(
+                "\n{} nested call(s) returned before this:",
+                self.returned.len()
+            ));
             for returned in &self.returned {
                 text.push_str(returned);
             }
         }
         if !self.running.is_empty() {
-            let names = self.running.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
+            let names = self
+                .running
+                .iter()
+                .map(|(_, n)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             text.push_str(&format!(
                 "\nStill running, with an unknown outcome: {names}. Check what each did before calling it again."
             ));
@@ -302,7 +353,8 @@ impl CodeModeObserver for Delivered<'_> {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
         match &update {
             CodeModeUpdate::NestedCallStarted { call_id, name, .. } => {
-                self.running.push(((*call_id).to_owned(), (*name).to_owned()));
+                self.running
+                    .push(((*call_id).to_owned(), (*name).to_owned()));
             }
             CodeModeUpdate::NestedCallCompleted(call) => {
                 self.running.retain(|(id, _)| *id != call.call_id);
@@ -345,7 +397,13 @@ impl HandCalls for ExecutorCalls {
     fn here(&self, _hand: &str) -> bool {
         false
     }
-    fn call<'a>(&'a self, hand: &'a str, name: &'a str, input: Value, context: ToolContext<'a>) -> HostFuture<'a, ToolOutput> {
+    fn call<'a>(
+        &'a self,
+        hand: &'a str,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput> {
         Box::pin(async move {
             match self.state.upgrade() {
                 Some(state) => {
@@ -361,19 +419,38 @@ impl HandCalls for ExecutorCalls {
             }
         })
     }
-    fn recover<'a>(&'a self, hand: &'a str, context: ToolContext<'a>) -> HostFuture<'a, Option<ToolOutput>> {
+    fn recover<'a>(
+        &'a self,
+        hand: &'a str,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, Option<ToolOutput>> {
         Box::pin(async move {
-            let host = self.state.upgrade()?.read(|s| s.executors.get(hand).cloned())?;
+            let host = self
+                .state
+                .upgrade()?
+                .read(|s| s.executors.get(hand).cloned())?;
             match host.recover_call(context).await {
                 Ok(output) => output,
-                Err(error) if error.is_unsent() => Some(ToolOutput::error(format!("hand `{hand}`: {error}"))),
+                Err(error) if error.is_unsent() => {
+                    Some(ToolOutput::error(format!("hand `{hand}`: {error}")))
+                }
                 Err(_) => None,
             }
         })
     }
-    fn call_once<'a>(&'a self, hand: &'a str, name: &'a str, input: Value, context: ToolContext<'a>) -> HostFuture<'a, ToolOutput> {
+    fn call_once<'a>(
+        &'a self,
+        hand: &'a str,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput> {
         Box::pin(async move {
-            if let Some(host) = self.state.upgrade().and_then(|s| s.read(|s| s.executors.get(hand).cloned())) {
+            if let Some(host) = self
+                .state
+                .upgrade()
+                .and_then(|s| s.read(|s| s.executors.get(hand).cloned()))
+            {
                 match host.recover_call(context).await {
                     Ok(Some(output)) => return output,
                     Ok(None) => {
@@ -406,8 +483,12 @@ impl HandCalls for ExecutorCalls {
                         .then(|| state.executors.keys().next().map(AsRef::<str>::as_ref))
                         .flatten()
                 });
-                let (Some(from_name), Some(to_name)) = (from_hand.or(default), to_hand.or(default)) else {
-                    return Err("copy requires explicit hand names when multiple hands are attached".to_owned());
+                let (Some(from_name), Some(to_name)) = (from_hand.or(default), to_hand.or(default))
+                else {
+                    return Err(
+                        "copy requires explicit hand names when multiple hands are attached"
+                            .to_owned(),
+                    );
                 };
                 let from_host = state
                     .executors
@@ -427,7 +508,15 @@ impl HandCalls for ExecutorCalls {
                     return ToolOutput::error(msg.clone()).with_structured_result(json!(msg));
                 }
             };
-            match super::copy_between(from_host.as_ref(), from_path, to_host.as_ref(), to_path, same_hand).await {
+            match super::copy_between(
+                from_host.as_ref(),
+                from_path,
+                to_host.as_ref(),
+                to_path,
+                same_hand,
+            )
+            .await
+            {
                 Ok(result) => result.into_tool_output(),
                 Err(error) => {
                     let msg = format!("cross-hand copy failed: {error}");
@@ -471,22 +560,27 @@ impl HandInventory {
         })
     }
 }
-async fn hand_inventory(executors: &BTreeMap<Arc<str>, Arc<dyn CodeModeHost>>, here: Value) -> Value {
-    let described: Vec<_> = nanocode_sync::future::join_all(
-        executors
-            .iter()
-            .map(|(name, host)| async move { (name.to_string(), HandInventory::describe(&**host).await) }),
-    )
-    .await
-    .into_iter()
-    .filter(|(name, inv)| {
-        here.as_str() == Some(name.as_str())
-            || inv
-                .as_ref()
-                .is_none_or(|i| !i.description.tools.is_empty() || !i.description.capabilities.is_empty())
-    })
-    .collect();
-    let names: Vec<_> = described.iter().map(|(n, _)| Value::String(n.clone())).collect();
+async fn hand_inventory(
+    executors: &BTreeMap<Arc<str>, Arc<dyn CodeModeHost>>,
+    here: Value,
+) -> Value {
+    let described: Vec<_> =
+        nanocode_sync::future::join_all(executors.iter().map(|(name, host)| async move {
+            (name.to_string(), HandInventory::describe(&**host).await)
+        }))
+        .await
+        .into_iter()
+        .filter(|(name, inv)| {
+            here.as_str() == Some(name.as_str())
+                || inv.as_ref().is_none_or(|i| {
+                    !i.description.tools.is_empty() || !i.description.capabilities.is_empty()
+                })
+        })
+        .collect();
+    let names: Vec<_> = described
+        .iter()
+        .map(|(n, _)| Value::String(n.clone()))
+        .collect();
     let about: serde_json::Map<_, _> = described
         .into_iter()
         .filter_map(|(n, inv)| Some((n, serde_json::to_value(inv?).ok()?)))
@@ -528,7 +622,11 @@ impl Tool for HandsTool {
     fn supports_parallel_tool_calls(&self) -> bool {
         true
     }
-    fn execute<'life0, 'life1, 'async_trait>(&'life0 self, input: ToolInput, context: ToolContext<'life1>) -> HostFuture<'async_trait, ToolResult>
+    fn execute<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        input: ToolInput,
+        context: ToolContext<'life1>,
+    ) -> HostFuture<'async_trait, ToolResult>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -538,7 +636,10 @@ impl Tool for HandsTool {
             ExecutorSelection::Executor(name) => Value::String(name.to_string()),
             ExecutorSelection::Local => Value::Null,
         };
-        let (executors, authorizer) = self.0.state.read(|s| (s.executors.clone(), s.authorizer.clone()));
+        let (executors, authorizer) = self
+            .0
+            .state
+            .read(|s| (s.executors.clone(), s.authorizer.clone()));
         let session_id = context.session_id().to_owned();
         let input = match &input {
             ToolInput::Function(raw) => serde_json::from_str::<Value>(raw.get()).ok(),
@@ -549,12 +650,16 @@ impl Tool for HandsTool {
         Box::pin(async move {
             if let Some(request) = input.get("request") {
                 let field = |k: &str| request.get(k).and_then(Value::as_str).unwrap_or_default();
-                let (hand, capability, reason) = (field("hand"), field("capability"), field("reason"));
-                let host = executors
-                    .get(hand)
-                    .ok_or_else(|| format!("hand `{hand}` is not attached; nothing was requested"))?;
+                let (hand, capability, reason) =
+                    (field("hand"), field("capability"), field("reason"));
+                let host = executors.get(hand).ok_or_else(|| {
+                    format!("hand `{hand}` is not attached; nothing was requested")
+                })?;
                 if let Some(auth) = &authorizer {
-                    match auth.authorize_request(&session_id, hand, capability, reason).await {
+                    match auth
+                        .authorize_request(&session_id, hand, capability, reason)
+                        .await
+                    {
                         HandRequestDecision::Allow => {}
                         HandRequestDecision::Pending(pending) => {
                             let res = json!({"hand": hand, "capability": capability, "permission": HandPermission::Prompt, "reason": pending});
@@ -563,7 +668,10 @@ impl Tool for HandsTool {
                         HandRequestDecision::Deny(denied) => return Err(denied.into()),
                     }
                 }
-                let permission = host.request_capability(capability, reason).await.map_err(|e| e.to_string())?;
+                let permission = host
+                    .request_capability(capability, reason)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let res = json!({"hand": hand, "capability": capability, "permission": permission});
                 return Ok(ToolOutput::json(&res).with_structured_result(res));
             }
@@ -577,7 +685,11 @@ impl CodeModeExecutors {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn insert(&self, name: impl Into<Arc<str>>, host: Arc<dyn CodeModeHost>) -> Option<Arc<dyn CodeModeHost>> {
+    pub fn insert(
+        &self,
+        name: impl Into<Arc<str>>,
+        host: Arc<dyn CodeModeHost>,
+    ) -> Option<Arc<dyn CodeModeHost>> {
         let name = name.into();
         host.route_hands(&name, self.calls());
         let previous = self.state.update(|state| {
@@ -633,7 +745,10 @@ impl CodeModeExecutors {
     pub async fn ready_placement(&self, session_id: &str) -> Placement {
         self.wait_until(|| {
             (!self.read(session_id, |s| {
-                s.awaits_replacement(s.session_selection(Some(session_id), s.root(session_id)).is_some())
+                s.awaits_replacement(
+                    s.session_selection(Some(session_id), s.root(session_id))
+                        .is_some(),
+                )
             }))
             .then(|| self.placement(session_id))
         })
@@ -651,10 +766,13 @@ impl CodeModeExecutors {
     pub fn remove_host(&self, name: &str, host: &Arc<dyn CodeModeHost>) -> bool {
         self.state
             .try_update(|s| {
-                s.executors.get(name).is_some_and(|cur| Arc::ptr_eq(cur, host)).then(|| {
-                    s.executors.remove(name);
-                    s.forget_executor(name);
-                })
+                s.executors
+                    .get(name)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, host))
+                    .then(|| {
+                        s.executors.remove(name);
+                        s.forget_executor(name);
+                    })
             })
             .is_some()
     }
@@ -677,7 +795,12 @@ impl CodeModeExecutors {
         })
     }
     #[must_use]
-    pub fn for_session(&self, session_id: &str, root_session_id: &str, backend: Option<&str>) -> Self {
+    pub fn for_session(
+        &self,
+        session_id: &str,
+        root_session_id: &str,
+        backend: Option<&str>,
+    ) -> Self {
         Self {
             state: Arc::clone(&self.state),
             changed: Arc::clone(&self.changed),
@@ -689,7 +812,9 @@ impl CodeModeExecutors {
         }
     }
     fn entered_session(&self, session_id: &str) -> Option<&Entered> {
-        self.session.as_deref().filter(|s| *s.session_id == *session_id)
+        self.session
+            .as_deref()
+            .filter(|s| *s.session_id == *session_id)
     }
     fn read<R>(&self, session_id: &str, read: impl Fn(&State) -> R) -> R {
         let Some(session) = self.entered_session(session_id) else {
@@ -706,16 +831,31 @@ impl CodeModeExecutors {
     pub fn tool(&self) -> HandsTool {
         HandsTool(self.clone())
     }
-    pub async fn call_on(&self, hand: &str, name: &str, input: Value, context: ToolContext<'_>) -> ToolOutput {
+    pub async fn call_on(
+        &self,
+        hand: &str,
+        name: &str,
+        input: Value,
+        context: ToolContext<'_>,
+    ) -> ToolOutput {
         let session_id = context.session_id();
-        let authorizer = self.state.read(|s| s.authorizer.clone().filter(|_| s.executors.contains_key(hand)));
+        let authorizer = self.state.read(|s| {
+            s.authorizer
+                .clone()
+                .filter(|_| s.executors.contains_key(hand))
+        });
         if let Some(auth) = authorizer
-            && let HandCallDecision::Refuse(refusal) = auth.authorize_call(session_id, hand, name, &input).await
+            && let HandCallDecision::Refuse(refusal) =
+                auth.authorize_call(session_id, hand, name, &input).await
         {
             return ToolOutput::error(refusal);
         }
         let host = self.state.modify(|state| {
-            let Some((hand, host)) = state.executors.get_key_value(hand).map(|(h, host)| (Arc::clone(h), Arc::clone(host))) else {
+            let Some((hand, host)) = state
+                .executors
+                .get_key_value(hand)
+                .map(|(h, host)| (Arc::clone(h), Arc::clone(host)))
+            else {
                 return Err(state.attached());
             };
             let places = state.sessions.entry(session_id.into()).or_default();
@@ -727,7 +867,9 @@ impl CodeModeExecutors {
         let host = match host {
             Ok(host) => host,
             Err(attached) => {
-                return ToolOutput::error(format!("hand `{hand}` is not attached ({attached}); nothing was dispatched"));
+                return ToolOutput::error(format!(
+                    "hand `{hand}` is not attached ({attached}); nothing was dispatched"
+                ));
             }
         };
         if let Some(backend) = self.read(session_id, |s| s.backend(session_id)) {
@@ -740,7 +882,8 @@ impl CodeModeExecutors {
     pub fn select(&self, session_id: &str, selection: Option<ExecutorSelection>) {
         self.notify_update(|s| match &selection {
             Some(sel) => {
-                s.selections.insert(session_id.into(), SessionSelection::Explicit(sel.clone()));
+                s.selections
+                    .insert(session_id.into(), SessionSelection::Explicit(sel.clone()));
             }
             None => {
                 s.selections.remove(session_id);
@@ -754,9 +897,14 @@ impl CodeModeExecutors {
                 .filter(|s| runs(s))
                 .map(|n| SessionSelection::PromptHand(Arc::from(n)))
                 .or_else(|| {
-                    let mut cells = state.executors.keys().filter(|n| runs(n) && state.fallback.as_deref() != Some(&***n));
+                    let mut cells = state
+                        .executors
+                        .keys()
+                        .filter(|n| runs(n) && state.fallback.as_deref() != Some(&***n));
                     match (state.default.is_none(), cells.next(), cells.next()) {
-                        (true, Some(only), None) => Some(SessionSelection::OnlyHand(Arc::clone(only))),
+                        (true, Some(only), None) => {
+                            Some(SessionSelection::OnlyHand(Arc::clone(only)))
+                        }
                         _ => None,
                     }
                 });
@@ -797,16 +945,27 @@ impl CodeModeExecutors {
                 }
             };
             let target = match (readiness, reason) {
-                (ExecutorReadiness::WaitingForReplacement, ExecutorReason::Local | ExecutorReason::Fallback) => None,
+                (
+                    ExecutorReadiness::WaitingForReplacement,
+                    ExecutorReason::Local | ExecutorReason::Fallback,
+                ) => None,
                 _ => Some(selection),
             };
-            ExecutorSnapshot { target, reason, readiness }
+            ExecutorSnapshot {
+                target,
+                reason,
+                readiness,
+            }
         })
     }
     #[must_use]
     pub fn placement(&self, session_id: &str) -> Placement {
-        let (placement, backend) = self.read(session_id, |s| (s.placement(session_id), s.backend(session_id)));
-        if let Placement::Hand(HandRoute { host: Some(host), .. }) = &placement
+        let (placement, backend) = self.read(session_id, |s| {
+            (s.placement(session_id), s.backend(session_id))
+        });
+        if let Placement::Hand(HandRoute {
+            host: Some(host), ..
+        }) = &placement
             && let Some(backend) = backend
         {
             host.bind_session(session_id, &backend);
@@ -825,7 +984,8 @@ impl CodeModeExecutors {
     }
     pub fn clear_selections(&self, name: &str) {
         self.state.update(|s| {
-            s.selections.retain(|_, sel| sel.executor().map(AsRef::as_ref) != Some(name));
+            s.selections
+                .retain(|_, sel| sel.executor().map(AsRef::as_ref) != Some(name));
             if s.default.as_deref() == Some(name) {
                 s.default = None;
             }
@@ -837,7 +997,8 @@ impl CodeModeExecutors {
     pub fn link(&self, session_id: &str, root_session_id: &str) {
         if session_id != root_session_id {
             self.state.update(|s| {
-                s.sessions.entry(session_id.into()).or_default().root = Some(root_session_id.into());
+                s.sessions.entry(session_id.into()).or_default().root =
+                    Some(root_session_id.into());
             });
         }
     }
@@ -852,12 +1013,22 @@ impl CodeModeExecutors {
             });
         }
     }
-    pub fn record(&self, session_id: &str, executor: Option<&Arc<str>>, execution: &CodeModeExecution) {
+    pub fn record(
+        &self,
+        session_id: &str,
+        executor: Option<&Arc<str>>,
+        execution: &CodeModeExecution,
+    ) {
         let recorded = self.state.read(|state| {
             let session = state.sessions.get(session_id);
             executor.is_none_or(|n| session.is_some_and(|s| s.touched.contains(n)))
                 && execution.cell.as_ref().is_none_or(|cell| {
-                    !cell.running && !session.is_some_and(|s| s.cells.iter().any(|(o, p)| **o == *cell.origin_call_id && p.as_ref() == executor))
+                    !cell.running
+                        && !session.is_some_and(|s| {
+                            s.cells
+                                .iter()
+                                .any(|(o, p)| **o == *cell.origin_call_id && p.as_ref() == executor)
+                        })
                 })
         });
         if recorded {
@@ -871,9 +1042,13 @@ impl CodeModeExecutors {
                 places.touched.push(Arc::clone(name));
             }
             if let Some(cell) = &execution.cell {
-                places.cells.retain(|(o, p)| **o != *cell.origin_call_id || p.as_ref() != executor);
+                places
+                    .cells
+                    .retain(|(o, p)| **o != *cell.origin_call_id || p.as_ref() != executor);
                 if cell.running {
-                    places.cells.push((cell.origin_call_id.as_str().into(), executor.cloned()));
+                    places
+                        .cells
+                        .push((cell.origin_call_id.as_str().into(), executor.cloned()));
                 }
             }
         });
@@ -938,13 +1113,20 @@ impl CodeModeExecutors {
             state
                 .sessions
                 .get(session_id)
-                .map(|s| s.touched.iter().filter_map(|n| state.executors.get(n).cloned()).collect())
+                .map(|s| {
+                    s.touched
+                        .iter()
+                        .filter_map(|n| state.executors.get(n).cloned())
+                        .collect()
+                })
                 .unwrap_or_default()
         })
     }
     fn stoppable(&self, session_id: &str) -> Vec<Arc<dyn CodeModeHost>> {
         let mut hosts = self.touched(session_id);
-        if let Placement::Hand(HandRoute { host: Some(host), .. }) = self.placement(session_id)
+        if let Placement::Hand(HandRoute {
+            host: Some(host), ..
+        }) = self.placement(session_id)
             && !hosts.iter().any(|t| Arc::ptr_eq(t, &host))
         {
             hosts.push(host);
@@ -958,7 +1140,11 @@ impl CodeModeExecutors {
         }
     }
     pub fn settle_cells(&self, session_id: &str) {
-        if self.state.read(|s| s.sessions.get(session_id).is_some_and(|s| !s.cells.is_empty())) {
+        if self.state.read(|s| {
+            s.sessions
+                .get(session_id)
+                .is_some_and(|s| !s.cells.is_empty())
+        }) {
             self.state.update(|s| {
                 if let Some(session) = s.sessions.get_mut(session_id) {
                     session.cells.clear();
@@ -978,7 +1164,10 @@ impl CodeModeExecutors {
             return Self::failed(&disconnected(&hand.name));
         };
         let mut delivered = Delivered::new(observer);
-        match host.execute_with_local_tools(source, context, tools, Some(&mut delivered)).await {
+        match host
+            .execute_with_local_tools(source, context, tools, Some(&mut delivered))
+            .await
+        {
             Ok(execution) => {
                 self.record(context.session_id(), Some(&hand.name), &execution);
                 execution
@@ -995,7 +1184,10 @@ impl CodeModeExecutors {
     ) -> Result<CodeModeExecution, CodeModeHostError> {
         Ok(match self.ready_placement(context.session_id()).await {
             Placement::Local => Self::failed(&self.unselected()),
-            Placement::Hand(hand) => self.execute_on(hand, tools, source, context, observer).await,
+            Placement::Hand(hand) => {
+                self.execute_on(hand, tools, source, context, observer)
+                    .await
+            }
         })
     }
     async fn wait_routed(
@@ -1022,7 +1214,9 @@ impl CodeModeExecutors {
                 }
             };
             match host.wait_with_updates(input, context, &mut delivered).await {
-                Ok(exec) if Self::missing_cell(&exec) && (lost.is_some() || index + 1 < remaining) => {
+                Ok(exec)
+                    if Self::missing_cell(&exec) && (lost.is_some() || index + 1 < remaining) =>
+                {
                     missing.get_or_insert(exec);
                 }
                 Ok(exec) => {
@@ -1039,17 +1233,25 @@ impl CodeModeExecutors {
             None => missing.unwrap_or_else(|| Self::failed(&failure)),
         })
     }
-    fn recovery_routes(&self, placement: Placement) -> (Vec<(Arc<str>, Arc<dyn CodeModeHost>)>, bool) {
+    fn recovery_routes(
+        &self,
+        placement: Placement,
+    ) -> (Vec<(Arc<str>, Arc<dyn CodeModeHost>)>, bool) {
         let mut routes = Vec::new();
         let mut uncertain = match placement {
-            Placement::Hand(HandRoute { name, host: Some(host) }) => {
+            Placement::Hand(HandRoute {
+                name,
+                host: Some(host),
+            }) => {
                 routes.push((name, host));
                 false
             }
             _ => true,
         };
         self.state.read(|state| {
-            let has = |routes: &[(Arc<str>, Arc<dyn CodeModeHost>)], name: &Arc<str>| routes.iter().any(|(q, _)| q == name);
+            let has = |routes: &[(Arc<str>, Arc<dyn CodeModeHost>)], name: &Arc<str>| {
+                routes.iter().any(|(q, _)| q == name)
+            };
             if let Some(name) = &state.fallback
                 && !has(&routes, name)
             {
@@ -1072,7 +1274,12 @@ impl CodeModeExecutors {
         });
         (routes, uncertain)
     }
-    fn run_stop<'a>(&'a self, session_id: &'a str, turn: bool, mut observer: Option<&'a mut dyn CodeModeObserver>) -> HostCall<'a> {
+    fn run_stop<'a>(
+        &'a self,
+        session_id: &'a str,
+        turn: bool,
+        mut observer: Option<&'a mut dyn CodeModeObserver>,
+    ) -> HostCall<'a> {
         Box::pin(async move {
             let mut outcome = Ok(());
             for host in self.stoppable(session_id) {
@@ -1090,10 +1297,16 @@ impl CodeModeExecutors {
     }
 }
 impl CodeModeHost for CodeModeExecutors {
-    fn notices<'a>(&'a self, session_id: &'a str, wait: std::time::Duration) -> HostCall<'a, JobNotices> {
+    fn notices<'a>(
+        &'a self,
+        session_id: &'a str,
+        wait: std::time::Duration,
+    ) -> HostCall<'a, JobNotices> {
         Box::pin(async move {
             match self.placement(session_id) {
-                Placement::Hand(HandRoute { host: Some(host), .. }) => host.notices(session_id, wait).await,
+                Placement::Hand(HandRoute {
+                    host: Some(host), ..
+                }) => host.notices(session_id, wait).await,
                 _ => Ok(JobNotices::default()),
             }
         })
@@ -1114,16 +1327,25 @@ impl CodeModeHost for CodeModeExecutors {
         true
     }
     fn requires_hand(&self, session_id: &str) -> bool {
-        matches!(self.read(session_id, |s| s.placement(session_id)), Placement::Hand(_))
+        matches!(
+            self.read(session_id, |s| s.placement(session_id)),
+            Placement::Hand(_)
+        )
     }
     fn tool_definitions(&self, session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
         match self.placement(session_id) {
-            Placement::Hand(HandRoute { host: Some(host), .. }) => host.tool_definitions(session_id),
+            Placement::Hand(HandRoute {
+                host: Some(host), ..
+            }) => host.tool_definitions(session_id),
             Placement::Hand(HandRoute { name, host: None }) => Err(disconnected(&name)),
             Placement::Local => Ok(Vec::new()),
         }
     }
-    fn execute<'a>(&'a self, source: &'a str, context: ToolContext<'a>) -> HostCall<'a, CodeModeExecution> {
+    fn execute<'a>(
+        &'a self,
+        source: &'a str,
+        context: ToolContext<'a>,
+    ) -> HostCall<'a, CodeModeExecution> {
         Box::pin(self.execute_routed(source, context, Vec::new(), None))
     }
     fn execute_with_updates<'a>(
@@ -1151,7 +1373,12 @@ impl CodeModeHost for CodeModeExecutors {
     ) -> HostCall<'a, CodeModeExecution> {
         Box::pin(self.wait_routed(input, context, observer))
     }
-    fn call<'a>(&'a self, name: &'a str, input: Value, context: ToolContext<'a>) -> HostCall<'a, ToolOutput> {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> HostCall<'a, ToolOutput> {
         Box::pin(async move {
             match self.ready_placement(context.session_id()).await {
                 Placement::Local => Err(self.unselected()),
@@ -1205,15 +1432,29 @@ impl CodeModeHost for CodeModeExecutors {
             }
         })
     }
-    fn adopt<'a>(&'a self, context: ToolContext<'a>, tools: Vec<Arc<dyn Tool>>) -> HostFuture<'a, ()> {
+    fn adopt<'a>(
+        &'a self,
+        context: ToolContext<'a>,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> HostFuture<'a, ()> {
         Box::pin(async move {
-            let hosts: Vec<_> = self.state.read(|s| s.executors.values().filter(|h| h.runs_cells()).cloned().collect());
+            let hosts: Vec<_> = self.state.read(|s| {
+                s.executors
+                    .values()
+                    .filter(|h| h.runs_cells())
+                    .cloned()
+                    .collect()
+            });
             for host in hosts {
                 host.adopt(context, tools.clone()).await;
             }
         })
     }
-    fn recover_with_local_tools<'a>(&'a self, context: ToolContext<'a>, tools: Vec<Arc<dyn Tool>>) -> HostCall<'a, Option<CodeModeExecution>> {
+    fn recover_with_local_tools<'a>(
+        &'a self,
+        context: ToolContext<'a>,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> HostCall<'a, Option<CodeModeExecution>> {
         Box::pin(async move {
             self.ready_placement(context.session_id()).await;
             self.adopt(context, tools).await;
@@ -1233,7 +1474,11 @@ impl CodeModeHost for CodeModeExecutors {
             host.begin_turn(session_id);
         }
     }
-    fn detach_turn(&self, session_id: &str, observer: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send)) {
+    fn detach_turn(
+        &self,
+        session_id: &str,
+        observer: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
+    ) {
         for host in self.touched(session_id) {
             host.detach_turn(session_id, observer);
         }
@@ -1255,10 +1500,18 @@ impl CodeModeHost for CodeModeExecutors {
     fn cancel_turn<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {
         self.run_stop(session_id, true, None)
     }
-    fn cancel_turn_with_updates<'a>(&'a self, session_id: &'a str, observer: &'a mut dyn CodeModeObserver) -> HostCall<'a> {
+    fn cancel_turn_with_updates<'a>(
+        &'a self,
+        session_id: &'a str,
+        observer: &'a mut dyn CodeModeObserver,
+    ) -> HostCall<'a> {
         self.run_stop(session_id, true, Some(observer))
     }
-    fn cancel_with_updates<'a>(&'a self, session_id: &'a str, observer: &'a mut dyn CodeModeObserver) -> HostCall<'a> {
+    fn cancel_with_updates<'a>(
+        &'a self,
+        session_id: &'a str,
+        observer: &'a mut dyn CodeModeObserver,
+    ) -> HostCall<'a> {
         self.run_stop(session_id, false, Some(observer))
     }
     fn cancel<'a>(&'a self, session_id: &'a str) -> HostCall<'a> {

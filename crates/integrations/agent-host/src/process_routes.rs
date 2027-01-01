@@ -1,6 +1,8 @@
 use nanocode_durability::{OwnedState, OwnerId, SharedStore, StateStore, StoredState};
 use nanocode_sync::Atom;
-use nanocode_tool_host::{attachment::ProcessRouteStore, contract::ToolError, embedded::HostFuture};
+use nanocode_tool_host::{
+    attachment::ProcessRouteStore, contract::ToolError, embedded::HostFuture,
+};
 use std::{collections::HashMap, sync::Arc};
 pub(crate) struct DurableProcessRoutes {
     store: SharedStore,
@@ -32,7 +34,12 @@ impl ProcessRouteStore for DurableProcessRoutes {
                 .acquire(&state_id, OwnerId::new())
                 .await
                 .map_err(|e| -> ToolError { Box::new(e) })?;
-            let value = owned.state.payload.as_deref().map(serde_json::from_str).transpose()?;
+            let value = owned
+                .state
+                .payload
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
             self.owners.update(|owners| {
                 owners.insert(state_id.clone(), owned.clone());
             });
@@ -70,7 +77,10 @@ impl ProcessRouteStore for DurableProcessRoutes {
                 },
             };
             self.owners.update(|owners| {
-                if owners.get(&state_id).is_some_and(|c| c.owner == owned.owner) {
+                if owners
+                    .get(&state_id)
+                    .is_some_and(|c| c.owner == owned.owner)
+                {
                     owners.insert(state_id.clone(), saved.clone());
                 }
             });

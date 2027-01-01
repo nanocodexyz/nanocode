@@ -35,12 +35,18 @@ fn peek_slot<T, R>(slot: &Slot<T>, f: impl FnOnce(&T) -> Option<R>) -> Option<R>
     slot.put(v);
     out
 }
-pub(super) async fn paged_record(policy: &dyn ClaudeExecutionPolicy, key: EncodedPayload) -> Result<Option<EncodedPayload>> {
+pub(super) async fn paged_record(
+    policy: &dyn ClaudeExecutionPolicy,
+    key: EncodedPayload,
+) -> Result<Option<EncodedPayload>> {
     match policy.load_records(vec![key]).await {
         Ok(records) => {
-            let [record] = records
-                .try_into()
-                .map_err(|records: Vec<_>| recovery_error(format!("loading a paged message returned {}", records.len())))?;
+            let [record] = records.try_into().map_err(|records: Vec<_>| {
+                recovery_error(format!(
+                    "loading a paged message returned {}",
+                    records.len()
+                ))
+            })?;
             Ok(Some(record))
         }
         Err(error) if facts::missing_record(&error) => Ok(None),
@@ -48,11 +54,18 @@ pub(super) async fn paged_record(policy: &dyn ClaudeExecutionPolicy, key: Encode
     }
 }
 
-async fn load_exact(policy: &dyn ClaudeExecutionPolicy, keys: Vec<EncodedPayload>, what: &str) -> Result<Vec<EncodedPayload>> {
+async fn load_exact(
+    policy: &dyn ClaudeExecutionPolicy,
+    keys: Vec<EncodedPayload>,
+    what: &str,
+) -> Result<Vec<EncodedPayload>> {
     let wanted = keys.len();
     let recs = policy.load_records(keys).await?;
     if recs.len() != wanted {
-        return Err(recovery_error(format!("loading {wanted} {what} returned {}", recs.len())));
+        return Err(recovery_error(format!(
+            "loading {wanted} {what} returned {}",
+            recs.len()
+        )));
     }
     Ok(recs)
 }
@@ -66,16 +79,21 @@ impl ClaudeBuilder {
         this.policy = Some(policy);
         Ok((this, synced, stamp))
     }
-    pub(super) fn apply_folded_restored(mut self, mut r: Restored) -> Result<(Self, Vec<u64>, Option<crate::WireStamp>)> {
+    pub(super) fn apply_folded_restored(
+        mut self,
+        mut r: Restored,
+    ) -> Result<(Self, Vec<u64>, Option<crate::WireStamp>)> {
         self.folded_route = r.model.clone().map(|m| (m, r.effort));
         self.folded_wire_seed = r.wire_seed;
         self.folded_wire_body = r.wire_body;
         self.folded_system = r.system;
         self.automatic_cache |= r.automatic_cache;
         self.cache_one_hour |= !self.cache_one_hour_explicit && r.cache_one_hour;
-        let restore_effort = (!self.thinking_explicit && self.effort.is_none() && !mutated(Mutation::FoldedEffortDropped))
-            .then_some(r.effort)
-            .flatten();
+        let restore_effort = (!self.thinking_explicit
+            && self.effort.is_none()
+            && !mutated(Mutation::FoldedEffortDropped))
+        .then_some(r.effort)
+        .flatten();
         let summary = r
             .summary
             .map(|s| {
@@ -140,44 +158,65 @@ impl ClaudeBuilder {
                         content: ToolResultContent::Text(t),
                         is_error: Some(true),
                         ..
-                    }) if t == HOST_CRASHED && hosted.contains(&id) => super::async_tools::unanswered(id),
+                    }) if t == HOST_CRASHED && hosted.contains(&id) => {
+                        super::async_tools::unanswered(id)
+                    }
                     Some(res) => res,
                     None if self.async_tool_yield.is_some() => super::async_tools::unanswered(id),
                     None => err_result(&id, HOST_CRASHED),
                 })
                 .collect();
-            r.messages.push(RestoredMessage::Typed(Message::tool_results(results)));
+            r.messages
+                .push(RestoredMessage::Typed(Message::tool_results(results)));
         }
-        if r.messages.is_empty() && summary.is_empty() && r.previous_message_id.is_none() && r.container.is_none() {
+        if r.messages.is_empty()
+            && summary.is_empty()
+            && r.previous_message_id.is_none()
+            && r.container.is_none()
+        {
             if let Some(effort) = restore_effort {
                 self.effort = Some(effort);
                 self.thinking_mode = ThinkingMode::of(true, false);
             }
-            return self.apply_restored(None).map(|this| (this, Vec::new(), None));
+            return self
+                .apply_restored(None)
+                .map(|this| (this, Vec::new(), None));
         }
         let history = history::History::from(restored_history(r.messages, r.words, r.records)?);
-        let synced_stamp = (summary.is_empty() && history.len() == folded).then_some(history.wire_stamp());
+        let synced_stamp =
+            (summary.is_empty() && history.len() == folded).then_some(history.wire_stamp());
         let strict_ttl_drop = mutated(Mutation::FoldedDateStrictTtlMatch)
-            && (r.cache_one_hour || self.folded_system.as_deref().is_some_and(super::value_has_cache_control));
-        let context = (!mutated(Mutation::FoldedDateRefreshed) && !strict_ttl_drop && (r.prefix.is_some() || r.requested_at > 0)).then(|| {
-            let (fd, fi) = self
-                .folded_system
-                .as_deref()
-                .map(super::extract_folded_system_context)
-                .unwrap_or((None, None));
-            let date = fd
-                .or_else(|| self.upstream_context.then(|| super::extract_upstream_date(&history)).flatten())
-                .unwrap_or_else(crate::environment::current_date);
-            SystemContext {
-                date,
-                instructions: instructions_key(fi.as_deref()),
-                text: fi.map(Arc::from),
-                requested: r.requested_at,
-                build: crate::environment::build(),
-                prefix: r.prefix,
-                template: None,
-            }
-        });
+            && (r.cache_one_hour
+                || self
+                    .folded_system
+                    .as_deref()
+                    .is_some_and(super::value_has_cache_control));
+        let context = (!mutated(Mutation::FoldedDateRefreshed)
+            && !strict_ttl_drop
+            && (r.prefix.is_some() || r.requested_at > 0))
+            .then(|| {
+                let (fd, fi) = self
+                    .folded_system
+                    .as_deref()
+                    .map(super::extract_folded_system_context)
+                    .unwrap_or((None, None));
+                let date = fd
+                    .or_else(|| {
+                        self.upstream_context
+                            .then(|| super::extract_upstream_date(&history))
+                            .flatten()
+                    })
+                    .unwrap_or_else(crate::environment::current_date);
+                SystemContext {
+                    date,
+                    instructions: instructions_key(fi.as_deref()),
+                    text: fi.map(Arc::from),
+                    requested: r.requested_at,
+                    build: crate::environment::build(),
+                    prefix: r.prefix,
+                    template: None,
+                }
+            });
         let snapshot = Snapshot {
             model: r.model,
             effort: restore_effort,
@@ -194,8 +233,12 @@ impl ClaudeBuilder {
             },
             ..Snapshot::default()
         };
-        let synced = snapshot.conversation.messages[..folded].iter().map(HistoryMessage::wire).collect();
-        self.apply_restored(Some(snapshot)).map(|this| (this, synced, synced_stamp))
+        let synced = snapshot.conversation.messages[..folded]
+            .iter()
+            .map(HistoryMessage::wire)
+            .collect();
+        self.apply_restored(Some(snapshot))
+            .map(|this| (this, synced, synced_stamp))
     }
     pub(crate) fn folded_standing(mut self, s: Standing) -> Self {
         if mutated(Mutation::StandingUnrestored) {
@@ -215,13 +258,18 @@ impl ClaudeBuilder {
         }
         c.auto_compaction_suppressed |= s.suppressed;
         if !mutated(Mutation::CompactionPaceUnrestored) {
-            (c.rapid_compactions, c.rounds_since_compaction) = (s.rapid_compactions, s.rounds_since_compaction);
+            (c.rapid_compactions, c.rounds_since_compaction) =
+                (s.rapid_compactions, s.rounds_since_compaction);
         }
         if !mutated(Mutation::TokensAnchorUnrestored) {
             c.tokens_anchor = s.tokens_anchor;
         }
         c.tool_error_streak = s.course.tool_error_streak;
-        c.code_calls = s.code_rounds.into_iter().map(history::CodeRound::from).collect();
+        c.code_calls = s
+            .code_rounds
+            .into_iter()
+            .map(history::CodeRound::from)
+            .collect();
         c.code_calls_omitted_rounds = s.code_omitted;
         self
     }
@@ -232,7 +280,9 @@ fn stale_indexes(messages: &mut [RestoredMessage]) {
         .iter()
         .filter_map(|m| match m {
             Rm::Packed { index, .. } => Some(Arc::clone(index)),
-            Rm::Cold { block, slot, index, .. } => index.clone().or_else(|| block.index(*slot).map(Arc::from)),
+            Rm::Cold {
+                block, slot, index, ..
+            } => index.clone().or_else(|| block.index(*slot).map(Arc::from)),
             Rm::Typed(_) | Rm::Recorded(_) => None,
         })
         .collect();
@@ -254,24 +304,37 @@ fn stale_indexes(messages: &mut [RestoredMessage]) {
         }
     }
 }
-fn restored_history(messages: Vec<RestoredMessage>, words: Vec<Option<u32>>, records: Vec<Option<Arc<str>>>) -> Result<Vec<HistoryMessage>> {
+fn restored_history(
+    messages: Vec<RestoredMessage>,
+    words: Vec<Option<u32>>,
+    records: Vec<Option<Arc<str>>>,
+) -> Result<Vec<HistoryMessage>> {
     use RestoredMessage as Rm;
     let bad = |s: &str| NanocodeError::InvalidRequest(s.into());
-    let pairs = words.into_iter().zip(records).chain(std::iter::repeat((None, None)));
+    let pairs = words
+        .into_iter()
+        .zip(records)
+        .chain(std::iter::repeat((None, None)));
     let mut history: Vec<_> = messages
         .into_iter()
         .zip(pairs)
         .map(|(m, (w, rec))| match m {
             Rm::Typed(m) => Ok(HistoryMessage::folded(m, rec).with_words(w)),
-            Rm::Recorded(j) => HistoryMessage::restored(EncodedPayload::from_json(rec.unwrap_or(j)))
-                .map(|m| m.with_words(w))
-                .map_err(|e| bad(&e.to_string())),
+            Rm::Recorded(j) => {
+                HistoryMessage::restored(EncodedPayload::from_json(rec.unwrap_or(j)))
+                    .map(|m| m.with_words(w))
+                    .map_err(|e| bad(&e.to_string()))
+            }
             Rm::Packed { json, index } => w
                 .and_then(|w| HistoryMessage::unpacked(rec.unwrap_or(json), w, &index))
                 .ok_or_else(|| bad("a packed Claude history index does not decode")),
             Rm::Cold { block, slot, index } => {
                 let dec = if let Some(idx) = index.as_deref().or_else(|| block.index(slot)) {
-                    HistoryMessage::unpacked_cold(history::ColdSlot::new(Arc::clone(&block), slot), w, idx)
+                    HistoryMessage::unpacked_cold(
+                        history::ColdSlot::new(Arc::clone(&block), slot),
+                        w,
+                        idx,
+                    )
                 } else {
                     w.and_then(|w| {
                         let j = block.json_at(slot);
@@ -297,7 +360,10 @@ pub(super) struct Deferred {
 impl Deferred {
     #[cfg(not(nanocode_gates_only))]
     pub(super) const fn new(messages: bool) -> Self {
-        Self { messages, strip: false }
+        Self {
+            messages,
+            strip: false,
+        }
     }
     pub(super) const fn holds_messages(self) -> bool {
         self.messages
@@ -389,7 +455,9 @@ impl Snapshot {
         s.validated()
     }
     pub(super) fn decode(value: Value) -> Result<Self> {
-        serde_json::from_value::<Self>(value).map_err(provider_error)?.validated()
+        serde_json::from_value::<Self>(value)
+            .map_err(provider_error)?
+            .validated()
     }
     pub(super) fn validated(self) -> Result<Self> {
         if self.provider != "claude" || self.version != 1 {
@@ -410,10 +478,16 @@ impl Snapshot {
                     Role::Assistant => Mr::Assistant,
                     Role::System => Mr::Developer,
                 };
-                let parts = m.into_message().content.into_iter().filter_map(|b| match b {
-                    ContentBlock::Text { text, .. } => Some(Ci::InputText { text: text.into_boxed_str() }),
-                    _ => None,
-                });
+                let parts = m
+                    .into_message()
+                    .content
+                    .into_iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text, .. } => Some(Ci::InputText {
+                            text: text.into_boxed_str(),
+                        }),
+                        _ => None,
+                    });
                 Ri::message(role, parts)
             })
             .collect();
@@ -458,7 +532,10 @@ impl Snapshot {
         };
         let mut items = Vec::new();
         if !self.conversation.summary.is_empty() {
-            items.push(Ti::Assistant(format!("Retained conversation summary:\n{}", self.conversation.summary)));
+            items.push(Ti::Assistant(format!(
+                "Retained conversation summary:\n{}",
+                self.conversation.summary
+            )));
         }
         for msg in &self.conversation.messages {
             for b in &msg.view().content {
@@ -472,9 +549,16 @@ impl Snapshot {
                         items.push(Ti::Reasoning(thinking.clone()));
                     }
                     Cb::Compaction { content, .. } => {
-                        items.push(Ti::Assistant(format!("Retained conversation summary:\n{content}")));
+                        items.push(Ti::Assistant(format!(
+                            "Retained conversation summary:\n{content}"
+                        )));
                     }
-                    Cb::ToolUse { id, name, input, .. } | Cb::ServerToolUse { id, name, input, .. } => {
+                    Cb::ToolUse {
+                        id, name, input, ..
+                    }
+                    | Cb::ServerToolUse {
+                        id, name, input, ..
+                    } => {
                         items.push(tool(id, name.clone(), input.to_string()));
                     }
                     Cb::McpToolUse {
@@ -484,7 +568,11 @@ impl Snapshot {
                         input,
                         ..
                     } => {
-                        items.push(tool(id, format!("mcp__{server_name}__{name}"), input.to_string()));
+                        items.push(tool(
+                            id,
+                            format!("mcp__{server_name}__{name}"),
+                            input.to_string(),
+                        ));
                     }
                     _ => {}
                 }
@@ -556,7 +644,10 @@ pub(super) struct Cursor {
 }
 impl Cursor {
     pub(super) fn host_context(&self, state: &State) -> Option<Arc<str>> {
-        state.host_context.clone().or_else(|| self.operation.as_deref().map(Arc::from))
+        state
+            .host_context
+            .clone()
+            .or_else(|| self.operation.as_deref().map(Arc::from))
     }
     pub(super) fn effect<'a>(&'a self, state: &'a State, step: &str) -> Option<Effect<'a>> {
         let model_call = step
@@ -598,7 +689,11 @@ impl Effect<'_> {
             model_call: self.model_call,
         }
     }
-    pub(super) async fn begin_model(&self, wire: &crate::PreparedWire, writes: Vec<JournalWrite>) -> Result<Step> {
+    pub(super) async fn begin_model(
+        &self,
+        wire: &crate::PreparedWire,
+        writes: Vec<JournalWrite>,
+    ) -> Result<Step> {
         let held = self.held.and_then(|slot| {
             peek_slot(slot, |k| {
                 (k.operation == self.operation && k.step == self.step).then(|| k.response.clone())
@@ -606,13 +701,22 @@ impl Effect<'_> {
         });
         if let Some(resp) = held {
             if !writes.is_empty() {
-                self.policy.commit_writes(self.operation.to_owned(), writes, None).await?;
+                self.policy
+                    .commit_writes(self.operation.to_owned(), writes, None)
+                    .await?;
             }
-            return serde_json::to_value(&resp).map(Step::Replay).map_err(provider_error);
+            return serde_json::to_value(&resp)
+                .map(Step::Replay)
+                .map_err(provider_error);
         }
         let req = BeginRequest {
             step_id: self.step.clone(),
-            kind: if self.model_call { "model_call" } else { "model" }.to_owned(),
+            kind: if self.model_call {
+                "model_call"
+            } else {
+                "model"
+            }
+            .to_owned(),
             input: match self.held {
                 Some(_) => null_raw()?,
                 None => wire.durable_input().map_err(provider_error)?,
@@ -631,7 +735,11 @@ impl Effect<'_> {
         }));
         true
     }
-    pub(super) async fn begin_tool(&self, input: Box<RawValue>, writes: Vec<JournalWrite>) -> Result<Step> {
+    pub(super) async fn begin_tool(
+        &self,
+        input: Box<RawValue>,
+        writes: Vec<JournalWrite>,
+    ) -> Result<Step> {
         let req = BeginRequest {
             step_id: self.step.clone(),
             kind: "tool".to_owned(),
@@ -648,7 +756,9 @@ impl Effect<'_> {
             .ok_or_else(|| recovery_error("the Claude step admission returned no outcome"))
     }
     pub(super) async fn complete(&self, output: Value) -> Result<()> {
-        self.policy.complete_step(self.operation.to_owned(), self.step.clone(), output).await
+        self.policy
+            .complete_step(self.operation.to_owned(), self.step.clone(), output)
+            .await
     }
     pub(super) async fn refuse(&self, error: &NanocodeError) -> Result<()> {
         self.complete(json!({"refused": error.to_string()})).await
@@ -660,7 +770,11 @@ impl Effect<'_> {
             records: Vec::new(),
         })
     }
-    pub(super) fn model_completion(&self, response: &mut MessageResponse, paged: bool) -> Result<(JournalWrite, Option<EncodedPayload>)> {
+    pub(super) fn model_completion(
+        &self,
+        response: &mut MessageResponse,
+        paged: bool,
+    ) -> Result<(JournalWrite, Option<EncodedPayload>)> {
         #[derive(Serialize)]
         struct Receipt<'a> {
             content_record: EncodedPayload,
@@ -711,7 +825,8 @@ pub(super) struct Journal {
 impl Journal {
     #[cfg(not(nanocode_gates_only))]
     fn advance(&mut self, state: EncodedState) {
-        self.writes.retain(|w| !matches!(w, JournalWrite::Advance(_)));
+        self.writes
+            .retain(|w| !matches!(w, JournalWrite::Advance(_)));
         self.writes.push(JournalWrite::Advance(state));
     }
     pub(super) fn complete(&mut self, write: JournalWrite) {
@@ -757,8 +872,14 @@ fn is_code_tool(tool: &ClaudeToolSpec) -> bool {
     }
 }
 impl State {
-    pub(super) async fn load_stored(&self, messages: &[HistoryMessage]) -> Result<Vec<HistoryMessage>> {
-        let unloaded: Vec<_> = messages.iter().filter_map(|m| m.unloaded().map(|k| (m, k))).collect();
+    pub(super) async fn load_stored(
+        &self,
+        messages: &[HistoryMessage],
+    ) -> Result<Vec<HistoryMessage>> {
+        let unloaded: Vec<_> = messages
+            .iter()
+            .filter_map(|m| m.unloaded().map(|k| (m, k)))
+            .collect();
         if unloaded.is_empty() {
             return Ok(Vec::new());
         }
@@ -766,7 +887,10 @@ impl State {
             .policy
             .as_deref()
             .ok_or_else(|| provider_error("stored Claude messages load through their policy"))?;
-        let keys = unloaded.iter().map(|(_, k)| EncodedPayload::from_key(k)).collect();
+        let keys = unloaded
+            .iter()
+            .map(|(_, k)| EncodedPayload::from_key(k))
+            .collect();
         let recs = load_exact(policy, keys, "stored messages").await?;
         for ((m, _), r) in unloaded.iter().zip(&recs) {
             m.load(Some(r.shared_json().map_err(provider_error)?));
@@ -774,7 +898,10 @@ impl State {
         Ok(unloaded.into_iter().map(|(m, _)| m.clone()).collect())
     }
     #[inline(never)]
-    pub(super) fn load_all<'a>(&'a self, lists: &'a [&'a [HistoryMessage]]) -> AgentFuture<'a, Result<()>> {
+    pub(super) fn load_all<'a>(
+        &'a self,
+        lists: &'a [&'a [HistoryMessage]],
+    ) -> AgentFuture<'a, Result<()>> {
         Box::pin(async move {
             for messages in lists {
                 if messages.iter().any(HistoryMessage::is_unloaded) {
@@ -802,25 +929,36 @@ impl State {
             return Ok(());
         };
         let (restored, stopped) = self.restored_conversation(deferred).await?;
-        assert!(restored.deferred.is_none(), "a restored conversation holds its messages");
-        self.developer_notices.update(|q| q.extend(stopped.iter().cloned()));
+        assert!(
+            restored.deferred.is_none(),
+            "a restored conversation holds its messages"
+        );
+        self.developer_notices
+            .update(|q| q.extend(stopped.iter().cloned()));
         *conv = restored;
         Ok(())
     }
     #[cfg(not(nanocode_gates_only))]
-    pub(super) async fn restored_conversation(&self, deferred: Deferred) -> Result<(Conversation, Vec<(String, String)>)> {
-        let policy = self
-            .policy
-            .as_deref()
-            .ok_or_else(|| invalid_cp("a deferred Claude conversation restores only under its policy"))?;
-        let cont = policy
-            .restored_conversation()
-            .await?
-            .ok_or_else(|| invalid_cp("the policy holds no stored Claude conversation to restore"))?;
-        let mut pages = cont.pages.ok_or_else(|| invalid_cp("a stored Claude conversation has no pages"))?;
+    pub(super) async fn restored_conversation(
+        &self,
+        deferred: Deferred,
+    ) -> Result<(Conversation, Vec<(String, String)>)> {
+        let policy = self.policy.as_deref().ok_or_else(|| {
+            invalid_cp("a deferred Claude conversation restores only under its policy")
+        })?;
+        let cont = policy.restored_conversation().await?.ok_or_else(|| {
+            invalid_cp("the policy holds no stored Claude conversation to restore")
+        })?;
+        let mut pages = cont
+            .pages
+            .ok_or_else(|| invalid_cp("a stored Claude conversation has no pages"))?;
         let admits = pages.admits.take();
         let referenced = admits.is_some() || pages.messages.iter().any(|m| m.json().is_err());
-        let payloads = if referenced { take(&mut pages.messages) } else { Vec::new() };
+        let payloads = if referenced {
+            take(&mut pages.messages)
+        } else {
+            Vec::new()
+        };
         let mut restored = Snapshot::decode_paged(cont.head, pages)?.conversation;
         let texts = if referenced {
             let (msgs, tool_uses, texts) = self.indexed_messages(policy, payloads).await?;
@@ -850,19 +988,23 @@ impl State {
         policy: &dyn ClaudeExecutionPolicy,
         payloads: Vec<EncodedPayload>,
     ) -> Result<(Vec<HistoryMessage>, Vec<String>, Vec<String>)> {
-        let budget = self
-            .memory_budget
-            .as_ref()
-            .ok_or_else(|| recovery_error("stored Claude messages restore as an index only under a bounded budget"))?;
-        let max = budget.bytes_max().expect("a restore indexes under a bounded budget");
+        let budget = self.memory_budget.as_ref().ok_or_else(|| {
+            recovery_error("stored Claude messages restore as an index only under a bounded budget")
+        })?;
+        let max = budget
+            .bytes_max()
+            .expect("a restore indexes under a bounded budget");
         let wanted = payloads.len();
-        let (mut msgs, mut tool_uses, mut texts) = (Vec::with_capacity(wanted), Vec::new(), Vec::new());
+        let (mut msgs, mut tool_uses, mut texts) =
+            (Vec::with_capacity(wanted), Vec::new(), Vec::new());
         let share = max / BODY_READS_IN_BUDGET / RECORD_READ_BYTES_PER_VALUE_BYTE;
         let (mut count, mut largest, mut resident) = (1usize, 0u64, 0u64);
         let mut it = payloads.into_iter().peekable();
         while let Some(payload) = it.next() {
             if payload.json().is_ok() {
-                let m = decode_stored(vec![payload])?.pop().expect("a decoded record is one message");
+                let m = decode_stored(vec![payload])?
+                    .pop()
+                    .expect("a decoded record is one message");
                 texts.extend(background_texts(&self.session_id, std::slice::from_ref(&m)));
                 tool_uses.extend(history::tool_use_ids(&m));
                 msgs.push(m);
@@ -879,14 +1021,25 @@ impl State {
                 .sum::<std::result::Result<u64, _>>()
                 .map_err(provider_error)?;
             assert!(!recs.is_empty(), "a restore batch reads a record");
-            assert!(recs.len() <= count, "a restore batch reads at most its count");
-            let max_rec = recs.iter().filter_map(|r| r.json().ok()).map(|j| j.len() as u64).max().unwrap_or(0);
+            assert!(
+                recs.len() <= count,
+                "a restore batch reads at most its count"
+            );
+            let max_rec = recs
+                .iter()
+                .filter_map(|r| r.json().ok())
+                .map(|j| j.len() as u64)
+                .max()
+                .unwrap_or(0);
             largest = largest.max(max_rec).max(1);
             count = (count * RESTORE_BATCH_GROWTH)
                 .min(usize::try_from(share / largest).unwrap_or(usize::MAX))
                 .max(1);
             crate::sim::loaded(0, bytes);
-            let hold = budget.reserve(read_cost(bytes, max)).await.map_err(provider_error)?;
+            let hold = budget
+                .reserve(read_cost(bytes, max))
+                .await
+                .map_err(provider_error)?;
             for rec in recs {
                 let len = rec.json().map_err(provider_error)?.len() as u64;
                 let m = HistoryMessage::restored(rec).map_err(provider_error)?;
@@ -900,14 +1053,24 @@ impl State {
                 m.committed();
                 msgs.push(m);
             }
-            assert!(resident <= share, "restored owners stay within one read share");
+            assert!(
+                resident <= share,
+                "restored owners stay within one read share"
+            );
             drop(hold);
         }
-        assert_eq!(msgs.len(), wanted, "a restore keeps one entry per stored message");
+        assert_eq!(
+            msgs.len(),
+            wanted,
+            "a restore keeps one entry per stored message"
+        );
         Ok((msgs, tool_uses, texts))
     }
     pub(super) fn code_only_tools(&self) -> Vec<ClaudeToolSpec> {
-        self.available_tools().into_iter().filter(is_code_tool).collect()
+        self.available_tools()
+            .into_iter()
+            .filter(is_code_tool)
+            .collect()
     }
     pub(super) fn classify_code_only_tools(&self, cursor: &mut Cursor) {
         cursor.dynamic_tool_names = self
@@ -931,7 +1094,8 @@ impl State {
         {
             return;
         }
-        let in_place = mutated(Mutation::CodeOnlyRebindMutatesTemplate) || crate::openai_responses::is_openai_model(&cursor.template.model);
+        let in_place = mutated(Mutation::CodeOnlyRebindMutatesTemplate)
+            || crate::openai_responses::is_openai_model(&cursor.template.model);
         let mut additions = Vec::new();
         for (def, _) in self.dynamic_catalog() {
             let Some(admitted) = cursor.template.tools.iter_mut().find_map(|t| match t {
@@ -975,7 +1139,10 @@ impl State {
     fn task_snapshot(&self) -> Result<Option<Value>> {
         #[cfg(not(target_family = "wasm"))]
         {
-            self.task_board.as_ref().map(|t| t.snapshot().map_err(provider_error)).transpose()
+            self.task_board
+                .as_ref()
+                .map(|t| t.snapshot().map_err(provider_error))
+                .transpose()
         }
         #[cfg(target_family = "wasm")]
         {
@@ -1021,7 +1188,12 @@ impl State {
             ..Snapshot::default()
         })
     }
-    async fn merge_developer_notices(&self, policy: &dyn ClaudeExecutionPolicy, op: &str, selected: &mut HashSet<String>) -> Result<()> {
+    async fn merge_developer_notices(
+        &self,
+        policy: &dyn ClaudeExecutionPolicy,
+        op: &str,
+        selected: &mut HashSet<String>,
+    ) -> Result<()> {
         let notices = policy.developer_notices(op.to_owned()).await?;
         for (id, _) in &notices {
             selected.remove(id);
@@ -1036,16 +1208,25 @@ impl State {
         Ok(())
     }
     async fn load(&self, op: String, mut selected: HashSet<String>) -> Loaded {
-        let policy = self.policy.as_deref().expect("a Claude continuation loads only under a policy");
+        let policy = self
+            .policy
+            .as_deref()
+            .expect("a Claude continuation loads only under a policy");
         let mut conv = None;
-        let held = peek_slot(&self.held, |h| (h.operation.as_deref() == Some(&op)).then(|| h.clone()));
+        let held = peek_slot(&self.held, |h| {
+            (h.operation.as_deref() == Some(&op)).then(|| h.clone())
+        });
         let cont = match held {
             Some(h) => Ok(Some(Err(h))),
-            None => policy.continuation_paged(op.clone()).await.map(|c| c.map(Ok)),
+            None => policy
+                .continuation_paged(op.clone())
+                .await
+                .map(|c| c.map(Ok)),
         };
         let cursor = match cont {
             Ok(Some(Ok(c))) => {
-                let mut cur = match serde_json::from_value::<Cursor>(c.head).map_err(recovery_error) {
+                let mut cur = match serde_json::from_value::<Cursor>(c.head).map_err(recovery_error)
+                {
                     Ok(c) => c,
                     Err(e) => {
                         return Loaded {
@@ -1066,20 +1247,37 @@ impl State {
                     };
                 }
                 if let Some(base) = cur.pending_base.take() {
-                    let Some(prefix) = usize::try_from(base).ok().and_then(|b| cur.snapshot.conversation.messages.get(..b)) else {
-                        let e = recovery_error("Claude continuation pending prefix exceeds its conversation");
+                    let Some(prefix) = usize::try_from(base)
+                        .ok()
+                        .and_then(|b| cur.snapshot.conversation.messages.get(..b))
+                    else {
+                        let e = recovery_error(
+                            "Claude continuation pending prefix exceeds its conversation",
+                        );
                         return Loaded {
                             conversation: conv,
                             cursor: Err(e),
                             selected,
                         };
                     };
-                    cur.pending = prefix.iter().cloned().chain(take(&mut cur.pending)).collect();
+                    cur.pending = prefix
+                        .iter()
+                        .cloned()
+                        .chain(take(&mut cur.pending))
+                        .collect();
                 }
-                self.resume_cursor(policy, &op, cur, &mut conv).await.map(Some)
+                self.resume_cursor(policy, &op, cur, &mut conv)
+                    .await
+                    .map(Some)
             }
-            Ok(Some(Err(h))) => self.resume_cursor(policy, &op, h, &mut conv).await.map(Some),
-            Ok(None) => self.merge_developer_notices(policy, &op, &mut selected).await.map(|()| None),
+            Ok(Some(Err(h))) => self
+                .resume_cursor(policy, &op, h, &mut conv)
+                .await
+                .map(Some),
+            Ok(None) => self
+                .merge_developer_notices(policy, &op, &mut selected)
+                .await
+                .map(|()| None),
             Err(e) => Err(e),
         };
         Loaded {
@@ -1096,8 +1294,13 @@ impl State {
         restored: &mut Option<Conversation>,
     ) -> Result<Cursor> {
         cursor.recovered_code_index = Some(cursor.index);
-        cursor.model_receipt_start.get_or_insert(cursor.index.saturating_add(1));
-        if cursor.operation.as_deref() != Some(op) || cursor.snapshot.provider != "claude" || cursor.snapshot.version != 1 {
+        cursor
+            .model_receipt_start
+            .get_or_insert(cursor.index.saturating_add(1));
+        if cursor.operation.as_deref() != Some(op)
+            || cursor.snapshot.provider != "claude"
+            || cursor.snapshot.version != 1
+        {
             return Err(recovery_error("invalid Claude execution continuation"));
         }
         let snap = take(&mut cursor.snapshot);
@@ -1105,7 +1308,8 @@ impl State {
         self.discovered.set(snap.discovered);
         self.developer_notices.set(snap.developer_notices);
         let mut conv = snap.conversation;
-        self.merge_developer_notices(policy, op, &mut cursor.developer_notice_ids).await?;
+        self.merge_developer_notices(policy, op, &mut cursor.developer_notice_ids)
+            .await?;
         self.rebind_code_only_tools(&mut cursor, &mut conv.messages);
         *restored = Some(conv);
         Ok(cursor)
@@ -1123,7 +1327,9 @@ impl State {
             let (state, op) = (self.shared(), op.to_owned());
             let loaded = self
                 .session()
-                .persist(move || Box::pin(async move { state.load(op, developer_notice_ids).await }))
+                .persist(move || {
+                    Box::pin(async move { state.load(op, developer_notice_ids).await })
+                })
                 .await?;
             developer_notice_ids = loaded.selected;
             if let Some(restored) = loaded.conversation {
@@ -1151,7 +1357,10 @@ impl State {
         let dyn_set: HashSet<_> = if self.dynamic_tools.is_empty() {
             HashSet::new()
         } else {
-            self.dynamic_catalog().into_iter().map(|(d, _)| d.name).collect()
+            self.dynamic_catalog()
+                .into_iter()
+                .map(|(d, _)| d.name)
+                .collect()
         };
         let keep_static = mutated(Mutation::KeptToolsStayStatic);
         let mut static_names: HashSet<&str> = self.tools.iter().map(|t| t.name.as_str()).collect();
@@ -1166,13 +1375,22 @@ impl State {
             .tools
             .iter()
             .filter_map(|t| match t {
-                ClaudeToolSpec::Client(t) if !static_names.contains(t.name.as_str()) => Some(t.name.clone()),
+                ClaudeToolSpec::Client(t) if !static_names.contains(t.name.as_str()) => {
+                    Some(t.name.clone())
+                }
                 _ => None,
             })
             .collect();
-        let wire_profile = self.client.freeze_wire_profile(template.cache_control.is_some());
+        let wire_profile = self
+            .client
+            .freeze_wire_profile(template.cache_control.is_some());
         let frozen_prompt = prompt
-            .filter(|p| matches!(p.instruction, nanocode_agent_core::input::PromptInput::Content(_)))
+            .filter(|p| {
+                matches!(
+                    p.instruction,
+                    nanocode_agent_core::input::PromptInput::Content(_)
+                )
+            })
             .cloned();
         let mut cursor = Cursor {
             recovered_code_index: None,
@@ -1211,7 +1429,10 @@ impl State {
         if self.policy.is_some() && self.task_board.is_some() {
             cursor.parallel = false;
         }
-        let resumed_usage = conv.resumed_usage.take().filter(|r| operation == Some(r.0.as_str()));
+        let resumed_usage = conv
+            .resumed_usage
+            .take()
+            .filter(|r| operation == Some(r.0.as_str()));
         if let (Some(policy), Some(op)) = (&self.policy, operation)
             && let Some(calls) = policy.resumed(op)
             && !mutated(Mutation::FoldResumeReadmits)
@@ -1226,7 +1447,10 @@ impl State {
                 && let Some(idx) = calls.checked_sub(1)
                 && !mutated(Mutation::UnresolvedReadReportedUnknown)
             {
-                let answered = conv.messages.last().is_some_and(|l| l.role() == Role::Assistant);
+                let answered = conv
+                    .messages
+                    .last()
+                    .is_some_and(|l| l.role() == Role::Assistant);
                 let results = if answered { None } else { conv.messages.pop() };
                 let assistant = conv.messages.pop();
                 assert!(
@@ -1250,7 +1474,12 @@ impl State {
         }
         Ok(cursor)
     }
-    pub(super) async fn stage_cursor(&self, cursor: &mut Cursor, conv: &mut Conversation, journal: &mut Journal) -> Result<()> {
+    pub(super) async fn stage_cursor(
+        &self,
+        cursor: &mut Cursor,
+        conv: &mut Conversation,
+        journal: &mut Journal,
+    ) -> Result<()> {
         if journal.operation.is_none() {
             self.defer_cursor(cursor, conv, journal).await?;
         }
@@ -1260,7 +1489,8 @@ impl State {
         let (Some(p), Some(op)) = (&self.policy, &cursor.operation) else {
             return Ok(false);
         };
-        p.compaction_started(op.clone(), format!("compact-{index}")).await
+        p.compaction_started(op.clone(), format!("compact-{index}"))
+            .await
     }
     pub(super) fn persists(&self, cursor: &Cursor) -> bool {
         self.policy.is_some() && cursor.operation.is_some()
@@ -1275,7 +1505,9 @@ impl State {
         if cfg!(nanocode_gates_only) {
             self.policy.is_none()
         } else {
-            self.policy.as_ref().is_none_or(|p| p.journals_continuation())
+            self.policy
+                .as_ref()
+                .is_none_or(|p| p.journals_continuation())
         }
     }
     pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &history::History) {
@@ -1288,7 +1520,12 @@ impl State {
             cursor.pending.refill(pending);
         }
     }
-    fn defer_cursor_held(&self, cursor: &mut Cursor, conv: &mut Conversation, journal: &mut Journal) -> Result<bool> {
+    fn defer_cursor_held(
+        &self,
+        cursor: &mut Cursor,
+        conv: &mut Conversation,
+        journal: &mut Journal,
+    ) -> Result<bool> {
         if self.code_only && !is_code_only_catalog(&cursor.template.tools) {
             cursor.template.tools = self.code_only_tools();
             self.classify_code_only_tools(cursor);
@@ -1317,7 +1554,11 @@ impl State {
             (cursor.snapshot, cursor.pending) = (ks, kp);
             pend.refill(&cursor.pending);
             (held.pending, held.snapshot) = (pend, snap);
-            assert_eq!(held.pending.len(), cursor.pending.len(), "a held cursor holds the pending history");
+            assert_eq!(
+                held.pending.len(),
+                cursor.pending.len(),
+                "a held cursor holds the pending history"
+            );
             let round = held.index;
             drop(self.held.put(held));
             if let (Some(p), Some(op)) = (self.policy.as_deref(), cursor.operation.as_deref()) {
@@ -1330,7 +1571,12 @@ impl State {
     }
     #[cfg(nanocode_gates_only)]
     #[inline(never)]
-    pub(super) fn defer_cursor(&self, cursor: &mut Cursor, conv: &mut Conversation, journal: &mut Journal) -> std::future::Ready<Result<()>> {
+    pub(super) fn defer_cursor(
+        &self,
+        cursor: &mut Cursor,
+        conv: &mut Conversation,
+        journal: &mut Journal,
+    ) -> std::future::Ready<Result<()>> {
         std::future::ready(self.defer_cursor_held(cursor, conv, journal).map(|_| ()))
     }
     #[cfg(not(nanocode_gates_only))]
@@ -1364,7 +1610,8 @@ impl State {
                 Ok::<(), NanocodeError>(())
             }
             .await;
-            let enc = pooled.and_then(|()| encode_cursor(cursor, self.pages_messages(), &mut paging));
+            let enc =
+                pooled.and_then(|()| encode_cursor(cursor, self.pages_messages(), &mut paging));
             self.paging.put(paging);
             *conv = take(&mut cursor.snapshot).conversation;
             journal.operation.clone_from(&cursor.operation);
@@ -1414,7 +1661,10 @@ impl State {
         self.write_journal(journal, false).await
     }
     #[inline(never)]
-    pub(super) fn flush_journal<'a>(&'a self, journal: &'a mut Journal) -> AgentFuture<'a, Result<()>> {
+    pub(super) fn flush_journal<'a>(
+        &'a self,
+        journal: &'a mut Journal,
+    ) -> AgentFuture<'a, Result<()>> {
         Box::pin(self.write_journal(journal, true))
     }
     fn committed(&self) {
@@ -1436,11 +1686,20 @@ impl State {
         self.persistence_ready.notify_waiters();
         res.and(cleared)
     }
-    pub(super) async fn settle(&self, conv: &mut Conversation, request: &BackendPrompt, result: &Result<TurnResult>) -> Result<()> {
+    pub(super) async fn settle(
+        &self,
+        conv: &mut Conversation,
+        request: &BackendPrompt,
+        result: &Result<TurnResult>,
+    ) -> Result<()> {
         let (Some(policy), Some(op)) = (&self.policy, &request.request_id) else {
             return Ok(());
         };
-        if result.as_ref().err().is_some_and(|e| e.execution_policy_disposition().is_some()) {
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.execution_policy_disposition().is_some())
+        {
             self.life.stop();
             return Ok(());
         }
@@ -1449,11 +1708,16 @@ impl State {
         if matches!(result, Err(NanocodeError::TurnCancelled)) && self.life.closing() {
             return self
                 .session()
-                .persist(move || Box::pin(async move { state.finish_op(key, policy.release(op).await).await }))
+                .persist(move || {
+                    Box::pin(async move { state.finish_op(key, policy.release(op).await).await })
+                })
                 .await?;
         }
         loop {
-            let seen = self.session.get().map_or(0, crate::session::Session::revision);
+            let seen = self
+                .session
+                .get()
+                .map_or(0, crate::session::Session::revision);
             let (checkpoint, settlement) = self.settlement(conv, &policy, result).await?;
             let (state, policy, op) = (Arc::clone(&state), Arc::clone(&policy), op.clone());
             let settled = self
@@ -1485,7 +1749,8 @@ impl State {
             let settlement = settlement_of(result, None)?;
             if !matches!(settlement, Settlement::FailAttempt(_)) {
                 if let Some(h) = self.held.take() {
-                    self.held_lists.put((h.snapshot.conversation.messages, h.pending));
+                    self.held_lists
+                        .put((h.snapshot.conversation.messages, h.pending));
                 }
                 drop(self.held_response.take());
             }
@@ -1552,7 +1817,12 @@ impl State {
         let effect = cursor.effect(self, &format!("tool-{index}-{id}"));
         let admitted = if let Some(eff) = &effect {
             let payload = if self.pages_messages() {
-                to_raw_value(&Call { id, input: &input, name }).map_err(provider_error)?
+                to_raw_value(&Call {
+                    id,
+                    input: &input,
+                    name,
+                })
+                .map_err(provider_error)?
             } else {
                 null_raw()?
             };
@@ -1575,9 +1845,15 @@ impl State {
             }
             let mut receipt: Receipt = serde_json::from_value(value).map_err(recovery_error)?;
             let content = match &mut receipt.result {
-                ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == id => content,
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id == id => content,
                 _ => {
-                    return Err(recovery_error("tool receipt does not match the admitted call"));
+                    return Err(recovery_error(
+                        "tool receipt does not match the admitted call",
+                    ));
                 }
             };
             super::images::prepare_tool_images_tracking(
@@ -1588,7 +1864,8 @@ impl State {
             )
             .await?;
             self.restore_tasks(receipt.tasks).map_err(recovery_error)?;
-            self.discovered.update(|d| d.extend(receipt.discovered.iter().cloned()));
+            self.discovered
+                .update(|d| d.extend(receipt.discovered.iter().cloned()));
             return Ok((receipt.result, None));
         }
         let unknown = || {
@@ -1598,7 +1875,10 @@ impl State {
             )
         };
         let recovered = match handler {
-            Some(_) if interrupted => self.recover_tool(id, name, events, (cursor, cancel)).await?,
+            Some(_) if interrupted => {
+                self.recover_tool(id, name, events, (cursor, cancel))
+                    .await?
+            }
             _ => Recovered::Unknown,
         };
         let was_interrupted = interrupted;
@@ -1610,12 +1890,20 @@ impl State {
         let interrupted = interrupted && recovered.is_none() && !undispatched;
         let input_value = input.to_value();
         drop(input);
-        let checked = handler.filter(|_| crate::upstream::tool_definition(name).is_some()).and_then(|_| {
-            cursor.template.tools.iter().find_map(|t| match t {
-                ClaudeToolSpec::Client(t) if t.name == name => Some(crate::tools::input::validate(name, t.input_schema.as_value(), &input_value)),
-                _ => None,
-            })
-        });
+        let checked = handler
+            .filter(|_| crate::upstream::tool_definition(name).is_some())
+            .and_then(|_| {
+                cursor.template.tools.iter().find_map(|t| match t {
+                    ClaudeToolSpec::Client(t) if t.name == name => {
+                        Some(crate::tools::input::validate(
+                            name,
+                            t.input_schema.as_value(),
+                            &input_value,
+                        ))
+                    }
+                    _ => None,
+                })
+            });
         let unparsed = input_value
             .as_object()
             .filter(|m| m.len() == 1)
@@ -1629,14 +1917,23 @@ impl State {
         };
         let mut emit_unknown = interrupted;
         let mut result = if let Some((reply, h)) = recovered {
-            self.call_tool(id, name, called, h, events, (cursor, cancel, Some(reply), cell)).await?
+            self.call_tool(
+                id,
+                name,
+                called,
+                h,
+                events,
+                (cursor, cancel, Some(reply), cell),
+            )
+            .await?
         } else if let Some(settled) = self.settled_fact(id).await? {
             emit_unknown |= was_interrupted;
             settled
         } else if interrupted {
             let content = ToolResultContent::Text(HOST_CRASHED.into());
             if self.facts().is_some_and(|f| f.facts_only()) {
-                self.fact_result(id, &content, true, None, None, None, None).await?;
+                self.fact_result(id, &content, true, None, None, None, None)
+                    .await?;
             }
             ContentBlock::tool_result_content(id, content, true)
         } else if cancel.is_cancelled() {
@@ -1660,8 +1957,15 @@ impl State {
                 ),
             )
         } else if let Some(e) = &invalid {
-            err_result(id, format!("<tool_use_error>InputValidationError: {e}</tool_use_error>"))
-        } else if !undispatched && self.code_only && cursor.recovered_code_index == Some(index) && name == "exec" {
+            err_result(
+                id,
+                format!("<tool_use_error>InputValidationError: {e}</tool_use_error>"),
+            )
+        } else if !undispatched
+            && self.code_only
+            && cursor.recovered_code_index == Some(index)
+            && name == "exec"
+        {
             err_result(
                 id,
                 "Code Mode admission was lost during recovery; prior effects may have outcome unknown. No code was executed in this attempt. Reconcile those effects before using a fresh cell from a new model request.",
@@ -1669,7 +1973,8 @@ impl State {
         } else if let Some(h) = handler
             && matches!(name, "exec" | "wait")
         {
-            self.call_tool(id, name, called, h, events, (cursor, cancel, None, cell)).await?
+            self.call_tool(id, name, called, h, events, (cursor, cancel, None, cell))
+                .await?
         } else if let Some(h) = handler {
             nanocode_sync::select! {
                 res = self.call_tool(id, name, called, h, events, (cursor, cancel, None, cell)) => res?,
@@ -1745,8 +2050,16 @@ impl State {
         }
         Ok((result, deferred))
     }
-    pub(super) async fn policy_writes(&self, effect: &Effect<'_>, writes: Vec<JournalWrite>) -> Result<()> {
-        effect.policy.commit_writes(effect.operation.to_owned(), writes, None).await.map(drop)
+    pub(super) async fn policy_writes(
+        &self,
+        effect: &Effect<'_>,
+        writes: Vec<JournalWrite>,
+    ) -> Result<()> {
+        effect
+            .policy
+            .commit_writes(effect.operation.to_owned(), writes, None)
+            .await
+            .map(drop)
     }
     pub(super) fn course(&self, conv: &Conversation) -> ClaudeCourse {
         ClaudeCourse {
@@ -1761,7 +2074,9 @@ impl State {
     }
 }
 #[cfg(not(nanocode_gates_only))]
-pub(super) fn decode_pages<T: serde::de::DeserializeOwned>(payloads: Vec<EncodedPayload>) -> Result<Vec<T>> {
+pub(super) fn decode_pages<T: serde::de::DeserializeOwned>(
+    payloads: Vec<EncodedPayload>,
+) -> Result<Vec<T>> {
     payloads
         .into_iter()
         .map(|p| {
@@ -1781,7 +2096,11 @@ pub(super) async fn retain_code_calls(
     let _ = policy;
     conv.push_code_round(tool_use_id, calls);
     #[cfg(not(nanocode_gates_only))]
-    if conv.code_call_pages.as_ref().is_some_and(|p| p.bytes.is_none()) {
+    if conv
+        .code_call_pages
+        .as_ref()
+        .is_some_and(|p| p.bytes.is_none())
+    {
         materialize_code_calls(policy, conv).await?;
     }
     let mut bytes: u64 = conv.code_calls.iter().map(|r| r.bytes() as u64).sum();
@@ -1793,7 +2112,11 @@ pub(super) async fn retain_code_calls(
         let dropped = {
             #[cfg(not(nanocode_gates_only))]
             if let Some(pages) = conv.code_call_pages.as_mut() {
-                let p = policy.ok_or_else(|| NanocodeError::InvalidRequest("deferred Claude code rounds need their policy".into()))?;
+                let p = policy.ok_or_else(|| {
+                    NanocodeError::InvalidRequest(
+                        "deferred Claude code rounds need their policy".into(),
+                    )
+                })?;
                 let d = pages.drop_front(p).await?;
                 if pages.rounds() == 0 {
                     conv.code_call_pages = None;
@@ -1818,15 +2141,18 @@ pub(super) async fn retain_code_calls(
 pub(crate) use legacy_paging::CodeCallPages;
 #[cfg(not(nanocode_gates_only))]
 use legacy_paging::{
-    BODY_READS_IN_BUDGET, RECORD_READ_BYTES_PER_VALUE_BYTE, RESTORE_BATCH_GROWTH, TemplatePrompt, apply_pages, decode_stored, encode_cursor,
-    encode_snapshot, read_cost, template_record,
+    BODY_READS_IN_BUDGET, RECORD_READ_BYTES_PER_VALUE_BYTE, RESTORE_BATCH_GROWTH, TemplatePrompt,
+    apply_pages, decode_stored, encode_cursor, encode_snapshot, read_cost, template_record,
 };
 #[cfg(not(nanocode_gates_only))]
-pub(super) use legacy_paging::{Paging, StoredRecords, load_paged, materialize_code_calls, prepend_compacted, unpage};
+pub(super) use legacy_paging::{
+    Paging, StoredRecords, load_paged, materialize_code_calls, prepend_compacted, unpage,
+};
 #[cfg(not(nanocode_gates_only))]
 mod legacy_paging {
     use super::*;
-    type RecordFuture<'a, T> = crate::transport::layer::BoxFuture<'a, std::result::Result<T, ClaudeError>>;
+    type RecordFuture<'a, T> =
+        crate::transport::layer::BoxFuture<'a, std::result::Result<T, ClaudeError>>;
     const PAGED_VERSION: u32 = 4;
     const PAGED_GROUP_MESSAGES: usize = 16;
     pub(super) const BODY_READS_IN_BUDGET: u64 = 4;
@@ -1842,13 +2168,27 @@ mod legacy_paging {
         ClaudeError::Protocol(e.to_string())
     }
     use crate::durability::json_bytes;
-    fn known_record(item: &impl Paged, stored: Option<&HashSet<String>>) -> std::result::Result<EncodedPayload, crate::durability_rt::Error> {
-        let r = item.record().map_err(crate::durability_rt::Error::InvalidPayload)?;
-        Ok(if stored.is_some_and(|s| s.contains(r.key())) { r.reference() } else { r })
+    fn known_record(
+        item: &impl Paged,
+        stored: Option<&HashSet<String>>,
+    ) -> std::result::Result<EncodedPayload, crate::durability_rt::Error> {
+        let r = item
+            .record()
+            .map_err(crate::durability_rt::Error::InvalidPayload)?;
+        Ok(if stored.is_some_and(|s| s.contains(r.key())) {
+            r.reference()
+        } else {
+            r
+        })
     }
     pub(super) fn read_cost(bytes: u64, max: u64) -> u64 {
-        let capped = bytes.saturating_mul(RECORD_READ_BYTES_PER_VALUE_BYTE).min(max / RECORD_READ_IN_BUDGET);
-        assert!(capped <= max, "a record read reserves at most the whole budget");
+        let capped = bytes
+            .saturating_mul(RECORD_READ_BYTES_PER_VALUE_BYTE)
+            .min(max / RECORD_READ_IN_BUDGET);
+        assert!(
+            capped <= max,
+            "a record read reserves at most the whole budget"
+        );
         capped
     }
     pub(super) fn decode_stored(payloads: Vec<EncodedPayload>) -> Result<Vec<HistoryMessage>> {
@@ -1863,7 +2203,9 @@ mod legacy_paging {
             conv.code_calls = decode_pages(c)?;
         }
         if pages.code_call_pages.is_some() && !conv.code_calls.is_empty() {
-            return Err(recovery_error("a paged Claude checkpoint holds both inline and paged code rounds"));
+            return Err(recovery_error(
+                "a paged Claude checkpoint holds both inline and paged code rounds",
+            ));
         }
         conv.code_call_pages = pages.code_call_pages;
         if let Some(c) = pages.compacted {
@@ -1874,7 +2216,10 @@ mod legacy_paging {
         }
         Ok(())
     }
-    pub(in crate::agent) fn prepend_compacted(conv: &mut Conversation, persisted: Vec<EncodedPayload>) -> Result<()> {
+    pub(in crate::agent) fn prepend_compacted(
+        conv: &mut Conversation,
+        persisted: Vec<EncodedPayload>,
+    ) -> Result<()> {
         let mut compacted = decode_stored(persisted)?;
         compacted.append(&mut conv.compacted);
         conv.compacted = compacted;
@@ -1904,8 +2249,12 @@ mod legacy_paging {
                 bytes: Option<u64>,
             }
             let s = Stored::deserialize(d)?;
-            Self::new(&s.sequence, s.skip, s.bytes)
-                .ok_or_else(|| serde::de::Error::custom(format!("Claude code round pages skip {} of a sequence they do not resume past", s.skip)))
+            Self::new(&s.sequence, s.skip, s.bytes).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "Claude code round pages skip {} of a sequence they do not resume past",
+                    s.skip
+                ))
+            })
         }
     }
     impl PartialEq for CodeCallPages {
@@ -1927,13 +2276,19 @@ mod legacy_paging {
         pub(in crate::agent) const fn rounds(&self) -> usize {
             self.len - self.skip
         }
-        async fn references(&mut self, policy: &dyn ClaudeExecutionPolicy) -> Result<(usize, Arc<[EncodedPayload]>)> {
+        async fn references(
+            &mut self,
+            policy: &dyn ClaudeExecutionPolicy,
+        ) -> Result<(usize, Arc<[EncodedPayload]>)> {
             if let Some((from, refs)) = &self.references
                 && *from <= self.skip
             {
                 return Ok((*from, Arc::clone(refs)));
             }
-            let refs: Arc<[EncodedPayload]> = policy.sequence_references(self.sequence.clone(), self.skip).await?.into();
+            let refs: Arc<[EncodedPayload]> = policy
+                .sequence_references(self.sequence.clone(), self.skip)
+                .await?
+                .into();
             if refs.len() != self.rounds() {
                 return Err(recovery_error(format!(
                     "Claude code rounds list {} entries after {}, not {}",
@@ -1945,7 +2300,10 @@ mod legacy_paging {
             self.references = Some((self.skip, Arc::clone(&refs)));
             Ok((self.skip, refs))
         }
-        async fn loaded(&mut self, policy: &dyn ClaudeExecutionPolicy) -> Result<Vec<history::CodeRound>> {
+        async fn loaded(
+            &mut self,
+            policy: &dyn ClaudeExecutionPolicy,
+        ) -> Result<Vec<history::CodeRound>> {
             let (from, refs) = self.references(policy).await?;
             let wanted = refs
                 .get(self.skip - from..)
@@ -1955,43 +2313,75 @@ mod legacy_paging {
             crate::sim::loaded(loaded.len() as u64, json_bytes(&loaded));
             decode_pages(loaded)
         }
-        pub(super) async fn drop_front(&mut self, policy: &dyn ClaudeExecutionPolicy) -> Result<u64> {
-            assert!(self.skip < self.len, "a deferred code round remains to drop");
-            let held = self.bytes.expect("deferred code rounds drop only while their bytes are known");
+        pub(super) async fn drop_front(
+            &mut self,
+            policy: &dyn ClaudeExecutionPolicy,
+        ) -> Result<u64> {
+            assert!(
+                self.skip < self.len,
+                "a deferred code round remains to drop"
+            );
+            let held = self
+                .bytes
+                .expect("deferred code rounds drop only while their bytes are known");
             let (from, refs) = self.references(policy).await?;
-            let r = refs.get(self.skip - from).expect("cached code round references cover the window").clone();
+            let r = refs
+                .get(self.skip - from)
+                .expect("cached code round references cover the window")
+                .clone();
             let loaded = policy.load_records(vec![r]).await?;
             crate::sim::loaded(loaded.len() as u64, json_bytes(&loaded));
-            let [round] = <[history::CodeRound; 1]>::try_from(decode_pages(loaded)?)
-                .map_err(|r| recovery_error(format!("loading a code round returned {}", r.len())))?;
+            let [round] =
+                <[history::CodeRound; 1]>::try_from(decode_pages(loaded)?).map_err(|r| {
+                    recovery_error(format!("loading a code round returned {}", r.len()))
+                })?;
             let bytes = round.bytes() as u64;
-            self.bytes = Some(
-                held.checked_sub(bytes)
-                    .ok_or_else(|| recovery_error(format!("Claude code rounds record {held} bytes, fewer than their round of {bytes}")))?,
-            );
+            self.bytes = Some(held.checked_sub(bytes).ok_or_else(|| {
+                recovery_error(format!(
+                    "Claude code rounds record {held} bytes, fewer than their round of {bytes}"
+                ))
+            })?);
             self.skip += 1;
-            assert!(self.skip <= self.len, "a dropped code round was in the window");
+            assert!(
+                self.skip <= self.len,
+                "a dropped code round was in the window"
+            );
             Ok(bytes)
         }
     }
-    pub(in crate::agent) async fn materialize_code_calls(policy: Option<&dyn ClaudeExecutionPolicy>, conv: &mut Conversation) -> Result<()> {
+    pub(in crate::agent) async fn materialize_code_calls(
+        policy: Option<&dyn ClaudeExecutionPolicy>,
+        conv: &mut Conversation,
+    ) -> Result<()> {
         let Some(mut pages) = conv.code_call_pages.take() else {
             return Ok(());
         };
-        let p = policy.ok_or_else(|| NanocodeError::InvalidRequest("deferred Claude code rounds need their policy".into()))?;
+        let p = policy.ok_or_else(|| {
+            NanocodeError::InvalidRequest("deferred Claude code rounds need their policy".into())
+        })?;
         let mut rounds = pages.loaded(p).await?;
         rounds.append(&mut conv.code_calls);
         conv.code_calls = rounds;
-        assert!(conv.code_call_pages.is_none(), "materialized code rounds leave no pages");
+        assert!(
+            conv.code_call_pages.is_none(),
+            "materialized code rounds leave no pages"
+        );
         Ok(())
     }
     fn decode_loaded(rec: &EncodedPayload) -> Result<HistoryMessage> {
         HistoryMessage::loaded(rec.json().map_err(provider_error)?).map_err(provider_error)
     }
-    pub(in crate::agent) async fn load_paged(policy: &dyn ClaudeExecutionPolicy, messages: &[&HistoryMessage]) -> Result<Vec<HistoryMessage>> {
+    pub(in crate::agent) async fn load_paged(
+        policy: &dyn ClaudeExecutionPolicy,
+        messages: &[&HistoryMessage],
+    ) -> Result<Vec<HistoryMessage>> {
         let recs: Vec<_> = messages
             .iter()
-            .map(|m| EncodedPayload::from_key(&m.paged_original().expect("only paged messages are loaded")))
+            .map(|m| {
+                EncodedPayload::from_key(
+                    &m.paged_original().expect("only paged messages are loaded"),
+                )
+            })
             .collect();
         match load_exact(policy, recs.clone(), "paged messages").await {
             Ok(loaded) => loaded.iter().map(decode_loaded).collect(),
@@ -2008,9 +2398,16 @@ mod legacy_paging {
             Err(e) => Err(e),
         }
     }
-    pub(in crate::agent) async fn unpage(conv: &mut Conversation, policy: &dyn ClaudeExecutionPolicy) -> Result<()> {
+    pub(in crate::agent) async fn unpage(
+        conv: &mut Conversation,
+        policy: &dyn ClaudeExecutionPolicy,
+    ) -> Result<()> {
         for msgs in [conv.messages.vec_mut(), &mut conv.compacted] {
-            let paged: Vec<_> = msgs.iter().enumerate().filter_map(|(at, m)| m.paged_original().map(|_| at)).collect();
+            let paged: Vec<_> = msgs
+                .iter()
+                .enumerate()
+                .filter_map(|(at, m)| m.paged_original().map(|_| at))
+                .collect();
             if paged.is_empty() {
                 continue;
             }
@@ -2094,17 +2491,29 @@ mod legacy_paging {
             c.compacted_pages = self.compacted_pages;
             c.admitted_tool_ids = self.admitted_tool_ids;
         }
-        fn page(&mut self, records: &mut Vec<EncodedPayload>, paging: &mut Paging, settled: bool) -> Result<PagedConversation> {
+        fn page(
+            &mut self,
+            records: &mut Vec<EncodedPayload>,
+            paging: &mut Paging,
+            settled: bool,
+        ) -> Result<PagedConversation> {
             let unchanged = paging.messages.unchanged(&self.messages, 0);
-            let admitted_base = paging
-                .tools
-                .update(&paging.messages.items, &self.messages, unchanged, &self.admitted_tool_ids, settled)?;
+            let admitted_base = paging.tools.update(
+                &paging.messages.items,
+                &self.messages,
+                unchanged,
+                &self.admitted_tool_ids,
+                settled,
+            )?;
             records.extend(admitted_base.clone());
             let stored = paging.stored.as_ref();
-            let (code_calls, code_calls_skip) =
-                paging
-                    .code_calls
-                    .page(&self.code_calls, self.code_calls_omitted, self.code_call_pages.as_ref(), records, stored)?;
+            let (code_calls, code_calls_skip) = paging.code_calls.page(
+                &self.code_calls,
+                self.code_calls_omitted,
+                self.code_call_pages.as_ref(),
+                records,
+                stored,
+            )?;
             let code_calls_bytes = (crate::formats::writes(crate::formats::CODE_CALL_PAGES)
                 && (!self.code_calls.is_empty() || self.code_call_pages.is_some()))
             .then(|| {
@@ -2124,11 +2533,19 @@ mod legacy_paging {
                 Some(paging.paged.page(&groups, 0, u, records, stored)?)
             };
             Ok(PagedConversation {
-                messages: paging.messages.page(&self.messages, 0, unchanged, records, stored)?,
+                messages: paging
+                    .messages
+                    .page(&self.messages, 0, unchanged, records, stored)?,
                 code_calls,
                 code_calls_skip,
                 code_calls_bytes,
-                compacted: page_compacted(&mut paging.compacted, &mut self.compacted, &mut self.compacted_pages, records, stored)?,
+                compacted: page_compacted(
+                    &mut paging.compacted,
+                    &mut self.compacted,
+                    &mut self.compacted_pages,
+                    records,
+                    stored,
+                )?,
                 paged,
                 admitted_base: admitted_base.as_ref().map(EncodedPayload::reference),
                 admitted_tool_ids: paging.tools.recent.iter().cloned().collect(),
@@ -2231,7 +2648,10 @@ mod legacy_paging {
             }
             self.seen = admitted.len();
             if settled {
-                assert!(admitted.len() >= self.mark, "a settled mark never moves back");
+                assert!(
+                    admitted.len() >= self.mark,
+                    "a settled mark never moves back"
+                );
                 self.mark = admitted.len();
                 if !self.recent.is_empty() {
                     self.recent.clear();
@@ -2240,11 +2660,17 @@ mod legacy_paging {
                 assert!(self.recent.is_empty(), "a settle leaves no recent tool ids");
             }
             if matches!(self.base, BaseRecord::Stale) {
-                let ids: BTreeSet<_> = admitted.before(self.mark).filter(|id| !self.listed.contains_key(*id)).collect();
+                let ids: BTreeSet<_> = admitted
+                    .before(self.mark)
+                    .filter(|id| !self.listed.contains_key(*id))
+                    .collect();
                 self.base = if ids.is_empty() {
                     BaseRecord::Empty
                 } else {
-                    BaseRecord::Encoded(EncodedPayload::encode(&AdmittedBase { ids: &ids }).map_err(provider_error)?)
+                    BaseRecord::Encoded(
+                        EncodedPayload::encode(&AdmittedBase { ids: &ids })
+                            .map_err(provider_error)?,
+                    )
                 };
             }
             Ok(match &self.base {
@@ -2268,9 +2694,15 @@ mod legacy_paging {
         spilled: AtomicBool,
     }
     impl StoredRecords {
-        pub(in crate::agent) fn new(policy: Arc<dyn ClaudeExecutionPolicy>, budget: nanocode_sync::Budget) -> Self {
-            let max = budget.bytes_max().expect("stored records read under a bounded budget");
-            let cap = usize::try_from(max / RECORDS_KEPT_IN_BUDGET).expect("a budget share fits usize");
+        pub(in crate::agent) fn new(
+            policy: Arc<dyn ClaudeExecutionPolicy>,
+            budget: nanocode_sync::Budget,
+        ) -> Self {
+            let max = budget
+                .bytes_max()
+                .expect("stored records read under a bounded budget");
+            let cap =
+                usize::try_from(max / RECORDS_KEPT_IN_BUDGET).expect("a budget share fits usize");
             let kept = crate::durability_rt::RecordCache::new(cap)
                 .expect("a record cache needs no I/O")
                 .with_memory_budget(budget.clone());
@@ -2283,7 +2715,9 @@ mod legacy_paging {
             }
         }
         fn bytes_max(&self) -> u64 {
-            self.budget.bytes_max().expect("stored records read under a bounded budget")
+            self.budget
+                .bytes_max()
+                .expect("stored records read under a bounded budget")
         }
     }
     impl crate::RecordSource for StoredRecords {
@@ -2306,21 +2740,38 @@ mod legacy_paging {
                     let ks: Vec<_> = keys.iter().map(|k| k.to_string()).collect();
                     let kept = self.kept.get(RECORDS_STATE, &ks);
                     assert_eq!(kept.len(), ks.len(), "a kept lookup answers every key");
-                    self.hits.fetch_add(kept.iter().flatten().count() as u64, Ordering::AcqRel);
+                    self.hits
+                        .fetch_add(kept.iter().flatten().count() as u64, Ordering::AcqRel);
                     kept
                 };
-                let missing: Vec<_> = keys.iter().zip(&recs).filter_map(|(k, r)| r.is_none().then(|| Arc::clone(k))).collect();
+                let missing: Vec<_> = keys
+                    .iter()
+                    .zip(&recs)
+                    .filter_map(|(k, r)| r.is_none().then(|| Arc::clone(k)))
+                    .collect();
                 if missing.is_empty() {
                     let records: Vec<_> = recs.into_iter().flatten().collect();
                     assert_eq!(records.len(), wanted, "kept records answer every key");
-                    return Ok(crate::RecordBatch { records, hold: Box::new(()) });
+                    return Ok(crate::RecordBatch {
+                        records,
+                        hold: Box::new(()),
+                    });
                 }
                 let kept_bytes: u64 = recs.iter().flatten().map(|r| r.len() as u64).sum();
                 let miss_bytes = bytes.saturating_sub(kept_bytes);
-                let mut hold = self.budget.reserve(read_cost(miss_bytes, self.bytes_max())).await.map_err(proto_err)?;
+                let mut hold = self
+                    .budget
+                    .reserve(read_cost(miss_bytes, self.bytes_max()))
+                    .await
+                    .map_err(proto_err)?;
                 let loaded = self
                     .policy
-                    .load_records(missing.iter().map(|k| EncodedPayload::from_key(k)).collect())
+                    .load_records(
+                        missing
+                            .iter()
+                            .map(|k| EncodedPayload::from_key(k))
+                            .collect(),
+                    )
                     .await
                     .map_err(proto_err)?;
                 let loaded: Vec<_> = loaded
@@ -2328,7 +2779,11 @@ mod legacy_paging {
                     .map(EncodedPayload::shared_json)
                     .collect::<std::result::Result<_, _>>()
                     .map_err(proto_err)?;
-                assert_eq!(loaded.len(), missing.len(), "a record read returns every key it was given");
+                assert_eq!(
+                    loaded.len(),
+                    missing.len(),
+                    "a record read returns every key it was given"
+                );
                 if !self.spilled.load(Ordering::Acquire) {
                     let batch = || {
                         missing
@@ -2338,7 +2793,8 @@ mod legacy_paging {
                             .collect::<Vec<_>>()
                     };
                     if !self.kept.put_whole(RECORDS_STATE, batch())
-                        && (self.hits.swap(0, Ordering::AcqRel) == 0 || !self.kept.put_whole(RECORDS_STATE, batch()))
+                        && (self.hits.swap(0, Ordering::AcqRel) == 0
+                            || !self.kept.put_whole(RECORDS_STATE, batch()))
                     {
                         self.spilled.store(true, Ordering::Release);
                     }
@@ -2383,7 +2839,12 @@ mod legacy_paging {
         }
     }
     #[derive(Clone)]
-    struct PagedGroup(Arc<(Vec<(usize, HistoryMessage)>, std::sync::OnceLock<EncodedPayload>)>);
+    struct PagedGroup(
+        Arc<(
+            Vec<(usize, HistoryMessage)>,
+            std::sync::OnceLock<EncodedPayload>,
+        )>,
+    );
     #[derive(Serialize)]
     struct PagedRecord<'a> {
         entries: Vec<(usize, &'a [(usize, u64)], &'a RawValue)>,
@@ -2395,7 +2856,10 @@ mod legacy_paging {
                 continue;
             }
             match groups.last_mut() {
-                Some(g) if g.first().map(|(f, _)| f / PAGED_GROUP_MESSAGES) == Some(at / PAGED_GROUP_MESSAGES) => {
+                Some(g)
+                    if g.first().map(|(f, _)| f / PAGED_GROUP_MESSAGES)
+                        == Some(at / PAGED_GROUP_MESSAGES) =>
+                {
                     g.push((at, m.clone()));
                 }
                 _ => groups.push(vec![(at, m.clone())]),
@@ -2410,7 +2874,13 @@ mod legacy_paging {
     impl Paged for PagedGroup {
         fn same(&self, o: &Self) -> bool {
             Arc::ptr_eq(&self.0, &o.0)
-                || (self.0.0.len() == o.0.0.len() && self.0.0.iter().zip(&o.0.0).all(|((a, m), (oa, om))| a == oa && m.ptr_eq(om)))
+                || (self.0.0.len() == o.0.0.len()
+                    && self
+                        .0
+                        .0
+                        .iter()
+                        .zip(&o.0.0)
+                        .all(|((a, m), (oa, om))| a == oa && m.ptr_eq(om)))
         }
         fn record(&self) -> serde_json::Result<EncodedPayload> {
             if let Some(r) = self.0.1.get() {
@@ -2422,13 +2892,21 @@ mod legacy_paging {
                 .iter()
                 .map(|(at, m)| {
                     let (res, clr) = m.paged_parts().expect("a paged group holds paged messages");
-                    Ok((*at, res, serde_json::from_str::<&RawValue>(&clr)?.to_owned()))
+                    Ok((
+                        *at,
+                        res,
+                        serde_json::from_str::<&RawValue>(&clr)?.to_owned(),
+                    ))
                 })
                 .collect::<serde_json::Result<_>>()?;
             let json = serde_json::to_string(&PagedRecord {
                 entries: parts.iter().map(|(at, r, c)| (*at, &**r, &**c)).collect(),
             })?;
-            Ok(self.0.1.get_or_init(|| EncodedPayload::from_json(json.into())).clone())
+            Ok(self
+                .0
+                .1
+                .get_or_init(|| EncodedPayload::from_json(json.into()))
+                .clone())
         }
     }
     struct Pages<T> {
@@ -2463,7 +2941,11 @@ mod legacy_paging {
             stored: Option<&HashSet<String>>,
         ) -> Result<Sequence> {
             self.log
-                .sync_known(base + unchanged, items[unchanged..].iter().map(|i| known_record(i, stored)), stored)
+                .sync_known(
+                    base + unchanged,
+                    items[unchanged..].iter().map(|i| known_record(i, stored)),
+                    stored,
+                )
                 .map_err(provider_error)?;
             self.items.truncate(unchanged);
             self.released = self.released.min(unchanged);
@@ -2490,10 +2972,18 @@ mod legacy_paging {
     impl RoundPages {
         fn adopt(pages: Option<&CodeCallPages>, omitted: u64) -> Result<Self> {
             let Some(p) = pages else {
-                return Ok(Self { omitted, ..Self::default() });
+                return Ok(Self {
+                    omitted,
+                    ..Self::default()
+                });
             };
-            let log = SequenceLog::resume(&p.sequence).ok_or_else(|| provider_error("Claude code round pages are not resumable"))?;
-            assert_eq!(log.len(), p.len, "a resumed code round log holds its entries");
+            let log = SequenceLog::resume(&p.sequence)
+                .ok_or_else(|| provider_error("Claude code round pages are not resumable"))?;
+            assert_eq!(
+                log.len(),
+                p.len,
+                "a resumed code round log holds its entries"
+            );
             Ok(Self {
                 pages: Pages {
                     items: Vec::new(),
@@ -2528,19 +3018,27 @@ mod legacy_paging {
                     self.omitted = omitted;
                     true
                 });
-            let adopted = pages.is_none_or(|p| self.adopted.as_ref() == Some(&p.sequence) && self.skip == p.skip);
+            let adopted = pages
+                .is_none_or(|p| self.adopted.as_ref() == Some(&p.sequence) && self.skip == p.skip);
             if !forgot || !adopted || self.deferred != pages.map_or(0, CodeCallPages::rounds) {
                 *self = Self::adopt(pages, omitted)?;
             }
             let mut base = self.skip + self.deferred;
             if base + self.pages.unchanged(rounds, base) < self.pages.log.floor() {
-                assert!(pages.is_none(), "an adopted code round log starts past its floor");
+                assert!(
+                    pages.is_none(),
+                    "an adopted code round log starts past its floor"
+                );
                 *self = Self::adopt(None, omitted)?;
                 base = 0;
             }
             let unchanged = self.pages.unchanged(rounds, base);
             let seq = self.pages.page(rounds, base, unchanged, records, stored)?;
-            assert_eq!(self.pages.log.len(), base + rounds.len(), "a paged code round log ends with its rounds");
+            assert_eq!(
+                self.pages.log.len(),
+                base + rounds.len(),
+                "a paged code round log ends with its rounds"
+            );
             Ok((seq, self.skip))
         }
     }
@@ -2556,10 +3054,16 @@ mod legacy_paging {
         }
         let base = pages.take().unwrap_or_default();
         if log.sequence() != base {
-            *log = SequenceLog::resume(&base).ok_or_else(|| provider_error("Claude compacted history pages are not resumable"))?;
+            *log = SequenceLog::resume(&base).ok_or_else(|| {
+                provider_error("Claude compacted history pages are not resumable")
+            })?;
         }
-        log.sync_known(log.len(), tail.drain(..).map(|i| known_record(&i, stored)), stored)
-            .map_err(provider_error)?;
+        log.sync_known(
+            log.len(),
+            tail.drain(..).map(|i| known_record(&i, stored)),
+            stored,
+        )
+        .map_err(provider_error)?;
         records.extend(log.frontier().cloned());
         let seq = log.sequence();
         *pages = Some(seq.clone());
@@ -2598,7 +3102,11 @@ mod legacy_paging {
                     .iter()
                     .chain(&self.pending.items[pending])
                     .for_each(HistoryMessage::index_only);
-                self.messages.items.iter().chain(&self.pending.items).for_each(|m| m.load(None));
+                self.messages
+                    .items
+                    .iter()
+                    .chain(&self.pending.items)
+                    .for_each(|m| m.load(None));
             }
         }
     }
@@ -2607,8 +3115,12 @@ mod legacy_paging {
         tools: Vec<ClaudeToolSpec>,
         record: EncodedPayload,
     }
-    pub(super) fn template_record(prompt: &TemplatePrompt<'_>, paging: &mut Paging) -> Result<EncodedPayload> {
-        static LAST: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<EncodedTemplate>>>> = std::sync::LazyLock::new(nanocode_sync::Atom::default);
+    pub(super) fn template_record(
+        prompt: &TemplatePrompt<'_>,
+        paging: &mut Paging,
+    ) -> Result<EncodedPayload> {
+        static LAST: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<EncodedTemplate>>>> =
+            std::sync::LazyLock::new(nanocode_sync::Atom::default);
         let matches = |t: &EncodedTemplate| {
             let sys = match (&t.system, prompt.system) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
@@ -2637,7 +3149,11 @@ mod legacy_paging {
         paging.template = Some(t);
         Ok(rec)
     }
-    pub(super) fn encode_snapshot(snap: &mut Snapshot, paged: bool, paging: &mut Paging) -> Result<EncodedState> {
+    pub(super) fn encode_snapshot(
+        snap: &mut Snapshot,
+        paged: bool,
+        paging: &mut Paging,
+    ) -> Result<EncodedState> {
         if !paged {
             return inline_state(&*snap);
         }
@@ -2686,7 +3202,11 @@ mod legacy_paging {
         detached.restore(&mut snap.conversation);
         encoded
     }
-    pub(super) fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Result<EncodedState> {
+    pub(super) fn encode_cursor(
+        cursor: &mut Cursor,
+        paged: bool,
+        paging: &mut Paging,
+    ) -> Result<EncodedState> {
         let shared = cursor
             .snapshot
             .conversation
@@ -2697,7 +3217,10 @@ mod legacy_paging {
             .count();
         let base = u32::try_from(shared).ok().filter(|&b| b > 0);
         let skipped = base.map_or(0, |_| shared);
-        assert!(skipped <= cursor.pending.len(), "a pending base is a prefix of the pending list");
+        assert!(
+            skipped <= cursor.pending.len(),
+            "a pending base is a prefix of the pending list"
+        );
         assert!(
             skipped <= cursor.snapshot.conversation.messages.len(),
             "a pending base is a prefix of the conversation"
@@ -2707,12 +3230,18 @@ mod legacy_paging {
         cursor.pending_base = base;
         let encoded = if paged {
             let mut detached = Detached::take(&mut cursor.snapshot.conversation);
-            let (system, tools) = (cursor.template.system.take(), take(&mut cursor.template.tools));
+            let (system, tools) = (
+                cursor.template.system.take(),
+                take(&mut cursor.template.tools),
+            );
             let res = (|| {
                 let mut records = Vec::new();
                 let conversation = detached.page(&mut records, paging, false)?;
                 let u = paging.pending.unchanged(unshared, 0);
-                let pending = paging.pending.page(unshared, 0, u, &mut records, paging.stored.as_ref())?;
+                let pending =
+                    paging
+                        .pending
+                        .page(unshared, 0, u, &mut records, paging.stored.as_ref())?;
                 let template = template_record(
                     &TemplatePrompt {
                         system: system.as_ref(),
@@ -2797,7 +3326,12 @@ pub(super) fn replay(operation: String, output: Value) -> Result<TurnResult> {
         usage: Option<TurnUsage>,
     }
     let out: Output = serde_json::from_value(output).map_err(recovery_error)?;
-    Ok(TurnResult::from_backend(Some(operation), out.final_message, out.usage, None))
+    Ok(TurnResult::from_backend(
+        Some(operation),
+        out.final_message,
+        out.usage,
+        None,
+    ))
 }
 pub(super) fn candidate_id(kind: &str) -> String {
     format!("claude-{kind}-{}", nanocode_platform::uuid_v4())
@@ -2809,11 +3343,20 @@ pub(super) fn recovery_error(error: impl std::fmt::Display) -> NanocodeError {
         provider_error(error),
     )
 }
-pub fn rewind_checkpoint(source_session_id: &str, previous: Option<Value>, latest: Value) -> Result<Value> {
+pub fn rewind_checkpoint(
+    source_session_id: &str,
+    previous: Option<Value>,
+    latest: Value,
+) -> Result<Value> {
     let latest = Snapshot::decode(latest)?;
-    let source_lineage = latest.lineage.clone().unwrap_or_else(|| Lineage::root(source_session_id));
+    let source_lineage = latest
+        .lineage
+        .clone()
+        .unwrap_or_else(|| Lineage::root(source_session_id));
     if latest.conversation.pending_continuation {
-        return Err(unsupported("conversation rewind refuses a pending tool/provider continuation"));
+        return Err(unsupported(
+            "conversation rewind refuses a pending tool/provider continuation",
+        ));
     }
     let mut selected = match previous {
         Some(v) => Snapshot::decode(v)?,
@@ -2827,12 +3370,20 @@ pub fn rewind_checkpoint(source_session_id: &str, previous: Option<Value>, lates
         },
     };
     if selected.conversation.pending_continuation {
-        return Err(unsupported("selected checkpoint has a pending tool/provider continuation"));
+        return Err(unsupported(
+            "selected checkpoint has a pending tool/provider continuation",
+        ));
     }
     let c = &mut selected.conversation;
-    c.admitted_tool_ids.extend(latest.conversation.admitted_tool_ids);
+    c.admitted_tool_ids
+        .extend(latest.conversation.admitted_tool_ids);
     let rewind = "This conversation was explicitly rewound into a new session. External effects from discarded turns may still exist; reconcile their current state before repeating any action. Historical tool calls must not be replayed.".to_owned();
-    for notice in latest.conversation.recovery_notices.into_iter().chain([rewind]) {
+    for notice in latest
+        .conversation
+        .recovery_notices
+        .into_iter()
+        .chain([rewind])
+    {
         if !c.recovery_notices.contains(&notice) {
             c.recovery_notices.push(notice);
         }
@@ -2840,7 +3391,11 @@ pub fn rewind_checkpoint(source_session_id: &str, previous: Option<Value>, lates
     c.lifecycle_started = false;
     c.fallback_latch = FallbackLatch::Main;
     (c.container, c.previous_message_id) = (None, None);
-    selected.lineage = Some(Lineage::child_of(&source_lineage, source_session_id, Origin::Branch));
+    selected.lineage = Some(Lineage::child_of(
+        &source_lineage,
+        source_session_id,
+        Origin::Branch,
+    ));
     selected.conversation_id = None;
     serde_json::to_value(selected).map_err(provider_error)
 }
@@ -2859,12 +3414,17 @@ pub fn decode_checkpoint(checkpoint: Value) -> Result<ClaudeCheckpointView> {
 }
 #[cfg(not(nanocode_gates_only))]
 pub fn checkpoint_thinking(checkpoint: &Value) -> Result<Thinking> {
-    if checkpoint.get("provider").and_then(Value::as_str) != Some("claude") || checkpoint.get("version").and_then(Value::as_u64) != Some(1) {
+    if checkpoint.get("provider").and_then(Value::as_str) != Some("claude")
+        || checkpoint.get("version").and_then(Value::as_u64) != Some(1)
+    {
         return Err(invalid_cp("unsupported Claude checkpoint version/provider"));
     }
     let model = match checkpoint.get("model") {
         None | Some(Value::Null) => None,
-        Some(m) => Some(m.as_str().ok_or_else(|| invalid_cp("checkpoint model must be a string"))?),
+        Some(m) => Some(
+            m.as_str()
+                .ok_or_else(|| invalid_cp("checkpoint model must be a string"))?,
+        ),
     }
     .filter(|m| !m.trim().is_empty())
     .ok_or_else(|| invalid_cp("checkpoint records no Claude model"))?;
@@ -2882,14 +3442,21 @@ pub fn checkpoint_thinking(checkpoint: &Value) -> Result<Thinking> {
         effort_thinking(effort)
     })
 }
-pub fn session_checkpoint(session_id: &str, lineage: Lineage, checkpoint: Value) -> Result<SessionCheckpoint> {
+pub fn session_checkpoint(
+    session_id: &str,
+    lineage: Lineage,
+    checkpoint: Value,
+) -> Result<SessionCheckpoint> {
     let mut snapshot = Snapshot::decode(checkpoint)?;
     let model = snapshot
         .model
         .clone()
         .filter(|m| !m.trim().is_empty())
         .ok_or_else(|| invalid_cp("checkpoint records no Claude model"))?;
-    let conversation_id = snapshot.conversation_id.clone().unwrap_or_else(|| session_id.to_owned());
+    let conversation_id = snapshot
+        .conversation_id
+        .clone()
+        .unwrap_or_else(|| session_id.to_owned());
     snapshot.lineage = Some(lineage.clone());
     let policy = NativePolicy {
         context_window_tokens: default_context_window_tokens(&model),
@@ -2917,7 +3484,10 @@ pub fn session_checkpoint(session_id: &str, lineage: Lineage, checkpoint: Value)
 pub fn decode_session_checkpoint(checkpoint: &SessionCheckpoint) -> Result<ClaudeCheckpointView> {
     checkpoint.validate()?;
     checkpoint.require_family(HarnessFamily::Claude)?;
-    let stored: NativeChildState = checkpoint.payload().decode().map_err(|e| invalid_cp(e.to_string()))?;
+    let stored: NativeChildState = checkpoint
+        .payload()
+        .decode()
+        .map_err(|e| invalid_cp(e.to_string()))?;
     let mut view = stored.snapshot.validated()?.view()?;
     view.model = Some(checkpoint.model());
     view.lineage = Some(checkpoint.lineage().clone());
@@ -2944,7 +3514,9 @@ fn unavailable(name: &str, tools: &[ClaudeToolSpec]) -> String {
 }
 #[cfg(not(target_family = "wasm"))]
 fn fresh_tasks(tasks: &Value) -> bool {
-    crate::tools::tasks::ClaudeTasks::new().snapshot().is_ok_and(|f| f == *tasks)
+    crate::tools::tasks::ClaudeTasks::new()
+        .snapshot()
+        .is_ok_and(|f| f == *tasks)
 }
 #[cfg(target_family = "wasm")]
 const fn fresh_tasks(_: &Value) -> bool {

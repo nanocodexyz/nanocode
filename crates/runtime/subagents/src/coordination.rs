@@ -15,7 +15,10 @@ pub type BoardAgents = BTreeMap<AgentId, Option<AgentStatus>>;
 pub trait Coordination: Send + Sync {
     fn observe(&self, root_session_id: &str, update: &AgentUpdate);
     fn changes(&self) -> watch::Receiver<u64>;
-    fn agents<'a>(&'a self, root_session_id: &'a str) -> ReadFuture<'a, Result<BoardAgents, String>>;
+    fn agents<'a>(
+        &'a self,
+        root_session_id: &'a str,
+    ) -> ReadFuture<'a, Result<BoardAgents, String>>;
     fn brief<'a>(&'a self, _session: &'a str) -> ReadFuture<'a, Result<Option<String>, String>> {
         Box::pin(std::future::ready(Ok(None)))
     }

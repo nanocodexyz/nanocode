@@ -48,7 +48,9 @@ impl<T> Future for Task<T> {
     type Output = Result<T, TaskError>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.result).poll(context).map(|r| r.map_err(|_| TaskError))
+        Pin::new(&mut self.result)
+            .poll(context)
+            .map(|r| r.map_err(|_| TaskError))
     }
 }
 
@@ -91,11 +93,18 @@ where
     while items.len() > 0 {
         let part = items.by_ref().take(size).collect::<Vec<_>>();
         let work = work.clone();
-        running.push(spawn(async move { part.into_iter().map(work).collect::<std::io::Result<Vec<_>>>() }));
+        running.push(spawn(async move {
+            part.into_iter()
+                .map(work)
+                .collect::<std::io::Result<Vec<_>>>()
+        }));
     }
     let mut all = Vec::new();
     for part in running {
-        all.extend(part.await.map_err(|e| std::io::Error::other(e.to_string()))??);
+        all.extend(
+            part.await
+                .map_err(|e| std::io::Error::other(e.to_string()))??,
+        );
     }
     Ok(all)
 }
@@ -105,7 +114,8 @@ where
     F: Future<Output = T>,
 {
     let delay = deadline.saturating_duration_since(nanocode_platform::now());
-    match nanocode_sync::future::select(std::pin::pin!(future), std::pin::pin!(sleep(delay))).await {
+    match nanocode_sync::future::select(std::pin::pin!(future), std::pin::pin!(sleep(delay))).await
+    {
         nanocode_sync::future::Either::Left((output, _)) => Ok(output),
         nanocode_sync::future::Either::Right(((), _)) => Err(()),
     }

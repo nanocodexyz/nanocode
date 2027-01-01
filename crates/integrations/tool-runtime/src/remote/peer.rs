@@ -1,9 +1,10 @@
 use nanocode_code_mode::{
     embedded::CodeModeHostError,
     remote::{
-        PEER_CHUNK_BYTES, PEER_WIRE_PROTOCOL, PeerCommit, PeerCopyResult, PeerEntryKind, PeerEntryMeta, PeerFrameDecoder, PeerFrameEncoder,
-        PeerOperation, PeerPacket, PeerReadReply, PeerReceiveReply, PeerServeReply, PeerStatReply, PeerTransport, WIRE_HEADER, base64_decode,
-        base64_encode, constant_time_eq, hex_encode,
+        PEER_CHUNK_BYTES, PEER_WIRE_PROTOCOL, PeerCommit, PeerCopyResult, PeerEntryKind,
+        PeerEntryMeta, PeerFrameDecoder, PeerFrameEncoder, PeerOperation, PeerPacket,
+        PeerReadReply, PeerReceiveReply, PeerServeReply, PeerStatReply, PeerTransport, WIRE_HEADER,
+        base64_decode, base64_encode, constant_time_eq, hex_encode,
     },
 };
 use nanocode_digest::Sha256;
@@ -38,16 +39,23 @@ fn resolve_path(workspace: &Path, raw: &str) -> Result<PathBuf, CodeModeHostErro
         return Err(err("path must be non-empty"));
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").ok_or_else(|| err("HOME is not set for ~ path expansion"))?;
+        let home =
+            std::env::var_os("HOME").ok_or_else(|| err("HOME is not set for ~ path expansion"))?;
         return Ok(PathBuf::from(home).join(rest));
     }
     let path = Path::new(trimmed);
-    Ok(if path.is_absolute() { path.to_path_buf() } else { workspace.join(path) })
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    })
 }
 fn validate_rel_path(rel: &str) -> Result<PathBuf, CodeModeHostError> {
     let path = Path::new(rel);
     if path.is_absolute() {
-        return Err(err(format!("peer relative path must not be absolute: {rel}")));
+        return Err(err(format!(
+            "peer relative path must not be absolute: {rel}"
+        )));
     }
     let mut clean = PathBuf::new();
     for c in path.components() {
@@ -72,7 +80,10 @@ const fn is_tailscale_v6(ip: Ipv6Addr) -> bool {
 #[must_use]
 pub fn discover_peer_addrs(port: u16) -> Vec<String> {
     let mut addrs = Vec::with_capacity(3);
-    for (bind, probe) in [("0.0.0.0:0", "100.100.100.100:53"), ("[::]:0", "[fd7a:115c:a1e0::53]:53")] {
+    for (bind, probe) in [
+        ("0.0.0.0:0", "100.100.100.100:53"),
+        ("[::]:0", "[fd7a:115c:a1e0::53]:53"),
+    ] {
         if let Ok(sock) = UdpSocket::bind(bind)
             && sock.connect(probe).is_ok()
             && let Ok(local) = sock.local_addr()
@@ -95,7 +106,11 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
     }
     #[cfg(not(unix))]
     {
-        if meta.permissions().readonly() { 0o444 } else { 0o644 }
+        if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        }
     }
 }
 fn apply_mode(path: &Path, mode: u32) {
@@ -115,10 +130,16 @@ struct SourceEntry {
     size: u64,
     mode: u32,
 }
-fn collect_source(root: &Path) -> Result<(PeerEntryKind, Vec<SourceEntry>, u64), CodeModeHostError> {
-    let meta = fs::symlink_metadata(root).map_err(|e| err(format!("stat {}: {e}", root.display())))?;
+fn collect_source(
+    root: &Path,
+) -> Result<(PeerEntryKind, Vec<SourceEntry>, u64), CodeModeHostError> {
+    let meta =
+        fs::symlink_metadata(root).map_err(|e| err(format!("stat {}: {e}", root.display())))?;
     if meta.file_type().is_symlink() {
-        return Err(err(format!("symlinks are not supported in peer copy: {}", root.display())));
+        return Err(err(format!(
+            "symlinks are not supported in peer copy: {}",
+            root.display()
+        )));
     }
     if meta.is_file() {
         let name = root
@@ -138,9 +159,13 @@ fn collect_source(root: &Path) -> Result<(PeerEntryKind, Vec<SourceEntry>, u64),
         ));
     }
     if !meta.is_dir() {
-        return Err(err(format!("unsupported source type for peer copy: {}", root.display())));
+        return Err(err(format!(
+            "unsupported source type for peer copy: {}",
+            root.display()
+        )));
     }
-    let (mut entries, mut total_bytes, mut stack) = (Vec::new(), 0_u64, vec![(root.to_path_buf(), String::new())]);
+    let (mut entries, mut total_bytes, mut stack) =
+        (Vec::new(), 0_u64, vec![(root.to_path_buf(), String::new())]);
     while let Some((dir, prefix)) = stack.pop() {
         let mut children = fs::read_dir(&dir)
             .map_err(|e| err(format!("read_dir {}: {e}", dir.display())))?
@@ -149,12 +174,17 @@ fn collect_source(root: &Path) -> Result<(PeerEntryKind, Vec<SourceEntry>, u64),
         children.sort_by_key(|e| e.file_name());
         for child in children {
             let path = child.path();
-            let cmeta = fs::symlink_metadata(&path).map_err(|e| err(format!("stat {}: {e}", path.display())))?;
+            let cmeta = fs::symlink_metadata(&path)
+                .map_err(|e| err(format!("stat {}: {e}", path.display())))?;
             if cmeta.file_type().is_symlink() {
                 continue;
             }
             let name = child.file_name().to_string_lossy().into_owned();
-            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
             if cmeta.is_dir() {
                 stack.push((path, rel));
             } else if cmeta.is_file() {
@@ -174,7 +204,8 @@ fn collect_source(root: &Path) -> Result<(PeerEntryKind, Vec<SourceEntry>, u64),
 }
 fn staging_path(dst: &Path, stage_id: &str) -> Result<PathBuf, CodeModeHostError> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| err(format!("create parent dir {}: {e}", parent.display())))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| err(format!("create parent dir {}: {e}", parent.display())))?;
     let short = &stage_id[..stage_id.len().min(16)];
     let name = dst
         .file_name()
@@ -182,7 +213,11 @@ fn staging_path(dst: &Path, stage_id: &str) -> Result<PathBuf, CodeModeHostError
         .unwrap_or_else(|| "target".into());
     Ok(parent.join(format!(".{name}.nc-stage-{short}")))
 }
-fn staged_entry_path(stage: &Path, kind: PeerEntryKind, rel_path: &str) -> Result<PathBuf, CodeModeHostError> {
+fn staged_entry_path(
+    stage: &Path,
+    kind: PeerEntryKind,
+    rel_path: &str,
+) -> Result<PathBuf, CodeModeHostError> {
     let target = match kind {
         PeerEntryKind::File => stage.to_path_buf(),
         PeerEntryKind::Directory => {
@@ -198,12 +233,20 @@ fn staged_entry_path(stage: &Path, kind: PeerEntryKind, rel_path: &str) -> Resul
 fn commit_staged(stage: &Path, dst: &Path, kind: PeerEntryKind) -> Result<(), CodeModeHostError> {
     if let Ok(existing) = fs::symlink_metadata(dst) {
         if existing.is_dir() && !existing.file_type().is_symlink() {
-            fs::remove_dir_all(dst).map_err(|e| err(format!("remove existing dir {}: {e}", dst.display())))?;
+            fs::remove_dir_all(dst)
+                .map_err(|e| err(format!("remove existing dir {}: {e}", dst.display())))?;
         } else if kind == PeerEntryKind::Directory {
-            fs::remove_file(dst).map_err(|e| err(format!("remove existing file {}: {e}", dst.display())))?;
+            fs::remove_file(dst)
+                .map_err(|e| err(format!("remove existing file {}: {e}", dst.display())))?;
         }
     }
-    fs::rename(stage, dst).map_err(|e| err(format!("commit staged {} -> {}: {e}", stage.display(), dst.display())))
+    fs::rename(stage, dst).map_err(|e| {
+        err(format!(
+            "commit staged {} -> {}: {e}",
+            stage.display(),
+            dst.display()
+        ))
+    })
 }
 fn cleanup_path(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
@@ -226,7 +269,11 @@ fn hash_rel(hasher: &mut Sha256, kind: PeerEntryKind, rel: &str) {
         hasher.update(&[0]);
     }
 }
-async fn accept_peer_ws(listener: TcpListener, token: String, ttl: Duration) -> Result<WebSocketStream<TcpStream>, CodeModeHostError> {
+async fn accept_peer_ws(
+    listener: TcpListener,
+    token: String,
+    ttl: Duration,
+) -> Result<WebSocketStream<TcpStream>, CodeModeHostError> {
     let (stream, _) = nanocode_platform::timeout(ttl, listener.accept())
         .await
         .map_err(|_| err("peer listener timed out waiting for peer"))?
@@ -246,9 +293,13 @@ async fn accept_peer_ws(listener: TcpListener, token: String, ttl: Duration) -> 
             return reject(StatusCode::UNAUTHORIZED, "unauthorized peer");
         }
         if !has_peer_wire(req.headers()) {
-            return reject(StatusCode::UPGRADE_REQUIRED, "peer requires nanocode-wire: zstd-peer-v1");
+            return reject(
+                StatusCode::UPGRADE_REQUIRED,
+                "peer requires nanocode-wire: zstd-peer-v1",
+            );
         }
-        res.headers_mut().insert(WIRE_HEADER, HeaderValue::from_static(PEER_WIRE_PROTOCOL));
+        res.headers_mut()
+            .insert(WIRE_HEADER, HeaderValue::from_static(PEER_WIRE_PROTOCOL));
         Ok(res)
     };
     nanocode_platform::timeout(
@@ -259,7 +310,10 @@ async fn accept_peer_ws(listener: TcpListener, token: String, ttl: Duration) -> 
     .map_err(|_| err("peer WebSocket upgrade timed out"))?
     .map_err(err)
 }
-async fn dial_peer_ws(addrs: &[String], token: &str) -> Result<(WebSocketStream<TcpStream>, String), CodeModeHostError> {
+async fn dial_peer_ws(
+    addrs: &[String],
+    token: &str,
+) -> Result<(WebSocketStream<TcpStream>, String), CodeModeHostError> {
     if addrs.is_empty() {
         return Err(err("no peer addresses available"));
     }
@@ -272,7 +326,10 @@ async fn dial_peer_ws(addrs: &[String], token: &str) -> Result<(WebSocketStream<
     }
     Err(last_err)
 }
-async fn dial_one_peer(addr: &str, token: &str) -> Result<WebSocketStream<TcpStream>, CodeModeHostError> {
+async fn dial_one_peer(
+    addr: &str,
+    token: &str,
+) -> Result<WebSocketStream<TcpStream>, CodeModeHostError> {
     let mut req = addr.into_client_request().map_err(err)?;
     let uri = req.uri().clone();
     let host = uri
@@ -280,23 +337,33 @@ async fn dial_one_peer(addr: &str, token: &str) -> Result<WebSocketStream<TcpStr
         .ok_or_else(|| err("peer address missing host"))?
         .trim_start_matches('[')
         .trim_end_matches(']');
-    let port = uri.port_u16().ok_or_else(|| err("peer address missing port"))?;
-    let ip: IpAddr = host.parse().map_err(|_| err("peer address must be an IP literal"))?;
+    let port = uri
+        .port_u16()
+        .ok_or_else(|| err("peer address missing port"))?;
+    let ip: IpAddr = host
+        .parse()
+        .map_err(|_| err("peer address must be an IP literal"))?;
     let allowed = match ip {
         IpAddr::V4(v4) => v4.is_loopback() || is_tailscale_v4(v4),
         IpAddr::V6(v6) => v6.is_loopback() || is_tailscale_v6(v6),
     };
     if !allowed {
-        return Err(err("refusing plaintext peer dial outside loopback/Tailscale"));
+        return Err(err(
+            "refusing plaintext peer dial outside loopback/Tailscale",
+        ));
     }
     let mut bearer = HeaderValue::from_str(&format!("Bearer {token}")).map_err(err)?;
     bearer.set_sensitive(true);
     req.headers_mut().insert(header::AUTHORIZATION, bearer);
-    req.headers_mut().insert(WIRE_HEADER, HeaderValue::from_static(PEER_WIRE_PROTOCOL));
-    let tcp = nanocode_platform::timeout(PEER_CONNECT_TIMEOUT, TcpStream::connect(SocketAddr::new(ip, port)))
-        .await
-        .map_err(|_| err(format!("peer connect to {addr} timed out")))?
-        .map_err(|e| err(format!("peer connect to {addr}: {e}")))?;
+    req.headers_mut()
+        .insert(WIRE_HEADER, HeaderValue::from_static(PEER_WIRE_PROTOCOL));
+    let tcp = nanocode_platform::timeout(
+        PEER_CONNECT_TIMEOUT,
+        TcpStream::connect(SocketAddr::new(ip, port)),
+    )
+    .await
+    .map_err(|_| err(format!("peer connect to {addr} timed out")))?
+    .map_err(|e| err(format!("peer connect to {addr}: {e}")))?;
     tcp.set_nodelay(true).map_err(err)?;
     let (socket, res) = nanocode_platform::timeout(
         PEER_CONNECT_TIMEOUT,
@@ -315,18 +382,31 @@ async fn send_stream(
     kind: PeerEntryKind,
     entries: &[SourceEntry],
 ) -> Result<(u64, u64, [u8; 32]), CodeModeHostError> {
-    let (mut encoder, mut total_hasher, mut total_bytes, mut buf, mut pending) =
-        (PeerFrameEncoder::new(), Sha256::new(), 0_u64, vec![0_u8; PEER_CHUNK_BYTES], 0_u8);
+    let (mut encoder, mut total_hasher, mut total_bytes, mut buf, mut pending) = (
+        PeerFrameEncoder::new(),
+        Sha256::new(),
+        0_u64,
+        vec![0_u8; PEER_CHUNK_BYTES],
+        0_u8,
+    );
     for entry in entries {
         hash_rel(&mut total_hasher, kind, &entry.rel_path);
         socket
-            .feed(Message::Binary(encoder.encode_entry(kind, entry.mode, entry.size, &entry.rel_path)))
+            .feed(Message::Binary(encoder.encode_entry(
+                kind,
+                entry.mode,
+                entry.size,
+                &entry.rel_path,
+            )))
             .await
             .map_err(err)?;
-        let mut file = File::open(&entry.abs_path).map_err(|e| err(format!("open {}: {e}", entry.abs_path.display())))?;
+        let mut file = File::open(&entry.abs_path)
+            .map_err(|e| err(format!("open {}: {e}", entry.abs_path.display())))?;
         let mut file_hasher = Sha256::new();
         loop {
-            let n = file.read(&mut buf).map_err(|e| err(format!("read {}: {e}", entry.abs_path.display())))?;
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| err(format!("read {}: {e}", entry.abs_path.display())))?;
             if n == 0 {
                 break;
             }
@@ -334,7 +414,10 @@ async fn send_stream(
             file_hasher.update(slice);
             total_hasher.update(slice);
             total_bytes = total_bytes.saturating_add(n as u64);
-            socket.feed(Message::Binary(encoder.encode_chunk(slice))).await.map_err(err)?;
+            socket
+                .feed(Message::Binary(encoder.encode_chunk(slice)))
+                .await
+                .map_err(err)?;
             pending += 1;
             if pending >= 4 {
                 socket.flush().await.map_err(err)?;
@@ -342,23 +425,38 @@ async fn send_stream(
             }
         }
         socket
-            .feed(Message::Binary(encoder.encode_entry_end(file_hasher.finalize())))
+            .feed(Message::Binary(
+                encoder.encode_entry_end(file_hasher.finalize()),
+            ))
             .await
             .map_err(err)?;
     }
     let (files, total_sha) = (entries.len() as u64, total_hasher.finalize());
     socket
-        .feed(Message::Binary(encoder.encode_done(kind, files, total_bytes, total_sha)))
+        .feed(Message::Binary(encoder.encode_done(
+            kind,
+            files,
+            total_bytes,
+            total_sha,
+        )))
         .await
         .map_err(err)?;
     socket.flush().await.map_err(err)?;
     Ok((files, total_bytes, total_sha))
 }
-async fn recv_stream(socket: &mut WebSocketStream<TcpStream>, dst: &Path) -> Result<(PeerEntryKind, u64, u64, [u8; 32]), CodeModeHostError> {
+async fn recv_stream(
+    socket: &mut WebSocketStream<TcpStream>,
+    dst: &Path,
+) -> Result<(PeerEntryKind, u64, u64, [u8; 32]), CodeModeHostError> {
     let mut decoder = PeerFrameDecoder::new();
     let stage = staging_path(dst, &nanocode_platform::uuid_v4().to_string())?;
-    let (mut total_hasher, mut current, mut staged_kind, mut files_rx, mut bytes_rx) =
-        (Sha256::new(), None::<(File, PathBuf, u32, Sha256)>, None, 0_u64, 0_u64);
+    let (mut total_hasher, mut current, mut staged_kind, mut files_rx, mut bytes_rx) = (
+        Sha256::new(),
+        None::<(File, PathBuf, u32, Sha256)>,
+        None,
+        0_u64,
+        0_u64,
+    );
     let outcome = async {
         while let Some(msg) = socket.next().await {
             let bytes = match msg.map_err(err)? {
@@ -450,7 +548,8 @@ fn local_copy_sync(src: &Path, dst: &Path) -> Result<PeerCopyResult, CodeModeHos
     let started = nanocode_platform::now();
     let (kind, entries, _) = collect_source(src)?;
     let stage = staging_path(dst, &nanocode_platform::uuid_v4().to_string())?;
-    let (mut hasher, mut total_bytes, mut buf) = (Sha256::new(), 0_u64, vec![0_u8; PEER_CHUNK_BYTES]);
+    let (mut hasher, mut total_bytes, mut buf) =
+        (Sha256::new(), 0_u64, vec![0_u8; PEER_CHUNK_BYTES]);
     let work: Result<(), CodeModeHostError> = (|| {
         if kind == PeerEntryKind::Directory {
             fs::create_dir_all(&stage).map_err(err)?;
@@ -458,7 +557,10 @@ fn local_copy_sync(src: &Path, dst: &Path) -> Result<PeerCopyResult, CodeModeHos
         for entry in &entries {
             hash_rel(&mut hasher, kind, &entry.rel_path);
             let target = staged_entry_path(&stage, kind, &entry.rel_path)?;
-            let (mut reader, mut writer) = (File::open(&entry.abs_path).map_err(err)?, File::create(&target).map_err(err)?);
+            let (mut reader, mut writer) = (
+                File::open(&entry.abs_path).map_err(err)?,
+                File::create(&target).map_err(err)?,
+            );
             loop {
                 let n = reader.read(&mut buf).map_err(err)?;
                 if n == 0 {
@@ -487,7 +589,11 @@ fn local_copy_sync(src: &Path, dst: &Path) -> Result<PeerCopyResult, CodeModeHos
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
-fn verify_staged_sha256(stage: &Path, kind: PeerEntryKind, expected: &PeerCommit) -> Result<(), CodeModeHostError> {
+fn verify_staged_sha256(
+    stage: &Path,
+    kind: PeerEntryKind,
+    expected: &PeerCommit,
+) -> Result<(), CodeModeHostError> {
     let (_, entries, bytes) = collect_source(stage)?;
     if entries.len() as u64 != expected.files || bytes != expected.bytes {
         return Err(err(format!(
@@ -512,14 +618,23 @@ fn verify_staged_sha256(stage: &Path, kind: PeerEntryKind, expected: &PeerCommit
     }
     let actual = hex_encode(&hasher.finalize());
     if actual != expected.sha256 {
-        return Err(err(format!("relay SHA-256 mismatch: expected {}, got {actual}", expected.sha256)));
+        return Err(err(format!(
+            "relay SHA-256 mismatch: expected {}, got {actual}",
+            expected.sha256
+        )));
     }
     Ok(())
 }
-async fn bind_ephemeral(ttl_ms: u64) -> Result<(TcpListener, Vec<String>, Duration), CodeModeHostError> {
+async fn bind_ephemeral(
+    ttl_ms: u64,
+) -> Result<(TcpListener, Vec<String>, Duration), CodeModeHostError> {
     let listener = TcpListener::bind("0.0.0.0:0").await.map_err(err)?;
     let addrs = discover_peer_addrs(listener.local_addr().map_err(err)?.port());
-    Ok((listener, addrs, Duration::from_millis(ttl_ms.clamp(1_000, 60_000))))
+    Ok((
+        listener,
+        addrs,
+        Duration::from_millis(ttl_ms.clamp(1_000, 60_000)),
+    ))
 }
 fn copy_reply(
     kind: PeerEntryKind,
@@ -541,9 +656,16 @@ fn copy_reply(
     })
     .map_err(err)
 }
-pub async fn execute_peer(workspace: &Path, operation: PeerOperation) -> Result<Value, CodeModeHostError> {
+pub async fn execute_peer(
+    workspace: &Path,
+    operation: PeerOperation,
+) -> Result<Value, CodeModeHostError> {
     match operation {
-        PeerOperation::Serve { path, token, ttl_ms } => {
+        PeerOperation::Serve {
+            path,
+            token,
+            ttl_ms,
+        } => {
             let (kind, entries, bytes) = collect_source(&resolve_path(workspace, &path)?)?;
             let files = entries.len() as u64;
             let (listener, addrs, ttl) = bind_ephemeral(ttl_ms).await?;
@@ -551,27 +673,57 @@ pub async fn execute_peer(workspace: &Path, operation: PeerOperation) -> Result<
                 let Ok(mut socket) = accept_peer_ws(listener, token, ttl).await else {
                     return;
                 };
-                if let Err(e) = nanocode_platform::timeout(PEER_IO_TIMEOUT, send_stream(&mut socket, kind, &entries))
-                    .await
-                    .unwrap_or_else(|_| Err(err("peer send timed out")))
+                if let Err(e) = nanocode_platform::timeout(
+                    PEER_IO_TIMEOUT,
+                    send_stream(&mut socket, kind, &entries),
+                )
+                .await
+                .unwrap_or_else(|_| Err(err("peer send timed out")))
                 {
-                    let _ = socket.send(Message::Binary(PeerFrameEncoder::new().encode_error(e.message()))).await;
+                    let _ = socket
+                        .send(Message::Binary(
+                            PeerFrameEncoder::new().encode_error(e.message()),
+                        ))
+                        .await;
                 }
                 let _ = socket.close(None).await;
             });
-            serde_json::to_value(PeerServeReply { addrs, kind, files, bytes }).map_err(err)
+            serde_json::to_value(PeerServeReply {
+                addrs,
+                kind,
+                files,
+                bytes,
+            })
+            .map_err(err)
         }
-        PeerOperation::Pull { addrs, token, dst_path } => {
+        PeerOperation::Pull {
+            addrs,
+            token,
+            dst_path,
+        } => {
             let started = nanocode_platform::now();
             let dst = resolve_path(workspace, &dst_path)?;
             let (mut socket, peer_addr) = dial_peer_ws(&addrs, &token).await?;
-            let (kind, files, bytes, sha) = nanocode_platform::timeout(PEER_IO_TIMEOUT, recv_stream(&mut socket, &dst))
-                .await
-                .map_err(|_| err("peer pull timed out"))??;
+            let (kind, files, bytes, sha) =
+                nanocode_platform::timeout(PEER_IO_TIMEOUT, recv_stream(&mut socket, &dst))
+                    .await
+                    .map_err(|_| err("peer pull timed out"))??;
             let _ = socket.close(None).await;
-            copy_reply(kind, files, bytes, sha, PeerTransport::DirectPull, Some(peer_addr), started)
+            copy_reply(
+                kind,
+                files,
+                bytes,
+                sha,
+                PeerTransport::DirectPull,
+                Some(peer_addr),
+                started,
+            )
         }
-        PeerOperation::Receive { dst_path, token, ttl_ms } => {
+        PeerOperation::Receive {
+            dst_path,
+            token,
+            ttl_ms,
+        } => {
             let dst = resolve_path(workspace, &dst_path)?;
             let (listener, addrs, ttl) = bind_ephemeral(ttl_ms).await?;
             nanocode_platform::spawn_task(async move {
@@ -579,9 +731,12 @@ pub async fn execute_peer(workspace: &Path, operation: PeerOperation) -> Result<
                     return;
                 };
                 let mut enc = PeerFrameEncoder::new();
-                let frame = match nanocode_platform::timeout(PEER_IO_TIMEOUT, recv_stream(&mut socket, &dst))
-                    .await
-                    .unwrap_or_else(|_| Err(err("peer receive timed out")))
+                let frame = match nanocode_platform::timeout(
+                    PEER_IO_TIMEOUT,
+                    recv_stream(&mut socket, &dst),
+                )
+                .await
+                .unwrap_or_else(|_| Err(err("peer receive timed out")))
                 {
                     Ok((_, files, bytes, sha)) => enc.encode_ack(files, bytes, sha),
                     Err(e) => enc.encode_error(e.message()),
@@ -592,13 +747,20 @@ pub async fn execute_peer(workspace: &Path, operation: PeerOperation) -> Result<
             });
             serde_json::to_value(PeerReceiveReply { addrs }).map_err(err)
         }
-        PeerOperation::Push { addrs, token, src_path } => {
+        PeerOperation::Push {
+            addrs,
+            token,
+            src_path,
+        } => {
             let started = nanocode_platform::now();
             let (kind, entries, _) = collect_source(&resolve_path(workspace, &src_path)?)?;
             let (mut socket, peer_addr) = dial_peer_ws(&addrs, &token).await?;
-            let (files, bytes, sha) = nanocode_platform::timeout(PEER_IO_TIMEOUT, send_stream(&mut socket, kind, &entries))
-                .await
-                .map_err(|_| err("peer push timed out"))??;
+            let (files, bytes, sha) = nanocode_platform::timeout(
+                PEER_IO_TIMEOUT,
+                send_stream(&mut socket, kind, &entries),
+            )
+            .await
+            .map_err(|_| err("peer push timed out"))??;
             let mut decoder = PeerFrameDecoder::new();
             let acked = nanocode_platform::timeout(Duration::from_secs(30), async {
                 while let Some(msg) = socket.next().await {
@@ -630,10 +792,21 @@ pub async fn execute_peer(workspace: &Path, operation: PeerOperation) -> Result<
             .map_err(|_| err("peer push ack timed out"))?;
             let _ = socket.close(None).await;
             acked?;
-            copy_reply(kind, files, bytes, sha, PeerTransport::DirectPush, Some(peer_addr), started)
+            copy_reply(
+                kind,
+                files,
+                bytes,
+                sha,
+                PeerTransport::DirectPush,
+                Some(peer_addr),
+                started,
+            )
         }
         PeerOperation::LocalCopy { src_path, dst_path } => {
-            let (src, dst) = (resolve_path(workspace, &src_path)?, resolve_path(workspace, &dst_path)?);
+            let (src, dst) = (
+                resolve_path(workspace, &src_path)?,
+                resolve_path(workspace, &dst_path)?,
+            );
             serde_json::to_value(local_copy_sync(&src, &dst)?).map_err(err)
         }
         PeerOperation::Stat { path } => {
@@ -647,7 +820,13 @@ pub async fn execute_peer(workspace: &Path, operation: PeerOperation) -> Result<
                     mode: e.mode,
                 })
                 .collect();
-            serde_json::to_value(PeerStatReply { kind, files, bytes, entries }).map_err(err)
+            serde_json::to_value(PeerStatReply {
+                kind,
+                files,
+                bytes,
+                entries,
+            })
+            .map_err(err)
         }
         PeerOperation::Read {
             path,
@@ -661,7 +840,8 @@ pub async fn execute_peer(workspace: &Path, operation: PeerOperation) -> Result<
                 None => root,
             };
             let max_len = usize::try_from(length.min(1024 * 1024)).unwrap_or(PEER_CHUNK_BYTES);
-            let mut file = File::open(&target).map_err(|e| err(format!("open {}: {e}", target.display())))?;
+            let mut file =
+                File::open(&target).map_err(|e| err(format!("open {}: {e}", target.display())))?;
             file.seek(SeekFrom::Start(offset)).map_err(err)?;
             let (mut buf, mut total) = (vec![0_u8; max_len], 0);
             while total < max_len {
@@ -694,7 +874,8 @@ pub async fn execute_peer(workspace: &Path, operation: PeerOperation) -> Result<
                 if kind == PeerEntryKind::Directory && !stage.exists() {
                     fs::create_dir_all(&stage).map_err(err)?;
                 }
-                let res = verify_staged_sha256(&stage, kind, &commit).and_then(|()| commit_staged(&stage, &dst, kind));
+                let res = verify_staged_sha256(&stage, kind, &commit)
+                    .and_then(|()| commit_staged(&stage, &dst, kind));
                 if let Err(e) = res {
                     cleanup_path(&stage);
                     return Err(e);

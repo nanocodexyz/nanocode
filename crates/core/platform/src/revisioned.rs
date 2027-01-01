@@ -72,17 +72,28 @@ impl Revisioned {
                 });
             };
             if let Some(bytes) = read_optional(&self.revision_path(number))? {
-                return Ok(Revision { number, bytes: Some(bytes) });
+                return Ok(Revision {
+                    number,
+                    bytes: Some(bytes),
+                });
             }
         }
     }
 
     pub fn commit(&self, expected: u64, bytes: &[u8]) -> io::Result<Committed> {
-        let next = expected
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other(format!("{} has no revision after {expected}", self.path.display())))?;
+        let next = expected.checked_add(1).ok_or_else(|| {
+            io::Error::other(format!(
+                "{} has no revision after {expected}",
+                self.path.display()
+            ))
+        })?;
         let pinned = self.pin(expected)?;
-        if self.list()?.revisions.iter().any(|number| *number > expected) {
+        if self
+            .list()?
+            .revisions
+            .iter()
+            .any(|number| *number > expected)
+        {
             return Ok(Committed::Conflict);
         }
         let mut file = TemporaryFile::new_in(self.directory())?;
@@ -100,7 +111,10 @@ impl Revisioned {
         Ok(Committed::Landed(next))
     }
 
-    pub fn update<T, E: From<io::Error>>(&self, mut change: impl FnMut(Option<&[u8]>) -> Result<(Option<Vec<u8>>, T), E>) -> Result<T, E> {
+    pub fn update<T, E: From<io::Error>>(
+        &self,
+        mut change: impl FnMut(Option<&[u8]>) -> Result<(Option<Vec<u8>>, T), E>,
+    ) -> Result<T, E> {
         loop {
             let current = self.read()?;
             let (bytes, output) = change(current.bytes.as_deref())?;
@@ -118,9 +132,16 @@ impl Revisioned {
         let mut random = [0_u8; 8];
         fill_random(&mut random)?;
         let mut name = self.prefix();
-        name.push(format!("{PIN_TAG}.{base}.{}.{:016x}", std::process::id(), u64::from_le_bytes(random)));
+        name.push(format!(
+            "{PIN_TAG}.{base}.{}.{:016x}",
+            std::process::id(),
+            u64::from_le_bytes(random)
+        ));
         let path = self.path.with_file_name(name);
-        OpenOptions::new().write(true).create_new(true).open(&path)?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
         Ok(Pinned { path })
     }
 
@@ -188,7 +209,10 @@ impl Revisioned {
             if fields.next() != Some(PIN_TAG) {
                 continue;
             }
-            let (Some(base), Some(pid)) = (fields.next().and_then(decimal_or_zero), fields.next().and_then(|pid| pid.parse().ok())) else {
+            let (Some(base), Some(pid)) = (
+                fields.next().and_then(decimal_or_zero),
+                fields.next().and_then(|pid| pid.parse().ok()),
+            ) else {
                 continue;
             };
             listing.pins.push(Pin {

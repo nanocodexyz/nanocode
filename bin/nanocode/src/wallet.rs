@@ -10,7 +10,8 @@ use nanocode_sync::mpsc::UnboundedSender;
 use nanocode_tui::transcript::NoticeLevel;
 const HELP: &str = "/wallet · /wallet fund [5–100] · /wallet 2fa · /wallet limit [usd]";
 const FUND: &str = "Use /wallet fund to buy MACH by card, then choose a tempo/ model with /model.";
-const BACKUP: &str = "Only this machine holds the owner key. Use /wallet 2fa to move ownership to a passkey.";
+const BACKUP: &str =
+    "Only this machine holds the owner key. Use /wallet 2fa to move ownership to a passkey.";
 const LIMIT: &str = "Use /wallet limit 150 to set $150 available now and every 30 days. The passkey must approve the change.";
 type Notices = UnboundedSender<AppEvent>;
 enum Command {
@@ -23,7 +24,14 @@ enum Command {
 fn cents(text: &str) -> Option<u128> {
     let text = text.strip_prefix('$').unwrap_or(text);
     let (whole, frac) = text.split_once('.').unwrap_or((text, "0"));
-    if whole.is_empty() || frac.is_empty() || frac.len() > 2 || !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+    if whole.is_empty()
+        || frac.is_empty()
+        || frac.len() > 2
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let base = whole.parse::<u128>().ok()?.checked_mul(100)?;
@@ -61,7 +69,10 @@ impl App {
 fn start(tx: Notices, cmd: Command) {
     nanocode_platform::spawn_task(async move {
         if let Err(e) = run(&tx, cmd).await {
-            drop(tx.send(AppEvent::Notice(NoticeLevel::Error, format!("Wallet error: {e}"))));
+            drop(tx.send(AppEvent::Notice(
+                NoticeLevel::Error,
+                format!("Wallet error: {e}"),
+            )));
         }
     });
 }
@@ -84,8 +95,13 @@ async fn run(tx: &Notices, cmd: Command) -> Result<(), Fault> {
         .map_err(|e| Fault::Io(e.to_string()))??;
     let acct = wallet.account();
     match cmd {
-        Command::Welcome if created => notice(tx, format!("New Tempo wallet {acct}\n{FUND}\n{BACKUP}")),
-        Command::Welcome if wallet.pending() => notice(tx, "Wallet upgrade pending. Run /wallet 2fa to check its status.".to_owned()),
+        Command::Welcome if created => {
+            notice(tx, format!("New Tempo wallet {acct}\n{FUND}\n{BACKUP}"))
+        }
+        Command::Welcome if wallet.pending() => notice(
+            tx,
+            "Wallet upgrade pending. Run /wallet 2fa to check its status.".to_owned(),
+        ),
         Command::Welcome => {}
         Command::Show => show(tx, &wallet).await?,
         Command::Fund(amount) => {
@@ -102,13 +118,22 @@ async fn run(tx: &Notices, cmd: Command) -> Result<(), Fault> {
         Command::Protect => {
             notice(
                 tx,
-                format!("Move {acct} to a passkey and retire the local owner key. Nanocode will have $100 of MACH every 30 days for one year."),
+                format!(
+                    "Move {acct} to a passkey and retire the local owner key. Nanocode will have $100 of MACH every 30 days for one year."
+                ),
             );
-            wallet.protect(|code| approve(tx, "Tempo ID passkey setup", code)).await?;
-            notice(tx, format!("Passkey now owns {acct}. The local owner key has been retired.\n{LIMIT}"));
+            wallet
+                .protect(|code| approve(tx, "Tempo ID passkey setup", code))
+                .await?;
+            notice(
+                tx,
+                format!("Passkey now owns {acct}. The local owner key has been retired.\n{LIMIT}"),
+            );
         }
         Command::Limit(_) if !wallet.protected() => {
-            return Err(Fault::Config("Run /wallet 2fa to set up a passkey first.".into()));
+            return Err(Fault::Config(
+                "Run /wallet 2fa to set up a passkey first.".into(),
+            ));
         }
         Command::Limit(amount) => {
             let key = wallet.access_key();
@@ -120,7 +145,9 @@ async fn run(tx: &Notices, cmd: Command) -> Result<(), Fault> {
                 ),
             );
             wallet
-                .update_limit(amount, |code| approve(tx, "Tempo Wallet limit approval", code))
+                .update_limit(amount, |code| {
+                    approve(tx, "Tempo Wallet limit approval", code)
+                })
                 .await?;
             show(tx, &wallet).await?;
         }
@@ -130,7 +157,10 @@ async fn run(tx: &Notices, cmd: Command) -> Result<(), Fault> {
 async fn show(tx: &Notices, wallet: &Wallet) -> Result<(), Fault> {
     let acct = wallet.account();
     if wallet.pending() {
-        notice(tx, format!("Tempo wallet {acct}\nUpgrade pending. Run /wallet 2fa to check ownership."));
+        notice(
+            tx,
+            format!("Tempo wallet {acct}\nUpgrade pending. Run /wallet 2fa to check ownership."),
+        );
         return Ok(());
     }
     let owner = if wallet.protected() {
@@ -143,7 +173,10 @@ async fn show(tx: &Notices, wallet: &Wallet) -> Result<(), Fault> {
     let amount = balance?
         .to_u128()
         .ok_or_else(|| Fault::Config("MACH balance exceeds display range".into()))?;
-    let mut details = format!("{} MACH · /wallet fund to add funds", crate::tempo::mach(amount));
+    let mut details = format!(
+        "{} MACH · /wallet fund to add funds",
+        crate::tempo::mach(amount)
+    );
     if let Some(a) = allowance? {
         let rem = a
             .remaining
@@ -151,7 +184,10 @@ async fn show(tx: &Notices, wallet: &Wallet) -> Result<(), Fault> {
             .ok_or_else(|| Fault::Config("MACH allowance exceeds display range".into()))?;
         let days = a.days_until_reset();
         let unit = if days == 1 { "day" } else { "days" };
-        details.push_str(&format!("\n${} left · resets within {days} {unit}. {LIMIT}", crate::tempo::mach(rem)));
+        details.push_str(&format!(
+            "\n${} left · resets within {days} {unit}. {LIMIT}",
+            crate::tempo::mach(rem)
+        ));
     }
     notice(tx, details);
     Ok(())

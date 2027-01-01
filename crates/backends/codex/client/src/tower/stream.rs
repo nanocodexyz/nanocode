@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::client::{
-    AgentEventKind as EventKind, ContentItem, EventSink, MessagePhase, MessageRole, ResponseEvent as Resp, ResponseItem, ResponseItemId,
-    ResponsesError,
+    AgentEventKind as EventKind, ContentItem, EventSink, MessagePhase, MessageRole,
+    ResponseEvent as Resp, ResponseItem, ResponseItemId, ResponsesError,
     attempt::ResponsesObserver,
     events::TextDeltaRef,
     monotonic_now_ns,
@@ -164,12 +164,26 @@ impl ReasoningStreamTracker {
         }
     }
 
-    fn entry(&mut self, output_index: Option<u32>, item_id: Option<&str>) -> &mut ReasoningStreamItem {
+    fn entry(
+        &mut self,
+        output_index: Option<u32>,
+        item_id: Option<&str>,
+    ) -> &mut ReasoningStreamItem {
         let raw_id = item_id.filter(|id| !id.is_empty());
         let found = output_index
             .and_then(|idx| self.items.iter().position(|i| i.output_index == Some(idx)))
-            .or_else(|| raw_id.and_then(|id| self.items.iter().position(|i| !i.synthetic && i.item_id.as_str() == id)))
-            .or_else(|| (output_index.is_none() && raw_id.is_none()).then_some(self.active).flatten());
+            .or_else(|| {
+                raw_id.and_then(|id| {
+                    self.items
+                        .iter()
+                        .position(|i| !i.synthetic && i.item_id.as_str() == id)
+                })
+            })
+            .or_else(|| {
+                (output_index.is_none() && raw_id.is_none())
+                    .then_some(self.active)
+                    .flatten()
+            });
         let pos = if let Some(pos) = found {
             let item = &mut self.items[pos];
             if item.output_index.is_none() {
@@ -184,14 +198,18 @@ impl ReasoningStreamTracker {
             }
             pos
         } else {
-            let slot = output_index.unwrap_or_else(|| u32::try_from(self.items.len()).unwrap_or(u32::MAX));
+            let slot =
+                output_index.unwrap_or_else(|| u32::try_from(self.items.len()).unwrap_or(u32::MAX));
             let (id, synthetic) = match raw_id {
                 Some(id) => (ResponseItemId::from(id), false),
                 None => {
                     let mut seed = [b'r', b's', 0, 0, 0, 0];
                     seed[2..].copy_from_slice(&slot.to_be_bytes());
                     (
-                        ResponseItemId::with_suffix("rs", nanocode_platform::Uuid::new_v5(&self.namespace, &seed)),
+                        ResponseItemId::with_suffix(
+                            "rs",
+                            nanocode_platform::Uuid::new_v5(&self.namespace, &seed),
+                        ),
                         true,
                     )
                 }
@@ -209,7 +227,13 @@ impl ReasoningStreamTracker {
         &mut self.items[pos]
     }
 
-    fn delta_item_id(&mut self, output_index: Option<u32>, item_id: Option<&str>, kind: ReasoningPartKind, part_index: Option<i64>) -> &str {
+    fn delta_item_id(
+        &mut self,
+        output_index: Option<u32>,
+        item_id: Option<&str>,
+        kind: ReasoningPartKind,
+        part_index: Option<i64>,
+    ) -> &str {
         let item = self.entry(output_index, item_id);
         let idx = match (kind, part_index) {
             (ReasoningPartKind::Summary, Some(idx)) => {
@@ -219,14 +243,20 @@ impl ReasoningStreamTracker {
             (ReasoningPartKind::Summary, None) => item.summary_index,
             (ReasoningPartKind::Content, idx) => idx.unwrap_or(0),
         };
-        if item.cached.as_ref().is_none_or(|(k, i, _)| *k != kind || *i != idx) {
+        if item
+            .cached
+            .as_ref()
+            .is_none_or(|(k, i, _)| *k != kind || *i != idx)
+        {
             let tag = match kind {
                 ReasoningPartKind::Summary => "summary",
                 ReasoningPartKind::Content => "content",
             };
             item.cached = Some((kind, idx, format!("{}:{tag}:{idx}", item.item_id.as_str())));
         }
-        item.cached.as_ref().map_or(item.item_id.as_str(), |(_, _, id)| id.as_str())
+        item.cached
+            .as_ref()
+            .map_or(item.item_id.as_str(), |(_, _, id)| id.as_str())
     }
 
     fn finish_item(&mut self, output_index: Option<u32>, item_id: Option<&ResponseItemId>) {
@@ -271,7 +301,8 @@ impl StreamTiming {
         Self {
             started_at,
             model_started_at,
-            model_started_ns: model_started_at.map(|s| monotonic_now_ns().saturating_sub(elapsed_ns(s))),
+            model_started_ns: model_started_at
+                .map(|s| monotonic_now_ns().saturating_sub(elapsed_ns(s))),
             first_event_ns: None,
             first_output_ns: None,
             first_event_model_ns: None,
@@ -288,7 +319,10 @@ impl StreamTiming {
     fn record_display_delta(&mut self, received_ns: u64, bytes: usize) {
         let p = &mut self.pipeline;
         add(&mut p.display_delta_count, 1);
-        add(&mut p.display_delta_bytes, u64::try_from(bytes).unwrap_or(u64::MAX));
+        add(
+            &mut p.display_delta_bytes,
+            u64::try_from(bytes).unwrap_or(u64::MAX),
+        );
         if let Some(prev) = self.last_delta_ns {
             let gap = received_ns.saturating_sub(prev);
             add(&mut p.inter_delta_gap_duration_ns, gap);
@@ -386,7 +420,9 @@ impl<S: ResponseEventSource> ResponseEventSource for Primed<'_, S> {
     }
 }
 
-pub(crate) async fn first_output<S: ResponseEventSource>(source: &mut S) -> Result<VecDeque<ReceivedText>, ResponsesError> {
+pub(crate) async fn first_output<S: ResponseEventSource>(
+    source: &mut S,
+) -> Result<VecDeque<ReceivedText>, ResponsesError> {
     #[derive(Deserialize)]
     struct Item<'a> {
         #[serde(rename = "type", borrow)]
@@ -406,7 +442,10 @@ pub(crate) async fn first_output<S: ResponseEventSource>(source: &mut S) -> Resu
         let preamble = serde_json::from_str::<Kind<'_>>(received.text.as_str()).is_ok_and(|e| {
             matches!(&*e.kind, "response.created" | "response.in_progress")
                 || e.kind.starts_with("codex.")
-                || (matches!(&*e.kind, "response.output_item.added" | "response.output_item.done") && e.item.is_some_and(|i| i.kind == "reasoning"))
+                || (matches!(
+                    &*e.kind,
+                    "response.output_item.added" | "response.output_item.done"
+                ) && e.item.is_some_and(|i| i.kind == "reasoning"))
         });
         buffered.push_back(received);
         if !preamble {
@@ -523,7 +562,10 @@ enum StreamEvent<'a> {
 
 impl StreamEvent<'_> {
     const fn is_delta(&self) -> bool {
-        matches!(self, Self::TextDelta { .. } | Self::ReasoningDelta { .. } | Self::ToolInputDelta { .. })
+        matches!(
+            self,
+            Self::TextDelta { .. } | Self::ReasoningDelta { .. } | Self::ToolInputDelta { .. }
+        )
     }
 
     const fn is_output(&self) -> bool {
@@ -541,12 +583,18 @@ impl StreamEvent<'_> {
 
 type DecodedEvent<'a> = (StreamEvent<'a>, Option<Resp>);
 
-fn required<'a, T: Deserialize<'a>>(v: Option<&'a RawValue>, f: &'static str) -> Result<T, serde_json::Error> {
+fn required<'a, T: Deserialize<'a>>(
+    v: Option<&'a RawValue>,
+    f: &'static str,
+) -> Result<T, serde_json::Error> {
     let v = v.ok_or_else(|| <serde_json::Error as serde::de::Error>::missing_field(f))?;
     serde_json::from_str(v.get())
 }
 
-fn required_text<'a>(v: Option<&'a RawValue>, f: &'static str) -> Result<Cow<'a, str>, serde_json::Error> {
+fn required_text<'a>(
+    v: Option<&'a RawValue>,
+    f: &'static str,
+) -> Result<Cow<'a, str>, serde_json::Error> {
     let v = v.ok_or_else(|| <serde_json::Error as serde::de::Error>::missing_field(f))?;
     match v.get().strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         Some(s) if !s.bytes().any(|b| b == b'\\' || b < b' ') => Ok(Cow::Borrowed(s)),
@@ -558,7 +606,9 @@ fn opt<'a, T: Deserialize<'a>>(v: Option<&'a RawValue>) -> Result<Option<T>, ser
     v.map(|v| serde_json::from_str(v.get())).transpose()
 }
 
-fn opt_flat<'a, T: Deserialize<'a>>(v: Option<&'a RawValue>) -> Result<Option<T>, serde_json::Error> {
+fn opt_flat<'a, T: Deserialize<'a>>(
+    v: Option<&'a RawValue>,
+) -> Result<Option<T>, serde_json::Error> {
     Ok(opt::<Option<T>>(v)?.flatten())
 }
 
@@ -588,21 +638,37 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
                 r,
             )
         }
-        k @ ("response.reasoning_summary_text.delta" | "response.reasoning_summary.delta" | "response.reasoning_text.delta") => {
+        k @ ("response.reasoning_summary_text.delta"
+        | "response.reasoning_summary.delta"
+        | "response.reasoning_text.delta") => {
             let delta = required_text(e.delta, "delta")?;
             let (kind, part_index) = if k == "response.reasoning_text.delta" {
-                (ReasoningPartKind::Content, opt_flat::<i64>(e.content_index)?)
+                (
+                    ReasoningPartKind::Content,
+                    opt_flat::<i64>(e.content_index)?,
+                )
             } else {
-                (ReasoningPartKind::Summary, opt_flat::<i64>(e.summary_index)?)
+                (
+                    ReasoningPartKind::Summary,
+                    opt_flat::<i64>(e.summary_index)?,
+                )
             };
-            let r = if !responses || (k == "response.reasoning_summary.delta" && part_index.is_none()) {
+            let r = if !responses
+                || (k == "response.reasoning_summary.delta" && part_index.is_none())
+            {
                 None
             } else {
                 let delta = delta.clone().into_owned();
                 let index = part_index.unwrap_or_default();
                 Some(match kind {
-                    ReasoningPartKind::Summary => Resp::ReasoningSummaryDelta { delta, summary_index: index },
-                    ReasoningPartKind::Content => Resp::ReasoningContentDelta { delta, content_index: index },
+                    ReasoningPartKind::Summary => Resp::ReasoningSummaryDelta {
+                        delta,
+                        summary_index: index,
+                    },
+                    ReasoningPartKind::Content => Resp::ReasoningContentDelta {
+                        delta,
+                        content_index: index,
+                    },
                 })
             };
             (
@@ -643,7 +709,10 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
             let r = responses
                 .then(|| {
                     Some(Resp::ToolCallInputDelta {
-                        item_id: item_id.as_deref().map(str::to_owned).or_else(|| call_id.clone())?,
+                        item_id: item_id
+                            .as_deref()
+                            .map(str::to_owned)
+                            .or_else(|| call_id.clone())?,
                         call_id,
                         delta: delta.clone().into_owned(),
                     })
@@ -707,7 +776,12 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
             let interrupted = e
                 .response
                 .and_then(|r| serde_json::from_str::<CompletedResponse<'_>>(r.get()).ok())
-                .filter(|c| c.incomplete_details.as_ref().and_then(|d| d.reason.as_deref()) == Some("interrupted"));
+                .filter(|c| {
+                    c.incomplete_details
+                        .as_ref()
+                        .and_then(|d| d.reason.as_deref())
+                        == Some("interrupted")
+                });
             match interrupted {
                 Some(mut c) => {
                     c.end_turn = Some(false);
@@ -736,8 +810,14 @@ fn decode_received<'a>(
     let text = received.text.as_str();
     let p = &mut timing.pipeline;
     add(&mut p.event_count, 1);
-    add(&mut p.socket_queue_duration_ns, started_ns.saturating_sub(received.received_ns));
-    add(&mut p.event_bytes, u64::try_from(text.len()).unwrap_or(u64::MAX));
+    add(
+        &mut p.socket_queue_duration_ns,
+        started_ns.saturating_sub(received.received_ns),
+    );
+    add(
+        &mut p.event_bytes,
+        u64::try_from(text.len()).unwrap_or(u64::MAX),
+    );
     let raw = text.trim_matches([' ', '\t', '\n', '\r']);
     let decoded = match decode_wire_event(raw, responses) {
         Ok(d) => Ok(d),
@@ -750,12 +830,19 @@ fn decode_received<'a>(
         }),
     };
     let decoded_ns = monotonic_now_ns();
-    add(&mut timing.pipeline.decode_duration_ns, decoded_ns.saturating_sub(started_ns));
+    add(
+        &mut timing.pipeline.decode_duration_ns,
+        decoded_ns.saturating_sub(started_ns),
+    );
     if timing.first_event_ns.is_none() {
         timing.first_event_ns = Some(elapsed_ns(timing.started_at));
         timing.first_event_model_ns = timing.model_elapsed_ns();
     }
-    Ok(ReceivedEvent { raw, decoded, decoded_ns })
+    Ok(ReceivedEvent {
+        raw,
+        decoded,
+        decoded_ns,
+    })
 }
 
 struct EventContext<'a> {
@@ -808,46 +895,77 @@ async fn publish_received<'a>(
         Some(received.received_ns),
     )?;
     let emitted_ns = monotonic_now_ns();
-    add(&mut timing.pipeline.emit_duration_ns, emitted_ns.saturating_sub(event.decoded_ns));
+    add(
+        &mut timing.pipeline.emit_duration_ns,
+        emitted_ns.saturating_sub(event.decoded_ns),
+    );
     let (stream_event, response) = event.decoded?;
     if failure {
-        return Err(
-            SvcErr::from(ResponsesError::api_event_received(raw_event.into_owned(), received.retry_receipt))
-                .with_connection_renewal(timing.pipeline.event_count == 1),
-        );
+        return Err(SvcErr::from(ResponsesError::api_event_received(
+            raw_event.into_owned(),
+            received.retry_receipt,
+        ))
+        .with_connection_renewal(timing.pipeline.event_count == 1));
     }
     let mut ready_ns = emitted_ns;
     if let Some(response) = response {
         ctx.observer.emit_response(response).await;
         ready_ns = monotonic_now_ns();
-        add(&mut timing.pipeline.response_forward_duration_ns, ready_ns.saturating_sub(emitted_ns));
+        add(
+            &mut timing.pipeline.response_forward_duration_ns,
+            ready_ns.saturating_sub(emitted_ns),
+        );
     }
     if stream_event.is_output() {
         timing.record_first_output();
     }
-    Ok((stream_event, Published { api_event_seq, ready_ns }))
+    Ok((
+        stream_event,
+        Published {
+            api_event_seq,
+            ready_ns,
+        },
+    ))
 }
 
-async fn wait_next_text<S: ResponseEventSource>(source: &mut S, timing: &mut StreamTiming) -> Result<(ReceivedText, u64), ResponsesError> {
+async fn wait_next_text<S: ResponseEventSource>(
+    source: &mut S,
+    timing: &mut StreamTiming,
+) -> Result<(ReceivedText, u64), ResponsesError> {
     let wait_started_ns = monotonic_now_ns();
     let received = source.next_text().await?;
     let started_ns = monotonic_now_ns();
-    add(&mut timing.pipeline.receive_wait_duration_ns, started_ns.saturating_sub(wait_started_ns));
+    add(
+        &mut timing.pipeline.receive_wait_duration_ns,
+        started_ns.saturating_sub(wait_started_ns),
+    );
     Ok((received, started_ns))
 }
 
 fn synthetic_msg_id(ns: &nanocode_platform::Uuid, index: u32) -> ResponseItemId {
-    ResponseItemId::with_suffix("msg", nanocode_platform::Uuid::new_v5(ns, &index.to_be_bytes()))
+    ResponseItemId::with_suffix(
+        "msg",
+        nanocode_platform::Uuid::new_v5(ns, &index.to_be_bytes()),
+    )
 }
 
-fn assistant_entry<'a>(known: &'a mut HashMap<u32, AssistantStreamItem>, index: u32, ns: &nanocode_platform::Uuid) -> &'a AssistantStreamItem {
+fn assistant_entry<'a>(
+    known: &'a mut HashMap<u32, AssistantStreamItem>,
+    index: u32,
+    ns: &nanocode_platform::Uuid,
+) -> &'a AssistantStreamItem {
     known.entry(index).or_insert_with(|| AssistantStreamItem {
         item_id: Some(synthetic_msg_id(ns, index)),
         phase: None,
     })
 }
 
-fn text_delta<'a>(model_call_index: u32, item_id: Option<&'a str>, phase: Option<MessagePhase>, text: Cow<'a, str>) -> TextDeltaRef<'a> {
+fn text_delta<'a>(
+    model_call_index: u32,
+    item_id: Option<&'a str>,
+    phase: Option<MessagePhase>,
+    text: Cow<'a, str>,
+) -> TextDeltaRef<'a> {
     TextDeltaRef {
         model_call_index,
         item_id: item_id.map(Cow::Borrowed),
@@ -859,7 +977,11 @@ fn text_delta<'a>(model_call_index: u32, item_id: Option<&'a str>, phase: Option
     }
 }
 
-fn flush_err<T, E: Into<SvcErr>>(res: Result<T, E>, events: &EventSink, timing: &mut StreamTiming) -> Result<T, SvcErr> {
+fn flush_err<T, E: Into<SvcErr>>(
+    res: Result<T, E>,
+    events: &EventSink,
+    timing: &mut StreamTiming,
+) -> Result<T, SvcErr> {
     match res {
         Ok(v) => Ok(v),
         Err(e) => {
@@ -899,7 +1021,10 @@ pub(crate) async fn receive<S: ResponseEventSource>(
     started_at: Instant,
     model_started_at: Option<Instant>,
 ) -> Result<GenerationOutput, SvcErr> {
-    let source = &mut FreeformEvents { source, calls: freeform };
+    let source = &mut FreeformEvents {
+        source,
+        calls: freeform,
+    };
     let mut done_items = Vec::with_capacity(2);
     let mut assistant_items = HashMap::new();
     let mut tool_items = HashMap::new();
@@ -934,7 +1059,11 @@ pub(crate) async fn receive<S: ResponseEventSource>(
                 wait_next_text(source, &mut timing).await?
             }
         };
-        let event = flush_err(decode_received(&received, started_ns, &mut timing, responses), events, &mut timing)?;
+        let event = flush_err(
+            decode_received(&received, started_ns, &mut timing, responses),
+            events,
+            &mut timing,
+        )?;
         if !matches!(&event.decoded, Ok((d, _)) if d.is_delta()) {
             flush_display_deltas(events, &mut timing)?;
         }
@@ -947,14 +1076,27 @@ pub(crate) async fn receive<S: ResponseEventSource>(
                     done_texts.insert(msg.index, msg.text);
                 }
                 _ => {
-                    emit_assistant_msg(events, call_index, msg.item_id.as_deref(), msg.phase, Cow::Borrowed(&msg.text))?;
+                    emit_assistant_msg(
+                        events,
+                        call_index,
+                        msg.item_id.as_deref(),
+                        msg.phase,
+                        Cow::Borrowed(&msg.text),
+                    )?;
                     assistant_texts.insert(msg.index, (msg.phase, msg.text));
                 }
             }
         }
-        let (event, published) = flush_err(publish_received(&ctx, &received, event, &mut timing).await, events, &mut timing)?;
+        let (event, published) = flush_err(
+            publish_received(&ctx, &received, event, &mut timing).await,
+            events,
+            &mut timing,
+        )?;
         match event {
-            Ev::ItemAdded { output_index, mut item } => {
+            Ev::ItemAdded {
+                output_index,
+                mut item,
+            } => {
                 if let ResponseItem::Reasoning { id, .. } = &item {
                     reasoning.entry(output_index, id.as_deref());
                     continue;
@@ -986,8 +1128,12 @@ pub(crate) async fn receive<S: ResponseEventSource>(
                     assistant_items.insert(idx, AssistantStreamItem { item_id: id, phase });
                 }
             }
-            Ev::TextDelta { output_index, delta } => {
-                let item = assistant_entry(&mut assistant_items, output_index.unwrap_or(0), &item_ns);
+            Ev::TextDelta {
+                output_index,
+                delta,
+            } => {
+                let item =
+                    assistant_entry(&mut assistant_items, output_index.unwrap_or(0), &item_ns);
                 emit_display_delta(
                     events,
                     &mut timing,
@@ -1003,7 +1149,9 @@ pub(crate) async fn receive<S: ResponseEventSource>(
                 summary_index,
             } => {
                 if !mutated(Mutation::ReasoningSummaryPartIdDropped) {
-                    reasoning.entry(output_index, item_id.as_deref()).summary_index = summary_index;
+                    reasoning
+                        .entry(output_index, item_id.as_deref())
+                        .summary_index = summary_index;
                 }
             }
             Ev::ReasoningDelta {
@@ -1013,8 +1161,9 @@ pub(crate) async fn receive<S: ResponseEventSource>(
                 part_index,
                 delta,
             } => {
-                let part_id = (!mutated(Mutation::ReasoningSummaryPartIdDropped))
-                    .then(|| reasoning.delta_item_id(output_index, item_id.as_deref(), kind, part_index));
+                let part_id = (!mutated(Mutation::ReasoningSummaryPartIdDropped)).then(|| {
+                    reasoning.delta_item_id(output_index, item_id.as_deref(), kind, part_index)
+                });
                 emit_display_delta(
                     events,
                     &mut timing,
@@ -1031,7 +1180,9 @@ pub(crate) async fn receive<S: ResponseEventSource>(
             } => {
                 let tool = output_index.and_then(|i| tool_items.get(&i)).or_else(|| {
                     let id = item_id.as_deref()?;
-                    tool_items.values().find(|t| t.item_id.as_deref() == Some(id))
+                    tool_items
+                        .values()
+                        .find(|t| t.item_id.as_deref() == Some(id))
                 });
                 if let Some(tool) = tool {
                     emit_display_delta(
@@ -1062,7 +1213,10 @@ pub(crate) async fn receive<S: ResponseEventSource>(
                     text: done,
                 });
             }
-            Ev::ItemDone { output_index, mut item } => {
+            Ev::ItemDone {
+                output_index,
+                mut item,
+            } => {
                 if let ResponseItem::Reasoning { id, .. } = &item {
                     reasoning.finish_item(output_index, id.as_ref());
                 }
@@ -1075,11 +1229,14 @@ pub(crate) async fn receive<S: ResponseEventSource>(
                 done_items.push(item);
             }
             Ev::Completed(resp) => {
-                let emitted_ids: HashSet<_> = done_items.iter().filter_map(|i| i.id().cloned()).collect();
+                let emitted_ids: HashSet<_> =
+                    done_items.iter().filter_map(|i| i.id().cloned()).collect();
                 let mut output_items = completed_output(resp.output, done_items)?;
                 for (i, item) in output_items.iter_mut().enumerate() {
                     normalize_stream_item(item, i as u32, &item_ns, &mut assistant_items);
-                    if item.id().is_some_and(|id| !emitted_ids.contains(id)) && !emitted_message(item, assistant_texts.remove(&(i as u32))) {
+                    if item.id().is_some_and(|id| !emitted_ids.contains(id))
+                        && !emitted_message(item, assistant_texts.remove(&(i as u32)))
+                    {
                         emit_assistant_item(events, call_index, item)?;
                     }
                 }
@@ -1104,7 +1261,10 @@ pub(crate) async fn receive<S: ResponseEventSource>(
                         ..ResponseTiming::default()
                     },
                     hedge: HedgeOutcome::Unneeded,
-                    service_tier: resp.service_tier.as_deref().and_then(ServiceTier::from_reported),
+                    service_tier: resp
+                        .service_tier
+                        .as_deref()
+                        .and_then(ServiceTier::from_reported),
                 });
             }
             Ev::PartAdded { .. } | Ev::Failure | Ev::Other => {}
@@ -1112,7 +1272,10 @@ pub(crate) async fn receive<S: ResponseEventSource>(
     }
 }
 
-fn completed_output(output: Option<&RawValue>, done_items: Vec<ResponseItem>) -> Result<Vec<ResponseItem>, ResponsesError> {
+fn completed_output(
+    output: Option<&RawValue>,
+    done_items: Vec<ResponseItem>,
+) -> Result<Vec<ResponseItem>, ResponsesError> {
     let Some(output) = output else {
         return Ok(done_items);
     };
@@ -1122,10 +1285,10 @@ fn completed_output(output: Option<&RawValue>, done_items: Vec<ResponseItem>) ->
     };
     let headers: Vec<OutputItemHeader<'_>> = serde_json::from_str(output.get()).map_err(invalid)?;
     let streamed = headers.len() == done_items.len()
-        && headers
-            .iter()
-            .zip(&done_items)
-            .all(|(h, item)| h.id.as_deref().is_some_and(|id| item.id().is_some_and(|iid| iid.as_str() == id)));
+        && headers.iter().zip(&done_items).all(|(h, item)| {
+            h.id.as_deref()
+                .is_some_and(|id| item.id().is_some_and(|iid| iid.as_str() == id))
+        });
     if headers.is_empty() || streamed {
         return Ok(done_items);
     }
@@ -1204,7 +1367,9 @@ fn emit_display_delta(
 ) -> Result<(), SvcErr> {
     let payload_bytes = delta.text.len();
     timing.record_display_delta(received.received_ns, payload_bytes);
-    delta.model_elapsed_ns = timing.model_started_ns.map(|s| published.ready_ns.saturating_sub(s));
+    delta.model_elapsed_ns = timing
+        .model_started_ns
+        .map(|s| published.ready_ns.saturating_sub(s));
     events.emit_text_delta(kind, delta, Some(received.received_ns))?;
     let emitted_ns = monotonic_now_ns();
     add(
@@ -1234,7 +1399,12 @@ fn flush_display_deltas(events: &EventSink, timing: &mut StreamTiming) -> Result
     Ok(())
 }
 
-fn normalize_stream_item(item: &mut ResponseItem, index: u32, ns: &nanocode_platform::Uuid, known: &mut HashMap<u32, AssistantStreamItem>) {
+fn normalize_stream_item(
+    item: &mut ResponseItem,
+    index: u32,
+    ns: &nanocode_platform::Uuid,
+    known: &mut HashMap<u32, AssistantStreamItem>,
+) {
     if let ResponseItem::Message {
         id,
         role: MessageRole::Assistant,
@@ -1263,7 +1433,11 @@ fn emitted_message(item: &ResponseItem, emitted: Option<(Option<MessagePhase>, S
     )
 }
 
-fn emit_assistant_item(events: &EventSink, call_index: u32, item: &ResponseItem) -> Result<(), SvcErr> {
+fn emit_assistant_item(
+    events: &EventSink,
+    call_index: u32,
+    item: &ResponseItem,
+) -> Result<(), SvcErr> {
     if let ResponseItem::Message {
         id,
         role: MessageRole::Assistant,
@@ -1272,7 +1446,13 @@ fn emit_assistant_item(events: &EventSink, call_index: u32, item: &ResponseItem)
         ..
     } = item
     {
-        emit_assistant_msg(events, call_index, id.as_deref(), *phase, output_text(content))?;
+        emit_assistant_msg(
+            events,
+            call_index,
+            id.as_deref(),
+            *phase,
+            output_text(content),
+        )?;
     }
     Ok(())
 }
@@ -1300,18 +1480,27 @@ pub(crate) async fn receive_compaction<S: ResponseEventSource>(
     loop {
         let (received, started_ns) = wait_next_text(source, &mut timing).await?;
         let event = decode_received(&received, started_ns, &mut timing, responses)?;
-        match publish_received(&ctx, &received, event, &mut timing).await?.0 {
+        match publish_received(&ctx, &received, event, &mut timing)
+            .await?
+            .0
+        {
             Ev::ItemDone { item, .. } => done_items.push(item),
             Ev::Completed(resp) => {
                 let done_items = completed_output(resp.output, done_items)?;
                 let item = if local {
-                    crate::client::session::compaction::summary_message(last_output_text(&done_items))
+                    crate::client::session::compaction::summary_message(last_output_text(
+                        &done_items,
+                    ))
                 } else {
-                    let mut it = done_items.into_iter().filter(|i| matches!(i, ResponseItem::Compaction { .. }));
+                    let mut it = done_items
+                        .into_iter()
+                        .filter(|i| matches!(i, ResponseItem::Compaction { .. }));
                     match (it.next(), it.count()) {
                         (Some(item), 0) => item,
                         (first, rest) => {
-                            return Err(SvcErr::invalid_compaction(usize::from(first.is_some()) + rest));
+                            return Err(SvcErr::invalid_compaction(
+                                usize::from(first.is_some()) + rest,
+                            ));
                         }
                     }
                 };
@@ -1323,7 +1512,10 @@ pub(crate) async fn receive_compaction<S: ResponseEventSource>(
                     time_to_first_event_ns: timing.first_event_ns.unwrap_or_default(),
                     time_to_first_output_ns: timing.first_output_ns,
                     pipeline_stats: timing.pipeline,
-                    service_tier: resp.service_tier.as_deref().and_then(ServiceTier::from_reported),
+                    service_tier: resp
+                        .service_tier
+                        .as_deref()
+                        .and_then(ServiceTier::from_reported),
                 });
             }
             _ => {}
@@ -1380,7 +1572,9 @@ fn code_calls(items: &[ResponseItem]) -> Vec<CodeCall> {
 
 fn content_text(part: &ContentItem) -> Option<&str> {
     match part {
-        ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => Some(text.as_ref()),
+        ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
+            Some(text.as_ref())
+        }
         _ => None,
     }
 }

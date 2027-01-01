@@ -1,4 +1,6 @@
-use super::{Anchor, Class, CodePointSet, Error, Node, Repeat, fold_class, unicode, unravel_ignore_case};
+use super::{
+    Anchor, Class, CodePointSet, Error, Node, Repeat, fold_class, unicode, unravel_ignore_case,
+};
 #[derive(Clone, Copy, Default)]
 struct Options {
     ignore_case: bool,
@@ -98,10 +100,20 @@ impl<'a> Parser<'a> {
             }
         }
     }
-    fn scan_radix(&mut self, radix: u32, min: usize, max: usize, i32_cap: bool) -> Result<(u32, usize), Error> {
+    fn scan_radix(
+        &mut self,
+        radix: u32,
+        min: usize,
+        max: usize,
+        i32_cap: bool,
+    ) -> Result<(u32, usize), Error> {
         let (mut val, mut n) = (0_u32, 0);
         while n < max {
-            let Some(d) = self.peek().filter(char::is_ascii).and_then(|c| c.to_digit(radix)) else {
+            let Some(d) = self
+                .peek()
+                .filter(char::is_ascii)
+                .and_then(|c| c.to_digit(radix))
+            else {
                 break;
             };
             self.pos += 1;
@@ -208,7 +220,11 @@ impl<'a> Parser<'a> {
                     return Err(Error("repeat target invalid"));
                 }
                 let r = assign_quantifier(spec, node)?;
-                node = if spec.possessive { Node::Atomic(Box::new(r)) } else { r };
+                node = if spec.possessive {
+                    Node::Atomic(Box::new(r))
+                } else {
+                    r
+                };
                 self.depth -= 1;
                 self.skip_ignored()?;
                 q = self.try_quantifier()?;
@@ -236,7 +252,14 @@ impl<'a> Parser<'a> {
             '$' => (Node::Anchor(Anchor::EndLine), false),
             '[' => {
                 let c = self.class()?;
-                (if self.options.ignore_case { fold_class(c) } else { Node::Class(c) }, false)
+                (
+                    if self.options.ignore_case {
+                        fold_class(c)
+                    } else {
+                        Node::Class(c)
+                    },
+                    false,
+                )
             }
             '(' => return Ok(self.group()?.map(|n| (n, false))),
             '*' | '+' | '?' => return Err(Error("repeat target missing")),
@@ -361,7 +384,10 @@ impl<'a> Parser<'a> {
         }
         self.groups += 1;
         let group = self.groups;
-        Ok(Some(Node::Capture(group, Box::new(self.alternatives(true)?))))
+        Ok(Some(Node::Capture(
+            group,
+            Box::new(self.alternatives(true)?),
+        )))
     }
     fn named_group(&mut self, opening: char) -> Result<Node, Error> {
         if self.lb_neg == Some(true) {
@@ -411,10 +437,16 @@ impl<'a> Parser<'a> {
         match ch.to_ascii_lowercase() {
             'w' => return Ok(EscAtom::Word(neg)),
             'd' => {
-                return Ok(EscAtom::Set(CodePointSet::from_iter(unicode::DECIMAL_NUMBER), neg));
+                return Ok(EscAtom::Set(
+                    CodePointSet::from_iter(unicode::DECIMAL_NUMBER),
+                    neg,
+                ));
             }
             's' => {
-                return Ok(EscAtom::Set(CodePointSet::from_iter(unicode::WHITE_SPACE), neg));
+                return Ok(EscAtom::Set(
+                    CodePointSet::from_iter(unicode::WHITE_SPACE),
+                    neg,
+                ));
             }
             'h' => return Ok(EscAtom::Set(hex_set(), neg)),
             'p' if self.eat('{') => {
@@ -456,7 +488,9 @@ impl<'a> Parser<'a> {
             '0' => self.octal(2)?,
             other => self.escaped_value(other)?,
         };
-        Ok(EscAtom::Char(char::from_u32(code).ok_or(Error("invalid code point"))?))
+        Ok(EscAtom::Char(
+            char::from_u32(code).ok_or(Error("invalid code point"))?,
+        ))
     }
     fn octal(&mut self, max: usize) -> Result<u32, Error> {
         let (code, _) = self.scan_radix(8, 0, max, false)?;
@@ -488,7 +522,14 @@ impl<'a> Parser<'a> {
                 if self.lb_neg.is_some() {
                     return Err(Error("invalid look-behind"));
                 }
-                return Ok((Node::Anchor(if ch == 'z' { Anchor::EndBuffer } else { Anchor::SemiEndBuffer }), false));
+                return Ok((
+                    Node::Anchor(if ch == 'z' {
+                        Anchor::EndBuffer
+                    } else {
+                        Anchor::SemiEndBuffer
+                    }),
+                    false,
+                ));
             }
             'y' | 'Y' | 'K' | 'R' | 'N' | 'O' | 'X' | 'g' => {
                 return Err(Error("unsupported escape"));
@@ -618,25 +659,30 @@ impl<'a> Parser<'a> {
     fn class(&mut self) -> Result<Class, Error> {
         self.enter()?;
         let negated = self.eat('^');
-        let (mut set, mut prev, mut state) = (CodePointSet::new(), None::<CodePointSet>, ClassState::Start);
-        let add_ch = |set: &mut CodePointSet, state: &mut ClassState, val: u32| -> Result<(), Error> {
-            match *state {
-                ClassState::Value(p) => {
-                    set.add(p);
-                    *state = ClassState::Value(val);
-                }
-                ClassState::Range(lo) => {
-                    if lo > val {
-                        return Err(Error("empty range in char class"));
+        let (mut set, mut prev, mut state) =
+            (CodePointSet::new(), None::<CodePointSet>, ClassState::Start);
+        let add_ch =
+            |set: &mut CodePointSet, state: &mut ClassState, val: u32| -> Result<(), Error> {
+                match *state {
+                    ClassState::Value(p) => {
+                        set.add(p);
+                        *state = ClassState::Value(val);
                     }
-                    set.add_range(lo, val);
-                    *state = ClassState::Complete;
+                    ClassState::Range(lo) => {
+                        if lo > val {
+                            return Err(Error("empty range in char class"));
+                        }
+                        set.add_range(lo, val);
+                        *state = ClassState::Complete;
+                    }
+                    _ => *state = ClassState::Value(val),
                 }
-                _ => *state = ClassState::Value(val),
-            }
-            Ok(())
-        };
-        let add_set = |set: &mut CodePointSet, state: &mut ClassState, added: &CodePointSet| -> Result<(), Error> {
+                Ok(())
+            };
+        let add_set = |set: &mut CodePointSet,
+                       state: &mut ClassState,
+                       added: &CodePointSet|
+         -> Result<(), Error> {
             if matches!(*state, ClassState::Range(_)) {
                 return Err(Error("value at end of range"));
             }
@@ -654,7 +700,10 @@ impl<'a> Parser<'a> {
             add_ch(&mut set, &mut state, ']' as u32)?;
         }
         loop {
-            match self.next_char().ok_or(Error("premature end of char class"))? {
+            match self
+                .next_char()
+                .ok_or(Error("premature end of char class"))?
+            {
                 ']' => break,
                 '&' if self.eat('&') => {
                     if let ClassState::Value(c) = state {
@@ -677,10 +726,15 @@ impl<'a> Parser<'a> {
                     }
                     state = ClassState::Complete;
                     let nested = self.class()?;
-                    set.union_with(&if nested.negated { nested.set.complement() } else { nested.set });
+                    set.union_with(&if nested.negated {
+                        nested.set.complement()
+                    } else {
+                        nested.set
+                    });
                 }
                 '-' => {
-                    let at_end = self.pattern[self.pos..].starts_with(']') || self.pattern[self.pos..].starts_with("&&");
+                    let at_end = self.pattern[self.pos..].starts_with(']')
+                        || self.pattern[self.pos..].starts_with("&&");
                     match state {
                         ClassState::Value(lo) if !at_end => state = ClassState::Range(lo),
                         ClassState::Value(lo) => {
@@ -736,7 +790,8 @@ impl<'a> Parser<'a> {
             "word" => CodePointSet::from_iter(unicode::WORD),
             "space" => CodePointSet::from_iter(unicode::WHITE_SPACE),
             "digit" => CodePointSet::from_iter(unicode::DECIMAL_NUMBER),
-            "alnum" | "alpha" | "blank" | "cntrl" | "graph" | "lower" | "print" | "punct" | "upper" => {
+            "alnum" | "alpha" | "blank" | "cntrl" | "graph" | "lower" | "print" | "punct"
+            | "upper" => {
                 return Err(Error("unsupported POSIX bracket"));
             }
             _ => return Err(Error("invalid POSIX bracket type")),
@@ -788,7 +843,12 @@ const REDUCTION: [[u8; 6]; 6] = [
     [0, 2, 3, 4, 4, 1],
 ];
 fn rep(lower: u32, upper: Option<u32>, greedy: bool, body: Box<Node>) -> Node {
-    Node::Repeat(Repeat { lower, upper, greedy, body })
+    Node::Repeat(Repeat {
+        lower,
+        upper,
+        greedy,
+        body,
+    })
 }
 fn assign_quantifier(spec: RepeatSpec, target: Node) -> Result<Node, Error> {
     if spec.lower == 1 && spec.upper == Some(1) {
@@ -807,7 +867,12 @@ fn assign_quantifier(spec: RepeatSpec, target: Node) -> Result<Node, Error> {
         } else {
             spec.upper
         };
-        return Ok(rep(spec.lower, upper, spec.greedy, Box::new(Node::Repeat(child))));
+        return Ok(rep(
+            spec.lower,
+            upper,
+            spec.greedy,
+            Box::new(Node::Repeat(child)),
+        ));
     }
     let (Some(pk), Some(ck)) = (p, c) else {
         if spec.upper == Some(spec.lower) && child.upper == Some(child.lower) {
@@ -818,10 +883,20 @@ fn assign_quantifier(spec: RepeatSpec, target: Node) -> Result<Node, Error> {
                 .ok_or(Error("repeat range too big"))?;
             return Ok(rep(n, Some(n), spec.greedy, child.body));
         }
-        return Ok(rep(spec.lower, spec.upper, spec.greedy, Box::new(Node::Repeat(child))));
+        return Ok(rep(
+            spec.lower,
+            spec.upper,
+            spec.greedy,
+            Box::new(Node::Repeat(child)),
+        ));
     };
     Ok(match REDUCTION[ck][pk] {
-        0 => rep(spec.lower, spec.upper, spec.greedy, Box::new(Node::Repeat(child))),
+        0 => rep(
+            spec.lower,
+            spec.upper,
+            spec.greedy,
+            Box::new(Node::Repeat(child)),
+        ),
         1 => Node::Repeat(child),
         2 => rep(0, None, true, child.body),
         3 => rep(1, None, true, child.body),

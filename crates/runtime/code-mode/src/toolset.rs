@@ -14,15 +14,35 @@ pub trait CodeModeToolset: Send + Sync {
     fn shared_nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
         shared_tool_metadata(self.nested_tool_metadata())
     }
-    fn execute_nested<'a>(&'a self, name: &'a str, input: Value, context: ToolContext<'a>) -> HostFuture<'a, ToolOutput>;
-    fn execute_host_nested<'a>(&'a self, name: &'a str, input: Value, context: ToolContext<'a>) -> HostFuture<'a, ToolOutput> {
+    fn execute_nested<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput>;
+    fn execute_host_nested<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput> {
         self.execute_nested(name, input, context)
     }
-    fn recover_nested<'a>(&'a self, _name: &'a str, _input: Value, _context: ToolContext<'a>) -> Option<HostFuture<'a, Option<ToolOutput>>> {
+    fn recover_nested<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: Value,
+        _context: ToolContext<'a>,
+    ) -> Option<HostFuture<'a, Option<ToolOutput>>> {
         None
     }
     fn cell_observed(&self, _origin_call_id: &str, _observed: bool) {}
-    fn append_observation_content(&self, _calls: &[CodeModeToolObservation<'_>], _content: &mut Vec<ToolOutputContent>) {}
+    fn append_observation_content(
+        &self,
+        _calls: &[CodeModeToolObservation<'_>],
+        _content: &mut Vec<ToolOutputContent>,
+    ) {
+    }
     fn session_notices(&self, _session_id: &str) -> Vec<String> {
         Vec::new()
     }
@@ -45,12 +65,21 @@ fn live_entry(entries: &Entries, digest: u64, tool: &Value) -> Option<Arc<Value>
     if crate::sim::mutated(crate::sim::Mutation::UnsharedToolMetadata) {
         return None;
     }
-    entries.get(&digest)?.iter().filter_map(Weak::upgrade).find(|entry| **entry == *tool)
+    entries
+        .get(&digest)?
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|entry| **entry == *tool)
 }
 pub fn shared_tool_metadata(tools: impl IntoIterator<Item = Value>) -> Arc<[Arc<Value>]> {
     let (state, entries) = &*ENTRIES;
     let tools: Vec<_> = tools.into_iter().map(|t| (state.hash_one(&t), t)).collect();
-    let found = entries.read(|entries| tools.iter().map(|(digest, tool)| live_entry(entries, *digest, tool)).collect::<Vec<_>>());
+    let found = entries.read(|entries| {
+        tools
+            .iter()
+            .map(|(digest, tool)| live_entry(entries, *digest, tool))
+            .collect::<Vec<_>>()
+    });
     let mut built = Vec::new();
     let mut shared = Vec::with_capacity(tools.len());
     for ((digest, tool), entry) in tools.into_iter().zip(found) {
@@ -73,7 +102,10 @@ pub fn shared_tool_metadata(tools: impl IntoIterator<Item = Value>) -> Arc<[Arc<
                     let entry = &shared[index];
                     let earlier = live_entry(entries, digest, entry);
                     if earlier.is_none() {
-                        entries.entry(digest).or_default().push(Arc::downgrade(entry));
+                        entries
+                            .entry(digest)
+                            .or_default()
+                            .push(Arc::downgrade(entry));
                     }
                     earlier
                 })

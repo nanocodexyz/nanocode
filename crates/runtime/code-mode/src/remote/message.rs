@@ -34,7 +34,12 @@ impl<M> Clone for MessageWriter<M> {
 fn write_failed() -> CodeModeHostError {
     CodeModeHostError::new("socket write failed")
 }
-async fn feed_batch<Si: Sink<M> + Unpin, M>(sink: &mut Si, codec: &mut FrameCodec<M>, batch: &mut Vec<String>, wrote: &mut bool) {
+async fn feed_batch<Si: Sink<M> + Unpin, M>(
+    sink: &mut Si,
+    codec: &mut FrameCodec<M>,
+    batch: &mut Vec<String>,
+    wrote: &mut bool,
+) {
     if batch.is_empty() {
         return;
     }
@@ -75,7 +80,10 @@ enum FrameCodec<M> {
     },
 }
 impl<M: Send + 'static> MessageWriter<M> {
-    pub fn new<Si: Sink<M> + Unpin + Send + 'static>(sink: Si, to_binary: fn(Vec<u8>) -> M) -> (Self, impl Future<Output = ()> + Send) {
+    pub fn new<Si: Sink<M> + Unpin + Send + 'static>(
+        sink: Si,
+        to_binary: fn(Vec<u8>) -> M,
+    ) -> (Self, impl Future<Output = ()> + Send) {
         Self::new_bounded(sink, to_binary, WIRE_CHUNK_BYTES_MAX)
     }
     pub fn new_bounded<Si: Sink<M> + Unpin + Send + 'static>(
@@ -92,14 +100,20 @@ impl<M: Send + 'static> MessageWriter<M> {
             },
         )
     }
-    pub fn new_text<Si: Sink<M> + Unpin + Send + 'static>(sink: Si) -> (Self, impl Future<Output = ()> + Send)
+    pub fn new_text<Si: Sink<M> + Unpin + Send + 'static>(
+        sink: Si,
+    ) -> (Self, impl Future<Output = ()> + Send)
     where
         M: From<String>,
     {
         Self::with_codec(sink, FrameCodec::Text(M::from))
     }
-    fn with_codec<Si: Sink<M> + Unpin + Send + 'static>(mut sink: Si, mut codec: FrameCodec<M>) -> (Self, impl Future<Output = ()> + Send) {
-        let (writes, mut written) = mpsc::unbounded_channel::<(Queued<M>, Option<oneshot::Sender<bool>>)>();
+    fn with_codec<Si: Sink<M> + Unpin + Send + 'static>(
+        mut sink: Si,
+        mut codec: FrameCodec<M>,
+    ) -> (Self, impl Future<Output = ()> + Send) {
+        let (writes, mut written) =
+            mpsc::unbounded_channel::<(Queued<M>, Option<oneshot::Sender<bool>>)>();
         let failed = Arc::new(AtomicBool::new(false));
         let failed_writer = Arc::clone(&failed);
         let writer = async move {
@@ -138,11 +152,18 @@ impl<M: Send + 'static> MessageWriter<M> {
         (Self { writes, failed }, writer)
     }
     #[cfg(not(target_family = "wasm"))]
-    pub fn spawn<Si: Sink<M> + Unpin + Send + 'static>(sink: Si, to_binary: fn(Vec<u8>) -> M) -> Self {
+    pub fn spawn<Si: Sink<M> + Unpin + Send + 'static>(
+        sink: Si,
+        to_binary: fn(Vec<u8>) -> M,
+    ) -> Self {
         Self::spawn_bounded(sink, to_binary, WIRE_CHUNK_BYTES_MAX)
     }
     #[cfg(not(target_family = "wasm"))]
-    pub fn spawn_bounded<Si: Sink<M> + Unpin + Send + 'static>(sink: Si, to_binary: fn(Vec<u8>) -> M, max_chunk_bytes: usize) -> Self {
+    pub fn spawn_bounded<Si: Sink<M> + Unpin + Send + 'static>(
+        sink: Si,
+        to_binary: fn(Vec<u8>) -> M,
+        max_chunk_bytes: usize,
+    ) -> Self {
         let (writer, writing) = Self::new_bounded(sink, to_binary, max_chunk_bytes);
         nanocode_platform::spawn_task(writing);
         writer
@@ -158,7 +179,9 @@ impl<M: Send + 'static> MessageWriter<M> {
     }
     async fn write_queued(&self, queued: Queued<M>) -> Result<(), CodeModeHostError> {
         let (done, written) = oneshot::channel();
-        self.writes.send((queued, Some(done))).map_err(|_| write_failed())?;
+        self.writes
+            .send((queued, Some(done)))
+            .map_err(|_| write_failed())?;
         match written.await {
             Ok(true) => Ok(()),
             _ => Err(write_failed()),
@@ -174,7 +197,9 @@ impl<M: Send + 'static> MessageWriter<M> {
         if self.failed.load(Ordering::Acquire) {
             return Err(write_failed());
         }
-        self.writes.send((Queued::Frames(frames), None)).map_err(|_| write_failed())
+        self.writes
+            .send((Queued::Frames(frames), None))
+            .map_err(|_| write_failed())
     }
     #[cfg(not(target_family = "wasm"))]
     fn post(&self, message: M) {
@@ -204,7 +229,12 @@ pub struct MessageLink<St, M> {
     resumes: Option<String>,
 }
 impl<St, M> MessageLink<St, M> {
-    pub fn new(stream: St, writer: MessageWriter<M>, max_frame_bytes: Option<usize>, resumes: Option<String>) -> Self {
+    pub fn new(
+        stream: St,
+        writer: MessageWriter<M>,
+        max_frame_bytes: Option<usize>,
+        resumes: Option<String>,
+    ) -> Self {
         Self {
             stream: Slot::new(Some(stream)),
             reader: OnceCell::new(),
@@ -245,7 +275,10 @@ impl<St, M> MessageLink<St, M> {
         if let Some(error) = reader.pending_error.take() {
             return Err(CodeModeHostError::new(error));
         }
-        let rx = reader.rx.take().ok_or_else(|| CodeModeHostError::new(READER_STOPPED))?;
+        let rx = reader
+            .rx
+            .take()
+            .ok_or_else(|| CodeModeHostError::new(READER_STOPPED))?;
         let mut guard = ReceiverGuard {
             slot: &reader.rx,
             rx: Some(rx),
@@ -275,17 +308,27 @@ where
     E: Display + 'static,
     M: From<String> + Send + 'static,
 {
-    fn send(&self, frames: Vec<RemoteFrame>, delivery: RemoteDelivery) -> HostFuture<'_, Result<(), CodeModeHostError>> {
+    fn send(
+        &self,
+        frames: Vec<RemoteFrame>,
+        delivery: RemoteDelivery,
+    ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
         self.send_encoded(frames.into_iter().map(|f| (f, None)).collect(), delivery)
     }
-    fn send_encoded(&self, frames: Vec<(RemoteFrame, Option<String>)>, delivery: RemoteDelivery) -> HostFuture<'_, Result<(), CodeModeHostError>> {
+    fn send_encoded(
+        &self,
+        frames: Vec<(RemoteFrame, Option<String>)>,
+        delivery: RemoteDelivery,
+    ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             let limit = self.max_frame_bytes.unwrap_or(usize::MAX);
             let mut texts = Vec::with_capacity(frames.len());
             for (frame, text) in frames {
                 texts.push(match text {
                     Some(text) => text,
-                    None => frame.encode(limit).map_err(|e| CodeModeHostError::unsent(e.to_string()))?,
+                    None => frame
+                        .encode(limit)
+                        .map_err(|e| CodeModeHostError::unsent(e.to_string()))?,
                 });
             }
             match delivery {
@@ -297,7 +340,11 @@ where
     fn receive(&self) -> HostFuture<'_, Result<Vec<RemoteFrame>, CodeModeHostError>> {
         Box::pin(async move {
             let limit = self.max_frame_bytes.unwrap_or(usize::MAX);
-            self.receive_texts().await?.iter().map(|t| RemoteFrame::decode(t, limit)).collect()
+            self.receive_texts()
+                .await?
+                .iter()
+                .map(|t| RemoteFrame::decode(t, limit))
+                .collect()
         })
     }
     fn receive_raw(&self) -> Option<HostFuture<'_, Result<Vec<String>, CodeModeHostError>>> {
@@ -334,7 +381,9 @@ where
 }
 #[cfg(not(target_family = "wasm"))]
 fn spawn_reader(reading: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
-    nanocode_platform::Handle::try_current().map_err(std::io::Error::other)?.spawn(reading);
+    nanocode_platform::Handle::try_current()
+        .map_err(std::io::Error::other)?
+        .spawn(reading);
     Ok(())
 }
 #[cfg(target_family = "wasm")]

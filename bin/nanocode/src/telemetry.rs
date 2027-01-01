@@ -82,7 +82,8 @@ impl FrameMetrics {
         }
         let now = Instant::now();
         self.input.get_or_insert(now);
-        self.input_context.get_or_insert_with(|| nanocode_observability::span_context(span));
+        self.input_context
+            .get_or_insert_with(|| nanocode_observability::span_context(span));
         if resize {
             self.resize.get_or_insert(now);
             nanocode_trace::event!(target: METRICS_TARGET, Level::INFO, { monotonic_counter.nc.resize.events = 1_u64 });

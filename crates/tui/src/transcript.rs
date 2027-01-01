@@ -10,8 +10,8 @@ use crate::{
     beautify::beautify,
     diff,
     format::{
-        escape_terminal_controls as esc, escape_terminal_controls_inline as esc_inline, format_duration, sanitize_terminal_text,
-        strip_terminal_controls,
+        escape_terminal_controls as esc, escape_terminal_controls_inline as esc_inline,
+        format_duration, sanitize_terminal_text, strip_terminal_controls,
     },
     highlight, markdown,
     spinner::{SPINNER_SLOT, elapsed_label, elapsed_label_deadline},
@@ -151,7 +151,11 @@ pub enum CellKind {
     Reasoning(String),
     Tool(ToolCell),
     Notice(NoticeLevel, String),
-    Btw { question: String, answer: String, done: bool },
+    Btw {
+        question: String,
+        answer: String,
+        done: bool,
+    },
     Summary(String),
 }
 #[derive(Clone, Copy, Debug)]
@@ -175,7 +179,13 @@ fn meta(s: impl std::fmt::Display, st: Style) -> Span<'static> {
 }
 struct Cell(CellKind, u64, bool, bool);
 struct Stable(Rc<Output>, usize, usize, usize);
-struct Layout(CacheKey, usize, Option<Rows>, markdown::Highlights, Option<Stable>);
+struct Layout(
+    CacheKey,
+    usize,
+    Option<Rows>,
+    markdown::Highlights,
+    Option<Stable>,
+);
 #[derive(Clone)]
 struct Rows(Rc<Output>, Rc<Output>);
 impl Layout {
@@ -193,7 +203,8 @@ impl Rows {
         self.0.lines.len() + self.1.lines.len()
     }
     fn part(&self, r: usize) -> (&Output, usize) {
-        r.checked_sub(self.0.lines.len()).map_or((&self.0, r), |i| (&self.1, i))
+        r.checked_sub(self.0.lines.len())
+            .map_or((&self.0, r), |i| (&self.1, i))
     }
     fn line(&self, r: usize) -> &Line<'static> {
         let (p, i) = self.part(r);
@@ -210,7 +221,10 @@ impl Rows {
             line.spans[s].content = Cow::Owned(spinner.to_owned());
         }
         for &(_, s, st) in p.clocks.iter().filter(|(row, ..)| *row == r) {
-            line.spans[s].content = Cow::Owned(format!(" · {}", elapsed_label(Instant::now().saturating_duration_since(st))));
+            line.spans[s].content = Cow::Owned(format!(
+                " · {}",
+                elapsed_label(Instant::now().saturating_duration_since(st))
+            ));
         }
         line
     }
@@ -251,7 +265,10 @@ impl Output {
     }
     fn prefixed(&mut self, body: Vec<Row>, first: Span<'static>, rest: Span<'static>) {
         for (i, (l, s)) in body.into_iter().enumerate() {
-            self.push(prefixed(l, if i == 0 { first.clone() } else { rest.clone() }), s);
+            self.push(
+                prefixed(l, if i == 0 { first.clone() } else { rest.clone() }),
+                s,
+            );
         }
     }
 }
@@ -399,7 +416,11 @@ impl Transcript {
         self.scroll = 0;
     }
     pub const fn page(&self) -> usize {
-        if self.last_height > 2 { self.last_height - 2 } else { 1 }
+        if self.last_height > 2 {
+            self.last_height - 2
+        } else {
+            1
+        }
     }
     pub const fn select_cancel(&mut self) {
         self.selection = None;
@@ -424,7 +445,10 @@ impl Transcript {
             for i in from.0..t.cells.len().min(to.0 + 1) {
                 if !t.joined(i) && !t.hidden(i) {
                     let rows = t.layout(i, t.last_width, th);
-                    let (s, e) = (if i == from.0 { from.1 } else { 0 }, if i == to.0 { to.1 } else { rows.len() });
+                    let (s, e) = (
+                        if i == from.0 { from.1 } else { 0 },
+                        if i == to.0 { to.1 } else { rows.len() },
+                    );
                     t.scrolled.extend((s..e).map(|r| rows.animated(r, spinner)));
                 }
             }
@@ -461,7 +485,9 @@ impl Transcript {
         let Some(c) = self.cells.get_mut(index) else {
             return false;
         };
-        let (CellKind::Assistant(s) | CellKind::Reasoning(s) | CellKind::Btw { answer: s, .. }) = &mut c.0 else {
+        let (CellKind::Assistant(s) | CellKind::Reasoning(s) | CellKind::Btw { answer: s, .. }) =
+            &mut c.0
+        else {
             return false;
         };
         s.push_str(text);
@@ -476,7 +502,9 @@ impl Transcript {
             .any(|c| matches!(&c.0, CellKind::Notice(l, m) if *l == level && m == text))
     }
     pub fn find_tool(&self, call_id: &str) -> Option<usize> {
-        self.cells.iter().rposition(|c| matches!(&c.0, CellKind::Tool(t) if t.contains(call_id)))
+        self.cells
+            .iter()
+            .rposition(|c| matches!(&c.0, CellKind::Tool(t) if t.contains(call_id)))
     }
     pub fn finish_running_tools(&mut self, status: ToolStatus) {
         for i in 0..self.cells.len() {
@@ -489,7 +517,15 @@ impl Transcript {
             }
         }
     }
-    fn measure(&mut self, mut out: Option<&mut Vec<usize>>, total: &mut usize, needed: usize, floor: usize, evict: usize, th: &Theme) -> usize {
+    fn measure(
+        &mut self,
+        mut out: Option<&mut Vec<usize>>,
+        total: &mut usize,
+        needed: usize,
+        floor: usize,
+        evict: usize,
+        th: &Theme,
+    ) -> usize {
         let w = self.last_width;
         let mut i = self.cells.len() - out.as_ref().map_or(0, |v| v.len());
         while i > 0 && (*total < needed || i > floor) {
@@ -511,7 +547,15 @@ impl Transcript {
         if self.last_total.is_none() {
             let Some(found) = self.with_theme(|t, th| {
                 let mut total = 0;
-                (t.measure(None, &mut total, needed, 0, needed.saturating_sub(t.last_height), th) == 0).then_some(total)
+                (t.measure(
+                    None,
+                    &mut total,
+                    needed,
+                    0,
+                    needed.saturating_sub(t.last_height),
+                    th,
+                ) == 0)
+                    .then_some(total)
             }) else {
                 return Some(0);
             };
@@ -520,7 +564,8 @@ impl Transcript {
         self.last_total.map(|t| t.saturating_sub(self.last_height))
     }
     fn clamp(&mut self, s: usize) -> usize {
-        self.limit(s.saturating_add(self.last_height)).map_or(s, |l| s.min(l))
+        self.limit(s.saturating_add(self.last_height))
+            .map_or(s, |l| s.min(l))
     }
     pub fn scroll_up(&mut self, lines: usize) {
         self.scroll = self.clamp(self.scroll.saturating_add(lines));
@@ -534,10 +579,17 @@ impl Transcript {
         if index >= self.cells.len() {
             return;
         }
-        let Some(total) = self.with_theme(|t, th| (index..t.cells.len()).map(|c| t.rows(c, t.last_width, th)).sum::<usize>()) else {
+        let Some(total) = self.with_theme(|t, th| {
+            (index..t.cells.len())
+                .map(|c| t.rows(c, t.last_width, th))
+                .sum::<usize>()
+        }) else {
             return;
         };
-        (self.scroll, self.anchor) = (total.saturating_sub(usize::from(index > 0) + self.last_height), Some((index, total)));
+        (self.scroll, self.anchor) = (
+            total.saturating_sub(usize::from(index > 0) + self.last_height),
+            Some((index, total)),
+        );
     }
     pub fn scroll_to_top(&mut self) {
         if let (Some(lim), Some(total)) = (self.limit(usize::MAX), self.last_total) {
@@ -545,7 +597,12 @@ impl Transcript {
         }
     }
     pub fn select_start(&mut self, column: u16, row: u16) -> bool {
-        let Some(anchor) = self.area.contains(Position::new(column, row)).then(|| self.point_at(row)).flatten() else {
+        let Some(anchor) = self
+            .area
+            .contains(Position::new(column, row))
+            .then(|| self.point_at(row))
+            .flatten()
+        else {
             return false;
         };
         self.selection = Some((anchor, None, None));
@@ -565,7 +622,11 @@ impl Transcript {
         let Some(row) = self.selection.and_then(|s| s.2) else {
             return false;
         };
-        let (prev, top, bot) = (self.scroll, self.area.top(), self.area.bottom().saturating_sub(1));
+        let (prev, top, bot) = (
+            self.scroll,
+            self.area.top(),
+            self.area.bottom().saturating_sub(1),
+        );
         if row <= top {
             self.scroll_up(usize::from(top - row) + 1);
         } else if row >= bot {
@@ -587,7 +648,11 @@ impl Transcript {
             };
             let (first, last) = (
                 if i == start.0 { start.1 } else { 0 },
-                if i == end.0 { end.1 } else { rows.len().saturating_sub(1) },
+                if i == end.0 {
+                    end.1
+                } else {
+                    rows.len().saturating_sub(1)
+                },
             );
             if last < rows.len() {
                 let text = selected_text(&rows, first, last, &self.cells[i].0, self.mode);
@@ -655,9 +720,20 @@ impl Transcript {
         let run = if joined {
             0
         } else {
-            (self.run_start(i)..i).map(|m| self.cells[m].1).max().unwrap_or(0)
+            (self.run_start(i)..i)
+                .map(|m| self.cells[m].1)
+                .max()
+                .unwrap_or(0)
         };
-        (w, self.cells[i].1, self.mode, self.reasoning, self.quiet, joined, run)
+        (
+            w,
+            self.cells[i].1,
+            self.mode,
+            self.reasoning,
+            self.quiet,
+            joined,
+            run,
+        )
     }
     fn rows(&mut self, i: usize, w: u16, th: &Theme) -> usize {
         if self.joined(i) || self.hidden(i) {
@@ -676,14 +752,18 @@ impl Transcript {
         {
             return rows.clone();
         }
-        let _span = nanocode_trace::info_span!("tui.transcript.layout", cell.index = index, width).entered();
+        let _span = nanocode_trace::info_span!("tui.transcript.layout", cell.index = index, width)
+            .entered();
         let prev = self.cache[index].take();
         let cell = &self.cells[index];
         let (mut hl, stable) = prev.map_or_else(Default::default, |l| {
             let ok = cell.2 && l.0.0 == width && l.0.2 == key.2 && l.0.3 == key.3 && l.0.4 == key.4;
             (l.3, l.4.filter(|_| ok))
         });
-        if key.5 || self.hidden(index) || (!theme.turn_stats() && matches!(cell.0, CellKind::Summary(_))) {
+        if key.5
+            || self.hidden(index)
+            || (!theme.turn_stats() && matches!(cell.0, CellKind::Summary(_)))
+        {
             let rows = Rows(Rc::default(), Rc::default());
             self.cells[index].2 = true;
             self.cache[index] = Some(Layout(key, 0, Some(rows.clone()), hl, None));
@@ -697,42 +777,62 @@ impl Transcript {
                 _ => None,
             })
             .collect();
-        let cx = Cx { tr: self, theme, width, run };
+        let cx = Cx {
+            tr: self,
+            theme,
+            width,
+            run,
+        };
         let before = self.shown_before(start);
         let is_step = |k: &CellKind| matches!(k, CellKind::Reasoning(_) | CellKind::Tool(_));
-        let tight = cx.quiet() && is_step(&cell.0) && before.is_some_and(|p| is_step(&self.cells[p].0));
-        let (rows, stable) = cx.stream(&cell.0, index, stable, &mut hl).unwrap_or_else(|| {
-            let mut out = Output::default();
-            if let (CellKind::Notice(_, text), true) = (&cell.0, cell.3) {
-                out.prefixed(
-                    wrap_plain(&esc(text), width.saturating_sub(2), theme.border().into(), false, &Part::Text, 0),
-                    Span::raw("  "),
-                    Span::raw("  "),
-                );
-            } else {
-                if before.is_some() && !tight {
-                    out.push(Line::default(), None);
-                }
-                let from = cell_bg(&cell.0, &cx.run, theme).map(|c| {
-                    out.push(Line::default(), None);
-                    (out.lines.len() - 1, c)
-                });
-                cx.render(&cell.0, &mut out);
-                if let Some((from, c)) = from {
-                    out.push(Line::default(), None);
-                    for l in &mut out.lines[from..] {
-                        paint_bg(l, width, c);
+        let tight =
+            cx.quiet() && is_step(&cell.0) && before.is_some_and(|p| is_step(&self.cells[p].0));
+        let (rows, stable) = cx
+            .stream(&cell.0, index, stable, &mut hl)
+            .unwrap_or_else(|| {
+                let mut out = Output::default();
+                if let (CellKind::Notice(_, text), true) = (&cell.0, cell.3) {
+                    out.prefixed(
+                        wrap_plain(
+                            &esc(text),
+                            width.saturating_sub(2),
+                            theme.border().into(),
+                            false,
+                            &Part::Text,
+                            0,
+                        ),
+                        Span::raw("  "),
+                        Span::raw("  "),
+                    );
+                } else {
+                    if before.is_some() && !tight {
+                        out.push(Line::default(), None);
+                    }
+                    let from = cell_bg(&cell.0, &cx.run, theme).map(|c| {
+                        out.push(Line::default(), None);
+                        (out.lines.len() - 1, c)
+                    });
+                    cx.render(&cell.0, &mut out);
+                    if let Some((from, c)) = from {
+                        out.push(Line::default(), None);
+                        for l in &mut out.lines[from..] {
+                            paint_bg(l, width, c);
+                        }
                     }
                 }
-            }
-            (Rows(Rc::default(), Rc::new(out)), None)
-        });
+                (Rows(Rc::default(), Rc::new(out)), None)
+            });
         self.cells[index].2 = true;
         self.cache[index] = Some(Layout(key, rows.len(), Some(rows.clone()), hl, stable));
         rows
     }
     pub fn render(&mut self, area: Rect, buffer: &mut Buffer, theme: &Theme, spinner: &str) {
-        let _span = nanocode_trace::info_span!("tui.transcript.render", width = area.width, height = area.height).entered();
+        let _span = nanocode_trace::info_span!(
+            "tui.transcript.render",
+            width = area.width,
+            height = area.height
+        )
+        .entered();
         self.spinner_cells.clear();
         self.clock_deadline = None;
         if area.width == 0 || area.height == 0 {
@@ -749,7 +849,10 @@ impl Transcript {
         }
         let count = self.cells.len();
         let pinned = self.scroll > 0 || self.selection.is_some();
-        let floor = self.anchor.filter(|_| pinned).map_or(count, |(f, _)| f.min(count));
+        let floor = self
+            .anchor
+            .filter(|_| pinned)
+            .map_or(count, |(f, _)| f.min(count));
         let (mut layouts, mut total) = (Vec::new(), 0);
         self.measure(
             Some(&mut layouts),
@@ -764,7 +867,10 @@ impl Transcript {
             && first <= count
             && count - first <= layouts.len()
         {
-            self.scroll += layouts[..count - first].iter().sum::<usize>().saturating_sub(lines);
+            self.scroll += layouts[..count - first]
+                .iter()
+                .sum::<usize>()
+                .saturating_sub(lines);
         }
         self.measure(
             Some(&mut layouts),
@@ -775,7 +881,8 @@ impl Transcript {
             theme,
         );
         let first = count - layouts.len();
-        (self.anchor, self.last_total, self.last_height) = (Some((first, total)), (first == 0).then_some(total), height);
+        (self.anchor, self.last_total, self.last_height) =
+            (Some((first, total)), (first == 0).then_some(total), height);
         self.scroll = self.scroll.min(total.saturating_sub(height));
         let end = total - self.scroll;
         let start = end.saturating_sub(height);
@@ -850,7 +957,9 @@ impl Transcript {
         }
         if self.scroll > 0 {
             let label = format!(" ↓ {} more lines · end to follow ", self.scroll);
-            let w = u16::try_from(label.chars().count()).unwrap_or(u16::MAX).min(area.width);
+            let w = u16::try_from(label.chars().count())
+                .unwrap_or(u16::MAX)
+                .min(area.width);
             let x = area.x + area.width - w;
             let vis = Rect::new(x, area.y + area.height - 1, w, 1).intersection(buffer.area);
             if !vis.is_empty() {
@@ -870,7 +979,11 @@ fn cell_bg(kind: &CellKind, run: &[&ToolCell], t: &Theme) -> Option<Color> {
     match kind {
         CellKind::User(_) => Some(t.user_background()),
         CellKind::Tool(tool) => {
-            let r = if run.is_empty() { std::slice::from_ref(&tool) } else { run };
+            let r = if run.is_empty() {
+                std::slice::from_ref(&tool)
+            } else {
+                run
+            };
             Some(if r.iter().any(|x| x.running()) {
                 t.tool_background()
             } else if r.iter().any(|x| x.unsuccessful()) {
@@ -886,7 +999,9 @@ fn cell_bg(kind: &CellKind, run: &[&ToolCell], t: &Theme) -> Option<Color> {
     .filter(|&c| c != Color::Reset)
 }
 fn paint_bg(line: &mut Line<'static>, width: u16, color: Color) {
-    line.spans.push(Span::raw(" ".repeat(usize::from(width).saturating_sub(line.width()))));
+    line.spans.push(Span::raw(
+        " ".repeat(usize::from(width).saturating_sub(line.width())),
+    ));
     line.style = line.style.patch(Style::new().bg(color));
 }
 fn prefixed(line: Line<'static>, prefix: Span<'static>) -> Line<'static> {
@@ -896,7 +1011,9 @@ fn prefixed(line: Line<'static>, prefix: Span<'static>) -> Line<'static> {
     Line::from(spans).style(line.style)
 }
 fn wrap_plain(text: &str, w: u16, style: Style, ws: bool, part: &Part, first: usize) -> Vec<Row> {
-    markdown::wrap_plain_rows(text, w, style, ws, |l, i| (l, Some((part.clone(), Extent::Line(first + i)))))
+    markdown::wrap_plain_rows(text, w, style, ws, |l, i| {
+        (l, Some((part.clone(), Extent::Line(first + i))))
+    })
 }
 fn rendered(layout: markdown::Layout) -> Vec<Row> {
     layout
@@ -919,7 +1036,13 @@ impl Cx<'_> {
     const fn reasoning(&self) -> bool {
         (self.tr.reasoning && !self.tr.quiet) || !matches!(self.tr.mode, DisplayMode::Collapsed)
     }
-    fn stream(&self, kind: &CellKind, index: usize, stable: Option<Stable>, hl: &mut markdown::Highlights) -> Option<(Rows, Option<Stable>)> {
+    fn stream(
+        &self,
+        kind: &CellKind,
+        index: usize,
+        stable: Option<Stable>,
+        hl: &mut markdown::Highlights,
+    ) -> Option<(Rows, Option<Stable>)> {
         let t = self.theme;
         let thinking = sty(t.muted(), Modifier::ITALIC);
         let bar = Style::from(t.thinking_medium());
@@ -932,7 +1055,12 @@ impl Cx<'_> {
                 let (f, r) = marker(t, Span::styled("∴ ", thinking));
                 (s, Some(thinking), f, r)
             }
-            CellKind::Btw { answer, .. } => (answer, None, Span::styled("┃ ", bar), Span::styled("┃ ", bar)),
+            CellKind::Btw { answer, .. } => (
+                answer,
+                None,
+                Span::styled("┃ ", bar),
+                Span::styled("┃ ", bar),
+            ),
             _ => return None,
         };
         let width = self.width.saturating_sub(2);
@@ -948,7 +1076,10 @@ impl Cx<'_> {
                 if !done {
                     h.extend([Span::raw(" "), Span::styled(SPINNER_SLOT, bb)]);
                 }
-                h.push(Span::styled(format!("  {}", esc_inline(question)), t.muted()));
+                h.push(Span::styled(
+                    format!("  {}", esc_inline(question)),
+                    t.muted(),
+                ));
                 rows.push(Line::from(h), whole(Part::Question));
             }
             let bytes = if matches!(kind, CellKind::Reasoning(_)) {
@@ -968,10 +1099,11 @@ impl Cx<'_> {
             }
             Some(style) => {
                 let tail = text[st.2..].trim_end();
-                let wrap = |s: &str, l: usize| wrap_plain(&esc(s), width, style, false, &Part::Text, l);
-                if let Some(end) =
-                    memchr::memrchr(b'\n', tail.as_bytes()).filter(|&e| commit && memchr::memchr2(0x1b, b'\r', &tail.as_bytes()[..e]).is_none())
-                {
+                let wrap =
+                    |s: &str, l: usize| wrap_plain(&esc(s), width, style, false, &Part::Text, l);
+                if let Some(end) = memchr::memrchr(b'\n', tail.as_bytes()).filter(|&e| {
+                    commit && memchr::memchr2(0x1b, b'\r', &tail.as_bytes()[..e]).is_none()
+                }) {
                     let n = memchr::memchr_iter(b'\n', &tail.as_bytes()[..end]).count() + 1;
                     let mut rows = wrap(&tail[..end], st.3);
                     let cp = markdown::Checkpoint {
@@ -991,14 +1123,21 @@ impl Cx<'_> {
         let mut links = links.into_iter();
         let cut = cp.map_or(0, |c| c.lines);
         for (r, (line, src)) in body.into_iter().enumerate() {
-            let p = if st.1 == 0 && r == 0 { first.clone() } else { rest.clone() };
+            let p = if st.1 == 0 && r == 0 {
+                first.clone()
+            } else {
+                rest.clone()
+            };
             let dst = if r < cut { &mut *head } else { &mut tail };
             dst.push_linked(line, p, src, links.next().unwrap_or_default(), |x| x);
         }
         if let Some(cp) = cp {
             (st.1, st.2, st.3) = (st.1 + cp.lines, cp.bytes, cp.blocks);
         }
-        Some((Rows(Rc::clone(&st.0), Rc::new(tail)), (st.1 > 0).then_some(st)))
+        Some((
+            Rows(Rc::clone(&st.0), Rc::new(tail)),
+            (st.1 > 0).then_some(st),
+        ))
     }
     fn render(&self, kind: &CellKind, out: &mut Output) {
         let t = self.theme;
@@ -1026,7 +1165,9 @@ impl Cx<'_> {
                 }
             }
             CellKind::Said(said) => {
-                let bar = said.bar.map_or_else(|| Span::raw("  "), |c| Span::styled("▎ ", c));
+                let bar = said
+                    .bar
+                    .map_or_else(|| Span::raw("  "), |c| Span::styled("▎ ", c));
                 let bg = said.band.then(|| t.code_background());
                 let finish = |mut l: Line<'static>| {
                     if let Some(c) = bg {
@@ -1040,7 +1181,10 @@ impl Cx<'_> {
                     *gap = finish(prefixed(Line::default(), bar.clone()));
                 }
                 if let Some(h) = &said.header
-                    && let Some(l) = markdown::wrap_spans(&h.spans, self.width.saturating_sub(2), true).into_iter().next()
+                    && let Some(l) =
+                        markdown::wrap_spans(&h.spans, self.width.saturating_sub(2), true)
+                            .into_iter()
+                            .next()
                 {
                     out.push(finish(prefixed(l, bar.clone())), whole(Part::Question));
                 }
@@ -1050,7 +1194,9 @@ impl Cx<'_> {
             CellKind::Reasoning(text) => {
                 let style = sty(t.muted(), Modifier::ITALIC);
                 let s = unicode::ellipsize(
-                    esc_inline(text.trim().lines().next().unwrap_or_default()).trim_matches('*').trim(),
+                    esc_inline(text.trim().lines().next().unwrap_or_default())
+                        .trim_matches('*')
+                        .trim(),
                     usize::from(self.width).saturating_sub(23),
                 );
                 let mut spans = vec![Span::styled("∴ thinking", style)];
@@ -1058,7 +1204,10 @@ impl Cx<'_> {
                     spans.push(Span::styled(format!(" · {s}"), style));
                 }
                 spans.push(Span::styled("  (ctrl+o)", t.border()));
-                if let Some(l) = markdown::wrap_spans(&spans, self.width, true).into_iter().next() {
+                if let Some(l) = markdown::wrap_spans(&spans, self.width, true)
+                    .into_iter()
+                    .next()
+                {
                     out.push(l, whole(Part::Text));
                 }
             }
@@ -1099,7 +1248,14 @@ impl Cx<'_> {
             }
         }
     }
-    fn chat(&self, text: &str, out: &mut Output, first: &Span<'static>, rest: &Span<'static>, finish: impl Fn(Line<'static>) -> Line<'static>) {
+    fn chat(
+        &self,
+        text: &str,
+        out: &mut Output,
+        first: &Span<'static>,
+        rest: &Span<'static>,
+        finish: impl Fn(Line<'static>) -> Line<'static>,
+    ) {
         let mut layout = markdown::render_chat(text, self.width.saturating_sub(2), self.theme);
         let mut links = std::mem::take(&mut layout.links).into_iter();
         for (i, (l, src)) in rendered(layout).into_iter().enumerate() {
@@ -1112,17 +1268,30 @@ impl Cx<'_> {
             );
         }
     }
-    fn tool(&self, tool: &ToolCell, run: &[&ToolCell], depth: usize, out: &mut Output, ordinal: &mut usize) {
+    fn tool(
+        &self,
+        tool: &ToolCell,
+        run: &[&ToolCell],
+        depth: usize,
+        out: &mut Output,
+        ordinal: &mut usize,
+    ) {
         let (id, nested) = (*ordinal, *ordinal > 0);
         *ordinal += 1;
         let indent = "  ".repeat(depth);
         self.header(tool, run, &indent, id, out);
         let collapsed = self.tr.mode == DisplayMode::Collapsed;
-        let inner = self.width.saturating_sub(u16::try_from(indent.len() + 4).unwrap_or(u16::MAX));
+        let inner = self
+            .width
+            .saturating_sub(u16::try_from(indent.len() + 4).unwrap_or(u16::MAX));
         let gutter = Style::from(self.theme.border());
-        if !self.quiet() && (!nested || !collapsed || tool.input_body == ToolBody::Diff) && !tool.input.trim().is_empty() {
-            let is_js =
-                tool.input_body == ToolBody::Code && self.tr.mode != DisplayMode::Raw && matches!(tool.language.as_str(), "js" | "javascript");
+        if !self.quiet()
+            && (!nested || !collapsed || tool.input_body == ToolBody::Diff)
+            && !tool.input.trim().is_empty()
+        {
+            let is_js = tool.input_body == ToolBody::Code
+                && self.tr.mode != DisplayMode::Raw
+                && matches!(tool.language.as_str(), "js" | "javascript");
             let input = if is_js {
                 Cow::Owned(beautify(&tool.input, "  "))
             } else {
@@ -1130,18 +1299,34 @@ impl Cx<'_> {
             };
             let bar = Span::styled(format!("{indent}  │ "), gutter);
             out.prefixed(
-                self.format_body(&input, tool.input_body, &tool.language, inner, &Part::Input(id), false, is_js),
+                self.format_body(
+                    &input,
+                    tool.input_body,
+                    &tool.language,
+                    inner,
+                    &Part::Input(id),
+                    false,
+                    is_js,
+                ),
                 bar.clone(),
                 bar,
             );
         }
         let mut start = 0;
         for (pos, child) in tool.children.iter().enumerate() {
-            if collapsed && tool.children.get(pos + 1).is_some_and(|n| related(child, n)) {
+            if collapsed
+                && tool
+                    .children
+                    .get(pos + 1)
+                    .is_some_and(|n| related(child, n))
+            {
                 *ordinal += 1;
                 continue;
             }
-            let cr: Vec<_> = tool.children[start..=pos].iter().filter(|_| start < pos).collect();
+            let cr: Vec<_> = tool.children[start..=pos]
+                .iter()
+                .filter(|_| start < pos)
+                .collect();
             self.tool(child, &cr, depth + 1, out, ordinal);
             start = pos + 1;
         }
@@ -1157,7 +1342,9 @@ impl Cx<'_> {
         };
         let failed_inline = tool.status == ToolStatus::Failed && tool.exit_code.is_none();
         if !(collapsed && failed_inline)
-            && ((!nested && !self.quiet() && tool.output_preview) || !collapsed || tool.unsuccessful())
+            && ((!nested && !self.quiet() && tool.output_preview)
+                || !collapsed
+                || tool.unsuccessful())
             && !output.trim().is_empty()
         {
             let (kind, lang) = if self.tr.mode == DisplayMode::Raw {
@@ -1173,10 +1360,20 @@ impl Cx<'_> {
             );
         }
     }
-    fn header(&self, tool: &ToolCell, run: &[&ToolCell], indent: &str, id: usize, out: &mut Output) {
+    fn header(
+        &self,
+        tool: &ToolCell,
+        run: &[&ToolCell],
+        indent: &str,
+        id: usize,
+        out: &mut Output,
+    ) {
         let t = self.theme;
         let collapsed = self.tr.mode == DisplayMode::Collapsed;
-        let running = run.iter().chain([&tool]).any(|m| m.status == ToolStatus::Running);
+        let running = run
+            .iter()
+            .chain([&tool])
+            .any(|m| m.status == ToolStatus::Running);
         let (icon, color) = match tool.status {
             _ if running => (SPINNER_SLOT, t.accent()),
             ToolStatus::Running => (SPINNER_SLOT, t.accent()),
@@ -1190,13 +1387,19 @@ impl Cx<'_> {
             Span::raw(indent.to_owned()),
             Span::styled(icon, color),
             Span::raw(" "),
-            Span::styled(esc_inline(&tool.name).into_owned(), sty(t.text(), Modifier::BOLD)),
+            Span::styled(
+                esc_inline(&tool.name).into_owned(),
+                sty(t.text(), Modifier::BOLD),
+            ),
         ];
         let (mut tail, mut clock) = (Vec::new(), None);
         if !run.is_empty() {
             tail.push(meta(format!("{} calls", run.len()), muted));
         } else if let Some(d) = tool.duration {
-            tail.push(meta(format_duration(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)), muted));
+            tail.push(meta(
+                format_duration(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
+                muted,
+            ));
         }
         if tool.duration.is_none() && tool.status == ToolStatus::Running {
             clock = Some((tail.len(), tool.started_at));
@@ -1215,9 +1418,13 @@ impl Cx<'_> {
             .flatten()
             .map(|l| format!(" · {}", esc_inline(l)));
         let res = clock.map_or(0, |(_, s)| {
-            unicode::width(&format!(" · {}", elapsed_label(Instant::now().saturating_duration_since(s))))
+            unicode::width(&format!(
+                " · {}",
+                elapsed_label(Instant::now().saturating_duration_since(s))
+            ))
         });
-        let avail = usize::from(self.width).saturating_sub(lead.iter().chain(&tail).map(Span::width).sum::<usize>() + res);
+        let avail = usize::from(self.width)
+            .saturating_sub(lead.iter().chain(&tail).map(Span::width).sum::<usize>() + res);
         let title = if run.is_empty() {
             esc_inline(&shown_title(tool, collapsed)).into_owned()
         } else {
@@ -1230,7 +1437,10 @@ impl Cx<'_> {
         } else {
             unicode::width(&title) + 1
         };
-        let r_room = reason.as_deref().map_or(0, unicode::width).min(avail - tw.min(avail / 2));
+        let r_room = reason
+            .as_deref()
+            .map_or(0, unicode::width)
+            .min(avail - tw.min(avail / 2));
         let t_room = (avail - r_room).saturating_sub(1);
         let mut header = Vec::from(lead);
         let text = if t_room == 0 || tw == 0 {
@@ -1244,7 +1454,8 @@ impl Cx<'_> {
             header.push(Span::styled(format!(" {text}"), muted));
         }
         if let Some((slot, started)) = clock {
-            out.clocks.push((out.lines.len(), header.len() + slot, started));
+            out.clocks
+                .push((out.lines.len(), header.len() + slot, started));
         }
         header.extend(tail);
         if let Some(r) = reason.filter(|_| r_room > 0) {
@@ -1252,8 +1463,18 @@ impl Cx<'_> {
         }
         out.push(Line::from(header), whole(Part::Header(id)));
     }
-    fn format_body(&self, text: &str, body: ToolBody, lang: &str, width: u16, part: &Part, tail: bool, whole_src: bool) -> Vec<Row> {
-        let _span = nanocode_trace::info_span!("tui.tool.format", text.bytes = text.len(), width).entered();
+    fn format_body(
+        &self,
+        text: &str,
+        body: ToolBody,
+        lang: &str,
+        width: u16,
+        part: &Part,
+        tail: bool,
+        whole_src: bool,
+    ) -> Vec<Row> {
+        let _span =
+            nanocode_trace::info_span!("tui.tool.format", text.bytes = text.len(), width).entered();
         let preview = match body {
             ToolBody::Diff => self.tr.policy.collapsed_diff_lines,
             _ => self.tr.policy.collapsed_preview_lines,
@@ -1267,18 +1488,29 @@ impl Cx<'_> {
         let (mut rows, total) = match body {
             ToolBody::Diff => {
                 let (lines, total) = diff::render_rows(&text, width, self.theme, max_rows);
-                (lines.into_iter().map(|l| (l, whole(part.clone()))).collect(), total)
+                (
+                    lines
+                        .into_iter()
+                        .map(|l| (l, whole(part.clone())))
+                        .collect(),
+                    total,
+                )
             }
             ToolBody::Code => {
                 let assets = highlight::assets();
-                let mut hl = HighlightLines::new(highlight::syntax_for_token(&assets.syntaxes, lang), highlight::theme());
+                let mut hl = HighlightLines::new(
+                    highlight::syntax_for_token(&assets.syntaxes, lang),
+                    highlight::theme(),
+                );
                 let (mut lines, mut total) = (Vec::new(), 0);
                 for (i, line) in text.lines().enumerate() {
                     if lines.len() >= max_rows {
                         total += highlight::wrap_spans(&[Span::raw(line)], width).len();
                         continue;
                     }
-                    for spans in highlight::wrap(highlight::line(&mut hl, line, &assets.syntaxes), width) {
+                    for spans in
+                        highlight::wrap(highlight::line(&mut hl, line, &assets.syntaxes), width)
+                    {
                         total += 1;
                         if lines.len() < max_rows {
                             lines.push((Line::from(spans), Some((part.clone(), Extent::Line(i)))));
@@ -1294,7 +1526,8 @@ impl Cx<'_> {
             }
         };
         if whole_src {
-            rows.iter_mut().for_each(|(_, src)| *src = whole(part.clone()));
+            rows.iter_mut()
+                .for_each(|(_, src)| *src = whole(part.clone()));
         }
         let lim = if self.tr.mode == DisplayMode::Collapsed {
             preview.min(total)
@@ -1360,18 +1593,38 @@ fn render_line(line: &Line<'_>, area: Rect, buffer: &mut Buffer, mut at: impl Fn
         }
     }
 }
-fn selected_text(rows: &Rows, first: usize, last: usize, kind: &CellKind, mode: DisplayMode) -> String {
+fn selected_text(
+    rows: &Rows,
+    first: usize,
+    last: usize,
+    kind: &CellKind,
+    mode: DisplayMode,
+) -> String {
     let head = rows
         .src(first)
         .filter(|&t| first.checked_sub(1).and_then(|r| rows.src(r)) == Some(t))
-        .map_or(0, |t| (first..=last).take_while(|&r| rows.src(r) == Some(t)).count());
+        .map_or(0, |t| {
+            (first..=last)
+                .take_while(|&r| rows.src(r) == Some(t))
+                .count()
+        });
     let tail = rows
         .src(last)
         .filter(|&b| rows.src(last + 1) == Some(b))
-        .map_or(0, |b| (first + head..=last).rev().take_while(|&r| rows.src(r) == Some(b)).count());
+        .map_or(0, |b| {
+            (first + head..=last)
+                .rev()
+                .take_while(|&r| rows.src(r) == Some(b))
+                .count()
+        });
     let mid = first + head..last + 1 - tail;
     let leading = mid.clone().take_while(|&r| rows.src(r).is_none()).count();
-    let trailing = mid.clone().skip(leading).rev().take_while(|&r| rows.src(r).is_none()).count();
+    let trailing = mid
+        .clone()
+        .skip(leading)
+        .rev()
+        .take_while(|&r| rows.src(r).is_none())
+        .count();
     let mut parts: Vec<(&Part, Cow<'_, str>, bool, Option<Range<usize>>)> = Vec::new();
     for (part, extent) in mid.filter_map(|r| rows.src(r)) {
         if parts.last().is_none_or(|g| g.0 != part) {
@@ -1390,15 +1643,32 @@ fn selected_text(rows: &Rows, first: usize, last: usize, kind: &CellKind, mode: 
             Extent::Line(l) => line_range(text, *l),
         };
         if let Some(r) = r {
-            *range = Some(range.as_ref().map_or(r.clone(), |a| a.start.min(r.start)..a.end.max(r.end)));
+            *range = Some(
+                range
+                    .as_ref()
+                    .map_or(r.clone(), |a| a.start.min(r.start)..a.end.max(r.end)),
+            );
         }
     }
     let raw = parts
         .into_iter()
-        .filter_map(|(_, text, whole, range)| Some(strip_terminal_controls(if whole { text.trim_end() } else { &text[range?] }).into_owned()))
+        .filter_map(|(_, text, whole, range)| {
+            Some(
+                strip_terminal_controls(if whole {
+                    text.trim_end()
+                } else {
+                    &text[range?]
+                })
+                .into_owned(),
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
-    let shown = |r: Range<usize>| r.map(|i| content(rows.line(i)).trim_end().to_owned()).collect::<Vec<_>>().join("\n");
+    let shown = |r: Range<usize>| {
+        r.map(|i| content(rows.line(i)).trim_end().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let mut out = Vec::new();
     if head > 0 {
         out.push(shown(first..first + head));
@@ -1414,7 +1684,11 @@ fn selected_text(rows: &Rows, first: usize, last: usize, kind: &CellKind, mode: 
     out.join("\n").trim_matches('\n').to_owned()
 }
 fn content(line: &Line<'_>) -> String {
-    line.spans.iter().skip(1).map(|s| s.content.as_ref()).collect()
+    line.spans
+        .iter()
+        .skip(1)
+        .map(|s| s.content.as_ref())
+        .collect()
 }
 fn url_at(rows: &Rows, row: usize, column: u16, width: u16) -> Option<String> {
     let line = rows.line(row);
@@ -1430,17 +1704,36 @@ fn url_at(rows: &Rows, row: usize, column: u16, width: u16) -> Option<String> {
         })
         .collect();
     let is_url = |g: &str| g.bytes().all(url_byte);
-    let idx = cells.iter().position(|&(s, g)| is_url(g) && (s..s + symbol_width(g)).contains(&column))?;
-    let start = cells[..idx].iter().rposition(|&(_, g)| !is_url(g)).map_or(0, |i| i + 1);
-    let end = cells[idx..].iter().position(|&(_, g)| !is_url(g)).map_or(cells.len(), |e| idx + e);
+    let idx = cells
+        .iter()
+        .position(|&(s, g)| is_url(g) && (s..s + symbol_width(g)).contains(&column))?;
+    let start = cells[..idx]
+        .iter()
+        .rposition(|&(_, g)| !is_url(g))
+        .map_or(0, |i| i + 1);
+    let end = cells[idx..]
+        .iter()
+        .position(|&(_, g)| !is_url(g))
+        .map_or(cells.len(), |e| idx + e);
     let mut token: String = cells[start..end].iter().map(|&(_, g)| g).collect();
     let mut offset: usize = cells[start..idx].iter().map(|&(_, g)| g.len()).sum();
-    let wrapped = |a, b| rows.line(a).width() >= usize::from(width) && rows.src(a).is_some() && rows.src(a) == rows.src(b);
-    let (mut above, mut open) = (row, usize::from(cells[start].0) == line.spans.first().map_or(0, Span::width));
+    let wrapped = |a, b| {
+        rows.line(a).width() >= usize::from(width)
+            && rows.src(a).is_some()
+            && rows.src(a) == rows.src(b)
+    };
+    let (mut above, mut open) = (
+        row,
+        usize::from(cells[start].0) == line.spans.first().map_or(0, Span::width),
+    );
     while open && above > 0 && wrapped(above - 1, above) {
         above -= 1;
         let t = content(rows.line(above));
-        let len = t.bytes().rev().position(|b| !url_byte(b)).unwrap_or(t.len());
+        let len = t
+            .bytes()
+            .rev()
+            .position(|b| !url_byte(b))
+            .unwrap_or(t.len());
         token.insert_str(0, &t[t.len() - len..]);
         offset += len;
         open = len == t.len();
@@ -1475,14 +1768,24 @@ fn url_at(rows: &Rows, row: usize, column: u16, width: u16) -> Option<String> {
     (host < url.len() && offset < s + url.len()).then(|| url.to_owned())
 }
 const fn url_byte(b: u8) -> bool {
-    b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}')
+    b.is_ascii_graphic()
+        && !matches!(
+            b,
+            b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+        )
 }
 fn shown_title(tool: &ToolCell, collapsed: bool) -> Cow<'_, str> {
     if collapsed && !tool.files.is_empty() {
         return Cow::Owned(
             tool.files
                 .iter()
-                .map(|p| p.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(p))
+                .map(|p| {
+                    p.trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(p)
+                })
                 .collect::<Vec<_>>()
                 .join(", "),
         );
@@ -1503,14 +1806,22 @@ fn listed(run: &[&ToolCell], collapsed: bool, room: usize) -> String {
     while shown < names.len() {
         let piece = unicode::width(&names[names.len() - 1 - shown]) + usize::from(shown > 0) * 2;
         let left = names.len() - shown - 1;
-        let count = if left == 0 { 0 } else { unicode::width(&format!("+{left}, ")) };
+        let count = if left == 0 {
+            0
+        } else {
+            unicode::width(&format!("+{left}, "))
+        };
         if shown > 0 && used + piece + count > room {
             break;
         }
         (used, shown) = (used + piece, shown + 1);
     }
     let older = names.len() - shown;
-    let prefix = if older == 0 { String::new() } else { format!("+{older}, ") };
+    let prefix = if older == 0 {
+        String::new()
+    } else {
+        format!("+{older}, ")
+    };
     unicode::ellipsize(&format!("{prefix}{}", names[older..].join(", ")), room)
 }
 fn related(a: &ToolCell, b: &ToolCell) -> bool {
@@ -1528,7 +1839,11 @@ fn joins(a: &CellKind, b: &CellKind) -> bool {
 fn part_text<'a>(kind: &'a CellKind, part: &Part, mode: DisplayMode) -> Option<Cow<'a, str>> {
     match (kind, part) {
         (
-            CellKind::User(t) | CellKind::Assistant(t) | CellKind::Notice(_, t) | CellKind::Summary(t) | CellKind::Btw { answer: t, .. },
+            CellKind::User(t)
+            | CellKind::Assistant(t)
+            | CellKind::Notice(_, t)
+            | CellKind::Summary(t)
+            | CellKind::Btw { answer: t, .. },
             Part::Text,
         ) => Some(Cow::Borrowed(t)),
         (CellKind::Reasoning(t), Part::Text) => Some(Cow::Borrowed(t.trim())),
@@ -1545,7 +1860,9 @@ fn part_text<'a>(kind: &'a CellKind, part: &Part, mode: DisplayMode) -> Option<C
                 Cow::Owned(format!("{} {}", t.name, t.title))
             }
         }),
-        (CellKind::Tool(t), Part::Input(i)) => nth_tool(t, &mut { *i }).map(|t| Cow::Borrowed(t.input.as_str())),
+        (CellKind::Tool(t), Part::Input(i)) => {
+            nth_tool(t, &mut { *i }).map(|t| Cow::Borrowed(t.input.as_str()))
+        }
         (CellKind::Tool(t), Part::Output(i)) => nth_tool(t, &mut { *i }).map(|t| {
             Cow::Borrowed(if mode == DisplayMode::Raw && !t.raw_output.is_empty() {
                 t.raw_output.as_str()

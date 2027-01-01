@@ -126,10 +126,17 @@ pub fn width(text: &str) -> usize {
     while let Some(character) = chars.next_back() {
         if character.is_ascii() && !following.has_selector(SEL_EMOJI) {
             let before = chars.as_str().as_bytes();
-            let start = before.iter().rposition(|b| !b.is_ascii()).map_or(0, |i| i + 1);
+            let start = before
+                .iter()
+                .rposition(|b| !b.is_ascii())
+                .map_or(0, |i| i + 1);
             let run = &text.as_bytes()[start..=before.len()];
             total += ascii_width(run, following);
-            following = if run[0] == b'\n' { Following::LineFeed } else { Following::Plain };
+            following = if run[0] == b'\n' {
+                Following::LineFeed
+            } else {
+                Following::Plain
+            };
             chars = text[..start].chars();
             continue;
         }
@@ -140,7 +147,9 @@ pub fn width(text: &str) -> usize {
     total
 }
 fn ascii_width(run: &[u8], following: Following) -> usize {
-    let joined = memchr::memchr_iter(b'\r', run).filter(|&i| run.get(i + 1) == Some(&b'\n')).count();
+    let joined = memchr::memchr_iter(b'\r', run)
+        .filter(|&i| run.get(i + 1) == Some(&b'\n'))
+        .count();
     let joined_last = run.last() == Some(&b'\r') && following == Following::LineFeed;
     run.len() - joined - usize::from(joined_last)
 }
@@ -256,7 +265,9 @@ impl Following {
     const fn set_selector(self, mask: u8) -> Self {
         match self {
             Self::Ligature(lig, sel) => Self::Ligature(lig, sel | mask),
-            Self::JoinedEmoji | Self::JoinedKeycap if mask == SEL_EMOJI => Self::SelectedJoinedEmoji,
+            Self::JoinedEmoji | Self::JoinedKeycap if mask == SEL_EMOJI => {
+                Self::SelectedJoinedEmoji
+            }
             _ => match mask {
                 SEL_EMOJI => Self::EmojiSelector,
                 SEL_TEXT => Self::TextSelector,
@@ -281,7 +292,11 @@ fn step(ch: char, mut following: Following) -> (isize, Following) {
     }
     if following.has_selector(SEL_EMOJI) {
         if properties(ch).emoji_presentation_base {
-            let cols = if following == Following::SelectedJoinedEmoji { 0 } else { 2 };
+            let cols = if following == Following::SelectedJoinedEmoji {
+                0
+            } else {
+                2
+            };
             return (cols, Following::EmojiPresentation);
         }
         following = following.clear_selector(SEL_EMOJI);
@@ -302,7 +317,11 @@ fn step(ch: char, mut following: Following) -> (isize, Following) {
     props.width.alone()
 }
 #[inline]
-fn sequence_step(ch: char, props: &Properties, mut following: Following) -> Option<(isize, Following)> {
+fn sequence_step(
+    ch: char,
+    props: &Properties,
+    mut following: Following,
+) -> Option<(isize, Following)> {
     match ch {
         '\u{FE0F}' => return Some((0, following.set_selector(SEL_EMOJI))),
         '\u{FE01}' => return Some((0, following.set_selector(SEL_QUOTE))),
@@ -336,13 +355,26 @@ fn sequence_step(ch: char, props: &Properties, mut following: Following) -> Opti
 fn ligature_step(ch: char, props: &Properties, lig: Ligature) -> Option<(isize, Following)> {
     let tifinagh = matches!(ch, '\u{2D31}'..='\u{2D65}' | '\u{2D6F}');
     match lig {
-        Ligature::Alef if matches!(ch, '\u{644}' | '\u{6B5}'..='\u{6B8}' | '\u{76A}' | '\u{8A6}' | '\u{8C7}') => Some((0, Following::Plain)),
-        Ligature::Alef if props.joining_transparent => Some((0, Following::Ligature(Ligature::Alef, 0))),
+        Ligature::Alef
+            if matches!(
+                ch,
+                '\u{644}' | '\u{6B5}'..='\u{6B8}' | '\u{76A}' | '\u{8A6}' | '\u{8C7}'
+            ) =>
+        {
+            Some((0, Following::Plain))
+        }
+        Ligature::Alef if props.joining_transparent => {
+            Some((0, Following::Ligature(Ligature::Alef, 0)))
+        }
         Ligature::JoinedHebrewLamed if ch == '\u{5D0}' => Some((0, Following::Plain)),
         Ligature::Khmer if ch == '\u{17D2}' => Some((-1, Following::Plain)),
-        Ligature::JoinedBugineseYa if ch == '\u{1A17}' => Some((0, Following::Ligature(Ligature::BugineseVowelIYa, 0))),
+        Ligature::JoinedBugineseYa if ch == '\u{1A17}' => {
+            Some((0, Following::Ligature(Ligature::BugineseVowelIYa, 0)))
+        }
         Ligature::BugineseVowelIYa if ch == '\u{1A15}' => Some((0, Following::Plain)),
-        Ligature::Tifinagh | Ligature::JoinedTifinagh if ch == '\u{2D7F}' => Some((1, Following::Ligature(Ligature::TifinaghJoiner, 0))),
+        Ligature::Tifinagh | Ligature::JoinedTifinagh if ch == '\u{2D7F}' => {
+            Some((1, Following::Ligature(Ligature::TifinaghJoiner, 0)))
+        }
         Ligature::JoinedTifinagh if tifinagh => Some((0, Following::Plain)),
         Ligature::TifinaghJoiner if tifinagh => Some((-1, Following::Plain)),
         Ligature::Lisu if matches!(ch, '\u{A4F8}'..='\u{A4FB}') => Some((0, Following::Plain)),
@@ -354,8 +386,12 @@ fn ligature_step(ch: char, props: &Properties, lig: Ligature) -> Option<(isize, 
 fn emoji_step(ch: char, props: &Properties, following: Following) -> Option<(isize, Following)> {
     let ri = matches!(ch, '\u{1F1E6}'..='\u{1F1FF}');
     match following {
-        Following::EmojiModifier if props.emoji_modifier_base => Some((0, Following::EmojiPresentation)),
-        Following::RegionalIndicator | Following::RegionalIndicators if ri => Some((1, Following::RegionalIndicators)),
+        Following::EmojiModifier if props.emoji_modifier_base => {
+            Some((0, Following::EmojiPresentation))
+        }
+        Following::RegionalIndicator | Following::RegionalIndicators if ri => {
+            Some((1, Following::RegionalIndicators))
+        }
         Following::EmojiPresentation
         | Following::RegionalIndicators
         | Following::EvenJoinedRegionalIndicators
@@ -370,11 +406,17 @@ fn emoji_step(ch: char, props: &Properties, following: Following) -> Option<(isi
             _ if ri => Some((1, Following::JoinedRegionalIndicator)),
             '\u{1F3FB}'..='\u{1F3FF}' => Some((0, Following::EmojiModifier)),
             '\u{E007F}' => Some((0, Following::Tag(TagRun::Letters(0)))),
-            _ if props.width == WidthKind::EmojiPresentation => Some((0, Following::EmojiPresentation)),
+            _ if props.width == WidthKind::EmojiPresentation => {
+                Some((0, Following::EmojiPresentation))
+            }
             _ => None,
         },
-        Following::JoinedRegionalIndicator | Following::OddJoinedRegionalIndicators if ri => Some((-1, Following::EvenJoinedRegionalIndicators)),
-        Following::EvenJoinedRegionalIndicators if ri => Some((3, Following::OddJoinedRegionalIndicators)),
+        Following::JoinedRegionalIndicator | Following::OddJoinedRegionalIndicators if ri => {
+            Some((-1, Following::EvenJoinedRegionalIndicators))
+        }
+        Following::EvenJoinedRegionalIndicators if ri => {
+            Some((3, Following::OddJoinedRegionalIndicators))
+        }
         Following::Tag(run) => match ch {
             '\u{E0061}'..='\u{E007A}' => run.letter().map(|r| (0, Following::Tag(r))),
             '\u{E0030}'..='\u{E0039}' => run.digit().map(|r| (0, Following::Tag(r))),
@@ -399,7 +441,9 @@ pub const fn graphemes(text: &str) -> Graphemes<'_> {
     }
 }
 pub const fn grapheme_indices(text: &str) -> GraphemeIndices<'_> {
-    GraphemeIndices { graphemes: graphemes(text) }
+    GraphemeIndices {
+        graphemes: graphemes(text),
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Graphemes<'a> {
@@ -468,8 +512,13 @@ const fn pair(previous: &Properties, next: &Properties) -> Pair {
     use GraphemeCategory::*;
     match (previous.grapheme, next.grapheme) {
         (CarriageReturn, LineFeed) => Pair::Join,
-        (Control | CarriageReturn | LineFeed, _) | (_, Control | CarriageReturn | LineFeed) => Pair::Break,
-        (LeadingJamo, LeadingJamo | VowelJamo | LeadingVowelSyllable | LeadingVowelTrailingSyllable)
+        (Control | CarriageReturn | LineFeed, _) | (_, Control | CarriageReturn | LineFeed) => {
+            Pair::Break
+        }
+        (
+            LeadingJamo,
+            LeadingJamo | VowelJamo | LeadingVowelSyllable | LeadingVowelTrailingSyllable,
+        )
         | (LeadingVowelSyllable | VowelJamo, VowelJamo | TrailingJamo)
         | (LeadingVowelTrailingSyllable | TrailingJamo, TrailingJamo)
         | (_, Extend | ZeroWidthJoiner | SpacingMark)

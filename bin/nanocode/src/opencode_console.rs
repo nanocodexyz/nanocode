@@ -46,16 +46,28 @@ impl Tokens {
         })
     }
     fn fresh(&self) -> bool {
-        self.expires_ms.saturating_sub(nanocode_platform::unix_millis()) > REFRESH_AHEAD_MS
+        self.expires_ms
+            .saturating_sub(nanocode_platform::unix_millis())
+            > REFRESH_AHEAD_MS
     }
 }
 fn read(path: &Path) -> Result<Option<Tokens>, String> {
     saved(path)?
-        .map(|text| serde_json::from_str(&text).map_err(|e| format!("{}: {e}; sign in again with nanocode login opencode", path.display())))
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|e| {
+                format!(
+                    "{}: {e}; sign in again with nanocode login opencode",
+                    path.display()
+                )
+            })
+        })
         .transpose()
 }
 fn write(path: &Path, tokens: &Tokens) -> Result<(), String> {
-    remember(path, &serde_json::to_string(tokens).map_err(|e| e.to_string())?)
+    remember(
+        path,
+        &serde_json::to_string(tokens).map_err(|e| e.to_string())?,
+    )
 }
 async fn post(endpoint: &str, fields: Value) -> Result<Result<Value, String>, String> {
     let mut body = json!({ "client_id": CLIENT_ID });
@@ -68,14 +80,20 @@ async fn post(endpoint: &str, fields: Value) -> Result<Result<Value, String>, St
         .timeout(TIMEOUT)
         .header("accept", "application/json")
         .header("content-type", "application/json")
-        .header("user-agent", concat!("nanocode/", env!("CARGO_PKG_VERSION")))
+        .header(
+            "user-agent",
+            concat!("nanocode/", env!("CARGO_PKG_VERSION")),
+        )
         .body(body.to_string())
         .send()
         .await
         .map(nanocode_http::decode_flate_response)
         .map_err(|e| format!("{url}: {}", nanocode_http::error_detail(&e)))?;
     let status = resp.status();
-    let payload: Value = resp.json().await.map_err(|_| format!("{url} answered HTTP {status} without JSON"))?;
+    let payload: Value = resp
+        .json()
+        .await
+        .map_err(|_| format!("{url} answered HTTP {status} without JSON"))?;
     if status.is_success() {
         return Ok(Ok(payload));
     }
@@ -108,7 +126,9 @@ impl DeviceLogin {
             .and_then(|base| base.join(&link))
             .map_err(|e| format!("OpenCode Console's verification link {link:?}: {e}"))?;
         if url.origin().ascii_serialization() != "https://opencode.ai" {
-            return Err(format!("OpenCode Console's verification link {url} is not on opencode.ai"));
+            return Err(format!(
+                "OpenCode Console's verification link {url} is not on opencode.ai"
+            ));
         }
         let num = |name: &str| {
             payload[name]
@@ -231,23 +251,52 @@ impl OpenAiAuthSource for ConsoleAuth {
     }
     fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>> {
         Box::pin(async move {
-            let access = self.0.access().await.map_err(|e| OpenAiAuthError::LoginRequired(Arc::from(e)))?;
-            Ok(OpenAiAuthSnapshot::new(OpenAiAuthMode::ApiKey, access, None::<Arc<str>>, false, 0))
+            let access = self
+                .0
+                .access()
+                .await
+                .map_err(|e| OpenAiAuthError::LoginRequired(Arc::from(e)))?;
+            Ok(OpenAiAuthSnapshot::new(
+                OpenAiAuthMode::ApiKey,
+                access,
+                None::<Arc<str>>,
+                false,
+                0,
+            ))
         })
     }
-    fn recover_unauthorized(&self, rejected: &OpenAiAuthSnapshot) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
+    fn recover_unauthorized(
+        &self,
+        rejected: &OpenAiAuthSnapshot,
+    ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
         let bearer = rejected.bearer().to_owned();
-        Box::pin(async move { self.0.rejected(&bearer).await.map_err(|e| OpenAiAuthError::Refresh(Arc::from(e))) })
+        Box::pin(async move {
+            self.0
+                .rejected(&bearer)
+                .await
+                .map_err(|e| OpenAiAuthError::Refresh(Arc::from(e)))
+        })
     }
 }
 #[derive(Clone)]
 pub(crate) struct ConsoleBearer(Arc<Console>);
 impl Layer for ConsoleBearer {
-    fn send<'a>(&'a self, mut request: layer::Request, next: Next<'a>) -> BoxFuture<'a, Result<layer::Response, layer::Error>> {
+    fn send<'a>(
+        &'a self,
+        mut request: layer::Request,
+        next: Next<'a>,
+    ) -> BoxFuture<'a, Result<layer::Response, layer::Error>> {
         Box::pin(async move {
-            let access = self.0.access().await.map_err(|e| layer::Error::new(e).unsent(true))?;
-            let value = bearer_header(&access, "OpenCode Console").map_err(|e| layer::Error::new(e).unsent(true))?;
-            request.headers.insert(nanocode_http::types::header::AUTHORIZATION, value);
+            let access = self
+                .0
+                .access()
+                .await
+                .map_err(|e| layer::Error::new(e).unsent(true))?;
+            let value = bearer_header(&access, "OpenCode Console")
+                .map_err(|e| layer::Error::new(e).unsent(true))?;
+            request
+                .headers
+                .insert(nanocode_http::types::header::AUTHORIZATION, value);
             next.send(request).await
         })
     }

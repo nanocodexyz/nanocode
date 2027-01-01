@@ -23,7 +23,9 @@ impl RenderScheduler {
         }
     }
     pub fn request_streaming(&mut self, now: Instant) {
-        let next_frame = self.last_streamed.map_or(now, |streamed| streamed + self.frame_interval);
+        let next_frame = self
+            .last_streamed
+            .map_or(now, |streamed| streamed + self.frame_interval);
         self.request(next_frame.max(now), true);
     }
     pub fn request_immediate(&mut self, now: Instant) {
@@ -38,7 +40,10 @@ impl RenderScheduler {
                 deadline: frame.deadline.min(at),
                 streaming: frame.streaming || streaming,
             },
-            None => Frame { deadline: at, streaming },
+            None => Frame {
+                deadline: at,
+                streaming,
+            },
         });
     }
     #[must_use]
@@ -60,7 +65,10 @@ impl RenderScheduler {
         self.frame.is_some_and(|frame| frame.deadline <= now)
     }
     pub const fn presented(&mut self, now: Instant) {
-        if let Some(Frame { streaming: true, .. }) = self.frame.take() {
+        if let Some(Frame {
+            streaming: true, ..
+        }) = self.frame.take()
+        {
             self.last_streamed = Some(now);
         }
     }

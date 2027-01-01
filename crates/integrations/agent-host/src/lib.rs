@@ -1,4 +1,6 @@
-use nanocode_agent::configuration::{BuiltinFormats, DefaultRuntimeBackend, HostServices, RuntimeBackend, RuntimeDefaults};
+use nanocode_agent::configuration::{
+    BuiltinFormats, DefaultRuntimeBackend, HostServices, RuntimeBackend, RuntimeDefaults,
+};
 #[cfg(not(target_family = "wasm"))]
 use nanocode_agent::configuration::{NativeDefaults, RunnerServices};
 use nanocode_agent_core::{Agent, AgentHandle, BackendId, Result, backend::BackendFuture};
@@ -14,8 +16,8 @@ use std::{marker::PhantomData, sync::Arc};
 pub enum ComputerTools {}
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_tool_runtime::attachment::{
-    AttachmentError, Runner, RunnerEvent, RunnerHandle, RunnerInfo, RunnerPool, RunnerProtocol, RunnerServer, RunnerServerConfig, RunnerSpec,
-    RunnerStatus,
+    AttachmentError, Runner, RunnerEvent, RunnerHandle, RunnerInfo, RunnerPool, RunnerProtocol,
+    RunnerServer, RunnerServerConfig, RunnerSpec, RunnerStatus,
 };
 #[cfg(not(target_family = "wasm"))]
 mod cell_journals;
@@ -35,7 +37,9 @@ pub mod tool_display;
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
 #[must_use]
-pub fn cell_journal_sink(store: SharedStore) -> Arc<dyn nanocode_tool_host::code_mode::CellJournalSink> {
+pub fn cell_journal_sink(
+    store: SharedStore,
+) -> Arc<dyn nanocode_tool_host::code_mode::CellJournalSink> {
     cell_journals::DurableCellJournals::new(store)
 }
 #[cfg(not(target_family = "wasm"))]
@@ -80,19 +84,26 @@ pub struct Services {
     #[cfg(not(target_family = "wasm"))]
     direct_code_tools: Arc<[String]>,
 }
-fn push_default<B: DefaultRuntimeBackend>(existing: &[BackendId], out: &mut Vec<Arc<dyn RuntimeBackend>>) {
+fn push_default<B: DefaultRuntimeBackend>(
+    existing: &[BackendId],
+    out: &mut Vec<Arc<dyn RuntimeBackend>>,
+) {
     if !existing.contains(&B::backend_id())
         && let Some(backend) = B::native_default()
     {
         out.push(Arc::new(backend));
     }
 }
-impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone + 'static> RuntimeDefaults for Defaults<C, A, F> {
+impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone + 'static>
+    RuntimeDefaults for Defaults<C, A, F>
+{
     type Codex = C;
     type Claude = A;
     type Host = Services;
     fn preferred_backend(existing: &[BackendId]) -> Option<BackendId> {
-        [C::backend_id(), A::backend_id()].into_iter().find(|id| existing.contains(id))
+        [C::backend_id(), A::backend_id()]
+            .into_iter()
+            .find(|id| existing.contains(id))
     }
     fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
         let mut backends = Vec::new();
@@ -102,7 +113,10 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
     }
     fn default_store() -> nanocode_durability::Result<SessionStore> {
         #[cfg(not(target_family = "wasm"))]
-        let store = SessionStore::new(nanocode_gates::GateStateStore::new(default_gates::<C, A, F>()?))?;
+        let store =
+            SessionStore::new(nanocode_gates::GateStateStore::new(
+                default_gates::<C, A, F>()?,
+            ))?;
         #[cfg(target_family = "wasm")]
         let store = SessionStore::new(nanocode_durability::MemoryStore::new()?)?;
         register_formats::<C, A, F>(&store)?;
@@ -123,10 +137,14 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
         {
             let cfg = self.native;
             for runner in &cfg.runners {
-                runner.validate().map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
+                runner
+                    .validate()
+                    .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
             }
             for config in &cfg.servers {
-                config.validate().map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
+                config
+                    .validate()
+                    .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
             }
             #[cfg(target_os = "macos")]
             if !cfg.machine_tools_disabled {
@@ -139,7 +157,9 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
                 pool,
                 agents,
                 runners_disabled: cfg.runners_disabled,
-                processes: nanocode_process::NativeProcessExecutors::with_environment(cfg.tool_environment),
+                processes: nanocode_process::NativeProcessExecutors::with_environment(
+                    cfg.tool_environment,
+                ),
                 direct_code_tools: cfg.direct_code_tools.into(),
             }))
         }
@@ -162,7 +182,9 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
     }
 }
 #[cfg(not(target_family = "wasm"))]
-impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone + 'static> NativeDefaults for Defaults<C, A, F> {
+impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone + 'static>
+    NativeDefaults for Defaults<C, A, F>
+{
     type Computer = ComputerTools;
     type Runner = Runner;
     type RunnerServerConfig = RunnerServerConfig;
@@ -201,15 +223,29 @@ impl HostServices for Services {
         #[cfg(not(target_family = "wasm"))]
         self.agents.activate();
     }
-    fn shared_tools(&self, remote: bool) -> BackendFuture<Result<Vec<Arc<dyn nanocode_tool_contracts::Tool>>>> {
+    fn shared_tools(
+        &self,
+        remote: bool,
+    ) -> BackendFuture<Result<Vec<Arc<dyn nanocode_tool_contracts::Tool>>>> {
         let computer = self.computer.clone();
-        Box::pin(async move { Ok(if remote { Vec::new() } else { computer::connect(computer).await }) })
+        Box::pin(async move {
+            Ok(if remote {
+                Vec::new()
+            } else {
+                computer::connect(computer).await
+            })
+        })
     }
     #[cfg(not(target_family = "wasm"))]
     fn direct_code_tools(&self) -> Arc<[String]> {
         Arc::clone(&self.direct_code_tools)
     }
-    fn prepare_tools(&self, handle: &AgentHandle, tools: Tools, store: Option<SharedStore>) -> std::result::Result<Tools, ToolsBuildError> {
+    fn prepare_tools(
+        &self,
+        handle: &AgentHandle,
+        tools: Tools,
+        store: Option<SharedStore>,
+    ) -> std::result::Result<Tools, ToolsBuildError> {
         #[cfg(not(target_family = "wasm"))]
         {
             let mut tools = if self.direct_code_tools.is_empty() {
@@ -217,16 +253,23 @@ impl HostServices for Services {
             } else {
                 tools.direct_code_tools(self.direct_code_tools.iter().cloned())
             };
-            self.agents.code_mode_host(handle.session_id(), tools.has_code_mode_host());
+            self.agents
+                .code_mode_host(handle.session_id(), tools.has_code_mode_host());
             if !tools.has_code_mode_host() {
                 if !self.runners_disabled {
                     tools = tools.with_runner_pool(self.pool.clone());
                 }
                 if let Some(store) = store {
                     if tools.cell_journals().is_none() {
-                        tools = tools.with_cell_journals(nanocode_tool_host::code_mode::CellJournals::with_sink(cell_journal_sink(store.clone())));
+                        tools = tools.with_cell_journals(
+                            nanocode_tool_host::code_mode::CellJournals::with_sink(
+                                cell_journal_sink(store.clone()),
+                            ),
+                        );
                     }
-                    tools = tools.with_default_process_route_store(process_routes::DurableProcessRoutes::new(store));
+                    tools = tools.with_default_process_route_store(
+                        process_routes::DurableProcessRoutes::new(store),
+                    );
                 }
             }
             Ok(tools)
@@ -242,7 +285,10 @@ impl HostServices for Services {
         (!self.runners_disabled).then(|| self.pool.clone().into())
     }
     #[cfg(not(target_family = "wasm"))]
-    fn process_routes(&self, store: SharedStore) -> Arc<dyn nanocode_tool_host::attachment::ProcessRouteStore> {
+    fn process_routes(
+        &self,
+        store: SharedStore,
+    ) -> Arc<dyn nanocode_tool_host::attachment::ProcessRouteStore> {
         process_routes::DurableProcessRoutes::new(store)
     }
     fn register<'a>(&'a self, agent: &'a Agent, initial: bool) -> HostFuture<'a, Result<()>> {
@@ -279,10 +325,12 @@ impl HostServices for Services {
         {
             let pool = self.pool.clone();
             Box::pin(async move {
-                pool.shutdown().await.map_err(|source| NanocodeError::Backend {
-                    backend: "runners",
-                    source: Arc::new(source),
-                })
+                pool.shutdown()
+                    .await
+                    .map_err(|source| NanocodeError::Backend {
+                        backend: "runners",
+                        source: Arc::new(source),
+                    })
             })
         }
         #[cfg(target_family = "wasm")]
@@ -350,14 +398,19 @@ pub fn run_runner_with_workspace_tools(
         nanocode_tool_runtime::attachment::run_runner_with_tools(config, tools).await
     })
 }
-impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone> nanocode_agent::CheckpointFormats for Defaults<C, A, F> {
+impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone>
+    nanocode_agent::CheckpointFormats for Defaults<C, A, F>
+{
     fn register_formats(store: &SessionStore) -> nanocode_durability::Result<()> {
         register_formats::<C, A, F>(store)
     }
 }
 #[cfg(not(target_family = "wasm"))]
-fn backend_extract<B: DefaultRuntimeBackend>() -> Option<(BackendId, Arc<dyn nanocode_gates::Extract>)> {
-    B::native_default()?.gate_extract(Vec::new()).map(|e| (B::backend_id(), e))
+fn backend_extract<B: DefaultRuntimeBackend>()
+-> Option<(BackendId, Arc<dyn nanocode_gates::Extract>)> {
+    B::native_default()?
+        .gate_extract(Vec::new())
+        .map(|e| (B::backend_id(), e))
 }
 #[cfg(not(target_family = "wasm"))]
 fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats>()
@@ -374,7 +427,9 @@ fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinF
         .map(|(id, e)| (nanocode_agent_core::HarnessFamily::from(id), e))
         .collect();
     let Some((_, first)) = extracts.first() else {
-        return Err(nanocode_durability::Error::InvalidState("no default backend keeps a gate log".to_owned()));
+        return Err(nanocode_durability::Error::InvalidState(
+            "no default backend keeps a gate log".to_owned(),
+        ));
     };
     let first = Arc::clone(first);
     let gates = std::thread::scope(|scope| {
@@ -402,7 +457,9 @@ fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinF
     }
     Ok(Arc::clone(logs.facts()))
 }
-fn register_formats<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats>(store: &SessionStore) -> nanocode_durability::Result<()> {
+fn register_formats<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats>(
+    store: &SessionStore,
+) -> nanocode_durability::Result<()> {
     store.register_format(C::builtin_format())?;
     store.register_format(A::builtin_format())?;
     for format in F::builtin_formats() {

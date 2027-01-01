@@ -16,13 +16,19 @@ impl fmt::Display for CatalogError {
     }
 }
 impl std::error::Error for CatalogError {}
-async fn first_frame(first: impl Future<Output = Option<Option<String>>>, timeout: Duration, allow_hash: bool) -> Result<String, CatalogError> {
+async fn first_frame(
+    first: impl Future<Output = Option<Option<String>>>,
+    timeout: Duration,
+    allow_hash: bool,
+) -> Result<String, CatalogError> {
     let Ok(Some(frame)) = nanocode_platform::timeout(timeout, first).await else {
         return Err(CatalogError::NoCatalog);
     };
     let text = frame.ok_or(CatalogError::Outdated)?;
-    let valid = serde_json::from_str::<HashMap<String, serde::de::IgnoredAny>>(&text)
-        .is_ok_and(|f| f.contains_key("definitions") || (allow_hash && f.contains_key("catalog_hash")));
+    let valid =
+        serde_json::from_str::<HashMap<String, serde::de::IgnoredAny>>(&text).is_ok_and(|f| {
+            f.contains_key("definitions") || (allow_hash && f.contains_key("catalog_hash"))
+        });
     valid.then_some(text).ok_or(CatalogError::Outdated)
 }
 pub async fn read_catalog(
@@ -53,7 +59,12 @@ pub enum Admission {
     Fence,
 }
 #[must_use]
-pub fn admit_runtime(previous: Option<&str>, connected_before: bool, live: Option<(impl AsRef<str>, bool)>, advertised: &str) -> Admission {
+pub fn admit_runtime(
+    previous: Option<&str>,
+    connected_before: bool,
+    live: Option<(impl AsRef<str>, bool)>,
+    advertised: &str,
+) -> Admission {
     let replaces = previous.is_some_and(|p| p != advertised);
     match live {
         _ if replaces && connected_before => Admission::Fence,

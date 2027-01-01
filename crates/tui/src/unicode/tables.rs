@@ -11,8 +11,14 @@ const fn section(start: usize, len: usize) -> &'static [u8] {
 }
 pub(super) static PROPERTIES: [Properties; PROPERTIES_COUNT] = decode_properties();
 pub(super) const ROOT: &[u8] = section(PROPERTIES_BYTES, ROOT_BYTES);
-pub(super) const MIDDLE: &[[u8; 32]] = section(PROPERTIES_BYTES + ROOT_BYTES, MIDDLE_BYTES).as_chunks::<32>().0;
-pub(super) const LEAVES: &[[u8; 128]] = DATA.split_at(PROPERTIES_BYTES + ROOT_BYTES + MIDDLE_BYTES).1.as_chunks::<128>().0;
+pub(super) const MIDDLE: &[[u8; 32]] = section(PROPERTIES_BYTES + ROOT_BYTES, MIDDLE_BYTES)
+    .as_chunks::<32>()
+    .0;
+pub(super) const LEAVES: &[[u8; 128]] = DATA
+    .split_at(PROPERTIES_BYTES + ROOT_BYTES + MIDDLE_BYTES)
+    .1
+    .as_chunks::<128>()
+    .0;
 const fn decode_width(code: u16) -> WidthKind {
     match code {
         0 => WidthKind::Zero,

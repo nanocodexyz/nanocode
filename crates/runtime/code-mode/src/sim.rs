@@ -73,6 +73,9 @@ pub async fn admission_released() {
         if ADMISSION_HELD.load(Ordering::SeqCst) == 0 {
             return;
         }
-        released.changed().await.expect("the admission release sender is static");
+        released
+            .changed()
+            .await
+            .expect("the admission release sender is static");
     }
 }

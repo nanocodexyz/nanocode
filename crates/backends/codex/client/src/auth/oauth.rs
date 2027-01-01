@@ -80,7 +80,9 @@ fn decode_jwt<T: DeserializeOwned>(jwt: &str) -> Result<T, String> {
         .nth(1)
         .filter(|p| !p.is_empty())
         .ok_or_else(|| "invalid JWT format".to_owned())?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload).map_err(|e| format!("invalid JWT payload: {e}"))?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|e| format!("invalid JWT payload: {e}"))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid JWT claims: {e}"))
 }
 
@@ -88,7 +90,9 @@ pub(super) fn decode_id_claims(jwt: &str) -> Result<ParsedClaims, String> {
     let claims: IdClaims = decode_jwt(jwt)?;
     Ok(ParsedClaims {
         account_id: claims.auth.account_id,
-        email: claims.email.or_else(|| claims.profile.and_then(|p| p.email)),
+        email: claims
+            .email
+            .or_else(|| claims.profile.and_then(|p| p.email)),
         plan: claims.auth.plan,
         fedramp: claims.auth.fedramp,
     })
@@ -114,10 +118,19 @@ pub(super) fn refresh_error_code(body: &[u8], top_level_code: bool) -> Option<St
 }
 
 pub(super) fn is_permanent_refresh_error(status: u16, code: Option<&str>) -> bool {
-    status == 401 || matches!(code, Some("refresh_token_expired" | "refresh_token_reused" | "refresh_token_invalidated"))
+    status == 401
+        || matches!(
+            code,
+            Some("refresh_token_expired" | "refresh_token_reused" | "refresh_token_invalidated")
+        )
 }
 
-pub(super) fn chatgpt_snapshot(access_token: &str, account_id: &str, fedramp: bool, revision: u64) -> OpenAiAuthSnapshot {
+pub(super) fn chatgpt_snapshot(
+    access_token: &str,
+    account_id: &str,
+    fedramp: bool,
+    revision: u64,
+) -> OpenAiAuthSnapshot {
     OpenAiAuthSnapshot::new(
         OpenAiAuthMode::ChatGpt,
         Arc::<str>::from(access_token),

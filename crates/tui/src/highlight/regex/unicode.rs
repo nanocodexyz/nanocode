@@ -39,8 +39,12 @@ const fn section(start: usize, len: usize) -> &'static [u8] {
     DATA.split_at(start).1.split_at(len).0
 }
 const WORD_RANGES: &[[u8; 6]] = section(WORD_OFFSET, WORD_BYTES).as_chunks::<6>().0;
-const CASE_FOLD_ENTRIES: &[[u8; 6]] = section(CASE_FOLD_OFFSET, CASE_FOLD_BYTES).as_chunks::<6>().0;
-const CASE_FOLD_EXTRA: &[[u8; 3]] = section(CASE_FOLD_EXTRA_OFFSET, CASE_FOLD_EXTRA_BYTES).as_chunks::<3>().0;
+const CASE_FOLD_ENTRIES: &[[u8; 6]] = section(CASE_FOLD_OFFSET, CASE_FOLD_BYTES)
+    .as_chunks::<6>()
+    .0;
+const CASE_FOLD_EXTRA: &[[u8; 3]] = section(CASE_FOLD_EXTRA_OFFSET, CASE_FOLD_EXTRA_BYTES)
+    .as_chunks::<3>()
+    .0;
 #[derive(Clone, Copy)]
 pub(super) enum RangeTable {
     Fixed(&'static [[u8; 6]]),
@@ -54,17 +58,24 @@ const fn varint_table(offset: usize, bytes: usize, len: usize) -> RangeTable {
 }
 pub(super) const WORD: RangeTable = RangeTable::Fixed(WORD_RANGES);
 pub(super) const LETTER: RangeTable = varint_table(LETTER_OFFSET, LETTER_BYTES, 677);
-pub(super) const UPPERCASE_LETTER: RangeTable = varint_table(UPPERCASE_LETTER_OFFSET, UPPERCASE_LETTER_BYTES, 651);
-pub(super) const LOWERCASE_LETTER: RangeTable = varint_table(LOWERCASE_LETTER_OFFSET, LOWERCASE_LETTER_BYTES, 662);
-pub(super) const TITLECASE_LETTER: RangeTable = varint_table(TITLECASE_LETTER_OFFSET, TITLECASE_LETTER_BYTES, 10);
-pub(super) const OTHER_LETTER: RangeTable = varint_table(OTHER_LETTER_OFFSET, OTHER_LETTER_BYTES, 528);
+pub(super) const UPPERCASE_LETTER: RangeTable =
+    varint_table(UPPERCASE_LETTER_OFFSET, UPPERCASE_LETTER_BYTES, 651);
+pub(super) const LOWERCASE_LETTER: RangeTable =
+    varint_table(LOWERCASE_LETTER_OFFSET, LOWERCASE_LETTER_BYTES, 662);
+pub(super) const TITLECASE_LETTER: RangeTable =
+    varint_table(TITLECASE_LETTER_OFFSET, TITLECASE_LETTER_BYTES, 10);
+pub(super) const OTHER_LETTER: RangeTable =
+    varint_table(OTHER_LETTER_OFFSET, OTHER_LETTER_BYTES, 528);
 pub(super) const MARK: RangeTable = varint_table(MARK_OFFSET, MARK_BYTES, 321);
 pub(super) const NUMBER: RangeTable = varint_table(NUMBER_OFFSET, NUMBER_BYTES, 144);
-pub(super) const DECIMAL_NUMBER: RangeTable = varint_table(DECIMAL_NUMBER_OFFSET, DECIMAL_NUMBER_BYTES, 71);
-pub(super) const LETTER_NUMBER: RangeTable = varint_table(LETTER_NUMBER_OFFSET, LETTER_NUMBER_BYTES, 12);
+pub(super) const DECIMAL_NUMBER: RangeTable =
+    varint_table(DECIMAL_NUMBER_OFFSET, DECIMAL_NUMBER_BYTES, 71);
+pub(super) const LETTER_NUMBER: RangeTable =
+    varint_table(LETTER_NUMBER_OFFSET, LETTER_NUMBER_BYTES, 12);
 pub(super) const SYMBOL: RangeTable = varint_table(SYMBOL_OFFSET, SYMBOL_BYTES, 236);
 pub(super) const MATH_SYMBOL: RangeTable = varint_table(MATH_SYMBOL_OFFSET, MATH_SYMBOL_BYTES, 65);
-pub(super) const OTHER_SYMBOL: RangeTable = varint_table(OTHER_SYMBOL_OFFSET, OTHER_SYMBOL_BYTES, 187);
+pub(super) const OTHER_SYMBOL: RangeTable =
+    varint_table(OTHER_SYMBOL_OFFSET, OTHER_SYMBOL_BYTES, 187);
 pub(super) const WHITE_SPACE: RangeTable = varint_table(WHITE_SPACE_OFFSET, WHITE_SPACE_BYTES, 10);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fold {
@@ -108,7 +119,11 @@ impl Iterator for RangeIter {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Fixed(iter) => iter.next().copied().map(range_entry),
-            Self::Varint { bytes, remaining, prev_end } => {
+            Self::Varint {
+                bytes,
+                remaining,
+                prev_end,
+            } => {
                 if *remaining == 0 {
                     return None;
                 }
@@ -138,7 +153,10 @@ const fn read_u24(bytes: [u8; 3]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
 }
 const fn range_entry(entry: [u8; 6]) -> (u32, u32) {
-    (read_u24([entry[0], entry[1], entry[2]]), read_u24([entry[3], entry[4], entry[5]]))
+    (
+        read_u24([entry[0], entry[1], entry[2]]),
+        read_u24([entry[3], entry[4], entry[5]]),
+    )
 }
 fn read_varint(bytes: &mut &'static [u8]) -> u32 {
     let mut value = 0_u32;
@@ -155,7 +173,9 @@ fn read_varint(bytes: &mut &'static [u8]) -> u32 {
 }
 pub(super) fn contains_word(code: u32) -> bool {
     let index = WORD_RANGES.partition_point(|&entry| range_entry(entry).1 < code);
-    WORD_RANGES.get(index).is_some_and(|&entry| range_entry(entry).0 <= code)
+    WORD_RANGES
+        .get(index)
+        .is_some_and(|&entry| range_entry(entry).0 <= code)
 }
 const fn fold_key(entry: &[u8; 6]) -> u32 {
     read_u24([entry[0], entry[1], entry[2]])
@@ -167,7 +187,10 @@ const fn decode_fold(entry: [u8; 6]) -> Fold {
     }
     let start = u16::from_le_bytes([entry[3], entry[4]]) as usize;
     match tag {
-        FOLD_TWO_TAG => Fold::Two([read_u24(CASE_FOLD_EXTRA[start]), read_u24(CASE_FOLD_EXTRA[start + 1])]),
+        FOLD_TWO_TAG => Fold::Two([
+            read_u24(CASE_FOLD_EXTRA[start]),
+            read_u24(CASE_FOLD_EXTRA[start + 1]),
+        ]),
         FOLD_THREE_TAG => Fold::Three([
             read_u24(CASE_FOLD_EXTRA[start]),
             read_u24(CASE_FOLD_EXTRA[start + 1]),
@@ -177,9 +200,13 @@ const fn decode_fold(entry: [u8; 6]) -> Fold {
     }
 }
 pub(super) fn case_fold(code: u32) -> Option<Fold> {
-    let index = CASE_FOLD_ENTRIES.binary_search_by_key(&code, fold_key).ok()?;
+    let index = CASE_FOLD_ENTRIES
+        .binary_search_by_key(&code, fold_key)
+        .ok()?;
     Some(decode_fold(CASE_FOLD_ENTRIES[index]))
 }
 pub(super) fn case_foldings() -> impl Iterator<Item = (u32, Fold)> {
-    CASE_FOLD_ENTRIES.iter().map(|&entry| (fold_key(&entry), decode_fold(entry)))
+    CASE_FOLD_ENTRIES
+        .iter()
+        .map(|&entry| (fold_key(&entry), decode_fold(entry)))
 }

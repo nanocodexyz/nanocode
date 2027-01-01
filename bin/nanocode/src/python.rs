@@ -75,7 +75,11 @@ fn body(ctx: &mut SyncCtx, argv: Vec<Vec<u8>>) -> i32 {
     let stdout = forward(child.stdout.take(), ctx.writer(1));
     let stderr = forward(child.stderr.take(), ctx.writer(2));
     let stop = ctx.canceller();
-    let status = if feed(ctx, &mut child, &*stop) { None } else { wait(&mut child, &*stop) };
+    let status = if feed(ctx, &mut child, &*stop) {
+        None
+    } else {
+        wait(&mut child, &*stop)
+    };
     let Some(status) = status else {
         drop(child.kill());
         drop(child.wait());
@@ -99,7 +103,9 @@ fn os(bytes: &[u8]) -> OsString {
 }
 fn exit_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
-    return status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
+    return status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
     #[cfg(not(unix))]
     status.code().unwrap_or(1)
 }
@@ -112,7 +118,10 @@ fn executable(path: &Path) -> std::io::Result<()> {
         Ok(())
     }
 }
-fn forward(pipe: Option<impl Read + Send + 'static>, mut writer: psh_engine::util::SyncWriter) -> thread::JoinHandle<()> {
+fn forward(
+    pipe: Option<impl Read + Send + 'static>,
+    mut writer: psh_engine::util::SyncWriter,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let Some(mut pipe) = pipe else { return };
         let mut buf = vec![0; PIPE_CAPACITY];
@@ -231,11 +240,16 @@ fn fetch(url: &str, digest: &str) -> Result<Vec<u8>, String> {
         .and_then(nanocode_http::blocking::Response::bytes)
         .map_err(|e| e.to_string())?;
     let bytes = unpack(&resp).map_err(|e| format!("it is not an xz stream ({e:?})"))?;
-    let found: String = nanocode_tempo::sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let found: String = nanocode_tempo::sha256(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     if found == digest {
         Ok(bytes)
     } else {
-        Err(format!("its SHA-256 is {found}, not the {digest} this nanocode was built with"))
+        Err(format!(
+            "its SHA-256 is {found}, not the {digest} this nanocode was built with"
+        ))
     }
 }
 fn unpack(mut packed: &[u8]) -> Result<Vec<u8>, nanocode_compression::xz::Error> {

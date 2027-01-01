@@ -14,7 +14,11 @@ fn copy_route(state: &State, recipe: &mut ClaudeBuilder) {
     recipe.thinking_mode = state.thinking_mode.get();
     recipe.fast_mode = state.fast_mode.load(SeqCst);
 }
-async fn finish_child(state: &State, mut recipe: ClaudeBuilder, host_context: Option<Arc<str>>) -> Result<(Agent, AgentEvents)> {
+async fn finish_child(
+    state: &State,
+    mut recipe: ClaudeBuilder,
+    host_context: Option<Arc<str>>,
+) -> Result<(Agent, AgentEvents)> {
     state.initialize_child_workspace(&mut recipe)?;
     state.share_system_context(&mut recipe);
     Agent::persist_created(recipe.host_context(host_context).build()).await
@@ -31,7 +35,8 @@ pub(super) fn spawn(
         let state = state?;
         let native = state.model();
         let host_context = host_context.or_else(|| state.host_context.clone());
-        let lineage = Lineage::child_of(&state.lineage, state.session_id.as_str(), Origin::Subagent);
+        let lineage =
+            Lineage::child_of(&state.lineage, state.session_id.as_str(), Origin::Subagent);
         let id = child_id(options.session_id.as_deref());
         let mut recipe = match state.facts_child(recipe, &id, &lineage).await? {
             Ok(r) => r,
@@ -42,9 +47,15 @@ pub(super) fn spawn(
         };
         recipe.session_id = Some(id);
         recipe.lineage = Some(lineage);
-        let folded = recipe.folded_route.take().filter(|_| !mutated(Mutation::FactsModelUnrestored));
-        let (folded_model, folded_effort) = folded.map_or((None, None), |(m, e)| (Some(m), Some(e)));
-        let fam_ok = options.selected_family().is_none_or(|f| f == HarnessFamily::Claude);
+        let folded = recipe
+            .folded_route
+            .take()
+            .filter(|_| !mutated(Mutation::FactsModelUnrestored));
+        let (folded_model, folded_effort) =
+            folded.map_or((None, None), |(m, e)| (Some(m), Some(e)));
+        let fam_ok = options
+            .selected_family()
+            .is_none_or(|f| f == HarnessFamily::Claude);
         let thinking = if options.selected_harness_model().is_none() && fam_ok {
             recipe.claude.model = folded_model.unwrap_or(native);
             copy_route(&state, &mut recipe);
@@ -81,7 +92,11 @@ pub(super) fn spawn(
         finish_child(&state, recipe, host_context).await
     })
 }
-pub(super) fn fork(this: &ClaudeNativeFactory, _parent: AgentHandle, request: ForkRequest) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+pub(super) fn fork(
+    this: &ClaudeNativeFactory,
+    _parent: AgentHandle,
+    request: ForkRequest,
+) -> BackendFuture<Result<(Agent, AgentEvents)>> {
     let (state, mut recipe) = (this.owner(), this.recipe());
     Box::pin(async move {
         let state = state?;
@@ -98,7 +113,8 @@ pub(super) fn fork(this: &ClaudeNativeFactory, _parent: AgentHandle, request: Fo
         #[cfg(not(nanocode_gates_only))]
         {
             if let Some(seq) = c.compacted_pages.clone() {
-                let err = || invalid("a paged compacted history needs its parent's execution policy");
+                let err =
+                    || invalid("a paged compacted history needs its parent's execution policy");
                 let parent = state.policy.as_ref().ok_or_else(err)?;
                 durable::prepend_compacted(c, parent.load_sequence(seq).await?)?;
             }
@@ -135,9 +151,13 @@ pub(super) fn fork(this: &ClaudeNativeFactory, _parent: AgentHandle, request: Fo
                 .branch(&info)?
                 .ok_or(NanocodeError::ExecutionPolicyBranchUnsupported { operation: "fork" })?;
             if policy.state_id() != id {
-                return Err(invalid("durable branch state ID must equal the child session ID"));
+                return Err(invalid(
+                    "durable branch state ID must equal the child session ID",
+                ));
             }
-            policy.checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?).await?;
+            policy
+                .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
+                .await?;
             recipe.policy = Some(policy);
         }
         recipe.session_id = Some(id);
@@ -146,9 +166,16 @@ pub(super) fn fork(this: &ClaudeNativeFactory, _parent: AgentHandle, request: Fo
         state.initialize_child_workspace(&mut recipe)?;
         state.share_system_context(&mut recipe);
         let policy = recipe.policy.clone();
-        let facts = policy.as_ref().and_then(|p| p.facts()).filter(|f| f.facts_only());
+        let facts = policy
+            .as_ref()
+            .and_then(|p| p.facts())
+            .filter(|f| f.facts_only());
         let history = if facts.is_some() {
-            Some(state.typed_messages(&snapshot.conversation.packed_messages()).await?)
+            Some(
+                state
+                    .typed_messages(&snapshot.conversation.packed_messages())
+                    .await?,
+            )
         } else {
             None
         };
@@ -174,7 +201,11 @@ pub(super) fn restore(
     Box::pin(async move {
         let state = avail?;
         let mut recipe = recipe.resume(checkpoint)?;
-        if recipe.lineage.as_ref().is_none_or(|l| l.origin == Origin::Subagent) {
+        if recipe
+            .lineage
+            .as_ref()
+            .is_none_or(|l| l.origin == Origin::Subagent)
+        {
             recipe = recipe.subagent_defaults();
         }
         if let Some(kept) = recipe.restored.as_mut().and_then(|r| r.context.as_mut()) {

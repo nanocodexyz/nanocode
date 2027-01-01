@@ -99,8 +99,7 @@ const EXEC_COMPACT_HEAD: &str = r#"Run JavaScript to orchestrate tool calls in a
 - Optional first line `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}` sets when a cell that is still running yields (default 10000 ms, or when foreground commands finish) and output budget (default none, though the agent may still cut a long result, marked `…N tokens truncated…`).
 - Await every promise: timers drop when code ends, started nested calls still finish without returning values, and unhandled rejections fail the script.
 - Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. `WebAssembly` exports run synchronously when provided."#;
-pub const DIRECT_TOOL_GUIDANCE: &str =
-    "- Use a direct tool for individual calls when available. Use `exec` for nested-only tools and for scripts that combine multiple calls.";
+pub const DIRECT_TOOL_GUIDANCE: &str = "- Use a direct tool for individual calls when available. Use `exec` for nested-only tools and for scripts that combine multiple calls.";
 const MCP_TYPESCRIPT_COMPACT: &str = r#"type ImageContent = { type: "image"; data: string; mimeType: string };
 type ContentBlock = { type: "text"; text: string } | ImageContent | { type: "audio"; data: string; mimeType: string } | { type: "resource_link"; uri: string; name: string } | { type: "resource"; resource: { uri: string; text?: string; blob?: string } };
 type CallToolResult<TStructured = { [key: string]: unknown }> = { content: ContentBlock[]; isError?: boolean; structuredContent?: TStructured; [key: string]: unknown };"#;
@@ -150,7 +149,11 @@ pub fn exec_description_with(
     )
 }
 fn base_description(compact: bool, headless: bool, omit_copy: bool) -> String {
-    let mut text = String::from(if compact { EXEC_COMPACT_HEAD } else { EXEC_HEAD });
+    let mut text = String::from(if compact {
+        EXEC_COMPACT_HEAD
+    } else {
+        EXEC_HEAD
+    });
     if compact {
         text.push_str("\n- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`);");
         if !headless {
@@ -196,7 +199,11 @@ pub(super) fn exec_description_for(
     prefer_direct: bool,
 ) -> String {
     let mut description = base_description(compact, layout.headless, layout.omit_copy);
-    if let Some(definition) = definitions.iter().find(|d| d.name() == "exec_command").or_else(|| definitions.first()) {
+    if let Some(definition) = definitions
+        .iter()
+        .find(|d| d.name() == "exec_command")
+        .or_else(|| definitions.first())
+    {
         description = description.replacen(
             "tools.example_tool(...)",
             &format!("tools.{}(...)", normalize_identifier(definition.name())),
@@ -261,14 +268,20 @@ pub(super) fn exec_description_for(
         return description;
     }
     if has_deferred_tools
-        || definitions
-            .iter()
-            .any(|spec| spec.output_schema().and_then(|s| mcp_structured_content_schema(s.as_value())).is_some())
+        || definitions.iter().any(|spec| {
+            spec.output_schema()
+                .and_then(|s| mcp_structured_content_schema(s.as_value()))
+                .is_some()
+        })
     {
         let _ = write!(
             description,
             "\n\nShared MCP Types:\n```ts\n{}\n```",
-            if compact { MCP_TYPESCRIPT_COMPACT } else { MCP_TYPESCRIPT_PREAMBLE }
+            if compact {
+                MCP_TYPESCRIPT_COMPACT
+            } else {
+                MCP_TYPESCRIPT_PREAMBLE
+            }
         );
     }
     let mut rendered_namespaces = BTreeSet::new();
@@ -276,7 +289,10 @@ pub(super) fn exec_description_for(
         if let Some((namespace, _)) = crate::code_mode_order::namespace_and_name(spec.name())
             && rendered_namespaces.insert(namespace)
         {
-            let _ = write!(description, "\n\n## {namespace}\nTools in the {namespace} namespace.");
+            let _ = write!(
+                description,
+                "\n\n## {namespace}\nTools in the {namespace} namespace."
+            );
         }
         let Some(declaration) = exec_tool_declaration(spec) else {
             continue;
@@ -291,7 +307,11 @@ pub(super) fn exec_description_for(
             let _ = write!(description, "\n\n### `{global_name}` (`{}`)", spec.name());
         }
         let _ = write!(description, "\n{}", spec.description());
-        if !layout.undeclared.iter().any(|name| *name == global_name || name == spec.name()) {
+        if !layout
+            .undeclared
+            .iter()
+            .any(|name| *name == global_name || name == spec.name())
+        {
             let _ = write!(description, "\n\n{declaration}");
         }
     }
@@ -304,7 +324,9 @@ pub fn augment_definition_for_code_mode(mut definition: ToolDefinition) -> ToolD
     let Some(declaration) = exec_tool_declaration(&definition) else {
         return definition;
     };
-    if let ToolDefinition::Function { description, .. } | ToolDefinition::Custom { description, .. } = &mut definition {
+    if let ToolDefinition::Function { description, .. }
+    | ToolDefinition::Custom { description, .. } = &mut definition
+    {
         *description = format!("{description}\n\n{declaration}").into();
     }
     definition
@@ -375,7 +397,13 @@ pub fn normalize_identifier(name: &str) -> String {
     name.chars()
         .enumerate()
         .map(|(i, c)| {
-            let valid = c == '_' || c == '$' || if i == 0 { c.is_ascii_alphabetic() } else { c.is_ascii_alphanumeric() };
+            let valid = c == '_'
+                || c == '$'
+                || if i == 0 {
+                    c.is_ascii_alphabetic()
+                } else {
+                    c.is_ascii_alphanumeric()
+                };
             if valid { c } else { '_' }
         })
         .collect()

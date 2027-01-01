@@ -207,7 +207,8 @@ impl PeerFrameEncoder {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            encoder: FlushingEncoder::new(1, PEER_WINDOW_LOG).expect("peer compression parameters are valid"),
+            encoder: FlushingEncoder::new(1, PEER_WINDOW_LOG)
+                .expect("peer compression parameters are valid"),
             skip_compress: 0,
         }
     }
@@ -218,7 +219,13 @@ impl PeerFrameEncoder {
         out
     }
     #[must_use]
-    pub fn encode_entry(&mut self, kind: PeerEntryKind, mode: u32, size: u64, rel_path: &str) -> Vec<u8> {
+    pub fn encode_entry(
+        &mut self,
+        kind: PeerEntryKind,
+        mode: u32,
+        size: u64,
+        rel_path: &str,
+    ) -> Vec<u8> {
         let rel = rel_path.as_bytes();
         let rel_len = u32::try_from(rel.len()).expect("relative path fits in u32");
         let mut out = Self::raw(TAG_ENTRY, 17 + rel.len());
@@ -242,7 +249,9 @@ impl PeerFrameEncoder {
         let mut out = Vec::with_capacity(data.len().min(65_536) + 32);
         out.push(FLAG_ZSTD);
         self.encoder.flush(&mut out);
-        if data.len() >= ADAPTIVE_MIN_BYTES && out.len().saturating_mul(100) > data.len().saturating_mul(92) {
+        if data.len() >= ADAPTIVE_MIN_BYTES
+            && out.len().saturating_mul(100) > data.len().saturating_mul(92)
+        {
             self.skip_compress = ADAPTIVE_SKIP_CHUNKS;
         }
         out
@@ -254,7 +263,13 @@ impl PeerFrameEncoder {
         out
     }
     #[must_use]
-    pub fn encode_done(&mut self, kind: PeerEntryKind, files: u64, bytes: u64, sha256: [u8; 32]) -> Vec<u8> {
+    pub fn encode_done(
+        &mut self,
+        kind: PeerEntryKind,
+        files: u64,
+        bytes: u64,
+        sha256: [u8; 32],
+    ) -> Vec<u8> {
         let mut out = Self::raw(TAG_DONE, 49);
         out.push(kind.to_byte());
         out.extend_from_slice(&files.to_le_bytes());
@@ -319,7 +334,9 @@ fn read_u64(s: &[u8]) -> u64 {
     u64::from_le_bytes(s[..8].try_into().unwrap())
 }
 fn parse_packet(payload: &[u8]) -> Result<PeerPacket, CodeModeHostError> {
-    let (&tag, r) = payload.split_first().ok_or_else(|| err("empty peer packet payload"))?;
+    let (&tag, r) = payload
+        .split_first()
+        .ok_or_else(|| err("empty peer packet payload"))?;
     match tag {
         TAG_ENTRY if r.len() >= 17 => {
             let (kind, mode, size, rel_len) = (
@@ -334,12 +351,19 @@ fn parse_packet(payload: &[u8]) -> Result<PeerPacket, CodeModeHostError> {
             let rel_path = std::str::from_utf8(&r[17..])
                 .map_err(|e| err(format!("peer path UTF-8: {e}")))?
                 .to_owned();
-            Ok(PeerPacket::Entry { kind, mode, size, rel_path })
+            Ok(PeerPacket::Entry {
+                kind,
+                mode,
+                size,
+                rel_path,
+            })
         }
         TAG_ENTRY => Err(err("truncated peer entry packet")),
         TAG_CHUNK => Ok(PeerPacket::Chunk(r.to_vec())),
         TAG_ENTRY_END => Ok(PeerPacket::EntryEnd {
-            sha256: r.try_into().map_err(|_| err("invalid peer entry_end length"))?,
+            sha256: r
+                .try_into()
+                .map_err(|_| err("invalid peer entry_end length"))?,
         }),
         TAG_DONE if r.len() == 49 => Ok(PeerPacket::Done {
             kind: PeerEntryKind::from_byte(r[0])?,
@@ -354,12 +378,17 @@ fn parse_packet(payload: &[u8]) -> Result<PeerPacket, CodeModeHostError> {
             sha256: r[16..48].try_into().unwrap(),
         }),
         TAG_ACK => Err(err("invalid peer ack length")),
-        TAG_ERROR => Ok(PeerPacket::Error(std::str::from_utf8(r).unwrap_or("remote peer error").to_owned())),
+        TAG_ERROR => Ok(PeerPacket::Error(
+            std::str::from_utf8(r)
+                .unwrap_or("remote peer error")
+                .to_owned(),
+        )),
         other => Err(err(format!("unknown peer packet tag {other}"))),
     }
 }
 pub fn parse_copy_request(input: Value) -> Result<PeerCopyRequest, CodeModeHostError> {
-    let req: PeerCopyRequest = serde_json::from_value(input).map_err(|e| err(format!("invalid copy arguments: {e}")))?;
+    let req: PeerCopyRequest =
+        serde_json::from_value(input).map_err(|e| err(format!("invalid copy arguments: {e}")))?;
     if req.from_path.trim().is_empty() || req.to_path.trim().is_empty() {
         return Err(err("copy paths must be non-empty"));
     }
@@ -377,7 +406,8 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 pub fn random_token() -> Result<String, CodeModeHostError> {
     let mut bytes = [0_u8; 32];
-    nanocode_platform::fill_random(&mut bytes).map_err(|err| CodeModeHostError::new(format!("peer token randomness: {err}")))?;
+    nanocode_platform::fill_random(&mut bytes)
+        .map_err(|err| CodeModeHostError::new(format!("peer token randomness: {err}")))?;
     Ok(hex_encode(&bytes))
 }
 #[must_use]
@@ -385,11 +415,21 @@ pub fn base64_encode(input: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for c in input.chunks(3) {
-        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
         out.push(T[((n >> 18) & 63) as usize] as char);
         out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -444,7 +484,8 @@ pub async fn copy_between(
                 dst_path: to_path.to_owned(),
             })
             .await?;
-        return serde_json::from_value(value).map_err(|err| CodeModeHostError::new(format!("local copy reply: {err}")));
+        return serde_json::from_value(value)
+            .map_err(|err| CodeModeHostError::new(format!("local copy reply: {err}")));
     }
     let token = random_token()?;
     if let Ok(v) = from
@@ -490,10 +531,20 @@ pub async fn copy_between(
     }
     relay_copy(from, from_path, to, to_path).await
 }
-async fn relay_copy(from: &dyn CodeModeHost, from_path: &str, to: &dyn CodeModeHost, to_path: &str) -> Result<PeerCopyResult, CodeModeHostError> {
+async fn relay_copy(
+    from: &dyn CodeModeHost,
+    from_path: &str,
+    to: &dyn CodeModeHost,
+    to_path: &str,
+) -> Result<PeerCopyResult, CodeModeHostError> {
     let started = nanocode_platform::now();
-    let stat: PeerStatReply = serde_json::from_value(from.peer(PeerOperation::Stat { path: from_path.to_owned() }).await?)
-        .map_err(|err| CodeModeHostError::new(format!("peer stat reply: {err}")))?;
+    let stat: PeerStatReply = serde_json::from_value(
+        from.peer(PeerOperation::Stat {
+            path: from_path.to_owned(),
+        })
+        .await?,
+    )
+    .map_err(|err| CodeModeHostError::new(format!("peer stat reply: {err}")))?;
     let stage_id = random_token()?;
     let mut total_hasher = Sha256::new();
     let mut total_bytes = 0_u64;
@@ -515,7 +566,14 @@ async fn relay_copy(from: &dyn CodeModeHost, from_path: &str, to: &dyn CodeModeH
         }
         let rel_opt = (stat.kind == PeerEntryKind::Directory).then(|| entry.rel_path.clone());
         if entry.size == 0 {
-            to.peer(write_op(entry.rel_path.clone(), 0, String::new(), entry.mode, None)).await?;
+            to.peer(write_op(
+                entry.rel_path.clone(),
+                0,
+                String::new(),
+                entry.mode,
+                None,
+            ))
+            .await?;
             continue;
         }
         let chunk = PEER_RELAY_CHUNK_BYTES as u64;
@@ -537,12 +595,19 @@ async fn relay_copy(from: &dyn CodeModeHost, from_path: &str, to: &dyn CodeModeH
                 ));
             }
             if let Some((offset, fut)) = inflight.pop_front() {
-                let read: PeerReadReply =
-                    serde_json::from_value(fut.await?).map_err(|err| CodeModeHostError::new(format!("peer read reply: {err}")))?;
+                let read: PeerReadReply = serde_json::from_value(fut.await?)
+                    .map_err(|err| CodeModeHostError::new(format!("peer read reply: {err}")))?;
                 let raw = base64_decode(&read.data_b64)?;
                 total_hasher.update(&raw);
                 total_bytes = total_bytes.saturating_add(raw.len() as u64);
-                to.peer(write_op(entry.rel_path.clone(), offset, read.data_b64, entry.mode, None)).await?;
+                to.peer(write_op(
+                    entry.rel_path.clone(),
+                    offset,
+                    read.data_b64,
+                    entry.mode,
+                    None,
+                ))
+                .await?;
             }
         }
     }

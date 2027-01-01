@@ -46,7 +46,9 @@ impl EffortDial {
         let count = self.levels.len();
         match key.code {
             KeyCode::Esc => DialAction::Cancelled,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => DialAction::Cancelled,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                DialAction::Cancelled
+            }
             KeyCode::Enter => DialAction::Selected(self.selected),
             KeyCode::Left | KeyCode::Down | KeyCode::Char('h' | 'j') => {
                 self.selected = (self.selected + count - 1) % count;
@@ -64,11 +66,27 @@ impl EffortDial {
         }
     }
     pub fn render(&self, area: Rect, buffer: &mut Buffer, theme: &Theme) {
-        let _span = nanocode_trace::info_span!("tui.dial.render", width = area.width, height = area.height, levels = self.levels.len()).entered();
-        let scale_w = self.levels.iter().map(|l| unicode::width(&l.label)).sum::<usize>() + 3 * self.levels.len().saturating_sub(1);
-        let width = u16::try_from(unicode::width(HINT).max(scale_w).max(unicode::width(&self.title)) + 4)
-            .unwrap_or(u16::MAX)
-            .max(DIAL_WIDTH + 4);
+        let _span = nanocode_trace::info_span!(
+            "tui.dial.render",
+            width = area.width,
+            height = area.height,
+            levels = self.levels.len()
+        )
+        .entered();
+        let scale_w = self
+            .levels
+            .iter()
+            .map(|l| unicode::width(&l.label))
+            .sum::<usize>()
+            + 3 * self.levels.len().saturating_sub(1);
+        let width = u16::try_from(
+            unicode::width(HINT)
+                .max(scale_w)
+                .max(unicode::width(&self.title))
+                + 4,
+        )
+        .unwrap_or(u16::MAX)
+        .max(DIAL_WIDTH + 4);
         let popup = overlay::centered(area, width, DIAL_HEIGHT + 5);
         let inner = overlay::frame(popup, buffer, theme, &self.title, None);
         if inner.height < DIAL_HEIGHT || inner.width < DIAL_WIDTH {
@@ -78,7 +96,10 @@ impl EffortDial {
         let dial_x = inner.x + (inner.width - DIAL_WIDTH) / 2;
         let level = &self.levels[self.selected];
         let fill = (self.selected + 1) as f64 / self.levels.len() as f64;
-        let (rx, ry) = (f64::from(DIAL_WIDTH - 1) / 2.0, f64::from(DIAL_HEIGHT - 1) / 2.0);
+        let (rx, ry) = (
+            f64::from(DIAL_WIDTH - 1) / 2.0,
+            f64::from(DIAL_HEIGHT - 1) / 2.0,
+        );
         let mut cells = std::collections::BTreeMap::new();
         for sample in 0..96 {
             let progress = sample as f64 / 96.0;
@@ -88,15 +109,30 @@ impl EffortDial {
             *cells.entry((x, y)).or_insert(false) |= progress < fill;
         }
         for ((x, y), filled) in cells {
-            let (sym, color) = if filled { ("●", level.color) } else { ("•", theme.border()) };
+            let (sym, color) = if filled {
+                ("●", level.color)
+            } else {
+                ("•", theme.border())
+            };
             buffer.set_string(dial_x + x, inner.y + y, sym, Style::default().fg(color));
         }
         Paragraph::new(vec![
-            Line::styled(level.label.clone(), Style::default().fg(level.color).add_modifier(Modifier::BOLD)),
-            Line::styled(format!("{}/{}", self.selected + 1, self.levels.len()), Style::default().fg(theme.muted())),
+            Line::styled(
+                level.label.clone(),
+                Style::default()
+                    .fg(level.color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                format!("{}/{}", self.selected + 1, self.levels.len()),
+                Style::default().fg(theme.muted()),
+            ),
         ])
         .alignment(Alignment::Center)
-        .render(Rect::new(dial_x + 2, inner.y + DIAL_HEIGHT / 2 - 1, DIAL_WIDTH - 4, 2), buffer);
+        .render(
+            Rect::new(dial_x + 2, inner.y + DIAL_HEIGHT / 2 - 1, DIAL_WIDTH - 4, 2),
+            buffer,
+        );
         let scale: Vec<_> = self
             .levels
             .iter()
@@ -108,7 +144,10 @@ impl EffortDial {
                     Style::default().fg(theme.muted())
                 };
                 [
-                    Span::styled(if i == 0 { "" } else { " · " }, Style::default().fg(theme.border())),
+                    Span::styled(
+                        if i == 0 { "" } else { " · " },
+                        Style::default().fg(theme.border()),
+                    ),
                     Span::styled(l.label.clone(), style),
                 ]
             })
